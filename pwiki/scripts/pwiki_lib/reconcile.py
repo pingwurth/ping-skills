@@ -313,19 +313,32 @@ def _apply_card_conflict(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
     if dry_run:
         return "applied", f"卡片“{card_name}”将重写 (dry-run)"
     # c036: 检查与建 run 同窗口可被并发 begin 钻入 —— 守卫式创建
-    run_id, raced = ctx.db.create_run_guarded(
-        pid, "regenerate", "retry", "INCREMENT",
-        "DOCUMENT_GENERATING", ctx.commit,
-        plan_hash(plan_pages(plan), cards),
-        {"locale": ctx.locale, "reason": "card_conflict"},
-        style=str(plan.get("style") or ""))
-    if run_id is None:
-        return ("retry", f"和解建 run 时发现并发活动 run {raced['id']}"
-                f"({raced['state']}) — 本项保留待处理, 稍后重试和解")
+    # r9 #11: create 与 queue 之间/单卡插入事务内的中断不留 0-job 僵尸
+    # run —— 该态可派发, next 误报"全部 0 个 job 已终态"+exit 0, finish
+    # 空完成(卡从未重写), 冲突记录又被活动 run 挡住无法重试。中断即取消
+    # (queue_jobs 的 BaseException 回滚 + 取消三连; 外层兜 create→queue
+    # 间隙, 双重取消是幂等 no-op)
     from .planner import card_job
-    # 规范化(kind='card'/card_kind/ordinal 950)在 db.queue_jobs
-    ctx.db.queue_jobs(run_id, [card_job(card, ctx.locale)],
-                      style=str(plan.get("style") or ""))
+    run_id = None
+    try:
+        run_id, raced = ctx.db.create_run_guarded(
+            pid, "regenerate", "retry", "INCREMENT",
+            "DOCUMENT_GENERATING", ctx.commit,
+            plan_hash(plan_pages(plan), cards),
+            {"locale": ctx.locale, "reason": "card_conflict"},
+            style=str(plan.get("style") or ""))
+        if run_id is None:
+            return ("retry", f"和解建 run 时发现并发活动 run {raced['id']}"
+                    f"({raced['state']}) — 本项保留待处理, 稍后重试和解")
+        # 规范化(kind='card'/card_kind/ordinal 950)在 db.queue_jobs
+        ctx.db.queue_jobs_interruptible(
+            run_id, [card_job(card, ctx.locale)],
+            style=str(plan.get("style") or ""),
+            cancel_note="reconcile queue interrupted")
+    except BaseException:
+        if run_id is not None:
+            ctx.db.cancel_run(run_id, "reconcile queue interrupted")
+        raise
     # r8 #12: 排队窗口守卫式复查(cmd_regenerate 的 r7 #30 同款, 当年只
     # 修了那一处)—— 并发 cancel 落在 create 与 queue 之间时 job 已插进
     # 死 run(claim 永不派发), 而"applied"把 pending 冲突记录消费掉,

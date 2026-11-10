@@ -437,7 +437,11 @@ def cmd_update(args) -> int:
     # 分派统一走 planner.queue_item(卡片/页 + 路径派生的单一属主)
     items = [queue_item(item, pages, ctx.locale, modules_by_id)
              for item, _why in stale]
-    ctx.db.queue_jobs(run_id, items, style=plan_style)
+    # r9 #10: 排队即中断可取消(与 begin/regenerate 同款; 此前是唯一缺
+    # 中断包装的排队点 —— Ctrl-C 滞留 0-job DIRECTORY_GENERATING run,
+    # next 永报"正在建立/排队", 更新请求无声丢失)
+    ctx.db.queue_jobs_interruptible(run_id, items, style=plan_style,
+                                    cancel_note="update queue interrupted")
     # 排队窗口守卫式写(cmd_begin 同款): 期间被并发 cancel/begin --force
     # 取消的 run 不翻回活动态
     if not ctx.db.update_run_guarded(

@@ -242,3 +242,170 @@ def test_r9_09_next_fallthrough_reports_lining(tmp_path, capsys, monkeypatch):
     payload = json.loads(capsys.readouterr().out)
     assert rc == config.EXIT_PRECOND
     assert payload.get("status") == "lining", payload
+
+
+# --------------------------------------------------------------------------- #
+# r9 #7 export db_to_file 缺活动 run 守卫(与 file_to_db 的 c028 对齐)
+# --------------------------------------------------------------------------- #
+
+def test_r9_07_export_db_to_file_active_run_guard(tmp_path, capsys):
+    """db_to_file 也是树变异命令: 与 finish 的发布写同一批目标, 交错时
+    旧合成盖掉新发布文件再被 file_to_db 吸回 DB(静默还原)。"""
+    repo, root = _fixture(tmp_path)
+    assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
+        config.EXIT_OK
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as ei:
+        _cli(["export", "--direction", "db_to_file",
+              "--repo", repo.path, "--root", root])
+    assert ei.value.code == config.EXIT_PRECOND
+    assert "活动 run" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# r9 #8 queue_jobs 的 KeyboardInterrupt 不带敞口事务逃逸
+# --------------------------------------------------------------------------- #
+
+def test_r9_08_queue_jobs_ki_rolls_back(tmp_path, monkeypatch):
+    """KI 只捕 Exception 时逃逸的 BEGIN IMMEDIATE 让调用方的 cancel_run
+    加入同一 doomed 事务, 进程退出时连 CANCELLED 一起回滚(僵尸 run)。"""
+    from pwiki_lib.db import WikiDB
+    db, pid = _db(tmp_path)
+    rid = _run(db, pid)
+
+    def _boom(self, *a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(WikiDB, "_insert_job", _boom)
+    with pytest.raises(KeyboardInterrupt):
+        db.queue_jobs(rid, [{"id": "p1", "title": "t", "kind": "page",
+                             "ordinal": 1, "source_files": []}])
+    assert not db.conn.in_transaction, "KI 后事务必须已回滚"
+    assert db.conn.execute(
+        "SELECT COUNT(*) AS n FROM page_job WHERE run_id=?",
+        (rid,)).fetchone()["n"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# r9 #10 update 排队中断不留 0-job 僵尸 run(begin/regenerate 同款)
+# --------------------------------------------------------------------------- #
+
+def test_r9_10_update_queue_interrupt_cancels(tmp_path, capsys, monkeypatch):
+    """cmd_update 曾是唯一缺中断包装的排队点: Ctrl-C 滞留活动的
+    0-job DIRECTORY_GENERATING run, next 永报"正在建立/排队"。"""
+    from pwiki_lib.db import WikiDB
+    from test_review_fixes8 import _published_fixture
+    repo, root = _published_fixture(tmp_path)
+    # 制造一个 stale 项: 改动被跟踪源文件内容并提交
+    repo.write("services/user/m0.py", "# 模块 0 改\n" + "Y = 2\n" * 24)
+    repo.commit("touch m0")
+    capsys.readouterr()
+    assert _cli(["update", "--repo", repo.path, "--root", root]) == \
+        config.EXIT_OK
+
+    def _boom(self, *a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(WikiDB, "_insert_job", _boom)
+    # 收尾第一轮 update 的 run, 再制造新的 stale 触发排队 —— 中断必须取消
+    _skip_pending(repo, root)
+    assert _cli(["finish", "--repo", repo.path, "--root", root,
+                 "--yes"]) == config.EXIT_OK
+    repo.write("services/user/m1.py", "# 模块 1 改\n" + "Z = 3\n" * 24)
+    repo.commit("touch m1")
+    capsys.readouterr()
+    with pytest.raises(KeyboardInterrupt):
+        _cli(["update", "--repo", repo.path, "--root", root])
+    ctx2 = _ctx(repo, root)
+    run = ctx2.db.active_run(ctx2.partition()["id"])
+    assert run is None, "中断后不得残留活动 run"
+    last = ctx2.db.last_run(ctx2.partition()["id"])
+    assert last["state"] == "CANCELLED", last["state"]
+
+
+# --------------------------------------------------------------------------- #
+# r9 #11 和解建 run 的 create→queue 窗口中断不留 0-job 僵尸
+# --------------------------------------------------------------------------- #
+
+def test_r9_11_reconcile_queue_interrupt_cancels(tmp_path, monkeypatch):
+    from pwiki_lib import reconcile
+    from pwiki_lib.db import WikiDB
+    from pwiki_lib.planner import load_plan, plan_cards
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    cards = plan_cards(load_plan(ctx))
+    assert cards, "fixture 计划应带卡片"
+
+    def _boom(self, *a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(WikiDB, "queue_jobs", _boom)
+    with pytest.raises(KeyboardInterrupt):
+        reconcile._apply_card_conflict(
+            ctx, {"card": str(cards[0].get("title") or cards[0].get("id"))},
+            dry_run=False)
+    ctx2 = _ctx(repo, root)
+    assert ctx2.db.active_run(ctx2.partition()["id"]) is None, \
+        "中断后不得残留活动 run"
+    last = ctx2.db.last_run(ctx2.partition()["id"])
+    assert last is not None and last["state"] == "CANCELLED", \
+        "被中断的和解 run 应已取消"
+
+
+# --------------------------------------------------------------------------- #
+# r9 #12 租约同意检查进取消事务(不再被间隙新认领绕过)
+# --------------------------------------------------------------------------- #
+
+def test_r9_12_cancel_consented_lease_guard(tmp_path):
+    """活租约在 → 拒取消(行/租约原封不动); 租约过期后 → 正常取消;
+    LINING 态 → state 拒绝(不把发布中的 run 拖去 CANCELLED)。"""
+    db, pid = _db(tmp_path)
+    rid = _run(db, pid)
+    db.queue_jobs(rid, [{"id": "p1", "title": "t", "kind": "page",
+                         "ordinal": 1, "source_files": []}])
+    claimed = db.claim_jobs(rid, count=1)
+    assert claimed and claimed[0]["claim_token"]
+    verdict, detail = db.cancel_run_consented(rid)
+    assert verdict == "leased", verdict
+    assert [j["page_id"] for j in detail] == ["p1"]
+    row = db.conn.execute("SELECT state FROM run WHERE id=?",
+                          (rid,)).fetchone()
+    assert row["state"] == "DOCUMENT_GENERATING", "有租约时不得取消"
+    job = db.job(rid, "p1")
+    assert job["state"] == "processing" and job["claim_token"], \
+        "在制 writer 的租约必须原封不动"
+    # 租约过期 → 同意路径放行
+    db.conn.execute(
+        "UPDATE page_job SET lease_expires_at='2000-01-01T00:00:00Z' "
+        "WHERE run_id=?", (rid,))
+    verdict2, released = db.cancel_run_consented(rid, "test cancel")
+    assert verdict2 == "ok" and released == 1, (verdict2, released)
+    assert db.conn.execute("SELECT state FROM run WHERE id=?",
+                           (rid,)).fetchone()["state"] == "CANCELLED"
+    # LINING → state 拒绝
+    rid2 = _run(db, pid)
+    db.update_run(rid2, state="LINING")
+    verdict3, _ = db.cancel_run_consented(rid2)
+    assert verdict3 == "state", verdict3
+
+
+def test_r9_12_cancel_cli_consents_leases(tmp_path, capsys):
+    """cancel CLI 对活租约拒绝(EXIT_PRECOND), --force 强撤。"""
+    repo, root = _fixture(tmp_path)
+    assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
+        config.EXIT_OK
+    ctx = _ctx(repo, root)
+    run = ctx.db.active_run(ctx.partition()["id"])
+    claimed = ctx.db.claim_jobs(run["id"], count=1)
+    assert claimed
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as ei:
+        _cli(["cancel", "--repo", repo.path, "--root", root])
+    assert ei.value.code == config.EXIT_PRECOND
+    assert "租约" in capsys.readouterr().err
+    job = ctx.db.job(run["id"], claimed[0]["page_id"])
+    assert job["state"] == "processing", "非 force 取消不得释放租约"
+    capsys.readouterr()
+    assert _cli(["cancel", "--force", "--repo", repo.path,
+                 "--root", root]) == config.EXIT_OK
+    assert ctx.db.active_run(ctx.partition()["id"]) is None

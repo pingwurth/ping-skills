@@ -1016,6 +1016,12 @@ def cmd_export(args) -> int:
         if getattr(args, "force", False):
             die("--force 只用于 file_to_db(越过无基线守卫); "
                 "db_to_file 本就无条件重渲染", config.EXIT_PRECOND)
+        # r9 #7: 与 file_to_db(c028)同款活动 run 守卫 —— db_to_file 也是树
+        # 变异命令: 快照页行 → 逐页 atomic_write 打的正是 finish 刚写/正写
+        # 的同一批目标, 交错时旧合成盖掉新发布文件, 随后的 file_to_db 再按
+        # content_hash 不匹配把旧文本吸回 DB(静默还原已发布内容)
+        ctx.db.die_if_active_run(
+            pid, "finish/cancel 再 export db_to_file(避免与发布互相覆盖)")
         pages = ctx.db.published_pages(pid)
         if not pages:
             die("DB 无已发布条目", config.EXIT_PRECOND)

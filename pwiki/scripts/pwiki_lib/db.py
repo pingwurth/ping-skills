@@ -532,10 +532,31 @@ class WikiDB:
                 self._insert_job(run_id, it, kind,
                                  KIND_RANK.get(kind, 3), depth(it), style)
             self.commit()
-        except Exception:
+        except BaseException:
+            # r9 #8: KeyboardInterrupt/SIGKILL 前兆不得带着敞口事务逃逸 —
+            # 调用方的中断处理(begin/regenerate/update 的 cancel_run)会在
+            # 同一连接上加入本事务, 进程退出时整笔回滚, "中断即取消"落空
+            # (兄弟受保护写者 set_job_state_guarded/glossary_add_terms 均
+            # BaseException)。SIGKILL 本身无 except 可拦, 但窗口从"整个
+            # 排队期"缩到单语句
             self.rollback()
             raise
         return len(items)
+
+    def queue_jobs_interruptible(self, run_id: str, items: list,
+                                 style: str = "",
+                                 cancel_note: str = "queue interrupted") -> int:
+        """r9 #10/#11: 排队 + 中断即取消的单一属主 —— begin/regenerate/
+        update/reconcile 四处手抄曾各自漂移(update/reconcile 侧缺中断包装:
+        Ctrl-C 滞留 0-job 僵尸 run —— 可派发态被 next 误报 complete、
+        finish 空完成、冲突记录被活动 run 挡住无法重试)。中断先由
+        queue_jobs 的 BaseException 回滚(r9 #8), 再走取消三连属主
+        cancel_run(守卫式置 CANCELLED + 释放认领 + 审计行)。"""
+        try:
+            return self.queue_jobs(run_id, items, style=style)
+        except BaseException:
+            self.cancel_run(run_id, cancel_note)
+            raise
 
     def _insert_job(self, run_id: str, item: dict, kind: str,
                     kind_rank: int, depth: int, style: str) -> None:
@@ -743,6 +764,35 @@ class WikiDB:
         released = self.release_all_claims(run_id)
         self.log(run_id, "run_cancelled", note)
         return True, released
+
+    def cancel_run_consented(self, run_id: str, note: str = "") -> tuple:
+        """r9 #12: 租约同意检查与取消同事务(cmd_cancel/regenerate 专用)。
+
+        引擎侧曾在事务外读 leased_jobs: 检查与 cancel_run 之间落进的新认领
+        (并发 next 的 claim BEGIN IMMEDIATE 先行提交)被 release_all_claims
+        无条件强释放 —— 未带 --force 也绕过 c040 同意守卫, 在制 writer 的
+        submit 沦孤儿稿。单 BEGIN IMMEDIATE 内先复查活租约再取消: 竞态认领
+        要么被写锁挡在本事务提交后(看到 CANCELLED, claim 的 run 状态复查
+        拒领), 要么被本事务看到(返回 "leased")。
+        返回 ("ok", released) | ("leased", rows) | ("state", None)。"""
+        self.begin()
+        try:
+            leased = self.leased_jobs(run_id)
+            if leased:
+                self.rollback()
+                return "leased", leased
+            if not self.update_run_guarded(
+                    run_id, config.CANCELABLE_RUN_STATES, state="CANCELLED",
+                    finished_at=now_iso()):
+                self.rollback()
+                return "state", None
+            released = self.release_all_claims(run_id)
+            self.log(run_id, "run_cancelled", note)
+            self.commit()
+            return "ok", released
+        except BaseException:
+            self.rollback()
+            raise
 
     def die_if_active_run(self, pid: int, hint: str) -> None:
         """手工命令的活动 run 前置(r7 #58): 四处 die 版手抄曾各自漂移

@@ -175,17 +175,10 @@ def cmd_begin(args) -> int:
         return config.EXIT_OK
     items = [queue_item(it, pages, ctx.locale, modules_by_id)
              for it in list(queue_pages) + list(queue_cards)]
-    try:
-        ctx.db.queue_jobs(run_id, items, style=style)
-    except BaseException:
-        # r7 #31: 排队段(Ctrl-C/kill)中断曾留死 DIRECTORY_GENERATING run
-        # —— next 永报"正在建立/排队", begin 非强制报"续用"指回它,
-        # 恢复出口只有输出里从未提示的 --force。中断即取消(守卫式)。
-        # r8 #17: 走取消三连单一属主 cancel_run(r7 #57)—— 曾手抄守卫式
-        # 置 CANCELLED, 跳过 release_all_claims 与 run_cancelled 审计行
-        # (其余每个取消路径都记, 中断的 begin 独缺审计痕迹)
-        ctx.db.cancel_run(run_id, "begin queue interrupted")
-        raise
+    # r7 #31/r8 #17: 排队段中断即取消(守卫式, 审计行齐全);
+    # r9 #10: 收敛到 queue_jobs_interruptible 单一属主(三处手抄曾漂移)
+    ctx.db.queue_jobs_interruptible(run_id, items, style=style,
+                                    cancel_note="begin queue interrupted")
     # 排队窗口(数百行插入, 数秒)的裸 UPDATE 是全引擎最后一批无守卫 run 写
     # 之一 —— 期间并发 cancel/begin --force 合法置 CANCELLED 后, 裸写把已
     # 取消的 run 翻回活动态继续派发; 守卫式写只在仍是本 begin 建的
@@ -951,17 +944,11 @@ def cmd_regenerate(args) -> int:
         item = next((c for c in cards if str(c.get("id")) == args.page_id), None)
     if item is None:
         die(f"计划里没有 {args.page_id}", config.EXIT_PRECOND)
-    # c040: 与 pause/cancel 同款租约守卫 —— 取消+释放会把在制 writer 的
-    # submit 全部挤成孤儿稿; 确要强撤加 --force(稿件不丢)
-    leased = ctx.db.leased_jobs(run["id"])
-    if leased and not getattr(args, "force", False):
-        ids = ", ".join(j["page_id"] for j in leased)
-        die(f"有 writer 仍持有租约({ids}) — regenerate 会取消当前 run; "
-            f"等 submit/fail/skip 后再试, 或 --force 强撤(在制稿件走孤儿稿)",
-            config.EXIT_PRECOND)
-    # 取消整个 run 会把"已完成未发布"的其他 job 搁置(发布只认活动 run,
-    # 曾静默取消后 2 份完成稿只能靠 LLM 全部重写找回)—— 挡一道: 先 finish
-    # 发布它们再重做; 确要搁置加 --force(草稿仍留在旧 run 的 job 行里)
+    # c040 租约同意检查(r9 #12)移入取消事务 cancel_run_consented ——
+    # 此处在事务外读 leased_jobs 与取消之间的新认领曾绕过 --force 同意
+    # 被强释放; 取消整个 run 会把"已完成未发布"的其他 job 搁置(发布只认
+    # 活动 run, 曾静默取消后 2 份完成稿只能靠 LLM 全部重写找回)—— 挡一道:
+    # 先 finish 发布它们再重做; 确要搁置加 --force(草稿仍留在旧 run 行里)
     counts = ctx.db.pending_counts(run["id"])
     tgt = ctx.db.job(run["id"], args.page_id)
     done_others = counts["completed"] - \
@@ -972,15 +959,26 @@ def cmd_regenerate(args) -> int:
             "finish` 发布, 再 begin + regenerate 重做单项; 确认搁置加 "
             "--force", config.EXIT_PRECOND)
     # 取消写带状态前置(P8): 同 cmd_cancel —— 守卫与 UPDATE 之间被 finish
-    # 抢先置 LINING 时如实报错
-    ok, _rel = ctx.db.cancel_run(
-        run["id"],
-        f"superseded by regenerate {args.page_id}: "
-        f"pending={counts['pending']} processing={counts['processing']} "
-        f"completed_stranded={done_others}")
-    if not ok:
-        die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
-            f"重试 `pwiki regenerate {args.page_id}`", config.EXIT_PRECOND)
+    # 抢先置 LINING 时如实报错。r9 #12: 未带 --force 时租约同意检查在
+    # 取消事务内复查(读查与取消之间落进的新认领曾绕过同意被强释放)
+    _note = (f"superseded by regenerate {args.page_id}: "
+             f"pending={counts['pending']} processing={counts['processing']} "
+             f"completed_stranded={done_others}")
+    if getattr(args, "force", False):
+        ok, _rel = ctx.db.cancel_run(run["id"], _note)
+        if not ok:
+            die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
+                f"重试 `pwiki regenerate {args.page_id}`", config.EXIT_PRECOND)
+    else:
+        verdict, detail = ctx.db.cancel_run_consented(run["id"], _note)
+        if verdict == "leased":
+            ids = ", ".join(j["page_id"] for j in detail)
+            die(f"有 writer 仍持有租约({ids}) — regenerate 会取消当前 run; "
+                f"等 submit/fail/skip 后再试, 或 --force 强撤(在制稿件走孤儿稿)",
+                config.EXIT_PRECOND)
+        if verdict == "state":
+            die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
+                f"重试 `pwiki regenerate {args.page_id}`", config.EXIT_PRECOND)
     info(f"已取消 run {run['id']}(pending {counts['pending']}, "
          f"processing {counts['processing']}, 已完成未发布搁置 "
          f"{done_others}) — 单项重走 {args.page_id}")
@@ -998,15 +996,10 @@ def cmd_regenerate(args) -> int:
     # 分派统一走 planner.queue_item) —— 曾以 path='' 入队, finish 打开
     # <root> 直接 IsADirectoryError 且复崩
     job_item = queue_item(item, pages, ctx.locale, modules_by_id)
-    try:
-        ctx.db.queue_jobs(run_id, [job_item], style=style)
-    except BaseException:
-        # r8 #11: begin 同款(r7 #31)—— create 与 queue 之间中断曾留
-        # 0-job DOCUMENT_GENERATING run: 该态不在 next 的"queueing"元组、
-        # 又是活动态(r7#11 复查放行), next 报 complete+exit 0, finish
-        # 静默空完成 —— 重做请求无声丢失。中断即取消(取消三连属主)
-        ctx.db.cancel_run(run_id, "regenerate queue interrupted")
-        raise
+    # r8 #11: create 与 queue 之间中断不留 0-job run(next 误报 complete,
+    # finish 空完成); r9 #10: 收敛到 queue_jobs_interruptible 单一属主
+    ctx.db.queue_jobs_interruptible(run_id, [job_item], style=style,
+                                    cancel_note="regenerate queue interrupted")
     # r7 #30: 排队窗口守卫式复查(cmd_begin 同款)—— create 与 queue 之间
     # 并发 cancel 置 CANCELLED 后, 曾照样把 job 插进死 run 还报"单项重做"
     if not ctx.db.update_run_guarded(
@@ -1070,20 +1063,24 @@ def cmd_cancel(args) -> int:
     _lining_guard(run, "cancel")
     # c040: 在制 writer 的租约先挡一道 —— 释放后其 submit 全走孤儿稿;
     # 确要强撤加 --force(稿件不丢, 落 work/orphan-submits/)
-    leased = ctx.db.leased_jobs(run["id"])
-    if leased and not getattr(args, "force", False):
-        ids = ", ".join(j["page_id"] for j in leased)
-        die(f"有 writer 仍持有租约({ids}) — 等 submit/fail/skip 或 pause 后 "
-            f"再 cancel; 强撤加 --force(在制稿件走孤儿稿)", config.EXIT_PRECOND)
-    # 先置 CANCELLED 再释放认领(与 cmd_regenerate/begin --force 同序):
-    # 曾先 release —— 释放与置态之间的并发 next 仍看到活动 run, 又认领
-    # 新 job, cancel 完成后该 job 被困在已取消的 run 里(stranded processing)
-    # 取消写带状态前置(P8, c022 同族): LINING 守卫与 UPDATE 之间被并发
-    # finish 抢先置 LINING 时如实报错, 不把发布中的 run 拖去 CANCELLED
-    ok, released = ctx.db.cancel_run(run["id"])
-    if not ok:
-        die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
-            "重读后重试", config.EXIT_PRECOND)
+    # r9 #12: 同意检查移入取消事务(事务外读 leased_jobs 与取消之间落进的
+    # 新认领曾绕过同意被强释放); --force 走无同意取消三连
+    if getattr(args, "force", False):
+        ok, released = ctx.db.cancel_run(run["id"])
+        if not ok:
+            die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
+                "重读后重试", config.EXIT_PRECOND)
+    else:
+        verdict, detail = ctx.db.cancel_run_consented(run["id"])
+        if verdict == "leased":
+            ids = ", ".join(j["page_id"] for j in detail)
+            die(f"有 writer 仍持有租约({ids}) — 等 submit/fail/skip 或 pause "
+                f"后再 cancel; 强撤加 --force(在制稿件走孤儿稿)",
+                config.EXIT_PRECOND)
+        if verdict == "state":
+            die(f"run {run['id']} 状态已被并发操作改变(如进入 finish) — "
+                "重读后重试", config.EXIT_PRECOND)
+        released = detail
     print(f"cancelled run {run['id']} (释放 {released} 个认领)")
     return config.EXIT_OK
 
