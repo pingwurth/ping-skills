@@ -20,9 +20,12 @@ TEXT_LANGS = {
 
 DOC_LANGS = {"markdown", "mdx", "rst"}
 
-DEFAULT_EXCLUDE = ["/node_modules/", "/vendor/", "/dist/", "/build/", "/target/",
-                   "/coverage/", "/generated/", "/.git/", "/scratch/", "/tmp/",
-                   ".pb.", "_pb."]
+# r9 #53: 目录形排除从 config.DEFAULT_IGNORES 派生(第二份手抄清单曾与
+# scan 预过滤池漂移 —— 七个目录条目在预过滤后的池上永不触发, 维护者
+# 向 DEFAULT_IGNORES 加目录对本表零效果); 追加的是不在 IGNORES 里的
+# 引擎专属形态。GENERATED_PATTERNS 前置拼接也收敛为模块级一次
+DEFAULT_EXCLUDE = [f"/{d}/" for d in sorted(config.DEFAULT_IGNORES)] + [
+    "/generated/", "/scratch/", "/tmp/", ".pb.", "_pb."]
 
 # D4: 生成物永远不当证据。单一事实源 — Corpus.collect(证据池)、Builder.add
 # (source_files)、check gate 三处共用。模式是 fnmatch/子串, 与 path_match 同口径。
@@ -37,6 +40,9 @@ GENERATED_PATTERNS = [
     "_connect.", ".g.dart", "*.generated.ts", "*.generated.js",
     "*.generated.go", "*.gen.ts",
 ]
+
+# r9 #53: 基础排除模块级预拼接(_collect 每 spec 曾重新 list+concat)
+_BASE_EXCLUDE = DEFAULT_EXCLUDE + GENERATED_PATTERNS
 
 # D12: 证据分层。文档(readme/ADR/markdown)与锁文件只证明主题被"写过文档",
 # 不证明被"实现"。主题子项以强证据门控, 弱证据时 declined 而不是造出
@@ -375,8 +381,8 @@ class Corpus:
 
     def _collect(self, spec: dict, pool: list = None) -> list:
         patterns = spec.get("patterns") or []
-        exclude = list(DEFAULT_EXCLUDE) + GENERATED_PATTERNS + \
-            list(spec.get("exclude") or [])
+        # r9 #53: 基础排除模块级预拼接(每 spec 曾重新 list+concat)
+        exclude = _BASE_EXCLUDE + list(spec.get("exclude") or [])
         # 排除只在 match() 与追加集上各算一遍(结尾的整池复滤是第二次,
         # ~30× 常数因子的主要来源之一)
         files = self.match(patterns, exclude, pool)

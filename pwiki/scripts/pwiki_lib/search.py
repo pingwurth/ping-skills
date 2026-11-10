@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sys
 
 from . import config
 from .util import CJK_RE as _CJK_RE   # 单一来源(r4 #58)
@@ -60,14 +61,26 @@ def _fields(content: str):
 def cmd_search(args) -> int:
     ctx = Ctx(args).load(create=False)   # P44: 只读不物化工作区
     part = ctx.partition(create=False)   # r8 #44: 分区行也只读
+
+    def _say(msg: str):
+        # r9 #47: --json 契约(stdout 恒纯 JSON, r7 #29 为 next 建立)对
+        # 早退分支同样成立 —— 中文状态行曾打到 stdout, `search --json |
+        # json.loads` 的编排方在未发布 wiki/纯停用词查询上直接崩
+        print(msg, file=sys.stderr if args.json else sys.stdout)
+
     pages = ctx.db.published_pages(part["id"] if part else -1)
     if not pages:
-        print("没有已发布条目 — 先跑完一次 begin→…→finish")
+        _say("没有已发布条目 — 先跑完一次 begin→…→finish")
+        if args.json:
+            print(json.dumps({"status": "no_published"}, ensure_ascii=False))
         return config.EXIT_PRECOND
     query_raw = args.query
     q_tokens = tokenize(query_raw)
     if not q_tokens:
-        print("query 没有可检索 token")
+        _say("query 没有可检索 token")
+        if args.json:
+            print(json.dumps({"status": "no_tokens", "query": query_raw},
+                             ensure_ascii=False))
         return config.EXIT_OK
 
     docs = []

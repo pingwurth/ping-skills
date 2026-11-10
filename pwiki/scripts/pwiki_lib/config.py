@@ -66,6 +66,12 @@ CANCELABLE_RUN_STATES = tuple(s for s in ACTIVE_RUN_STATES if s != "LINING")
 # 重领被拒项再 finish。
 DISPATCHABLE_RUN_STATES = tuple(s for s in ACTIVE_RUN_STATES
                                 if s not in ("PAUSED", "LINING"))
+# r9 #50: next 前门的"排队三态"与 finish 入口的 LINING 含入守卫元组从
+# config 派生 —— 两处手抄字面元组(加上 r7 #12 补 PAUSED 时的四处同步)
+# 曾各自漂移; 新增活动态时在这里补一次即可
+QUEUING_RUN_STATES = ("WAITING", "INITIALIZING", "DIRECTORY_GENERATING")
+LINING_ENTRY_STATES = ("DOCUMENT_GENERATING", "DOCUMENT_FAILED", "LINING",
+                       "PAUSED")
 # catalog item status (evidence: Jmo() normalizer — pending/waiting/processing/completed/failed)
 PAGE_STATES = ["pending", "processing", "completed", "failed", "skipped"]
 
@@ -122,6 +128,13 @@ def is_card_kind(kind) -> bool:
     全库判定一律走这里, 禁止裸 == 'card' 比较(曾致 update 误路由/卡片误判)。"""
     k = str(kind or "")
     return k == "card" or k in CARD_KINDS
+
+
+def is_knowledge_kind(kind) -> bool:
+    """知识层条目判定单一入口(r9 #52): module_sheet 或任意卡片形态。
+    engine(submit 提前落盘)/snapshot(风格漂移重排)的内联谓词曾两处
+    漂移 —— 新的第三种知识载体(如新 sheet 类)漏登一处即被当内容页。"""
+    return str(kind or "") == "module_sheet" or is_card_kind(kind)
 
 
 def article_type_of(item) -> str:

@@ -290,10 +290,14 @@ def cmd_update(args) -> int:
         # 任何对账元组里、不被 kept-merge 同步、跟踪集又按 DB 行旧值构建,
         # 手改声明源被三方同时静默丢弃(新文件永不跟踪, 该页后续变更全不
         # 触发 stale)
-        new_declared = expand_dirs(_as_list(sources)
-                                   + _as_list(item.get("scope")))
-        old_declared = expand_dirs(_as_list(pub["source_files"])
-                                   + _as_list(pub["scope"]))
+        # r9 #60: 对账集只算一份 —— srcs/old_srcs 已在上面展开过, 声明集
+        # 只补展开 scope 里的目录(此前两集合各整份重展开, ~2× 集合插入
+        # 与 stat 成本)
+        new_declared = set(srcs) | expand_dirs(
+            [s for s in _as_list(item.get("scope")) if s not in sources])
+        old_declared = set(old_srcs) | expand_dirs(
+            [s for s in _as_list(pub["scope"])
+             if s not in _as_list(pub["source_files"])])
         if watch & changed:
             stale.append((item, "sources_changed"))
         elif watch & removed:
@@ -385,8 +389,10 @@ def cmd_update(args) -> int:
             # 长期报错无修复路径
             # P50: kind 判定走注册表口径 —— 裸字面元组曾把原始卡片 kind
             # 的行静默退出漂移循环(style_drift 永不收敛)
-            if pub["kind"] not in ("page", "module_sheet") \
-                    and not config.is_card_kind(pub["kind"]):
+            # r9 #52: 谓词收敛 config.is_knowledge_kind(engine 的提前落盘
+            # 同款, 两处内联曾各自漂移): 页与知识层条目都进漂移循环
+            if pub["kind"] != "page" \
+                    and not config.is_knowledge_kind(pub["kind"]):
                 continue
             if pub["style"] == plan_style:
                 continue
@@ -445,7 +451,7 @@ def cmd_update(args) -> int:
     # 取消的 run 不翻回活动态
     if not ctx.db.update_run_guarded(
             run_id, ("DIRECTORY_GENERATING",),
-            state="DOCUMENT_GENERATING", stage="document"):
+            state="DOCUMENT_GENERATING"):
         die(f"run {run_id} 在排队期间被并发操作取消 — 重新 `pwiki update`",
             config.EXIT_PRECOND)
     # r8 #14: 模块注册表随 run 刷新 —— submit 的 mod_titles 走 DB 模块表

@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS partition (
   locale                  TEXT NOT NULL,
   published_snapshot_id   TEXT NOT NULL DEFAULT '',
   baseline_commit         TEXT NOT NULL DEFAULT '',
-  baseline_plan_hash      TEXT NOT NULL DEFAULT '',
+  -- r9 #54: baseline_plan_hash 退役(只写不读; modules_hash 驱动
+  -- modules_changed 是活列, 保留)
   baseline_modules_hash   TEXT NOT NULL DEFAULT '',
   baseline_run_id         TEXT NOT NULL DEFAULT '',
   created_at              TEXT NOT NULL,
@@ -73,8 +74,7 @@ CREATE TABLE IF NOT EXISTS run (
   operation        TEXT NOT NULL DEFAULT '',  -- start | resume | retry | increment
   generation_type  TEXT NOT NULL DEFAULT 'FULL',  -- FULL | INCREMENT
   state            TEXT NOT NULL,
-  stage            TEXT NOT NULL DEFAULT '',
-  plan_hash        TEXT NOT NULL DEFAULT '',
+  -- r9 #54/#55: stage/plan_hash 退役(只写不读; 旧库列保留无害)
   error            TEXT NOT NULL DEFAULT '',
   style            TEXT NOT NULL DEFAULT '',
   started_at       TEXT NOT NULL,
@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS page_job (
   last_error       TEXT NOT NULL DEFAULT '',
   content          TEXT NOT NULL DEFAULT '',
   content_hash     TEXT NOT NULL DEFAULT '',
-  notes            TEXT NOT NULL DEFAULT '',
+  -- r9 #56: notes 退役(写一次零读者; 跳过原因的真实审计在 run_log 的
+  -- page_skipped 行, 旧库列保留无害)
   submitted_at     TEXT NOT NULL DEFAULT '',
   -- pwiki v3: 风格盖章 + 规划字段 + 并发认领
   style            TEXT NOT NULL DEFAULT '',
@@ -226,7 +227,7 @@ KIND_RANK = {"module_sheet": 0, "card": 1, "page": 2}
 JOB_META_COLS = ("run_id,page_id,title,parent_id,ordinal,kind,module,sheet,"
                  "card_kind,path,prompt,source_files,article_type,slug,"
                  "objective,modules,summary,key_topics,state,attempts,"
-                 "last_error,notes,submitted_at,style,scope,"
+                 "last_error,submitted_at,style,scope,"
                  "required_sections,title_check,pack_key,kind_rank,depth,"
                  "claim_token,claimed_at,lease_expires_at")
 
@@ -367,12 +368,14 @@ class WikiDB:
 
     def set_baseline(self, pid: int, snapshot_id: str, commit: str, plan_hash: str,
                      modules_hash: str, run_id: str) -> None:
+        # plan_hash 形参保留(调用方契约), 不再入库 —— baseline_plan_hash
+        # 是只写不读的死列(r9 #54, r4 #68 同族); baseline_commit/
+        # modules_hash 各有真实读者(export 守卫 / modules_changed)
         self.conn.execute(
             "UPDATE partition SET published_snapshot_id=?, baseline_commit=?, "
-            "baseline_plan_hash=?, "
             "baseline_modules_hash=?, baseline_run_id=?, last_accessed_at=? "
             "WHERE id=?",
-            (snapshot_id, commit, plan_hash, modules_hash, run_id,
+            (snapshot_id, commit, modules_hash, run_id,
              now_iso(), pid))
 
     # -- runs ---------------------------------------------------------------
@@ -381,15 +384,16 @@ class WikiDB:
                     plan_hash: str, config_: dict, style: str) -> None:
         """run INSERT + run_log 的单一实现(create_run 与守卫式孪生共用
         —— 两份逐字拷贝曾各自漂移, schema 改一处漏一处测试仍绿)。
-        commit/config_ 形参保留(调用方契约稳定), 不再入库 ——
-        run.target_commit/config_json 是只写无人读的死列(r4 #68)。"""
+        commit/config_/plan_hash 形参保留(调用方契约稳定), 不再入库 ——
+        run.target_commit/config_json 是只写无人读的死列(r4 #68);
+        run.stage/plan_hash 同批退役(r9 #54/#55: stage 是 state 的弱镜像
+        七处传常量零读者, plan_hash 只写不读且误导维护者以为有漂移检测)。"""
         ts = now_iso()
         self.conn.execute(
-            "INSERT INTO run(id,partition_id,kind,operation,generation_type,state,"
-            "stage,plan_hash,style,started_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (run_id, pid, kind, operation, generation_type, state, "init",
-             plan_hash, style, ts, ts))
+            "INSERT INTO run(id,partition_id,kind,operation,generation_type,"
+            "state,style,started_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (run_id, pid, kind, operation, generation_type, state,
+             style, ts, ts))
         self.conn.execute(
             "INSERT INTO run_log(run_id,ts,event,detail) VALUES(?,?,?,?)",
             (run_id, ts, "run_created",
@@ -481,6 +485,27 @@ class WikiDB:
             "SELECT * FROM run WHERE partition_id=? ORDER BY started_at DESC LIMIT 1",
             (pid,)).fetchall()
         return rows[0] if rows else None
+
+    def run_state(self, run_id: str):
+        """r9 #51: run 状态单点读取 —— engine 的裸 `SELECT state FROM run`
+        是 db 之外的第二份 schema 所有权, 列演进会静默漏改。"""
+        row = self.conn.execute("SELECT state FROM run WHERE id=?",
+                                (run_id,)).fetchone()
+        return str(row["state"]) if row is not None else None
+
+    def update_page_title_path(self, pid: int, page_id: str, title: str,
+                               path: str = None) -> None:
+        """r9 #51: D22 改名的行更新单点(原是 reconcile 里的裸 UPDATE
+        page SET title=?,path= —— schema 列演进会静默漏改副本)。"""
+        if path is None:
+            self.conn.execute(
+                "UPDATE page SET title=? WHERE partition_id=? AND page_id=?",
+                (title, pid, page_id))
+        else:
+            self.conn.execute(
+                "UPDATE page SET title=?, path=? "
+                "WHERE partition_id=? AND page_id=?",
+                (title, path, pid, page_id))
 
     def skipped_page_ids(self, pid: int) -> set:
         """全部分区 run 里被显式 skip 的 page_id(begin --missing 的跳过集)。
@@ -698,7 +723,9 @@ class WikiDB:
                       claim_token: str = "") -> bool:
         """更新 job 状态。给出 claim_token 时必须匹配当前认领(不匹配 →
         False, 调用方走孤儿稿路径); attempts 只在 claim_jobs 里递增,
-        这里不再加(qwiki 在 processing 转移时加, 我们把认领即视为一次尝试)。"""
+        这里不再加(qwiki 在 processing 转移时加, 我们把认领即视为一次尝试)。
+        notes 形参保留(调用方契约)但不再入库 —— page_job.notes 是只写
+        不读的死列(r9 #56), 跳过原因的真实审计在 run_log 的 page_skipped。"""
         if claim_token:
             if not self.match_claim(run_id, page_id, claim_token):
                 return False
@@ -711,13 +738,12 @@ class WikiDB:
             f"UPDATE page_job SET state=?, last_error=?, "
             f"content=CASE WHEN ?!='' THEN ? ELSE content END, "
             f"content_hash=CASE WHEN ?!='' THEN ? ELSE content_hash END, "
-            f"notes=CASE WHEN ?!='' THEN ? ELSE notes END, "
             f"submitted_at=CASE WHEN ? IN ('completed','failed','skipped') THEN ? "
             f"ELSE submitted_at END, claim_token='', claimed_at='', "
             f"lease_expires_at='' WHERE {where}",
             (state, error, content, content,
              content, config.sha256_bytes(content.encode()) if content else "",
-             notes, notes, state, now_iso(), *params))
+             state, now_iso(), *params))
         if cur.rowcount == 0:
             # claim 分支: 令牌已在 WHERE 里, rowcount==0 = 在 match_claim 与
             # UPDATE 之间被换走(租约回收/重认领竞态) —— 如实报失配, 调用方

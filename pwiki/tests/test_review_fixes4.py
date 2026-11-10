@@ -135,7 +135,7 @@ def test_r4_4_late_submit_vs_finish_snapshot(tmp_path):
     claimed = ctx.db.claim_jobs(run["id"], count=1)
     assert claimed
     j = claimed[0]
-    ctx.db.update_run(run["id"], state="LINING", stage="lining")
+    ctx.db.update_run(run["id"], state="LINING")
     verdict = ctx.db.complete_job_guarded(
         run["id"], j["page_id"], f"# {j['title']}\n\n正文\n",
         claim_token=j["claim_token"])
@@ -144,7 +144,7 @@ def test_r4_4_late_submit_vs_finish_snapshot(tmp_path):
     assert row["state"] == "processing", "迟到 submit 不得改行状态"
     # 正常路径: 非 LINING 时按令牌完成
     ctx.db.update_run(run["id"], state="DOCUMENT_GENERATING",
-                      stage="document")
+                      )
     verdict2 = ctx.db.complete_job_guarded(
         run["id"], j["page_id"], f"# {j['title']}\n\n正文\n",
         claim_token=j["claim_token"])
@@ -678,7 +678,7 @@ def test_r4_27_begin_force_refuses_lining(tmp_path):
         config.EXIT_OK
     pid = ctx.partition()["id"]
     run = ctx.db.active_run(pid)
-    ctx.db.update_run(run["id"], state="LINING", stage="lining")
+    ctx.db.update_run(run["id"], state="LINING")
     with pytest.raises(SystemExit) as ei:
         _cli(["begin", "--force", "--repo", repo.path, "--root", root])
     assert ei.value.code == config.EXIT_PRECOND

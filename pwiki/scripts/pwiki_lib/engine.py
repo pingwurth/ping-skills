@@ -185,7 +185,7 @@ def cmd_begin(args) -> int:
     # DIRECTORY_GENERATING 时生效, 被取消则如实退出
     if not ctx.db.update_run_guarded(
             run_id, ("DIRECTORY_GENERATING",),
-            state="DOCUMENT_GENERATING", stage="document"):
+            state="DOCUMENT_GENERATING"):
         die(f"run {run_id} 在排队期间被并发操作取消(cancel/begin --force) — "
             "队列作废, 重新 `pwiki begin`", config.EXIT_PRECOND)
     # r8 #14: 模块注册表随 run 刷新 —— submit 的 mod_titles 走 DB 模块表
@@ -369,7 +369,7 @@ def cmd_next(args) -> int:
             print(json.dumps({"status": "lining", "run": run["id"]},
                              ensure_ascii=False))
         return config.EXIT_PRECOND
-    if run["state"] in ("WAITING", "INITIALIZING", "DIRECTORY_GENERATING"):
+    if run["state"] in config.QUEUING_RUN_STATES:
         # P23: create_run_guarded 与 queue_jobs 事务之间 job 表还是空的 ——
         # 只数 job 行会把该窗口当 "complete"(退出码 0), 轮询协调者提前
         # finish 又被 run 状态前置弹回("完成然后费解的前置失败"); 如实报
@@ -396,18 +396,18 @@ def cmd_next(args) -> int:
         # r7 #11: 认领空集先复查 run 状态 —— claim_jobs 的事务内复查(r6 #20)
         # 在取消竞态下返回 [], 只看 processing 会把已取消 run(pending>0、
         # processing=0)报成"全部终态 + exit 0", 编排方照提示跑 finish 必失败
-        _now = ctx.db.conn.execute(
-            "SELECT state FROM run WHERE id=?", (run["id"],)).fetchone()
-        if _now is not None and _now["state"] not in config.ACTIVE_RUN_STATES:
-            _say(f"status: run 已被并发操作置 {_now['state']}(如 cancel) — "
+        # r9 #51: 裸 SELECT 收敛 db.run_state(schema 单点所有权)
+        _now_state = ctx.db.run_state(run["id"])
+        if _now_state is not None and _now_state not in config.ACTIVE_RUN_STATES:
+            _say(f"status: run 已被并发操作置 {_now_state}(如 cancel) — "
                  "不再派发; 状态以 `pwiki status` 为准")
             if args.json:
                 print(json.dumps({"status": "run_closed",
                                   "run": run["id"],
-                                  "state": _now["state"]},
+                                  "state": _now_state},
                                  ensure_ascii=False))
             return config.EXIT_PRECOND
-        if _now is not None and _now["state"] == "PAUSED":
+        if _now_state is not None and _now_state == "PAUSED":
             # r8 #13: 入场读到 DOCUMENT_GENERATING 后并发 pause 落地 ——
             # claim 的派发态复查(r8)拒领, 此处如实报 paused 而不是落进
             # "全部终态"分支(pending>0、processing=0 的 PAUSED run 曾会
@@ -417,7 +417,7 @@ def cmd_next(args) -> int:
                 print(json.dumps({"status": "paused", "run": run["id"]},
                                  ensure_ascii=False))
             return config.EXIT_PRECOND
-        if _now is not None and _now["state"] == "LINING":
+        if _now_state is not None and _now_state == "LINING":
             # r9 #9: 入场读到 DOCUMENT_GENERATING 后 finish 置 LINING 并
             # 开始把被拒 job 置回 pending —— claim 返回 [](LINING ∉
             # DISPATCHABLE), 而下方复核只挡"非活动态/PAUSED"(LINING ∈
@@ -819,7 +819,7 @@ def cmd_submit(args) -> int:
 
     # knowledge-first: sheets/cards 提交即落盘, 后续 writer 立即可读
     # (ping 实跑曾因只在 finish 落盘而需要 dump 变通)
-    if (job["kind"] == "module_sheet" or config.is_card_kind(job["kind"])) \
+    if config.is_knowledge_kind(job["kind"]) \
             and job["path"]:
         # c045 同款原子写: 提前落盘的知识文件被中断时不再留半份假完成
         from .util import atomic_write
@@ -1013,7 +1013,7 @@ def cmd_regenerate(args) -> int:
     # 并发 cancel 置 CANCELLED 后, 曾照样把 job 插进死 run 还报"单项重做"
     if not ctx.db.update_run_guarded(
             run_id, ("DOCUMENT_GENERATING",),
-            state="DOCUMENT_GENERATING", stage="document"):
+            state="DOCUMENT_GENERATING"):
         die(f"run {run_id} 在排队期间被并发操作取消 — 重新 `pwiki "
             f"regenerate {args.page_id}`", config.EXIT_PRECOND)
     # r8 #14: 模块注册表随 run 刷新(submit 的 mod_titles 走 DB 表,
@@ -1056,8 +1056,7 @@ def cmd_resume(args) -> int:
     # CANCELLED(PAUSED ∈ 可取消态)时, 裸 UPDATE 会把已取消的 run 复活成
     # 活动态重新派发; begin --force 变体则叠出双活动 run
     if not ctx.db.update_run_guarded(run["id"], ("PAUSED",),
-                                     state="DOCUMENT_GENERATING",
-                                     stage="document"):
+                                     state="DOCUMENT_GENERATING"):
         die(f"run {run['id']} 状态已被并发操作改变(如 cancel) — "
             "不复活已取消的 run; 重读后重试 `pwiki resume`",
             config.EXIT_PRECOND)
@@ -1212,9 +1211,8 @@ def cmd_finish(args) -> int:
     # 以"状态已被并发操作改变"的假诊断死掉且重试永无效(pending>0 的
     # PAUSED run 仍被下方 counts 检查正常挡住, 不会误发布半程 run)
     if not ctx.db.update_run_guarded(
-            run["id"], ("DOCUMENT_GENERATING", "DOCUMENT_FAILED", "LINING",
-                        "PAUSED"),
-            state="LINING", stage="lining"):
+            run["id"], config.LINING_ENTRY_STATES,
+            state="LINING"):
         die(f"run {run['id']} 状态已被并发操作改变(如 cancel/regenerate) — "
             "重读后重试", config.EXIT_PRECOND)
     ctx.db.log(run["id"], "lining_started", f"style={fallback_style}")
@@ -1345,7 +1343,7 @@ def cmd_finish(args) -> int:
     # (P58: 手抄 SQL 收敛到 db.update_run_guarded —— c022 的任何收紧自动
     # 覆盖终态写, 两份副本不再各自漂移)
     if not ctx.db.update_run_guarded(
-            run["id"], ("LINING",), state=final, stage="done",
+            run["id"], ("LINING",), state=final,
             finished_at=now_iso()):
         die(f"run {run['id']} 已不处于 LINING(被并发 cancel/force?) — "
             "不复活已取消的 run", config.EXIT_PRECOND)

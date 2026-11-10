@@ -63,6 +63,9 @@ LINK_RE = re.compile(
 # http-client.md/http2-guide.md 整族相对 .md 目标挡在断链检查与改写之外
 LINK_SKIP_PREFIXES = ("file://", "http://", "https://", "#", "mailto:")
 
+# r9 #62: normalize_links 的 basename 索引单槽缓存 (路径集签名, 索引)
+_BY_NAME_CACHE = (None, {})
+
 
 def row_module(m) -> dict:
     """DB module 行 → 计划模块形态(r8 #41 单一属主): repowiki metadata/
@@ -89,10 +92,17 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
     # 裸文件名兜底只在**全树唯一**时启用: 跨子树同名(架构/部署.md 与
     # 运维/部署.md 合法共存 —— 只有同父同名被 validate 拦)曾折叠成一条,
     # 断链被静默改写到错误子树的页, validate 还查不出来(目标确实存在)
-    by_name: dict = {}
-    for p in all_paths:
-        if p.endswith(".md"):
-            by_name.setdefault(os.path.basename(p)[:-3], []).append(p)
+    # r9 #62: 索引按全路径集单槽记忆 —— 每页合成曾各重建一遍(P 页树 =
+    # P×O(P) 次 basename 工作, 冷缓存 finish 与 validate --fix 页页白付)
+    global _BY_NAME_CACHE
+    _sig = tuple(sorted(all_paths))
+    if _BY_NAME_CACHE[0] != _sig:
+        _idx: dict = {}
+        for p in all_paths:
+            if p.endswith(".md"):
+                _idx.setdefault(os.path.basename(p)[:-3], []).append(p)
+        _BY_NAME_CACHE = (_sig, _idx)
+    by_name = _BY_NAME_CACHE[1]
     fixed = 0
 
     def repl(m):
@@ -450,9 +460,10 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
     # 引用块重建的整段工作(每次 finish 曾对全部已发布页重组, 3 页增量也
     # 白付 ~132 页的正则与 stat)。任一输入变化(key 不匹配)即回退全量合成,
     # 引用钳位随仓库演化的自愈语义不变; 缓存本身走原子写。
-    import hashlib as _hl
-    _paths_sig = _hl.sha256(
-        "\n".join(sorted(all_paths)).encode("utf-8")).hexdigest()[:16]
+    # r9 #58: 哈希入口统一 config.sha256_bytes(第四处本地 hashlib 曾脱离
+    # 引擎级哈希约定的演进, 如 themes 的 md5 FIPS 标志)
+    _paths_sig = config.sha256_bytes(
+        "\n".join(sorted(all_paths)).encode("utf-8"))[:16]
     # r7 #69: run 级单一维度, 循环外求值一次(与 export_injects 同式)
     _export_style = str((plan or {}).get("export_style")
                         or ctx.config.get("export_style", "legacy"))

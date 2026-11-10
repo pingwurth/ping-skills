@@ -575,7 +575,7 @@ def test_p1_22_23_submit_reads_draft_before_state_guards(tmp_path):
     assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
         config.EXIT_OK
     run = ctx.db.active_run(pid)
-    ctx.db.update_run(run["id"], state="LINING", stage="lining")
+    ctx.db.update_run(run["id"], state="LINING")
     n_before = len(os.listdir(orphan_dir))
     assert _submit("overview") == config.EXIT_PRECOND
     assert len(os.listdir(orphan_dir)) == n_before + 1, \

@@ -440,10 +440,11 @@ def gate_item(content: str, item, repo: str, style: str,
     else:
         # deep: writer 自带 cite 块, 且集合必须与正文一致
         # (else 分支里 cite_block_required 恒真 —— 内层再测是死代码)
-        if "<cite>" not in content:
+        # r9 #59: 传入已剥栅栏的 prose —— 30-100KB 页面整段再剥曾白付
+        if "<cite>" not in prose:
             sev.append(
                 "schema/cite: deep 页必须自带 <cite> 块")
-        elif parse_cite_block(content) != cited:
+        elif parse_cite_block(prose) != cited:
             sev.append(
                 "schema/cite: <cite> 块集合与正文引用集合不一致")
 
@@ -584,7 +585,7 @@ def gate_item(content: str, item, repo: str, style: str,
     # r7 #5: 来源字面量按剥栅栏正文计数 —— 栅栏示例里的 '**图表来源**'
     # 曾满足 deep 错误级 diagram 门禁(mermaid 数量本身按栅栏标记数, 不变)
     _prose_diagram = len(DIAGRAM_SOURCES_RE.findall(
-        strip_code_fences(content)))
+        prose))   # r9 #59: 复用已剥栅栏的 prose, 不整段重剥
     if diagrams and _prose_diagram < diagrams:
         msg = f"{diagrams} 图中部分缺 **图表来源**"
         if p["diagram_sources"] == "error":

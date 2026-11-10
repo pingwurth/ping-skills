@@ -381,8 +381,7 @@ def test_r6_18_lining_rejected_write_is_state_guarded(tmp_path, monkeypatch):
     def spy(content, item, repo_, style, phase="submit", mod_titles=None):
         if not flipped:   # 第一个 completed job 进门禁时并发方终写
             flipped.append(1)
-            ctx.db.update_run(run["id"], state="COMPLETED", stage="done",
-                              finished_at=now_iso())
+            ctx.db.update_run(run["id"], state="COMPLETED",                               finished_at=now_iso())
         return orig_gate(content, item, repo_, style, phase=phase,
                          mod_titles=mod_titles)
 
@@ -760,7 +759,7 @@ def test_r6_22_reconcile_rename_rechecks_active_run_in_txn(tmp_path):
 
     ctx.db.active_run = first_call_blind
     try:
-        status, msg = reconcile._apply_title_rename(
+        status, msg, _plan = reconcile._apply_title_rename(
             ctx, {"page_id": pg["id"], "proposed": "改名后的标题"}, False)
     finally:
         del ctx.db.active_run
@@ -1447,7 +1446,7 @@ def test_r7_09_rename_style_chain_includes_run(tmp_path):
     pg = next(p for p in plan["pages"]
               if isinstance(p, dict) and p.get("id")
               and p.get("kind", "page") == "page")
-    status, msg = reconcile._apply_title_rename(
+    status, msg, _plan = reconcile._apply_title_rename(
         ctx, {"page_id": pg["id"], "proposed": "改名后的页"}, False)
     assert status == "applied", msg
     row = ctx.db.published_page(pid, str(pg["id"]))

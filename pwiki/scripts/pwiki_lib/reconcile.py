@@ -47,10 +47,19 @@ def cmd_reconcile(args) -> int:
         return config.EXIT_OK
 
     done = []
+    # r9 #61: --all 的改名项共享一份内存计划 + 延迟收尾 —— 每项各刷一次
+    # 全树索引(_refresh_indexes 拖全库内容 blob 重写四份工件)曾是 N 项
+    # = N 次全量重写; 批后统一 save_plan + 刷一次
+    _plan_acc: dict = None
+    _needs_finalize = False
     for r in todo:
         payload = json.loads(r["payload"])
         if r["kind"] == "title_mismatch":
-            status, outcome = _apply_title_rename(ctx, payload, dry_run)
+            status, outcome, _plan_acc = _apply_title_rename(
+                ctx, payload, dry_run, plan=_plan_acc,
+                finalize=not apply_all)
+            if status == "applied" and not dry_run:
+                _needs_finalize = True
         else:
             status, outcome = _apply_card_conflict(ctx, payload, dry_run)
         # applied→落 applied; rejected→结构性拒绝(计划里没有/空标题),
@@ -61,6 +70,10 @@ def cmd_reconcile(args) -> int:
             if status in ("applied", "rejected"):
                 ctx.db.reconcile_resolve(r["id"], status)
         done.append((r["id"], r["kind"], status, outcome))
+    if _needs_finalize and _plan_acc is not None:
+        from .planner import save_plan
+        save_plan(ctx, _plan_acc)
+        _refresh_indexes(ctx)
     marks = {"applied": "->", "rejected": "-×", "retry": "-?"}
     for rid, kind, status, outcome in done:
         print(f"#{rid} [{kind}] {marks.get(status, '->')} {outcome}"
@@ -153,18 +166,23 @@ def _rename_h1(content: str, title: str) -> str:
     return content
 
 
-def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
-    """返回 (status, msg): status ∈ applied | rejected。"""
+def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool,
+                        plan: dict = None, finalize: bool = True) -> tuple:
+    """返回 (status, msg, plan): status ∈ applied | rejected。
+
+    r9 #61: plan 可由调用方(--all 批处理)传入复用 + 延迟收尾 —— 每个
+    挂起改名各触发一次 save_plan + _refresh_indexes(全树索引重写, N 项
+    = N 次全量重写); 批内共享一份内存计划, 循环后统一落盘 + 刷一次。"""
     from .planner import (assign_paths, load_plan, plan_pages, save_plan)
     page_id = str(payload.get("page_id"))
     proposed = str(payload.get("proposed"))
-    plan = load_plan(ctx)
+    plan = plan if plan is not None else load_plan(ctx)
     pages = plan_pages(plan)
     page = next((p for p in pages if str(p.get("id")) == page_id), None)
     if page is None:
-        return "rejected", f"计划里没有 {page_id} — 拒绝"
+        return "rejected", f"计划里没有 {page_id} — 拒绝", plan
     if not proposed.strip():
-        return "rejected", "空标题 — 拒绝"
+        return "rejected", "空标题 — 拒绝", plan
     # 兄弟标题冲突守卫(validate_plan 同规): 同父同名页派生同一路径,
     # _move_published_file 会直接覆盖兄弟的发布文件 —— 曾无守卫静默覆盖
     # 还把 begin/update 都过不去的非法 plan 持久化
@@ -176,14 +194,14 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
                       and str(p.get("parent") or "").strip() == parent}
         if proposed.strip() in sib_titles:
             return ("rejected", f"兄弟标题冲突(父 {parent or '<root>'}): "
-                    f"{proposed!r} 与兄弟同名 — 拒绝(validate 同规)")
+                    f"{proposed!r} 与兄弟同名 — 拒绝(validate 同规)", plan)
     pid = ctx.partition()["id"]
     if ctx.db.active_run(pid) is not None:
         # _apply_card_conflict 同款守卫: 活跃 run 的 finish 会用旧标题行
         # INSERT OR REPLACE 回滚改名、把新路径文件当 moved-out 孤儿清掉
         # —— 曾改完被静默回滚还 exit 0
         return ("retry", "存在活动 run — 先 finish/cancel 再和解"
-                "(避免发布回滚改名; 本项保留待处理)")
+                "(避免发布回滚改名; 本项保留待处理)", plan)
     old_title = str(page.get("title"))
     # 改名会级联: 子页路径以父标题为目录段 —— 记录改名前全部页面路径
     # (仅作"哪些子页受影响"的对照; 实际旧位置以 DB 发布行为准)
@@ -213,16 +231,15 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
             if ctx.db.active_run(pid) is not None:
                 ctx.db.rollback()
                 return ("retry", "存在活动 run — 先 finish/cancel 再和解"
-                        "(避免发布回滚改名; 本项保留待处理)")
+                        "(避免发布回滚改名; 本项保留待处理)", plan)
             if pub is not None:
                 # 发布层: 改 H1 + 更新 DB(content 引用不动) + 移文件。
                 # H1 改写栅栏感知(_rename_h1, P13); 标题插值走 lambda/拼接
                 # —— 用户标题里的反斜杠曾是 regex 替换转义
+                # r9 #51: 行更新走 db.update_page_title_path(schema 单点
+                # 所有权, 裸 UPDATE 会在列演进时静默漏改)
                 content = _rename_h1(pub["content"], proposed)
-                ctx.db.conn.execute(
-                    "UPDATE page SET title=?, path=? "
-                    "WHERE partition_id=? AND page_id=?",
-                    (proposed, new_path, pid, page_id))
+                ctx.db.update_page_title_path(pid, page_id, proposed, new_path)
                 ctx.db.save_page_content(pid, page_id, content)
                 moves.append((pub, content, new_path))
             # 子页/后代: 派生路径变了(父标题目录段) —— 以各发布行的真实
@@ -247,9 +264,8 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
                     cpub = pubs.get(cpid)
                     if cpub is None:
                         continue
-                    ctx.db.conn.execute(
-                        "UPDATE page SET path=? WHERE partition_id=? AND page_id=?",
-                        (newp, pid, cpid))
+                    ctx.db.update_page_title_path(pid, cpid, cpub["title"],
+                                                  newp)
                     moves.append((cpub, cpub["content"], newp))
             ctx.db.commit()
         except Exception:
@@ -260,8 +276,10 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
         for row, content, target in moves:
             _move_published_file(ctx, plan, row, content, target,
                                  moved, missing, all_paths=paths_base)
-        save_plan(ctx, plan)
-        _refresh_indexes(ctx)
+        # r9 #61: finalize=False 时由 --all 批处理统一落盘/刷索引
+        if finalize:
+            save_plan(ctx, plan)
+            _refresh_indexes(ctx)
         ctx.db.log("manual", "reconcile_title",
                    f"{page_id}: {old_title} -> {proposed} "
                    f"({len(moved)} files moved"
@@ -272,7 +290,7 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
            + (f", {len(missing)} 个不在旧路径(未动)"
               if not dry_run and missing else "")
            + (" (dry-run)" if dry_run else ""))
-    return "applied", msg
+    return "applied", msg, plan
 
 
 def _refresh_indexes(ctx: Ctx) -> None:
@@ -344,8 +362,7 @@ def _apply_card_conflict(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
     # 死 run(claim 永不派发), 而"applied"把 pending 冲突记录消费掉,
     # 卡片永不重写; 如实报 retry 让冲突记录留待再和解
     if not ctx.db.update_run_guarded(run_id, ("DOCUMENT_GENERATING",),
-                                     state="DOCUMENT_GENERATING",
-                                     stage="document"):
+                                     state="DOCUMENT_GENERATING"):
         return ("retry", f"run {run_id} 排队期间被并发取消 — 本项保留待处理, "
                 "稍后重试和解")
     ctx.db.log(run_id, "reconcile_card", card_name)

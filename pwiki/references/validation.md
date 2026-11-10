@@ -51,6 +51,8 @@ source_files ≤2 → 40–70; 其余 → 60–90。
 - `sources/section` / `sources/diagram` / `knowledge/citations`(D16 按
   **行级**引用计数)
 - `schema/sections` — 节数低于 required_sections 或类型用途清单
+- `shape/module`(deep 错误级, 由 styles 预设键 `module_mention` 控制) —
+  指派模块须在正文出现(模块锚定页未点名其模块; 修法: 把模块名写进正文)
 
 D16 的计数口径是行级引用(带 `#L` 范围); 无行号的整文件链接不计入
 卡片/速查表的下限。章节枚举与"章节来源"判定都是栅栏感知的: 示例代码里

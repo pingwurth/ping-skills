@@ -886,3 +886,150 @@ def test_r9_46_article_type_accessor_single_owner():
     band = preset("deep")["cites_band"]
     page = {"article_type": "overview", "source_files": ["a", "b", "c", "d"]}
     assert cite_band_for(page, preset("deep")) == band["arch_ai_api"]
+
+
+# ============================================================================ #
+# C/D 组: 契约/文档(47-49) + 高度/简化/效率(50-63)
+# ============================================================================ #
+
+def test_r9_47_search_json_purity(tmp_path, capsys):
+    """search --json 的 stdout 恒纯 JSON(r7 #29 为 next 建立的契约)——
+    两条早退(未发布/纯停用词)曾把中文状态行打到 stdout。"""
+    from test_review_fixes8 import _published_fixture
+    repo, root = _fixture(tmp_path)
+    assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
+        config.EXIT_OK
+    capsys.readouterr()
+    rc = _cli(["search", "任意词", "--json", "--repo", repo.path,
+               "--root", root])
+    out = capsys.readouterr().out
+    assert rc == config.EXIT_PRECOND
+    assert json.loads(out) == {"status": "no_published"}, out
+    # 纯停用词查询在已发布 wiki 上才可达(no_published 分支在前)
+    repo2, root2 = _published_fixture(tmp_path)
+    capsys.readouterr()
+    rc2 = _cli(["search", ",,,", "--json", "--repo", repo2.path,
+                "--root", root2])
+    out2 = capsys.readouterr().out
+    assert rc2 == config.EXIT_OK
+    assert json.loads(out2)["status"] == "no_tokens", out2
+
+
+def test_r9_50_derived_state_sets():
+    """排队三态/LINING 含入守卫元组从 config 派生(engine 两处手抄退役)。"""
+    assert config.QUEUING_RUN_STATES == ("WAITING", "INITIALIZING",
+                                         "DIRECTORY_GENERATING")
+    assert set(config.QUEUING_RUN_STATES) <= set(config.ACTIVE_RUN_STATES)
+    assert config.LINING_ENTRY_STATES == ("DOCUMENT_GENERATING",
+                                          "DOCUMENT_FAILED", "LINING",
+                                          "PAUSED")
+    assert set(config.LINING_ENTRY_STATES) <= set(config.ACTIVE_RUN_STATES)
+
+
+def test_r9_51_db_owned_schema_helpers(tmp_path):
+    """run 状态读取/改名行更新收敛 db 层(裸 SQL 退役)。"""
+    db, pid = _db(tmp_path)
+    rid = _run(db, pid)
+    assert db.run_state(rid) == "DOCUMENT_GENERATING"
+    assert db.run_state("no-such-run") is None
+    db.queue_jobs(rid, [{"id": "p1", "title": "t", "kind": "page",
+                         "ordinal": 1, "source_files": []}])
+    db.publish_page(pid, db.job(rid, "p1"), "# t\n", rid)
+    db.update_page_title_path(pid, "p1", "新标题", "zh/content/新标题.md")
+    row = db.published_page(pid, "p1")
+    assert row["title"] == "新标题" and row["path"] == "zh/content/新标题.md"
+    db.update_page_title_path(pid, "p1", "只改标题")
+    assert db.published_page(pid, "p1")["title"] == "只改标题"
+
+
+def test_r9_52_is_knowledge_kind():
+    """知识层谓词单一入口(engine/snapshot 两处内联退役)。"""
+    assert config.is_knowledge_kind("module_sheet")
+    assert config.is_knowledge_kind("card")
+    assert config.is_knowledge_kind("external_dependency")
+    assert not config.is_knowledge_kind("page")
+    assert not config.is_knowledge_kind("")
+
+
+def test_r9_54_55_56_retired_columns(tmp_path):
+    """只写不读的死列退役(r4 #68 同族): run.stage/plan_hash、
+    partition.baseline_plan_hash、page_job.notes —— 新库无列, 调用方
+    契约参数保留。"""
+    db, pid = _db(tmp_path)
+    rid = _run(db, pid)  # plan_hash 形参仍被接受
+    run_cols = {r["name"] for r in db.conn.execute(
+        "PRAGMA table_info(run)").fetchall()}
+    assert "stage" not in run_cols and "plan_hash" not in run_cols
+    part_cols = {r["name"] for r in db.conn.execute(
+        "PRAGMA table_info(partition)").fetchall()}
+    assert "baseline_plan_hash" not in part_cols
+    job_cols = {r["name"] for r in db.conn.execute(
+        "PRAGMA table_info(page_job)").fetchall()}
+    assert "notes" not in job_cols
+    db.queue_jobs(rid, [{"id": "p1", "title": "t", "kind": "page",
+                         "ordinal": 1, "source_files": []}], style="deep")
+    db.set_job_state(rid, "p1", "skipped", notes="跳过原因")  # 形参保留
+    assert db.job(rid, "p1")["state"] == "skipped"
+
+
+def test_r9_57_version_single_source():
+    import pwiki_lib
+    assert pwiki_lib.VERSION == config.VERSION
+
+
+def test_r9_62_by_name_cache_scoped_to_paths():
+    """basename 索引单槽缓存按路径集签名失效 —— 换树不得用旧索引。"""
+    from pwiki_lib.publish import normalize_links
+    a = {"架构/部署.md", "child/子页.md"}
+    out1, n1 = normalize_links("[x](部署.md)", "child/子页.md", a)
+    assert n1 == 1 and "../架构/部署.md" in out1
+    b = {"child/部署.md", "child/子页.md"}   # 同名 basename 在不同子树
+    out2, n2 = normalize_links("[x](部署.md)", "child/子页.md", b)
+    # 直接命中本树目标, 链接本就正确不改写; 旧索引(架构/部署)不得把它
+    # 改写成 ../架构/部署.md
+    assert out2 == "[x](部署.md)", out2
+
+
+def test_r9_61_reconcile_all_batches_refresh(tmp_path, capsys, monkeypatch):
+    """--all 的 N 个改名共享一份内存计划, 只 save_plan + 刷一次索引
+    (此前每项各触发全树重写)。"""
+    from pwiki_lib import reconcile
+    repo, root = _fixture(tmp_path)
+    assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
+        config.EXIT_OK
+    _write_all_jobs(repo, root)
+    assert _cli(["finish", "--repo", repo.path, "--root", root,
+                 "--yes"]) == config.EXIT_OK
+    ctx = _ctx(repo, root)
+    pid = ctx.partition()["id"]
+    from pwiki_lib.planner import load_plan, plan_pages
+    plan = load_plan(ctx)
+    pages = [p for p in plan_pages(plan)
+             if p.get("kind", "page") == "page" and p.get("id")][:2]
+    assert len(pages) == 2
+    import json as _json
+    for p in pages:
+        ctx.db.conn.execute(
+            "INSERT INTO reconcile(partition_id,run_id,kind,payload,state,"
+            "created_at) VALUES(?,?,?,?, 'pending', datetime('now'))",
+            (pid, "manual", "title_mismatch",
+             _json.dumps({"page_id": str(p["id"]),
+                          "old": p.get("title"),
+                          "proposed": str(p["id"]) + "新标题"})))
+    calls = {"refresh": 0, "save": 0}
+    orig_refresh = reconcile._refresh_indexes
+    monkeypatch.setattr(
+        reconcile, "_refresh_indexes", lambda ctx: calls.__setitem__(
+            "refresh", calls["refresh"] + 1))
+    import pwiki_lib.planner as _pl
+    orig_save = _pl.save_plan
+    monkeypatch.setattr(
+        _pl, "save_plan", lambda ctx, plan: calls.__setitem__(
+            "save", calls["save"] + 1))
+    capsys.readouterr()
+    assert _cli(["reconcile", "--all", "--repo", repo.path,
+                 "--root", root]) == config.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.count("->") >= 2, out
+    assert calls["refresh"] == 1, f"全树索引应只刷一次: {calls}"
+    assert calls["save"] == 1, f"计划应只落盘一次: {calls}"

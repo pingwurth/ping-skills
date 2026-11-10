@@ -10,4 +10,6 @@
 
 from __future__ import annotations
 
-VERSION = "0.1.0"
+# r9 #57: 死副本退役 —— 实际版本是 config.VERSION(cli --version 与
+# generator_version 元数据), 包级字面量曾与它静默分叉
+from .config import VERSION  # noqa: F401
