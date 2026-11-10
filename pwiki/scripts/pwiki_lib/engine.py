@@ -424,6 +424,19 @@ def cmd_next(args) -> int:
                 print(json.dumps({"status": "paused", "run": run["id"]},
                                  ensure_ascii=False))
             return config.EXIT_PRECOND
+        if _now is not None and _now["state"] == "LINING":
+            # r9 #9: 入场读到 DOCUMENT_GENERATING 后 finish 置 LINING 并
+            # 开始把被拒 job 置回 pending —— claim 返回 [](LINING ∉
+            # DISPATCHABLE), 而下方复核只挡"非活动态/PAUSED"(LINING ∈
+            # ACTIVE), 曾落进"全部终态"分支报 complete+exit 0, 编排方照
+            # 提示起第二个 finish(穿过 finish 入口的 LINING 含入守卫, 双跑
+            # LINING+publish, 或死在假诊断上)。与 :367 入场检查同口径
+            _say(f"status: LINING (run {run['id']}) — finish 校验/发布中, "
+                 "不派发; 等 finish 结束或看 `pwiki status`")
+            if args.json:
+                print(json.dumps({"status": "lining", "run": run["id"]},
+                                 ensure_ascii=False))
+            return config.EXIT_PRECOND
         # pending=0 但仍有租约在写 —— 不是"已终态"(轮询驱动曾据此提前
         # finish, 又被 in-flight 前置挡回); 如实报 in_flight
         if summary["processing"]:
@@ -434,6 +447,16 @@ def cmd_next(args) -> int:
                 print(json.dumps({"status": "in_flight", "run": run["id"],
                                   "summary": summary}, ensure_ascii=False))
             return config.EXIT_OK
+        if summary["pending"]:
+            # r9 #9 兜底: claim 空集但仍有 pending —— 认领事务内的状态复查
+            # 竞态(如上方 LINING 分支之外的瞬态), 不谎报 complete(轮询方
+            # 会照提示提前 finish); 如实报待认领
+            _say(f"status: {summary['pending']} 个 job 待认领(认领竞态, "
+                 "稍后重试 next)")
+            if args.json:
+                print(json.dumps({"status": "queueing", "run": run["id"],
+                                  "summary": summary}, ensure_ascii=False))
+            return config.EXIT_PRECOND
         _say(f"status: 全部 {summary['total']} 个 job 已终态"
              f"({summary['completed']} completed, {summary['failed']} failed, "
              f"{summary['skipped']} skipped) — `pwiki finish`")
@@ -743,10 +766,21 @@ def cmd_submit(args) -> int:
     # 终写走守卫事务: finish 的 LINING 置位与其 jobs() 快照之间曾是无守卫
     # 窗口 —— 此处迟到一步的 completed 写入会落在快照之后, run 报完成而
     # 该页从未发布(单事务内核 run 状态, 与 finish 的 UPDATE run 串行化)
+    # r9 #5: --force 显式替换终态稿前先把**旧稿**孤儿保存 —— 完成未发布的
+    # 稿子只有 page_job 这一份, 无条件换稿曾静默蒸发(非 force 的双交由
+    # DB 侧同款守卫拦下走孤儿稿路径)
+    _force_replace = bool(getattr(args, "force", False)) \
+        and state_now == "completed"
+    if _force_replace and (job_now["content"] or "").strip():
+        _saved_old = _orphan_save(ctx, args.page_id, job_now["content"])
+        ctx.db.log(run["id"], "completed_replaced",
+                   f"{args.page_id}: force 覆盖终态稿, 旧稿存 {_saved_old}")
+        info(f"force 覆盖已完成的稿 — 旧稿已保存 {_saved_old}")
     verdict = ctx.db.complete_job_guarded(
         run["id"], args.page_id, content, claim_token=token,
         summary=summary,
-        key_topics=json.dumps(topics, ensure_ascii=False))
+        key_topics=json.dumps(topics, ensure_ascii=False),
+        allow_completed_overwrite=_force_replace)
     if verdict == "busy":
         _orphan_die(ctx, run["id"], args.page_id, content,
                     "run 正在 finish(LINING/发布)或已终态 — 提交与快照竞态, "
@@ -1128,6 +1162,26 @@ def cmd_finish(args) -> int:
         die("无活动 run — 先 `pwiki begin`", config.EXIT_PRECOND)
     counts = ctx.db.pending_counts(run["id"])
     if counts["pending"] or counts["processing"]:
+        if run["state"] == "LINING":
+            # r9 #2: LINING + pending>0 只可能来自上次 finish 的拒绝循环
+            # 中途死亡(SIGKILL/OOM 落在被拒 job 置回 pending 与
+            # DOCUMENT_FAILED 落态之间)。该态曾无解: finish 被 counts 挡、
+            # submit 撞 busy、fail/skip/cancel 全被 LINING 守卫拒绝
+            # (CANCELABLE 不含 LINING), 只能手改 sqlite。补齐被中断事务
+            # 的意图: 落 DOCUMENT_FAILED(可恢复态, submit/finish 均放行),
+            # 被拒项留 pending 等修稿重交
+            if not ctx.db.update_run_guarded(
+                    run["id"], ("LINING",), state="DOCUMENT_FAILED",
+                    error=f"lining 崩溃恢复: {counts['pending']} 个被拒 job "
+                          "已置回 pending(上次 finish 中途死亡)",
+                    finished_at=now_iso()):
+                die(f"run {run['id']} 状态已被并发操作改变 — 重读后重试",
+                    config.EXIT_PRECOND)
+            ctx.db.log(run["id"], "lining_crash_recovered",
+                       f"pending={counts['pending']}")
+            die("上次 finish 在 LINING 中途死亡(崩溃/被 kill) — 已恢复为 "
+                "DOCUMENT_FAILED; 被拒项错误见 status/last_error, 修稿重 "
+                "submit 后再 `pwiki finish`", config.EXIT_GATE)
         die(f"仍有 {counts['pending']} pending / {counts['processing']} in-flight "
             "job — 全部终态后才能 finish(或 fail/skip 收尾)",
             config.EXIT_PRECOND)

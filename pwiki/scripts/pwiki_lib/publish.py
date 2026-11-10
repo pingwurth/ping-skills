@@ -288,6 +288,22 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
     # 旧路径集合(发布前) —— 默认只清理这些里不再保留的文件
     old_paths = {os.path.normpath(os.path.join(ctx.root, p["path"]))
                  for p in existing if p["path"]}
+    # r9 #1: 跨分区保护 —— 发布树按 locale 共享、不按 (branch, locale)
+    # 隔离: 本分区腾出的旧路/--prune 清扫若删掉同 locale 其他分支分区
+    # 仍发布着的文件(两分支同仓同名标题很常见), 对方 page 行仍声称已
+    # 发布, 行与文件树静默分叉。删除性操作只碰无人认领的文件;
+    # _index.yaml/repowiki-metadata.json 仍是"最后 finish 者口径"(树共享
+    # 的既定设计, 对方下次 finish 自愈), 这里只修不可逆的删除。
+    _others: set = set()
+    _pub_db = getattr(ctx, "db", None)   # 单测桩 ctx 可不带 db
+    if _pub_db is not None:
+        for _opid in _pub_db.published_partitions(ctx.locale):
+            if _opid == pid:
+                continue
+            for p in _pub_db.published_pages(_opid):
+                if p["path"]:
+                    _others.add(os.path.normpath(
+                        os.path.join(ctx.root, p["path"])))
 
     kept_ids = []
     # F36: 两个重发布循环 + 下架 + 模块同步包进单个 BEGIN IMMEDIATE ——
@@ -487,7 +503,7 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
                   for p in pages if p["path"]}
     pruned = swept = 0
     # 默认: 只删本引擎自己腾出的旧路径(移动/下架), 计划外手放文件不动
-    for fp in sorted(old_paths - keep_files):
+    for fp in sorted(old_paths - keep_files - _others):
         if os.path.isfile(fp):
             os.unlink(fp)
             pruned += 1
@@ -500,7 +516,7 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
                     if not fn.endswith(".md"):
                         continue   # 索引文件单独重写
                     fp = os.path.normpath(os.path.join(dirpath, fn))
-                    if fp not in keep_files:
+                    if fp not in keep_files and fp not in _others:
                         os.unlink(fp)
                         swept += 1
     for base in (ctx.content_dir(), ctx.knowledge_dir()):
@@ -756,6 +772,18 @@ def _write_indexes(ctx: Ctx, part, pages: list, modules: list,
         atomic_write(os.path.join(mdir, "_module.yaml"), yaml_dump(my))
     # 剪孤儿 _module.yaml(模块不再在注册表 —— ping 实跑标题碰撞案的修复)
     keep_dirs = {module_dir_name(m, mods_by_id) for m in modules}
+    # r9 #1: 同 locale 其他已发布分区的模块目录一并保留 —— knowledge 树
+    # 按 locale 共享, 只因不在本分区注册表就 unlink 曾删掉另一分支分区的
+    # _module.yaml(该分区的 sheet/卡文件都还在, 注册表元数据却没了)
+    _idx_db = getattr(ctx, "db", None)   # 单测桩 ctx 可不带 db
+    if _idx_db is not None:
+        for _opid in _idx_db.published_partitions(part["locale"]):
+            if _opid == part["id"]:
+                continue
+            _om = _idx_db.modules(_opid)
+            if _om:
+                _oby = {m.get("module_id"): m for m in _om}
+                keep_dirs |= {module_dir_name(m, _oby) for m in _om}
     for dp, _dn, fns in os.walk(ctx.knowledge_dir(), topdown=False):
         if "_module.yaml" in fns and os.path.basename(dp) not in keep_dirs:
             os.unlink(os.path.join(dp, "_module.yaml"))

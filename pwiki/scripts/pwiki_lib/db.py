@@ -758,7 +758,8 @@ class WikiDB:
 
     def complete_job_guarded(self, run_id: str, page_id: str, content: str,
                              claim_token: str = "", summary: str = "",
-                             key_topics: str = "[]") -> str:
+                             key_topics: str = "[]",
+                             allow_completed_overwrite: bool = False) -> str:
         """submit 终写: 单 BEGIN IMMEDIATE 内核 run 状态再写 completed。
 
         finish 的 LINING 置位与 jobs() 快照之间曾是无守卫窗口 —— 迟到的
@@ -789,12 +790,23 @@ class WikiDB:
                 # re-read 与终写之间落进的新认领(state=processing 且持新
                 # token)不得被无条件 completed + 清租约顶掉(新 writer 的
                 # 合法工作会沦为孤儿稿)。有活租约在 → token_lost 走孤儿。
+                # r9 #5: 已 completed 的行同样拒 —— 该守卫此前只挡
+                # processing, 刚完成的行落进 set_job_state 无状态 WHERE 的
+                # UPDATE, 无 token 提交(竞态双交, 或 submit --force)曾静默
+                # 换稿且无任何孤儿副本(带 --claim 的路径撞 match_claim 本就
+                # 走孤儿, 无 token 是唯一裸通道; 连门禁拒绝都保稿, 唯它不
+                # 保)。唯 allow_completed_overwrite(submit --force 的显式
+                # 替换, 调用方先孤儿保存旧稿)放行。failed/skipped 行无稿
+                # 可丢, 修稿重交的常规流不受影响。
                 job = self.conn.execute(
                     "SELECT state, claim_token FROM page_job "
                     "WHERE run_id=? AND page_id=?",
                     (run_id, page_id)).fetchone()
-                if job is not None and str(job["state"]) == "processing" \
-                        and str(job["claim_token"] or ""):
+                if job is not None and (
+                        (str(job["state"]) == "processing"
+                         and str(job["claim_token"] or ""))
+                        or (str(job["state"]) == "completed"
+                            and not allow_completed_overwrite)):
                     self.rollback()
                     return "token_lost"
             ok = self.set_job_state(run_id, page_id, "completed",
@@ -839,6 +851,18 @@ class WikiDB:
              config.sha256_bytes(content.encode()), run_id, now_iso(),
              job_row["style"], job_row["scope"], job_row["required_sections"],
              job_row["title_check"], job_row["pack_key"]))
+
+    def published_partitions(self, locale: str) -> list:
+        """r9 #1: 同 locale 下有已发布行的分区 id 列表 —— 发布树的破坏性
+        清扫(腾位旧路 / --prune / 孤儿 _module.yaml)必须避开它们的文件。
+        树按 locale 共享、不按 (branch, locale) 隔离: main 分支的 finish 曾
+        unlink 掉 dev 分区仍声称已发布的页面与模块元数据, 行与文件树静默
+        分叉。只取有发布行的分区(纯排队过的死分区不占树)。"""
+        rows = self.conn.execute(
+            "SELECT DISTINCT p.id FROM partition p WHERE p.locale=? AND "
+            "EXISTS(SELECT 1 FROM page WHERE partition_id=p.id) ORDER BY p.id",
+            (locale,)).fetchall()
+        return [r["id"] for r in rows]
 
     def published_pages(self, pid: int):
         return self.conn.execute(

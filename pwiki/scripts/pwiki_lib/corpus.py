@@ -293,8 +293,13 @@ class Corpus:
 
     def read(self, path: str) -> str:
         if path not in self._text:
-            self._maybe_cache(self._text, path,
-                              read_text(os.path.join(self.repo, path)))
+            # r9 #3: 超帽分支不落缓存 —— 取 _maybe_cache 的返回值。
+            # 曾无条件回查 self._text[path], r8 #49 收编后文本总量一超
+            # 64MB 帽, 下一个未缓存路径即 KeyError 打死整个 plan(帽子
+            # 针对的 10k 文件场景必触发, r8 修复引入的回归)
+            return self._maybe_cache(
+                self._text, path,
+                read_text(os.path.join(self.repo, path)))
         return self._text[path]
 
     def match(self, patterns: list, exclude: list = None, pool: list = None) -> list:
@@ -311,8 +316,9 @@ class Corpus:
     def read_lower(self, path: str) -> str:
         """read() 的小写视图(P72 记忆化; grep 专用; 受同一预算帽)。"""
         if path not in self._text_lower:
-            self._maybe_cache(self._text_lower, path,
-                              self.read(path).lower())
+            # r9 #3: 与 read() 同判 —— 超帽不落缓存, 用返回值
+            return self._maybe_cache(self._text_lower, path,
+                                     self.read(path).lower())
         return self._text_lower[path]
 
     def grep(self, pool: list, needles: list, limit: int = 300,
