@@ -369,13 +369,17 @@ def gate_item(content: str, item, repo: str, style: str,
         _srcs = json_list(rowget(item, "source_files"))
         _scope = json_list(rowget(item, "scope"))
         meta = {"kind": kind, "title": title,
-                "type": rowget(item, "article_type") or rowget(item, "type"),
+                # r9 #46: 双拼写读取单一属主(曾 article_type 优先, 与
+                # db/publish/snapshot 的 type 优先互反, 混拼页面两套频带)
+                "type": config.article_type_of(item),
                 "pack_key": rowget(item, "pack_key"), "source_files": _srcs,
                 "scope": _scope}
 
     # --- H1 契约(page/module_sheet; 卡片无 H1, 身份在 frontmatter) ---
     if not config.is_card_kind(kind):
-        h1 = re.findall(r"^# (.+)$", prose, re.M)
+        # r9 #41: 计数正则的标题分隔用 \s+(iter_h2/包装检查同口径)——
+        # 制表符分隔的标题对计数门曾隐形, 对来源门却是真节, 合规页领假硬错
+        h1 = re.findall(r"^#\s+(.+)$", prose, re.M)
         if len(h1) != 1:
             errors.append(f"schema/h1: 应恰有一个 H1, 实得 {len(h1)}")
         elif h1[0].strip() != title.strip():
@@ -444,7 +448,7 @@ def gate_item(content: str, item, repo: str, style: str,
                 "schema/cite: <cite> 块集合与正文引用集合不一致")
 
     # 节数下限: 有 required_sections 用之; 否则按 article_type 用途清单
-    h2 = re.findall(r"^## (.+)$", prose, re.M)
+    h2 = re.findall(r"^##\s+(.+)$", prose, re.M)   # r9 #41: 与 iter_h2 同 \s+
     required = json_list(rowget(item, "required_sections"))
     if required:
         if len(h2) < len(required):
@@ -454,8 +458,7 @@ def gate_item(content: str, item, repo: str, style: str,
             sev_sources.append(
                 f"schema/sections: 计划要求 {len(required)} 节, 实得 {len(h2)}")
     else:
-        job_type = str(rowget(item, "article_type") or
-                       rowget(item, "type") or "")
+        job_type = config.article_type_of(item)   # r9 #46 单一属主
         need = config.ARTICLE_TYPE_SECTIONS.get(job_type)
         if need and len(h2) < need:
             # 预设键门控(与上方 required_sections 分支同款): concise 在
@@ -648,7 +651,7 @@ def _gate_card(content, item, p, strict, errors, warnings, repo=""):
             full = join_confined(repo, sp)
             if full is None or not os.path.exists(full):
                 errors.append(f"knowledge/frontmatter: source_files 越界或不存在: {s}")
-    h1 = re.findall(r"^# (.+)$", strip_code_fences(body), re.M)
+    h1 = re.findall(r"^#\s+(.+)$", strip_code_fences(body), re.M)  # r9 #41
     if h1:
         errors.append("knowledge/h1: 卡片不带 H1(frontmatter 即身份)")
     # D16 是**行级**引用下限(validation.md: 卡 ≥3 行级) —— 曾把无行号的

@@ -84,7 +84,9 @@ def cite_band_for(page: dict, preset_: dict):
         return None
     pack = str(page.get("pack_key") or "")
     kind = str(page.get("kind") or "page")
-    atype = str(page.get("type") or "")
+    # r9 #46: 双拼写回补 —— 只读 'type' 曾让手拼 article_type 的页面
+    # 在这里丢失 overview 宽带判定
+    atype = config.article_type_of(page)
     if pack in config.WIDE_CITE_PACK_KEYS or atype == "overview":
         return band["arch_ai_api"]
     if kind == "module_sheet":

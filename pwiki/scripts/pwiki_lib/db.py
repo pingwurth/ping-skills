@@ -577,8 +577,8 @@ class WikiDB:
              # 消费方全部 `json.loads(x or '[]')` 守卫, next/submit 裸
              # join/迭代即崩 —— 入库前归一 []
              json.dumps(item.get("source_files") or [], ensure_ascii=False),
-             # r8 #7: type 认双拼写(与 kept-merge/check_item 同口径)
-             (item.get("type") or item.get("article_type") or ""),
+             # r8 #7: type 认双拼写; r9 #46: 单一属主 config.article_type_of
+             config.article_type_of(item),
              item.get("slug", ""),
              item.get("objective", ""),
              json.dumps(item.get("modules") or [], ensure_ascii=False),

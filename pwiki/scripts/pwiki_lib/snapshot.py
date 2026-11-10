@@ -341,8 +341,7 @@ def cmd_update(args) -> int:
                       str(pub["pack_key"] or ""),
                       pub["module"] or "", pub["sheet"] or "")
             after = (str(item.get("title") or ""), str(item.get("parent") or ""),
-                     item_ordinal, str(item.get("type")
-                                       or item.get("article_type") or ""),
+                     item_ordinal, config.article_type_of(item),
                      str(item.get("slug") or ""),
                      _jjoin(item.get("modules") or []),
                      str(item.get("objective") or ""),

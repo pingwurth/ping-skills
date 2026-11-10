@@ -177,7 +177,8 @@ def modules_hash(modules: list) -> str:
 # --------------------------------------------------------------------------- #
 
 def modules_by_id(plan: dict) -> dict:
-    return {str(m.get("id", "")): m for m in plan_modules(plan)}
+    # r9 #29: 键与 validate_plan 的比较口径同 strip(手编 id 的不可见空格)
+    return {str(m.get("id", "")).strip(): m for m in plan_modules(plan)}
 
 
 def module_dir_name(mod: dict, by_id: dict) -> str:
@@ -195,7 +196,10 @@ def page_path_for(pages: list, page: dict, locale: str, by_id: dict) -> str:
     """相对 markdown 路径: 页走 content 树(父页变同名目录), sheet 走 knowledge/。"""
     kind = page.get("kind", "page")
     if kind == "module_sheet":
-        mod = by_id.get(page.get("module", "")) or {}
+        # r9 #29: 引用与注册表键同口径 strip —— 手编 id 带不可见首尾空格时
+        # (validate_plan 比较的是 strip 后的值, 拦不住), 查找落空曾把 sheet
+        # 静默发布进回退 'module' 目录而不是模块自己的标题目录
+        mod = by_id.get(str(page.get("module", "")).strip()) or {}
         mod_dir = module_dir_name(mod, by_id)
         display = i18n.sheet_display(i18n.sheet_slug(page.get("sheet") or ""), locale)
         return os.path.join("knowledge", locale, mod_dir, f"{safe_filename(display)}.md")
@@ -276,6 +280,10 @@ def _die_on_path_collision(plan: dict) -> None:
     themes/layers/reconcile)都过 assign_paths, 故在此统一拦截;
     validate 与 publish_run 各还有一道。"""
     seen: dict = {}
+    # r9 #44: 大小写不敏感的第二维度 —— 仅大小写不同的兄弟标题('API' 与
+    # 'api')在 macOS/Windows 默认文件系统上是同一物理文件, 三个门都
+    # 大小写敏感比对, 逐行写文件时后者静默覆盖前者而两行 DB 都声称已发布
+    seen_ci: dict = {}
     for item in plan_pages(plan) + plan_cards(plan):
         pid = str(item.get("id") or "")
         path = str(item.get("path") or "")
@@ -284,7 +292,13 @@ def _die_on_path_collision(plan: dict) -> None:
         if path in seen and seen[path] != pid:
             die(f"路径冲突: {seen[path]!r} 与 {pid!r} 派生同一路径 {path!r} —"
                 " 标题经文件名归一后同名, 改其一标题", config.EXIT_GATE)
+        ck = path.casefold()
+        if ck in seen_ci and seen_ci[ck] != pid:
+            die(f"路径冲突(仅大小写不同): {seen_ci[ck]!r} 与 {pid!r} → "
+                f"{path!r} — 大小写不敏感文件系统上是同一文件, 后写静默"
+                "覆盖先写; 改其一标题", config.EXIT_GATE)
         seen[path] = pid
+        seen_ci[ck] = pid
 
 
 # --------------------------------------------------------------------------- #
@@ -579,6 +593,13 @@ def validate_plan(ctx: Ctx, plan: dict, profile: str = "standard",
             warnings.append(f"card {cid}: 通用标题 {c.get('title')!r} — 在 plan 里"
                             " 改成本仓库的 体系名+构成要素 事实短语")
         srcs = c.get("source_files") or []
+        # r9 #28: 卡的形状守卫与页(:539-542)同款 —— 标量 'source_files:
+        # src/main.py' 曾逐字符过 _check_repo_path, 出"路径不存在: s / r
+        # / c / m / a"式垃圾错误(--warn-missing 下是垃圾警告)
+        if not isinstance(srcs, list):
+            errors.append(f"card {cid}: source_files 必须是列表"
+                          f"(got {type(srcs).__name__})")
+            srcs = []
         if not srcs:
             warnings.append(f"card {cid}: 无 source_files")
         for s in srcs:
@@ -688,8 +709,11 @@ def validate_plan(ctx: Ctx, plan: dict, profile: str = "standard",
     for parent, sibs in by_parent.items():
         names: dict = {}
         for p in sibs:
-            names.setdefault(safe_filename(str(p.get("title") or "")), []).append(
-                str(p.get("id") or "?"))
+            # r9 #44: 兄弟同名比对加大小写维度(与 _die_on_path_collision
+            # 同判)—— 'API' 与 'api' 在不敏感文件系统上互覆
+            names.setdefault(
+                safe_filename(str(p.get("title") or "")).casefold(),
+                []).append(str(p.get("id") or "?"))
         dup = {k: ids for k, ids in names.items() if len(ids) > 1}
         if dup:
             detail = "; ".join(f"{'/'.join(ids)} → {k}.md"
@@ -733,8 +757,14 @@ def plan_limits(plan: dict, profile: str) -> dict:
     limits = dict(defaults)
     if isinstance(raw, dict):
         for k in defaults:
+            rv = raw.get(k, defaults[k])
+            # r9 #30: 布尔显式跳过 —— YAML 1.1 'yes'/'on' 解析为 True 而
+            # int(True)=1 曾静默接受, 'max_depth: yes' 把全树按深度 1 拒绝
+            # (r7 #22 的 schema_version 布尔拒绝同族)
+            if isinstance(rv, bool):
+                continue
             try:
-                v = int(raw.get(k, defaults[k]))
+                v = int(rv)
             except (TypeError, ValueError):
                 continue
             limits[k] = v

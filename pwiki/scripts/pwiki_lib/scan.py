@@ -239,22 +239,18 @@ def parse_pyproject(path: str) -> dict:
     for line in text.splitlines():
         s = line.strip()
         if in_deps_array:
-            # P16: PEP 621 dependencies 数组可跨行 —— 逐项收引号项
-            m2 = re.match(r'^["\']([^"\'#]+?)["\']\s*,?\s*(#.*)?$', s)
-            if m2:
+            # P16: PEP 621 dependencies 数组可跨行。r9 #22/#23: 逐行单条
+            # 正则(m2/m3)对多项行('"foo", "bar",' 与末项带 ] 的
+            # '"foo", "bar"]')双双失配 —— 项被整行丢弃, 带 ] 的失配还让
+            # 数组永不收口、吞掉余下全部段(整个 [tool.poetry…] 节);
+            # m3 收下的末项也不剥版本说明符。改为: 行内全部引号项统一
+            # 剥说明符收下, 引号串之外的 ']' 才算收口
+            for m2 in re.finditer(r'["\']([^"\'#]+?)["\']', s):
                 dep = re.split(r"[<>=!~\[;\s]", m2.group(1).strip(), 1)[0]
                 if dep:
                     out["dependencies"].append(dep)
-                continue
-            # 末项带闭合括号的合法 TOML(`"bar"]`)既不是纯项也不以 ']'
-            # 开头 —— 项曾整个被丢且数组永不收口, in_deps_array 吞掉文件
-            # 余下全部内容(整个 [tool.poetry.dependencies] 节)
-            m3 = re.match(r'^["\']([^"\'#]+?)["\']\s*\]\s*(#.*)?$', s)
-            if m3:
-                out["dependencies"].append(m3.group(1).strip())
-                in_deps_array = False
-                continue
-            if s.startswith("]"):
+            _bare = re.sub(r'"[^"]*"|\'[^\']*\'', "", s).split("#", 1)[0]
+            if "]" in _bare:
                 in_deps_array = False
             continue
         if s.startswith("[") and s.endswith("]"):
@@ -484,7 +480,12 @@ def score_entry(rel: str) -> int:
         score += 20
     if rel.count("/") <= 2:
         score += 10
-    if any(x in rel.lower() for x in ("test", "spec", "mock", "fixture", "example")):
+    # r9 #40: 降级词按路径**段**匹配 —— 裸子串曾把 latest/special 等普通
+    # 词整路扣分, latest/server.ts、special/app.py 这类真入口跌破 50 分
+    # 线被静默排除(ENTRY_BASENAMES 命中也救不回)
+    _segs = set(re.split(r"[/._\-]+", rel.lower()))
+    if _segs & {"test", "tests", "spec", "specs", "mock", "mocks",
+                "fixture", "fixtures", "example", "examples"}:
         score -= 30
     return score
 

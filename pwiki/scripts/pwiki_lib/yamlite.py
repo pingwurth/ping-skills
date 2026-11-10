@@ -165,6 +165,18 @@ def _parse_scalar(tok: str):
             except ValueError:
                 return body
         return body.replace("''", "'")
+    # r9 #25: 半开引号显式报错 —— 未闭合引号曾把引号本身粘进值里
+    # ('title: 快速开始 → 值为 "'快速开始'"), 散引号随标题流进 safe_filename
+    # 派生路径与渲染标题; 序列条目路径(r8 #1)对同形已报错, 标量路径对齐
+    # ("拿不准就报错"契约, 不对称即静默损坏)
+    if tok[:1] in ("'", "\""):
+        raise ValueError(f"yaml: 引号未闭合: {tok!r}")
+    # r9 #24: 流映射不支持 —— 曾静默落成字面串, plan_limits 的 isinstance
+    # 守卫把用户覆盖整体吞掉回退默认(表面合法实则从未生效, 与文件可预见
+    # 矛盾的校验口径)。显式报错指路块形(发射侧字符串带 '{' 一律加引号,
+    # 引擎往返不受影响)
+    if tok[:1] == "{":
+        raise ValueError(f"yaml: 流映射不支持(改用块形缩进): {tok!r}")
     # 锚点/别名不支持(被当普通标量曾是静默灾难: '*default_scope' 成了
     # scope 字符串, 消费方解码失败回空列表 —— 条目被"什么都不跟踪")
     if tok[:1] in ("&", "*"):
@@ -188,7 +200,18 @@ def _parse_scalar(tok: str):
         if not inner:
             return []
         parts, cur, in_s, in_d, depth = [], "", False, False, 0
+        esc = False
         for ch in inner:
+            # r9 #27: 双引号串的 \" 转义 —— 曾在每个裸 '"' 上翻转 in_d,
+            # 转义引号内的逗号错拆元素(['a', 'b"'] 而非一个 'a", b')
+            if in_d and esc:
+                esc = False
+                cur += ch
+                continue
+            if in_d and ch == "\\":
+                esc = True
+                cur += ch
+                continue
             if ch == "'" and not in_d:
                 in_s = not in_s
             elif ch == '"' and not in_s:
@@ -429,6 +452,11 @@ def _parse_block(lines: list, i: int, min_indent: int):
 
 
 def yaml_load(text: str):
+    # r9 #26: UTF-8 BOM 剥离 —— BOM 发射编辑器(Windows 记事本)存盘后
+    # 曾活着进第一个键('﻿schema_version'), 门禁错误指向远离真因的
+    # 位置(got None / pages 与 cards 均为空), --reset 也死在'没有 modules'
+    if text.startswith("﻿"):
+        text = text[1:]
     lines = [_YLine(r) for r in text.replace("\r\n", "\n").split("\n")]
     # 只过滤纯空白行(块标量不支持空行是文档化限制); 注释整行保留 ——
     # 它们在块标量里是正文, 在映射/序列里当作可跳过的空行。

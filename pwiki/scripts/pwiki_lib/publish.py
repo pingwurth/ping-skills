@@ -104,14 +104,19 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
         if "%2520" in raw:
             raw = raw.replace("%2520", "%20")
         path_part, _, anchor = raw.partition("#")
-        if not path_part.endswith(".md"):
+        # r9 #42: %20 形态先解码再解引用(引用发射侧统一 %20 编码)——
+        # 子页回写 '%20 标题.md' 曾既不在 all_paths 也不在 by_name, 不被
+        # 识别也不被改写; validate --content 却按解码口径硬错
+        from urllib.parse import unquote
+        lookup = unquote(path_part)
+        if not lookup.endswith(".md"):
             if raw != orig:
                 fixed += 1
                 return f"[{text}]({raw})"
             return m.group(0)
         # 解引用 writer 的(可能错的)相对路径, 找目标标题
-        cand = posix(os.path.normpath(os.path.join(page_dir, path_part)))
-        name = os.path.basename(path_part)[:-3]
+        cand = posix(os.path.normpath(os.path.join(page_dir, lookup)))
+        name = os.path.basename(lookup)[:-3]
         target = None
         if cand in all_paths:
             target = cand
@@ -364,8 +369,8 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
                 row["title"] = str(item.get("title") or p["title"])
                 row["module"] = str(item.get("module") or "")
                 row["sheet"] = str(item.get("sheet") or "")
-                row["article_type"] = str(item.get("type")
-                                          or item.get("article_type") or "")
+                # r9 #46: 双拼写读取走 config.article_type_of 单一属主
+                row["article_type"] = config.article_type_of(item)
                 row["slug"] = str(item.get("slug") or "")
                 # 对账字段全量同步(snapshot.check_item 比较的 9 字段一个
                 # 不缺): objective/modules/required_sections/pack_key 曾
@@ -419,6 +424,9 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
     # 卡片改名与已有页同名)时, 下方逐行写文件是后写静默覆盖先写 —— 宁可
     # 中止发布也不静默丢一页
     seen_path: dict = {}
+    # r9 #44: 大小写不敏感的第二维度(assign_paths/validate 同判)—— 仅
+    # 大小写不同的路径在不敏感文件系统上是同一物理文件, 后写静默覆盖
+    seen_ci: dict = {}
     for p in pages:
         key = str(p["path"] or "")
         if not key:
@@ -427,7 +435,13 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
             die(f"发布中止: 页 {seen_path[key]!r} 与 {p['page_id']!r} 同路径"
                 f" {key!r} — 后写会静默覆盖先写, 改其一标题后再 finish",
                 config.EXIT_GATE)
+        ck = key.casefold()
+        if ck in seen_ci and seen_ci[ck] != p["page_id"]:
+            die(f"发布中止: 页 {seen_ci[ck]!r} 与 {p['page_id']!r} 路径仅"
+                f"大小写不同({key!r}) — 大小写不敏感文件系统上后写静默覆盖"
+                "先写, 改其一标题", config.EXIT_GATE)
         seen_path[key] = p["page_id"]
+        seen_ci[ck] = p["page_id"]
     all_paths = {p["path"] for p in pages}
 
     written = link_fixes = 0
@@ -464,7 +478,9 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
         # 直接 noop 不给重合成机会)
         _key = [str(p["page_id"]), str(p["content_hash"] or ""), row_style,
                 str(p["path"] or ""), _paths_sig, str(ctx.commit or ""),
-                _export_style]
+                # r9 #43: 脏工作树签名 —— 未提交的源码行数改动曾保持缓存
+                # 命中, #L 钳位按旧行数发布(干净树恒 "", 不扰动既有键)
+                ctx.dirty_signature(), _export_style]
         try:
             _st = os.stat(target)
             _ent = _cache.get(str(p["page_id"]))

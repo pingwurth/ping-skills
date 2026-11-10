@@ -31,8 +31,11 @@ GENERATED_PATTERNS = [
     "/gen/ts/", "rest-contract/src/models", "openapi-generator",
     "/.openapi-generator/",
     "*.pb.go", "*.pb.cc", "*.pb.h", "*_pb2.py", "*_pb2.grpc.py", "*_grpc_pb.py",
-    "connect-", ".g.dart", "*.generated.ts", "*.generated.js", "*.generated.go",
-    "*.gen.ts",
+    # r9 #38: 'connect-' 未锚定, 手写的 lib/connect-transport.ts/
+    # ssh/connect-session.py 曾被当生成物从所有证据池与 source_files
+    # 静默排除 —— 收窄到 connectrpc 生成物的 '_connect.' 形态
+    "_connect.", ".g.dart", "*.generated.ts", "*.generated.js",
+    "*.generated.go", "*.gen.ts",
 ]
 
 # D12: 证据分层。文档(readme/ADR/markdown)与锁文件只证明主题被"写过文档",
@@ -228,9 +231,12 @@ def pick_files(files: list, keywords: list, limit: int,
     return out
 
 
+# r9 #39: 去掉 'Test.java'/'Test.kt' —— 匹配面是全小写路径, 大小写约定
+# (FooTest.java)本就区分不出, 只剩误伤: Latest.java/Newest.java/Fastest.kt
+# 这类普通类名一律中招受测试惩罚; Java/Kotlin 测试靠目录形(/test//tests/)
+# 或 .test. 形识别
 TEST_PATTERNS = ["/tests/", "/test/", "/__tests__/", "/spec/", "/specs/",
-                 ".test.", ".spec.", "_test.go", "_test.py", "_test.rs",
-                 "Test.java", "Test.kt"]
+                 ".test.", ".spec.", "_test.go", "_test.py", "_test.rs"]
 
 
 def dirs_of(files: list, limit: int = 8) -> list:

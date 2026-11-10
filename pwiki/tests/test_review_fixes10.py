@@ -629,3 +629,260 @@ def test_r9_20_status_does_not_materialize(tmp_path):
     assert ei.value.code == config.EXIT_PRECOND
     assert not os.path.isfile(os.path.join(str(fresh), "wiki.db")), \
         "status 不得物化工作区"
+
+
+# ============================================================================ #
+# B 组: 规划/发布静默错误(22-46)
+# ============================================================================ #
+
+# ---- yamlite 手编面(#24/25/26/27) ---------------------------------------- #
+
+def test_r9_24_yamlite_flow_mapping_rejected():
+    """流映射值曾静默落成字面串, plan_limits 的 isinstance 守卫把用户
+    覆盖整体吞掉回退默认。现在显式报错指路块形。"""
+    from pwiki_lib.yamlite import yaml_load
+    with pytest.raises(ValueError):
+        yaml_load("limits: {max_depth: 6, max_sub_per_parent: 12}\n")
+    # 引号包裹的普通字符串不受影响(发射侧往返)
+    v = yaml_load('prompt: "用 {x} 模板"\n')
+    assert v["prompt"] == "用 {x} 模板"
+
+
+def test_r9_25_yamlite_half_open_quote_rejected():
+    """映射值半开引号曾把引号粘进值里(''快速开始''); 序列路径(r8 #1)
+    已报错, 标量路径对齐。"""
+    from pwiki_lib.yamlite import yaml_load
+    with pytest.raises(ValueError):
+        yaml_load("title: '快速开始\n")
+    with pytest.raises(ValueError):
+        yaml_load('title: "半开\n')
+    assert yaml_load("title: 快速开始\n")["title"] == "快速开始"
+
+
+def test_r9_26_yamlite_bom_stripped():
+    """BOM 发射编辑器存盘后曾活着进第一个键, 门禁错误远离真因。"""
+    from pwiki_lib.yamlite import yaml_load
+    v = yaml_load("﻿schema_version: 3\n")
+    assert v == {"schema_version": 3}, v
+
+
+def test_r9_27_yamlite_flow_list_escaped_quote():
+    """双引号串里的 \" 转义 —— 转义引号内的逗号曾错拆元素。"""
+    from pwiki_lib.yamlite import yaml_load
+    v = yaml_load('source_files: ["a\\", b"]\n')
+    assert v["source_files"] == ['a", b'], v
+
+
+# ---- scan(#22/23/40) ------------------------------------------------------ #
+
+def test_r9_22_pyproject_multi_item_lines(tmp_path):
+    """多项行('"foo", "bar",' 与末项带 ] 的 '"foo", "bar"]')曾被整行
+    丢弃、数组永不收口吞掉后续段; m3 收的末项不剥版本说明符。"""
+    from pwiki_lib.scan import parse_pyproject
+    f1 = tmp_path / "p1.toml"
+    f1.write_text('[project]\nname = "x"\ndependencies = [\n  "foo", "bar",\n]\n'
+                  '[tool.poetry.dependencies]\nclick = "*"\n', encoding="utf-8")
+    out = parse_pyproject(str(f1))
+    assert sorted(out["dependencies"]) == ["bar", "click", "foo"], out
+    f2 = tmp_path / "p2.toml"
+    f2.write_text('[project]\ndependencies = [\n  "requests>=2.28",\n'
+                  '  "sqlalchemy>=2.0"]\n', encoding="utf-8")
+    out2 = parse_pyproject(str(f2))
+    assert out2["dependencies"] == ["requests", "sqlalchemy"], out2
+
+
+def test_r9_40_score_entry_segment_words():
+    """降级词按路径段匹配 —— latest/special 目录不再被裸子串扣分,
+    tests/ 目录照扣。"""
+    from pwiki_lib.scan import score_entry
+    assert score_entry("latest/server.ts") == score_entry("somewhere/server.ts")
+    assert score_entry("special/app.py") == score_entry("somewhere/app.py")
+    assert score_entry("tests/server.ts") < score_entry("latest/server.ts")
+
+
+# ---- themes(#31/33/37) ----------------------------------------------------- #
+
+def test_r9_31_p_sec_no_author_false_positive():
+    """裸 'auth' 子串曾把 author/AUTHORS 文件当安全证据。"""
+    from pwiki_lib import themes
+    from pwiki_lib.corpus import match_any
+    assert not match_any("src/models/author.ts", themes.P_SEC)
+    assert not match_any("AUTHORS.md", themes.P_SEC)
+    assert match_any("src/auth.ts", themes.P_SEC)
+    assert match_any("src/auth/jwt.py", themes.P_SEC)
+    assert match_any("src/auth-service.ts", themes.P_SEC)
+
+
+def test_r9_33_desktop_window_ui_covered(tmp_path):
+    """3≤desktop_ev<实例化门槛(standard 4)的窗口: 桌面包打包后被拒,
+    前端包与 feature 兜底此前也都跳过 —— UI 页面零覆盖; 现在前端包接住。"""
+    from gitrepo import GitRepo
+    repo = GitRepo(tmp_path / "repo")
+    for i, n in enumerate(("main.rs", "lib.rs", "build.rs")):
+        repo.write(f"src-tauri/{n}", f"// tauri {i}\n" + "fn f() {}\n" * 20)
+    for n in ("App.tsx", "main.tsx", "pages/Home.tsx", "pages/About.tsx",
+              "components/X.tsx"):
+        repo.write(f"src/{n}", "export const x = 1;\n" * 16)
+    repo.write("README.md", "# 桌面应用\n\nTauri + React。\n")
+    repo.commit("init")
+    root = str(tmp_path / "wiki")
+    assert _cli(["init", "--repo", repo.path, "--root", root]) == config.EXIT_OK
+    for argv in (["scan", "--repo", repo.path, "--root", root],
+                 ["modules", "--repo", repo.path, "--root", root],
+                 ["plan", "--seed", "--repo", repo.path, "--root", root],
+                 ["plan", "--themes", "--repo", repo.path, "--root", root],
+                 ["digest", "--repo", repo.path, "--root", root]):
+        assert _cli(argv) == config.EXIT_OK, argv
+    from pwiki_lib import planner
+    ctx = _ctx(repo, root)
+    plan = planner.load_plan(ctx)
+    ids = [str(p.get("id")) for p in planner.plan_pages(plan)]
+    assert any(i.startswith("pack-frontend") or i.startswith("pack-desktop")
+               or i.startswith("feature") for i in ids), \
+        f"UI 证据(5 tsx + 3 src-tauri)零覆盖: {ids}"
+
+
+def test_r9_37_render_plan_md_style_null(tmp_path):
+    """显式 `style:` 空值曾渲染 'style: `None`'。"""
+    from pwiki_lib import themes
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    md = themes.render_plan_md(ctx, {"style": None, "pages": [], "cards": [],
+                                     "modules": []})
+    assert "`None`" not in md, md
+
+
+# ---- planner(#28/29/30/44) ------------------------------------------------- #
+
+def test_r9_28_card_source_files_scalar_clean_error(tmp_path):
+    """卡的标量 source_files 曾逐字符过路径检查, 出垃圾错误流。"""
+    from pwiki_lib import planner
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    plan = planner.load_plan(ctx)
+    card = planner.plan_cards(plan)[0]
+    card["source_files"] = "src/main.py"
+    errors, _w = planner.validate_plan(ctx, plan, strict=True)
+    hits = [e for e in errors if "source_files 必须是列表" in e]
+    assert len(hits) == 1, errors
+    assert not any("路径不存在: s" in e or "路径不存在: r" in e for e in errors), \
+        "标量不得逐字符遍历"
+
+
+def test_r9_29_module_id_space_sheet_dir(tmp_path):
+    """模块 id 带不可见尾空格: validate 的 strip 比较放行, 页面查找曾
+    落空把 sheet 静默发布进回退 module/ 目录。"""
+    from pwiki_lib import planner
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    plan = planner.load_plan(ctx)
+    mods = planner.plan_modules(plan)
+    mods[0]["id"] = str(mods[0]["id"]) + " "
+    sheet = next((p for p in planner.plan_pages(plan)
+                  if p.get("kind") == "module_sheet"
+                  and str(p.get("module")).strip() == str(mods[0]["id"]).strip()
+                  and p.get("module")), None)
+    if sheet is None:
+        pytest.skip("fixture 计划无 module_sheet 引用")
+    by_id = planner.modules_by_id(plan)
+    path = planner.page_path_for(planner.plan_pages(plan), sheet, "zh", by_id)
+    assert "/module/" not in path, f"sheet 落进回退目录: {path}"
+
+
+def test_r9_30_plan_limits_bool_rejected():
+    """'max_depth: yes'(YAML 1.1 → True)曾 int(True)=1 静默接受。"""
+    from pwiki_lib.planner import plan_limits
+    limits = plan_limits({"limits": {"max_depth": True}}, "standard")
+    assert limits["max_depth"] == 4, limits
+
+
+def test_r9_44_case_only_path_collision():
+    """仅大小写不同的兄弟标题(不敏感文件系统同一物理文件)三道门全漏。"""
+    from pwiki_lib import planner
+    plan = {"schema_version": 3,
+            "modules": [{"id": "root", "title": "根", "path": "/"}],
+            "pages": [
+                {"id": "p1", "title": "API", "kind": "page", "parent": ""},
+                {"id": "p2", "title": "api", "kind": "page", "parent": ""}],
+            "cards": []}
+    with pytest.raises(SystemExit) as ei:
+        planner.assign_paths(plan, "zh")   # 内部即含碰撞门(含大小写维度)
+    assert ei.value.code == config.EXIT_GATE
+
+
+# ---- corpus(#38/39) -------------------------------------------------------- #
+
+def test_r9_38_connect_pattern_narrowed():
+    """'connect-' 未锚定曾把手写 connect-transport.ts 当生成物排除。"""
+    from pwiki_lib.corpus import is_generated
+    assert not is_generated("lib/connect-transport.ts")
+    assert not is_generated("ssh/connect-session.py")
+    assert is_generated("gen/eliza_connect.ts")
+
+
+def test_r9_39_test_patterns_no_latest_false_positive():
+    """'Test.java' 子串在全小写匹配面上无法区分大小写约定, 只剩误伤
+    (Latest.java/Fastest.kt); 已移除, 目录形照常。"""
+    from pwiki_lib.corpus import match_any, TEST_PATTERNS
+    assert not match_any("src/Latest.java", TEST_PATTERNS)
+    assert not match_any("src/Fastest.kt", TEST_PATTERNS)
+    assert match_any("src/user.test.ts", TEST_PATTERNS)
+    assert match_any("src/tests/x.py", TEST_PATTERNS)
+
+
+# ---- gates/publish/engine/config(#41/42/43/45/46) --------------------------- #
+
+def test_r9_41_tab_separated_headings_counted(tmp_path):
+    """计数正则只认字面空格, 制表符标题对计数门隐形 → 合规页假硬错。"""
+    from pwiki_lib import gates
+    from test_gates import _item, _repo
+    sec_src = "\n**章节来源**\n- [src/a.py:1-3](file://src/a.py#L1-L3)\n"
+    content = ("# 测试页\n\n## 概述\n\nx\n" + sec_src
+               + "\n##\t架构\n\nx\n" + sec_src + "\n## 能力\n\nx\n" + sec_src
+               + "\n## 数据\n\nx\n" + sec_src)
+    errs, _w = gates.gate_item(content, _item(article_type="overview"),
+                               _repo(tmp_path), "concise", phase="lining")
+    assert not any("schema/h1" in e for e in errs), errs
+    assert not any("schema/sections" in e for e in errs), errs
+
+
+def test_r9_42_percent20_links_normalized():
+    """%20 形态的内链曾被正常器无视(不识别不重写), validate 却硬错。"""
+    from pwiki_lib.publish import normalize_links
+    all_paths = {"支付 核心.md", "child/子页.md"}
+    out, n = normalize_links("[x](支付%20核心.md)", "child/子页.md", all_paths)
+    assert n == 1, out
+    assert "支付%20核心.md" not in out or "../" in out
+    assert "../支付%20核心.md" in out
+
+
+def test_r9_43_dirty_signature_in_cache_key(tmp_path):
+    """compose-cache 键含脏工作树签名: 干净树恒 "", 未提交改动非空。"""
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    assert ctx.dirty_signature() == ""
+    repo.write("services/user/m0.py", "# dirty\n" + "Y = 2\n" * 24)  # 未提交
+    ctx2 = _ctx(repo, root)
+    assert ctx2.dirty_signature() != ""
+
+
+def test_r9_45_report_non_object_informs(tmp_path, capsys):
+    """--report 顶层非对象(JSON 数组)曾静默 None, 审查通道无声消失。"""
+    from pwiki_lib import engine
+    f = tmp_path / "rep.json"
+    f.write_text('["finding1", "finding2"]', encoding="utf-8")
+    assert engine._load_report(str(f)) is None
+    assert "顶层必须是映射" in capsys.readouterr().err
+
+
+def test_r9_46_article_type_accessor_single_owner():
+    """type/article_type 双拼写: 五处手抄优先级互反, styles 又无回退
+    —— config.article_type_of 统一(type 优先)。"""
+    from pwiki_lib import config as _cfg
+    assert _cfg.article_type_of({"type": "overview",
+                                 "article_type": "deep_dive"}) == "overview"
+    assert _cfg.article_type_of({"article_type": "domain"}) == "domain"
+    from pwiki_lib.styles import cite_band_for, preset
+    band = preset("deep")["cites_band"]
+    page = {"article_type": "overview", "source_files": ["a", "b", "c", "d"]}
+    assert cite_band_for(page, preset("deep")) == band["arch_ai_api"]

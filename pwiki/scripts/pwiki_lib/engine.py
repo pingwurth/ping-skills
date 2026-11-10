@@ -505,7 +505,14 @@ def _load_report(report_path):
     except (OSError, ValueError) as e:
         info(f"report 解析失败({e}) — 忽略")
         return None
-    return report if isinstance(report, dict) else None
+    if not isinstance(report, dict):
+        # r9 #45: 顶层非对象(数组/字符串/数字)曾静默 None —— D22/D7/
+        # uncertainties 审查通道无声消失且无迹可查, 与缺文件/解析错的
+        # 两条 info 路径不一致
+        info(f"report 顶层必须是映射(got {type(report).__name__}) — "
+             f"报告通道忽略: {report_path}")
+        return None
+    return report
 
 
 def _ingest_report(ctx: Ctx, run, job, report: dict) -> list:

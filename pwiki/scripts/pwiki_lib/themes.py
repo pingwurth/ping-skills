@@ -57,7 +57,14 @@ P_DESKTOP = ["tauri", "electron", "/desktop/", "src-tauri/"]
 P_AI = ["/ai/", "/llm/", "/ml/", "/inference/", "/tts/", "/asr/", "/soe/", "/embedding/", "/prompt/", "/agent/", "/orchestrator/", "provider", "adapter", "/contracts/", "/contract/", "/mock/", "/stream/", "/streaming/", "/chat/", "/generate/", "/enhance/"]
 P_DATA = ["/models/", "/model/", "/schema/", "/schemas/", "/migrations/", "/entities/", "/db/", "/database/", "/storage/", "/repo/", "/persistence/", "/types/", "/stores/", "/store/", "indexeddb", "/idb/", "/settings/", "/backup/", "*.sql", ".prisma"]
 P_API = ["/routes/", "/controllers/", "/handlers/", "/api/", "/endpoints/", "*.proto", "openapi", "swagger", "/ws/", "/websocket/", "/socket/", "/ipc/", "contracts.", "/contract/", "/stream/", "sse"]
-P_SEC = ["/auth/", "/security/", "/crypto/", "/permissions/", "/permission/", "/rbac/", "/oauth/", "/jwt/", "/audit/", "/validation/", "auth", "security", "crypto", "permission", "rbac", "jwt", "oauth"]
+# r9 #31: 裸词改词边界形(basename glob 'auth.*'/'auth-*')—— 裸子串
+# 'auth' 曾匹配 author/AUTHORS, 零真实认证代码的仓库伪造出"安全架构"页;
+# 路径形(/auth/ 等)不受影响
+_P_SEC_BARE = ("auth", "security", "crypto", "permission", "rbac", "jwt",
+               "oauth")
+P_SEC = ["/auth/", "/security/", "/crypto/", "/permissions/", "/permission/",
+         "/rbac/", "/oauth/", "/jwt/", "/audit/", "/validation/"] + \
+    [g for _w in _P_SEC_BARE for g in (f"{_w}.*", f"{_w}-*")]
 P_PERF = ["/perf/", "/performance/", "/cache/", "/caching/", "/benchmark/", "/benchmarks/", "/optimiz/", "/metrics/"]
 P_TEST = cz.TEST_PATTERNS
 P_INFRA = ["Dockerfile", "docker-compose", "compose.", "/k8s/", "/kubernetes/", "/helm/", "/charts/", "/deploy/", "/deployment/", "/terraform/", ".github/workflows/", ".gitlab-ci", "Jenkinsfile", "Procfile"]
@@ -550,7 +557,10 @@ def make_leaves(builder: Builder, corpus: Corpus, parent: dict, spec: dict,
                 for line in text.splitlines():
                     s = line.strip()
                     if s.startswith("service "):
-                        name = s.split()[1].strip("{ ")
+                        # r9 #32: 紧凑声明 'service OrderService{}' 的 '}' 也
+                        # 要剥 —— 曾产出垃圾叶标题 'OrderService{}' 与字面
+                        # '}' 页; 'service {}' 则整项跳过
+                        name = s.split()[1].strip("{ }")
                         if name:
                             by_service[name].append(f)
             for name, group in by_service.items():
@@ -836,7 +846,11 @@ def build_packs(builder: Builder, corpus: Corpus, modules: dict) -> list:
     infra_ev = corpus.collect({"patterns": P_INFRA})
     tools_ev = corpus.collect({"patterns": P_TOOLS})
 
-    if len(frontend_ev) >= 5 and len(desktop_ev) < 3:
+    # r9 #33: 前端包的桌面对照门槛与桌面包**实例化**门槛对齐 —— 打包门
+    # >=3 与实例化门 scaled_min(4)(standard 4/lite 8)之间的窗口里, 桌面包
+    # 被拒(theme_gaps), 前端包与 feature 兜底也都跳过, UI 页面无人覆盖
+    _desktop_min = scaled_min({"key": "desktop"}, 4, builder.profile)
+    if len(frontend_ev) >= 5 and len(desktop_ev) < _desktop_min:
         packs.append({
             "key": "frontend", "title": "前端架构", "kind": "architecture",
             "priority": 900, "patterns": P_FRONTEND,
@@ -1409,7 +1423,9 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
 
     # ---------- features(桌面 UI 包已覆盖页面时跳过) ----------
     desktop_ev = corpus.collect({"patterns": P_DESKTOP})
-    if len(desktop_ev) < 3:
+    # r9 #33: 与前端包同判 —— 3≤ev<实例化门槛的窗口里 feature 兜底也要
+    # 兜住(桌面包打包后被拒, 只有 theme_gaps 条目, UI 页面零覆盖)
+    if len(desktop_ev) < scaled_min({"key": "desktop"}, 4, profile):
         feature_files: list = []
         feature_titles = overrides["title_maps"].get("feature") or {}
         feature_families = overrides["title_maps"].get("families") or {}
@@ -1799,9 +1815,13 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
 
     # ---------- 汇总 ----------
     theme_gaps = []
+    # r9 #35: 实例化被拒的包已由 instantiate_pack 记过一次("insufficient
+    # evidence")—— 汇总层再按"无父页"记一遍 = 同一 gap 双条目, plan.md 的
+    # 主题差距审核被翻倍偏置
+    _gapped = {g.get("key") for g in builder.theme_gaps}
     for pack in packs:
         key = pack.get("key")
-        if not key:
+        if not key or key in _gapped:
             continue
         if not any(p["id"] == "pack-" + key for p in builder.pages):
             theme_gaps.append({"key": key, "title": pack.get("title"),
@@ -1936,8 +1956,12 @@ def _plan_cards(ctx: Ctx, inv: dict, corpus: Corpus, files: list,
         # 门: 普通 npm/pip 依赖只有塑造架构才配卡 —— 白名单基建, 或有专属
         # provider/adapter/platform 包装模块(而不是到处被 import)
         stem = re.split(r"[-@]", token)[0] if token else token
-        provider_overlap = any(stem and (stem in pv or pv in stem)
-                               for pv in PROVIDER_TITLES)
+        # r9 #34: provider 重叠判定走词边界(provider_hits 修复的姊妹位)
+        # —— 裸子串曾把 'hf' in 'shelf' 判真, 通过包装模块门的真实依赖卡
+        # 被静默抑制
+        provider_overlap = bool(stem) and any(
+            re.search(rf"(^|[/_.\-]){re.escape(pv)}([/_.\-]|$)", stem)
+            for pv in PROVIDER_TITLES)
         wrapper_hits = [
             f for f in hits
             if stem and stem in os.path.basename(f["path"]).lower()
@@ -2103,8 +2127,12 @@ def cmd_plan_themes(ctx: Ctx, args, plan: dict) -> int:
     old_pages = plan.get("pages") or []
     new_ids = {str(p["id"]) for p in result["pages"]}
     if reset:
+        # r9 #36: module_sheet 随 kept_sheets 原样回填, 不算 dropped ——
+        # 'replaced pages: N dropped' 曾把全部 sheet 计入, 虚报整位数
+        _kept_ids = {str(p.get("id")) for p in kept_sheets if p.get("id")}
         dropped = [str(p.get("id")) for p in old_pages
                    if str(p.get("id")) not in new_ids
+                   and str(p.get("id")) not in _kept_ids
                    and str(p.get("id"))]
         plan["pages"] = result["pages"] + kept_sheets
     else:
@@ -2183,8 +2211,11 @@ def render_plan_md(ctx: Ctx, plan: dict) -> str:
     for p in pages:
         children[p.get("parent") or ""].append(p)
     lines = [f"# pwiki Plan — {plan.get('title') or 'Repo Wiki'}", "",
+             # r9 #37: 显式 `style:` 空值(None 穿过 _strip_none)曾渲染
+             # 'style: `None`' —— 与实际生效风格(run_themes 的 str(style
+             # or ctx.style))不一致
              f"- profile: `{ctx.config.get('profile', 'standard')}`  "
-             f"style: `{plan.get('style', config.DEFAULT_STYLE)}`",
+             f"style: `{plan.get('style') or config.DEFAULT_STYLE}`",
              f"- pages: **{len(pages)}**  cards: **{len(cards)}**  "
              f"modules: **{len(plan.get('modules') or [])}**", ""]
     if report:

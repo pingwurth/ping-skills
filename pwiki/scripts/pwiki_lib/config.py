@@ -122,6 +122,20 @@ def is_card_kind(kind) -> bool:
     全库判定一律走这里, 禁止裸 == 'card' 比较(曾致 update 误路由/卡片误判)。"""
     k = str(kind or "")
     return k == "card" or k in CARD_KINDS
+
+
+def article_type_of(item) -> str:
+    """type/article_type 双拼写的单一读取序(r9 #46) —— 五处手抄曾优先级
+    互反(db/publish/snapshot 认 'type' 优先, gates 认 'article_type'
+    优先, styles 无回退), 混拼页面让 validate 与 submit/finish 读出不同
+    类型、按不同 D15 频带门控。计划 dict: 'type' 优先(计划 v3 的规范字段,
+    与 r8 #7 排队口径一致); 行(sqlite3.Row): article_type 列。"""
+    if isinstance(item, dict):
+        return str(item.get("type") or item.get("article_type") or "")
+    try:
+        return str(item["article_type"] or "")
+    except (KeyError, IndexError, TypeError):
+        return ""
 # 体系类卡片: Qoder 观测标题是「体系名+构成要素」事实短语; business_term 与
 # external_dependency 有各自的命名约定。
 SYSTEM_CARD_KINDS = {"configuration_system", "build_system",
@@ -339,6 +353,19 @@ class Ctx:
                 self._commit = c
             return c or ""
         return self._commit
+
+    def dirty_signature(self) -> str:
+        """r9 #43: 工作树脏状态签名(compose-cache 键成分)。
+
+        键里只有 HEAD commit 时, 两次 finish 之间未提交的源码行数改动
+        保持缓存命中, #L 引用钳位按旧行数发布(P71 自愈假设"演化都随提交
+        走", 而 update 本可在脏树上跑)。干净树恒 ""(不扰动既有键语义);
+        git 失败同 ""(不比修复前更差)。"""
+        if getattr(self, "_dirty_sig", None) is None:
+            d = self._git(self.repo, "diff", "HEAD", "--no-color") or ""
+            self._dirty_sig = sha256_bytes(d.encode("utf-8", "ignore"))[:16] \
+                if d else ""
+        return self._dirty_sig
 
     def partition(self, create: bool = True):
         # r8 #44: create=False 供只读命令(pages/read/search/validate
