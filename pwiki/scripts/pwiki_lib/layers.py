@@ -59,6 +59,23 @@ def _load_layers(ctx: Ctx):
             any(not isinstance(a, dict) for a in arts):
         die(f"{p} articles 必须是映射列表(手工挽救后重试) — 或删除后 "
             "`pwiki plan --layers init`", config.EXIT_GATE)
+    # r9 #19: 抢救条目的必需键 —— 只验"映射"时, 缺 depth/type/modules
+    # 的手工挽救条目曾让 materialize_layers/layer_payload 裸 KeyError
+    # (exit 1, 破坏退出码契约; modules 取 [0] 还须非空列表)
+    for i, a in enumerate(arts):
+        _missing = [k for k in ("slug", "title", "type", "modules")
+                    if not str(a.get(k) or "").strip()]
+        _depth = a.get("depth")
+        if isinstance(_depth, bool) or not isinstance(_depth, int):
+            _missing.append("depth")
+        if _missing:
+            die(f"{p} articles[{i}] 缺键/空值 {sorted(set(_missing))}"
+                "(手工挽救后重试) — 或删除后 `pwiki plan --layers init`",
+                config.EXIT_GATE)
+        _mods = a.get("modules")
+        if not isinstance(_mods, list) or not _mods:
+            die(f"{p} articles[{i}] modules 必须是非空列表(手工挽救后"
+                "重试)", config.EXIT_GATE)
     return state
 
 
@@ -349,19 +366,23 @@ def materialize_layers(ctx: Ctx, plan: dict, state: dict) -> list:
                 else:
                     m = modules.get(path) or {}
                     srcs.extend(m.get("scope") or [f"{path}/"])
+            # r9 #19: objective/parent 容错取值(引擎自产条目恒有,
+            # 抢救态以 _load_layers 的键门为前道)
+            _obj = str(a.get("objective") or "")
+            _parent = str(a.get("parent") or "")
             sibling_ord = len([p for p in pages
-                               if p.get("parent") == (a["parent"] or "")])
-            prompt = (f"{a['objective']}\n\n"
+                               if p.get("parent") == _parent])
+            prompt = (f"{_obj}\n\n"
                       f"文章类型：{a['type']}；按该类型的建议结构组织，"
                       "标题自拟（不要照抄英文说明）。" + style_tail)
             pages.append({
                 "id": a["slug"], "slug": a["slug"], "title": a["title"],
-                "parent": a["parent"] or "", "ordinal": sibling_ord,
+                "parent": _parent, "ordinal": sibling_ord,
                 "kind": "page", "type": a["type"],
                 "module": (modules.get(a["modules"][0])
                            or (root if a["modules"][0] == "/" else {})
                            or {}).get("id", ""),
-                "modules": a["modules"], "objective": a["objective"],
+                "modules": a["modules"], "objective": _obj,
                 "prompt": prompt,
                 "source_files": sorted(set(s for s in srcs if s)),
             })
@@ -378,12 +399,9 @@ def layer_status_text(state: dict) -> str:
 
 def cmd_plan_layers(ctx: Ctx, args) -> int:
     from .planner import load_plan
+    # r8 #28 的形状门已收敛进 load_plan(r9 #13)—— 标量 pages/modules
+    # 条目在加载点即报干净错误, 先于 kept_sheets/materialize 的裸 .get
     plan = load_plan(ctx)
-    # r8 #28: 计划形状门先于一切裸 .get(commit 的 kept_sheets/materialize
-    # 曾对标量 pages/modules 条目 AttributeError exit 1, 先于自家
-    # validate_plan 门报出干净错误)
-    from .planner import die_on_entry_shape
-    die_on_entry_shape(plan)
     profile = ctx.config.get("profile", "standard")
     ac = (args.layers or "").strip()
     state = _load_layers(ctx)

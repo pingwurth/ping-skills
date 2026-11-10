@@ -783,17 +783,10 @@ def cmd_modules(args) -> int:
             # 当 moved-out 孤儿剪除。其余人工编辑面一律原样保留。
             info("--reset: 仅重导 modules 注册表, 计划其余内容保持不变")
         else:
-            # r8 #22: 模块条目形状门(validate_plan/cmd_plan 之后的第三个
-            # 未设防入口)—— 标量条目曾让昂贵的 decompose 跑完后在这里
-            # AttributeError exit 1(traceback 代门禁错误)
-            _old_mods = plan.get("modules") or []
-            _bad = next((m for m in _old_mods if not isinstance(m, dict)),
-                        None)
-            if _bad is not None:
-                _u.die(f"modules 条目必须是映射(got {_bad!r}) — 先修 "
-                       "wiki_plan.yaml(`pwiki validate` 定位)",
-                       config.EXIT_GATE)
-            old_by_id = {str(m.get("id")): m for m in _old_mods}
+            # r8 #22 的内联形状门已收敛进 load_plan(r9 #13)—— 标量模块
+            # 条目在加载点即报干净 EXIT_GATE, 不再等 decompose 跑完
+            old_by_id = {str(m.get("id")): m
+                         for m in plan.get("modules") or []}
             # 保留人工编辑过的标题/notes/依赖(与分解结果按 id 合并, 分解赢在结构)
             for m in registry:
                 old = old_by_id.get(m["id"])

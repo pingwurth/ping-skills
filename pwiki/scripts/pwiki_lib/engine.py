@@ -569,10 +569,12 @@ def _orphan_die(ctx: Ctx, run_id: str, page_id: str, content: str,
                 code: int = None) -> None:
     """孤儿稿三连的单一咽喉(P57): 存稿 + run_log 审计 + die —— cmd_submit
     的十个守卫块曾各自手抄这三步, 第十处(token_lost)已经忘掉 log 调用。
-    die_msg 里用 {saved} 占位。"""
+    die_msg 里用 {saved} 占位。r9 #16: 占位用 replace 而非 .format ——
+    die_msg 是已插值串(含页面 id), id 里的 '{'/'{}'(ID_RE_UNSAFE 不禁)
+    曾让 format 抛 KeyError 用裸 traceback 顶替契约 die。"""
     saved = _orphan_save(ctx, page_id, content)
     ctx.db.log(run_id, event, f"{page_id}: {log_detail}, 稿件存 {saved}")
-    die(die_msg.format(saved=saved),
+    die(die_msg.replace("{saved}", saved),
         config.EXIT_PRECOND if code is None else code)
 
 
@@ -1091,7 +1093,10 @@ def cmd_cancel(args) -> int:
 
 def cmd_status(args) -> int:
     from .planner import progress_pct
-    ctx = Ctx(args).load()
+    # r9 #20: 只读不物化(与 pages/read/search 的 P44 同款)—— `status` 在
+    # 未初始化仓库上曾顺手创建 wiki.db + 全套 schema; 只读挂载上则裸
+    # PermissionError traceback。契约: 先 init 才有 status
+    ctx = Ctx(args).load(create=False)
     # r8 #44: status 只读 —— 分区行缺失时不再顺手 INSERT('分支/locale
     # 打错'的 status 曾静默物化新分区)
     part = ctx.partition(create=False)

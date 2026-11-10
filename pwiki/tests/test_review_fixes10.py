@@ -409,3 +409,223 @@ def test_r9_12_cancel_cli_consents_leases(tmp_path, capsys):
     assert _cli(["cancel", "--force", "--repo", repo.path,
                  "--root", root]) == config.EXIT_OK
     assert ctx.db.active_run(ctx.partition()["id"]) is None
+
+
+# --------------------------------------------------------------------------- #
+# r9 #4 行内 ``` 不再开出幻影栅栏
+# --------------------------------------------------------------------------- #
+
+def test_r9_04_inline_backticks_not_fence():
+    """正文行内"用 ``` 包裹代码"的字样曾开出幻影栅栏吞掉页面余下正文:
+    引用/标题/链接门禁全按"正文为空"运转, publish 把注入层落库。"""
+    from pwiki_lib import gates
+    content = ("# 标题\n\n## 概述\n\n用 ``` 包裹代码的说明。\n\n"
+               "**章节来源**\n- [README.md:1](file://README.md#L1)\n\n"
+               "## 架构\n\n正文。\n")
+    assert gates._fence_spans(content) == [], "行内 run 不是栅栏"
+    stripped = gates.strip_code_fences(content)
+    assert "## 架构" in stripped and "README.md" in stripped
+    assert len(list(gates.iter_h2(content))) == 2
+    # 真栅栏仍正常配对: 行内字样后的真栅栏不被幻影吞
+    content2 = ("# t\n\n正文有 ``` 字样。\n\n```python\nx = 1\n```\n\n"
+                "## 尾节\n\n正文。\n")
+    spans = gates._fence_spans(content2)
+    assert len(spans) == 1, spans
+    assert "``` 字样" in gates.strip_code_fences(content2)
+    assert len(list(gates.iter_h2(content2))) == 1
+
+
+def test_r9_04_inline_fence_gate_sees_citations(tmp_path):
+    """门禁层: 幻影栅栏曾让死引用/缺节检查全消失(citation/none +
+    schema/h1 'got 0/2')。修复后同一页面照常被检查。"""
+    from pwiki_lib import gates
+    from test_gates import _item
+    repo = os.path.join(str(tmp_path), "r")
+    os.makedirs(repo)
+    content = ("# 测试页\n\n## 概述\n\n用 ``` 包裹代码。\n\n"
+               "**章节来源**\n- [nope/missing.py:1](file://nope/missing.py#L1)"
+               "\n\n## 架构\n\nx\n")
+    errs, _w = gates.gate_item(content, _item(), repo, "concise",
+                               phase="submit")
+    assert any("citation" in e or "nope/missing.py" in e for e in errs), errs
+
+
+# --------------------------------------------------------------------------- #
+# r9 #6 mermaid 门禁栅栏感知: 外层栅栏内的语法示例不是图
+# --------------------------------------------------------------------------- #
+
+def test_r9_06_mermaid_example_in_outer_fence():
+    """4 反引号外栏内记录 ```mermaid 语法的示例(r8 #29 自己的激励案例)
+    曾被数进频带、被 lint 成硬错误。"""
+    from pwiki_lib import gates
+    content = ("# 标题\n\n## 概述\n\n示例:\n\n"
+               "````markdown\n```mermaid\ngraph TB\n```\n````\n\n"
+               "## 架构\n\n正文真图:\n\n```mermaid\ngraph TB\n"
+               "A --> B\n```\n")
+    assert gates.lint_mermaid(content) == []
+    from pwiki_lib.gates import fence_blocks
+    mermaid = [info for info, _b in fence_blocks(content)
+               if info.strip().lower() == "mermaid"]
+    # 外层栏的 info 是 markdown; 内层 ```mermaid 是栏内字面量; 只有真图数
+    assert len(mermaid) == 1, mermaid
+    # 行内字样同样不算图
+    assert gates.lint_mermaid("正文提到 ```mermaid 语法。\n") == []
+
+
+# --------------------------------------------------------------------------- #
+# r9 #21 4 反引号整页包装被外层栅栏门拦下
+# --------------------------------------------------------------------------- #
+
+def test_r9_21_four_backtick_wrapper_rejected(tmp_path):
+    """整页包在 4 反引号栅栏里: 旧门只认 3 反引号 ```markdown 开头, 通过
+    后 strip_code_fences 把正文清空, 下游门禁空转。"""
+    from pwiki_lib import gates
+    from test_gates import _item, _repo
+    inner = "# 测试页\n\n## 概述\n\n正文。\n"
+    content = "````markdown\n" + inner + "````\n"
+    errs, _w = gates.gate_item(content, _item(), _repo(tmp_path), "concise",
+                               phase="submit")
+    assert any(e.startswith("schema/fence") for e in errs), errs
+
+
+# --------------------------------------------------------------------------- #
+# r9 #13 条目形状门收敛到 load_plan —— 全部入口同拦
+# --------------------------------------------------------------------------- #
+
+def test_r9_13_shape_gate_covers_all_entries(tmp_path, capsys):
+    """标量 pages/cards 条目曾在 validate --content / qoder-plan / reconcile
+    等入口裸 AttributeError; 现在加载点统一拦下(EXIT_GATE)。"""
+    from pwiki_lib import planner, qoderplan
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    plan = planner.load_plan(ctx)
+    plan["pages"].append("快速开始")
+    planner.save_plan(ctx, plan)
+    # 加载点
+    with pytest.raises(SystemExit) as ei:
+        planner.load_plan(ctx)
+    assert ei.value.code == config.EXIT_GATE
+    # qoder-plan emit 入口(此前未设防之一)
+    out = os.path.join(root, "work", "qoder.json")
+    with pytest.raises(SystemExit) as ei2:
+        qoderplan._emit(ctx, out)
+    assert ei2.value.code == config.EXIT_GATE
+
+
+# --------------------------------------------------------------------------- #
+# r9 #14/#15 读稿与读计划的 OSError/坏解码 → 契约 die
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受 chmod 000 影响")
+def test_r9_14_read_submission_unreadable(tmp_path):
+    """chmod 000 的草稿文件: PermissionError 曾裸 traceback 穿透
+    cmd_submit/cmd_write, 无契约码无孤儿保存。"""
+    from pwiki_lib.util import read_submission
+    f = tmp_path / "draft.md"
+    f.write_text("# x\n", encoding="utf-8")
+    f.chmod(0)
+    with pytest.raises(SystemExit) as ei:
+        read_submission(str(f))
+    assert ei.value.code == config.EXIT_GATE
+
+
+def test_r9_15_load_plan_gbk_clean_die(tmp_path):
+    """GBK 保存的 wiki_plan.yaml: 裸 UnicodeDecodeError 曾穿透所有
+    plan 加载命令; 现走 read_published_utf8 的契约 die。"""
+    from pwiki_lib import planner
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    with open(ctx.plan_path, "wb") as fh:
+        fh.write("title: 标题\n".encode("gbk"))
+    with pytest.raises(SystemExit) as ei:
+        planner.load_plan(ctx)
+    assert ei.value.code == config.EXIT_GATE
+
+
+# --------------------------------------------------------------------------- #
+# r9 #16 _orphan_die 对含花括号的页面 id 不再 KeyError
+# --------------------------------------------------------------------------- #
+
+def test_r9_16_orphan_die_braces_in_page_id(tmp_path):
+    """id 'api{v2}' 合法(ID_RE_UNSAFE 不禁花括号), .format 曾抛
+    KeyError 用裸 traceback 顶替契约 die。"""
+    from pwiki_lib import engine
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    with pytest.raises(SystemExit) as ei:
+        engine._orphan_die(
+            ctx, "manual", "api{v2}", "# 稿\n",
+            f"job api{{v2}} 未知 — 稿件已保存 {{saved}}", "测试")
+    assert ei.value.code == config.EXIT_PRECOND
+
+
+# --------------------------------------------------------------------------- #
+# r9 #17 qoder-plan --lint 对不可读文件的契约返回
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受 chmod 000 影响")
+def test_r9_17_qoderplan_lint_unreadable(tmp_path):
+    """chmod 000 的 wiki_plan.yaml: _lint 曾在 open 处裸 PermissionError
+    traceback(c086 只修了缺文件分支)。"""
+    from pwiki_lib import qoderplan
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    os.chmod(ctx.plan_path, 0)
+    assert qoderplan._lint(ctx, ctx.plan_path) == config.EXIT_GATE
+
+
+# --------------------------------------------------------------------------- #
+# r9 #18 深嵌套计划 → RecursionError 转 ValueError 契约
+# --------------------------------------------------------------------------- #
+
+def test_r9_18_yamlite_deep_nesting_value_error():
+    """千级嵌套的手编 wiki_plan.yaml 曾以裸 RecursionError 穿透所有
+    只捕 ValueError 的调用方。"""
+    from pwiki_lib.yamlite import yaml_load
+    text = "a:\n" + "".join(f"{'  ' * i}k{i}:\n" for i in range(1, 1500))
+    with pytest.raises(ValueError):
+        yaml_load(text)
+
+
+# --------------------------------------------------------------------------- #
+# r9 #19 抢救的 layers 会话缺键 → 干净 EXIT_GATE 而非 KeyError
+# --------------------------------------------------------------------------- #
+
+def test_r9_19_layers_salvage_missing_keys(tmp_path):
+    """手工挽救的 plan-layers.json 条目缺 depth/modules 键: 曾让
+    materialize_layers/layer_payload 裸 KeyError exit 1。"""
+    from pwiki_lib import layers
+    repo, root = _fixture(tmp_path)
+    ctx = _ctx(repo, root)
+    p = os.path.join(root, "work", "plan-layers.json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    import json as _json
+    with open(p, "w", encoding="utf-8") as fh:
+        _json.dump({"articles": [{"slug": "a", "title": "A"}]}, fh)
+    with pytest.raises(SystemExit) as ei:
+        layers._load_layers(ctx)
+    assert ei.value.code == config.EXIT_GATE
+    # 完整键形照常通过
+    with open(p, "w", encoding="utf-8") as fh:
+        _json.dump({"articles": [{"slug": "a", "title": "A", "type": "domain",
+                                  "depth": 0, "modules": ["/"]}]}, fh)
+    state = layers._load_layers(ctx)
+    assert state["articles"][0]["slug"] == "a"
+
+
+# --------------------------------------------------------------------------- #
+# r9 #20 status 只读不物化工作区
+# --------------------------------------------------------------------------- #
+
+def test_r9_20_status_does_not_materialize(tmp_path):
+    """未初始化仓库上 `pwiki status` 曾创建 wiki.db + 全套 schema
+    (违反 P44 只读契约); 只读挂载上则裸 PermissionError。"""
+    fresh = tmp_path / "fresh-root"
+    fresh.mkdir()
+    repo = tmp_path / "repo"          # 存在但未 init 的仓库目录
+    repo.mkdir()
+    with pytest.raises(SystemExit) as ei:
+        _cli(["status", "--repo", str(repo), "--root", str(fresh)])
+    assert ei.value.code == config.EXIT_PRECOND
+    assert not os.path.isfile(os.path.join(str(fresh), "wiki.db")), \
+        "status 不得物化工作区"

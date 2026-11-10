@@ -154,10 +154,17 @@ def rebuild_cite_block(content: str, repo: str, locale: str = "zh") -> str:
 
 
 def lint_mermaid(content: str) -> list:
-    """Qoder fixMermaid 等价门: 明显语法破损检测。"""
+    """Qoder fixMermaid 等价门: 明显语法破损检测。
+
+    r9 #6: 栅栏感知(fence_blocks)—— 外层栅栏内记录语法的 ```mermaid
+    示例不再是图; 未闭合栅栏按渲染语义(r8 #29)吃到文末, 与计数器同源,
+    不再"计数但不 lint"。"""
     errors = []
-    for i, block in enumerate(
-            re.findall(r"```mermaid\s*\n(.*?)```", content, re.S), 1):
+    i = 0
+    for info, block in fence_blocks(content):
+        if info.strip().lower() != "mermaid":
+            continue
+        i += 1
         first = next((l.strip() for l in block.split("\n") if l.strip()), "")
         if not first:
             errors.append(f"mermaid/empty: 图 {i} 为空")
@@ -181,17 +188,27 @@ def lint_mermaid(content: str) -> list:
 # (写栅栏 markdown 的合法页)上把示例体漏进正文, H1 计数/幻影节/示例内
 # file:// 全被当真内容门禁; 未闭合栅栏同理(现按渲染语义吃到文末)
 _FENCE_RUN_RE = re.compile(r"`{3,}")
+# r9 #4: 开/关栏 run 都必须在行首(≤3 空格缩进, CommonMark 开栏规则)——
+# 旧实现对任意位置的 ``` run 开/关栏: 正文行内"用 ``` 包裹代码"的示例
+# 字样曾开出幻影栅栏吞掉页面余下全部正文, 引用/标题/链接门禁全按
+# "正文为空"运转, publish 还把注入层落库
+_FENCE_LINE_RE = re.compile(r"(?m)^[ ]{0,3}(`{3,})")
 
 
 def _fence_spans(content: str) -> list:
-    """栅栏 (start, end) 偏移对: 开栏 run 只被 ≥ 长度的 run 关闭, 未闭合
-    吃到文末; 更短的 run 是栏内字面量。"""
+    """栅栏 (start, end) 偏移对: 开栏 run 只被 ≥ 长度且行首的 run 关闭,
+    未闭合吃到文末; 更短/行中的 run 是栏内字面量。关栏行必须只剩 run
+    本身(行首 run 带后续内容 = 栏内字面量/带 info 的开栏, 不关栏)。"""
     spans, open_start, open_len = [], None, 0
-    for m in _FENCE_RUN_RE.finditer(content):
+    for m in _FENCE_LINE_RE.finditer(content):
+        run = m.group(1)
+        line_end = content.find("\n", m.end(1))
+        rest = content[m.end(1):
+                       line_end if line_end != -1 else len(content)]
         if open_start is None:
-            open_start, open_len = m.start(), len(m.group(0))
-        elif len(m.group(0)) >= open_len:
-            spans.append((open_start, m.end()))
+            open_start, open_len = m.start(1), len(run)
+        elif len(run) >= open_len and not rest.strip():
+            spans.append((open_start, m.end(1)))
             open_start = None
     if open_start is not None:
         spans.append((open_start, len(content)))
@@ -212,22 +229,37 @@ def split_fences(content: str) -> list:
     return parts
 
 
+def fence_blocks(content: str) -> list:
+    """[(info, body)] 每个栅栏的 info 串与体内文本(未闭合栅栏体到文末)。
+
+    r9 #6: mermaid 门禁与计数曾对原始 content 跑正则 —— 外层栅栏内记录
+    语法的 ```mermaid 示例被数成真图、被 lint 成硬错误(r8 #29 自己的
+    激励案例); 栅栏识别单一来源 _fence_spans。"""
+    out = []
+    for s, e in _fence_spans(content):
+        seg = content[s:e]
+        opener = _FENCE_RUN_RE.match(seg)
+        info_end = seg.find("\n")
+        if info_end == -1:
+            info_end = len(seg)
+        info = seg[opener.end():info_end]
+        # body 从 info 行之后起(与 lint 旧正则的 \s*\n 对齐; r8 #46 的
+        # fence_bodies 曾把 info 行算进 body)
+        body_start = info_end + 1 if info_end < len(seg) else len(seg)
+        closer = None
+        for m in _FENCE_RUN_RE.finditer(seg, body_start):
+            closer = m          # 关栏 run 是段内最后一个(顶到段尾)
+        body_end = closer.start() if closer is not None else len(seg)
+        out.append((info, seg[body_start:body_end]))
+    return out
+
+
 def fence_bodies(content: str) -> list:
     """每个栅栏的体内文本(不含围栏 run 本身; 未闭合栅栏体到文末)。
 
     r8 #46: layers 的 _FENCE_BODY_RE 曾是本文件栅栏规则的手抄副本
     ('保持同款字面'), 栅栏规则演进须靠注释纪律改两处。"""
-    out = []
-    for s, e in _fence_spans(content):
-        seg = content[s:e]
-        opener = _FENCE_RUN_RE.match(seg)
-        body_start = opener.end()
-        closer = None
-        for m in _FENCE_RUN_RE.finditer(seg, body_start):
-            closer = m          # 关栏 run 是段内最后一个(顶到段尾)
-        body_end = closer.start() if closer is not None else len(seg)
-        out.append(seg[body_start:body_end])
-    return out
+    return [body for _info, body in fence_blocks(content)]
 
 
 def strip_code_fences(content: str) -> str:
@@ -374,7 +406,12 @@ def gate_item(content: str, item, repo: str, style: str,
     # --- 页面形状(qwiki 16 点, 风格差异: concise 禁 目录/cite/结论; deep 要 cite 块) ---
     if content.lstrip().startswith("---"):
         errors.append("schema/frontmatter: 页面不允许 frontmatter")
-    if re.match(r"^```(?:markdown|md)?\s*\n", content.lstrip()):
+    # r9 #21: 整页外层栅栏判定走 _fence_spans —— 曾只认行首 3 反引号
+    # ```markdown 开栏, 4 反引号整页包装通过门控后 strip_code_fences 把
+    # 正文清空, 全部下游门禁在空文本上空转发布
+    _fspans = _fence_spans(content)
+    if _fspans and content[:_fspans[0][0]].strip() == "" \
+            and content[_fspans[0][1]:].strip() == "":
         errors.append("schema/fence: 内容不得包在外层代码栅栏里")
     if re.search(r"^#{5,}\s", prose, re.M):
         sev.append(
@@ -430,7 +467,10 @@ def gate_item(content: str, item, repo: str, style: str,
     # --- mermaid(形状类: submit 全警告; LINING 按 size_hard 升错误) ---
     mermaid_errors = lint_mermaid(content)
     (sev_hard).extend(mermaid_errors)
-    diagrams = len(re.findall(r"```mermaid", content))
+    # r9 #6: 计数与 lint 同源(fence_blocks)—— 原始正则曾把外层栅栏内
+    # 记录语法的示例数进频带、行内字样也算图
+    diagrams = sum(1 for _info, _body in fence_blocks(content)
+                   if _info.strip().lower() == "mermaid")
     lo, hi = p["mermaid"]
     if diagrams < lo or diagrams > hi:
         # r7 #3: 曾 `sev = sev_hard` 重绑定覆盖局部选择器, 其后全部

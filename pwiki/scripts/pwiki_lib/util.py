@@ -128,6 +128,10 @@ def read_submission(path_arg: str) -> str:
     except UnicodeDecodeError as e:
         die(f"页面文件不是合法 UTF-8({path}: {e}) — writer 侧统一 UTF-8 输出",
             config.EXIT_GATE)
+    except OSError as e:
+        # r9 #14: chmod 000/EIO 的 PermissionError 曾裸 traceback 穿透
+        # cmd_submit/cmd_write(r8 #3 在 read_published_utf8 修过同族)
+        die(f"页面文件读取失败({path}: {e})", config.EXIT_GATE)
 
 
 def json_list(raw):

@@ -451,7 +451,14 @@ def yaml_load(text: str):
         lines.pop()
     if not lines:
         return {}
-    val, consumed = _parse_block(lines, 0, 0)
+    try:
+        val, consumed = _parse_block(lines, 0, 0)
+    except RecursionError as e:
+        # r9 #18: 百级嵌套的手编文件曾以裸 RecursionError 穿透所有只捕
+        # ValueError 的调用方(planner/qoderplan/layers…)—— 转成解析
+        # 错误的单一契约
+        raise ValueError("yaml: 嵌套过深(超出栈上限) — 检查是否少了列表项"
+                         "缩进或有多余的嵌套块") from e
     # pwiki 加严: wiki_plan.yaml 是人工编辑面, 残余未解析行必须报错而不是
     # 静默丢弃(qwiki 对自家产物无妨, 对手改文件是数据丢失)。
     while consumed < len(lines) and lines[consumed].text == "":

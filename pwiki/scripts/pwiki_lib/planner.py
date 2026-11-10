@@ -63,15 +63,23 @@ def load_plan(ctx: Ctx) -> dict:
     if not os.path.isfile(ctx.plan_path):
         die(f"plan not found: {ctx.plan_path} — 先跑 `pwiki modules` 或 `pwiki plan --seed`",
             config.EXIT_PRECOND)
-    with open(ctx.plan_path, encoding="utf-8") as fh:
-        text = fh.read()
+    # r9 #15: 读取走 util.read_published_utf8 —— 手写 open+read 对 GBK 存
+    #的计划曾裸 UnicodeDecodeError(EACCES 同理), 而 parse 分支干净 die
+    from .util import read_published_utf8
+    text = read_published_utf8(ctx.plan_path, what="wiki_plan.yaml")
     try:
         plan = yaml_load(text)
     except ValueError as e:
         die(f"wiki_plan.yaml 解析失败: {e}", config.EXIT_GATE)
     if not isinstance(plan, dict):
         die("wiki_plan.yaml: 顶层必须是映射", config.EXIT_GATE)
-    return _strip_none(plan)
+    plan = _strip_none(plan)
+    # r9 #13: 条目形状门收敛到加载点 —— 标量条目(手编 `- 快速开始`)曾
+    # 只在 3/10 个入口各拦一次, 其余入口(validate --content/qoder-plan/
+    # reconcile/modules/update)在昂贵下游工作或 DB 访问前裸
+    # AttributeError exit 1(r7 #19/r8 #18/#22/#28 逐个补丁的同族)
+    die_on_entry_shape(plan)
+    return plan
 
 
 def load_plan_optional(ctx: Ctx):
@@ -1032,10 +1040,8 @@ def cmd_plan(args) -> int:
                 "title": "Repo Wiki", "repo_summary": "", "modules": [],
                 "pages": [], "cards": [],
             })
-        # r8 #18: 形状门前置 —— 增量分支的共享门(:1050 家族)在本分支
-        # 返回之后, 标量 pages/cards 条目曾让 --themes 跑完全量语料规划后
-        # 在 merge_manual/themes 裸崩 exit 1(昂贵工作白做)
-        die_on_entry_shape(plan_t)
+        # r8 #18 的形状门已收敛进 load_plan(r9 #13); 无计划分支的
+        # 合成 plan_t 恒为引擎自产(条目必为映射)
         return themes.cmd_plan_themes(ctx, args, plan_t)
 
     if getattr(args, "seed", False) or getattr(args, "reset", False) or not has_plan:
@@ -1100,11 +1106,9 @@ def cmd_plan(args) -> int:
     # 已存在且未 --reset: 只做增量操作, 绝不静默覆盖。
     if plan is None:
         plan = load_plan(ctx)
-    # r7 #19: 增量分支(--sheets/--deps/--aliases/--review)从不跑
-    # validate_plan —— 条目形状至少过共享门(单一属主 die_on_entry_shape,
-    # r8 #18/#28 已把 themes/layers 分支也并入门下), 否则标量条目让各
-    # 路线 AttributeError 裸崩 exit 1
-    die_on_entry_shape(plan)
+    # r7 #19/r8 #18/#28 的条目形状门已收敛进 load_plan(r9 #13)——
+    # 增量分支(--sheets/--deps/--aliases/--review)不跑 validate_plan,
+    # 标量条目在加载点即被共享门拦下, 不再让各路线裸崩 exit 1
     changed = False
     sheets_profile = getattr(args, "sheets", None)
     if sheets_profile:

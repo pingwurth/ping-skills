@@ -261,12 +261,23 @@ def _lint(ctx: Ctx, path: str) -> int:
         # —— 契约表(config)明示编排方按 3 识别"先补输入"
         return config.EXIT_PRECOND
     from .yamlite import yaml_load
-    with open(path, encoding="utf-8") as fh:
-        try:
-            doc = yaml_load(fh.read())
-        except ValueError as e:
-            print(f"error: YAML 解析失败: {e}")
-            return config.EXIT_GATE
+    # r9 #17: 读取自身的失败先于解析 —— chmod 000/EIO 的 PermissionError
+    # 与 GBK 坏字节曾在 open/read 处裸 traceback(退出码 1, 非契约);
+    # c086 只修了缺文件分支
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as e:
+        print(f"error: 文件读取失败({path}: {e})")
+        return config.EXIT_GATE
+    except UnicodeDecodeError as e:
+        print(f"error: 文件不是合法 UTF-8({path}: {e})")
+        return config.EXIT_GATE
+    try:
+        doc = yaml_load(text)
+    except ValueError as e:
+        print(f"error: YAML 解析失败: {e}")
+        return config.EXIT_GATE
     if not isinstance(doc, dict):
         # yamlite 放行列表顶层的文档 —— 这里 .get 会裸 AttributeError
         print(f"error: YAML 顶层必须是映射, 得到 {type(doc).__name__}")
