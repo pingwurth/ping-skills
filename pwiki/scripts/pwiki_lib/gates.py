@@ -193,12 +193,21 @@ _FENCE_RUN_RE = re.compile(r"`{3,}")
 # 字样曾开出幻影栅栏吞掉页面余下全部正文, 引用/标题/链接门禁全按
 # "正文为空"运转, publish 还把注入层落库
 _FENCE_LINE_RE = re.compile(r"(?m)^[ ]{0,3}(`{3,})")
+# _fence_spans 的进程内记忆(有界: 键持着稿体引用): gate_item 一次调用里
+# strip_code_fences / iter_h2 / fence_blocks / 它自己各扫一遍同一稿, 卡片与
+# 工作表门禁里还有数处 strip —— 30-100KB 的页每道门白付 4 遍正则
+_FENCE_SPAN_CACHE: dict = {}
 
 
 def _fence_spans(content: str) -> list:
     """栅栏 (start, end) 偏移对: 开栏 run 只被 ≥ 长度且行首的 run 关闭,
     未闭合吃到文末; 更短/行中的 run 是栏内字面量。关栏行必须只剩 run
-    本身(行首 run 带后续内容 = 栏内字面量/带 info 的开栏, 不关栏)。"""
+    本身(行首 run 带后续内容 = 栏内字面量/带 info 的开栏, 不关栏)。
+
+    返回的列表被记忆化共享, 调用方只读不改。"""
+    hit = _FENCE_SPAN_CACHE.get(content)
+    if hit is not None:
+        return hit
     spans, open_start, open_len = [], None, 0
     for m in _FENCE_LINE_RE.finditer(content):
         run = m.group(1)
@@ -212,6 +221,9 @@ def _fence_spans(content: str) -> list:
             open_start = None
     if open_start is not None:
         spans.append((open_start, len(content)))
+    if len(_FENCE_SPAN_CACHE) >= 64:
+        _FENCE_SPAN_CACHE.clear()
+    _FENCE_SPAN_CACHE[content] = spans
     return spans
 
 
@@ -864,8 +876,7 @@ def validate_content(ctx: Ctx, plan: dict, fix: bool = False) -> tuple:
         # r8 #44: 分区行只读探测(缺失 → 空行戳, 全树走 base)
         _part = ctx.partition(create=False)
         _pid = _part["id"] if _part is not None else -1
-        _stamps = {str(r["page_id"]): str(r["style"] or "")
-                   for r in ctx.db.published_pages(_pid)}
+        _stamps = ctx.db.published_styles(_pid)
         _run_style = str((ctx.db.last_run(_pid) or {"style": ""})["style"] or "")
     _base_style = str(plan.get("style") or _run_style or ctx.style)
 

@@ -25,7 +25,7 @@
 | `publish.py` | DB→文件 + 索引 + Qoder 元数据 + 链接规范化 + 导入剥注入 | qwiki 3487-3763 + repowiki render |
 | `snapshot.py` | 快照/陈旧矩阵/风格漂移/基线刷新 | qwiki cmd_update + 修复 |
 | `search.py` | BM25(title×3/headings×2/中文单字/短语加成) | qwiki 原样 |
-| `reconcile.py` | D22 改名零 LLM / D7 卡片重写排队 | orchestration 散文 → 代码 |
+| `reconcile.py` | D22 改名零 LLM(内链在 DB 草稿与盘上文本里按改名映射跟进) / D7 卡片重写排队(--all 一个 run 装全部冲突卡; run 没发布该卡时记录回到待处理) | orchestration 散文 → 代码 |
 | `qoderplan.py` | Qoder wiki_plan.yaml emit/lint(字节vs字符上限) | wiki-plan-gen 契约 |
 | `cli.py` | argparse 树 + 所有权表派发(改命令不改这里) | 新 |
 
@@ -52,7 +52,9 @@ D1 模块覆盖断言(modules.decompose 退出非零) · D2 services 包(≥3 �
     发布骨架由 init/begin/update 落位(Ctx.ensure_publish_tree), D19 只剩
     漂移检测职责, 全新 workspace 首次 finish 无需 --yes。
 · D20 AI 目录非产品源(scan.IGNORE_DIRS) · D21 pack 锚定(themes, 框架例外=aliases 目标)
-· D22 title_check(writer 报告→reconcile) · D23 行数口径+差一钳位(gates)
+· D22 title_check(writer 报告→reconcile; 改名后指向旧路径的内链按改名
+  映射**原地改写** —— DB 草稿与行更新同事务, 盘上兄弟页只动那几条链接,
+  手改文件的其余内容不碰) · D23 行数口径+差一钳位(gates)
 · D24 arch-notes 须验证(digest 证据规则节)。
 
 qwiki 18 实战 bug 的落点: yamlite(1-3) · planner.page_path_for(4 嵌套序)
@@ -78,8 +80,12 @@ cite_lines 记忆化、active_run 集合从 config.ACTIVE_RUN_STATES 派生。
 
 - `claim_jobs`: 单 BEGIN IMMEDIATE 事务内先回收过期租约再原子认领
   (UPDATE…WHERE rowid=(SELECT…LIMIT 1)); 并发 next 串行化在写锁上。
+  租约默认 30 分钟, `init --style deep` 的工作区 60 分钟(deep 页写作
+  更慢; config `lease_minutes` 显式配置优先), submit 不顺延。
 - submit/fail/skip 带 `--claim` 令牌匹配; 失配 → 孤儿稿存
-  work/orphan-submits/ + run_log, exit 3。set_job_state 的 UPDATE 带
+  work/orphan-submits/ + run_log, exit 3(同一页只留最近 `ORPHAN_KEEP`=5
+  份, 按 mtime 轮转 —— 卡死的重交循环曾把该目录堆到上百 MB)。
+  set_job_state 的 UPDATE 带
   claim_token 条件并核 rowcount —— 令牌在检查与写入之间被换走也如实报失配。
 - 省略 --claim = 单写便利模式, **仅限首次认领(attempts=1)**: 重认领后
   行内令牌可能属于别的 writer, 省略即拒(稿件存孤儿稿) —— 过期 writer
@@ -93,6 +99,12 @@ cite_lines 记忆化、active_run 集合从 config.ACTIVE_RUN_STATES 派生。
   CANCELLED run 头上。取消类写入本身带 CANCELABLE_RUN_STATES 前置(守卫
   与 UPDATE 之间被 finish 抢先置 LINING 时如实报错)。卡死的 LINING 恢复
   路径永远是重跑 `pwiki finish`(接受 LINING 前置)。
+- LINING 被拒 job 置回 pending 与 DOCUMENT_FAILED 落态同装一个事务:
+  分开写时活着的 finish 在整个循环期间都是"LINING 且 pending>0", 与
+  入口崩溃恢复分支要认的残局无法区分, 并发的第二个 finish 会把它误标
+  DOCUMENT_FAILED。循环中途被 kill 则事务整体回滚, run 留在 LINING 且
+  无 pending, 重跑 finish 即可; 守卫式落态落空(并发 finish 已终写)同样
+  整体回滚 —— 被拒 job 的 pending 标记不留在已终态的 run 上。
 - submit 终写 = complete_job_guarded 单事务: busy 集 = LINING + 全部终态
   (唯 DOCUMENT_FAILED 可修复重交); summary/key_topics 随终写同事务落行
   (其后裸自动提交曾被竞争 finish 快照成永久空摘要)。
@@ -100,10 +112,77 @@ cite_lines 记忆化、active_run 集合从 config.ACTIVE_RUN_STATES 派生。
   begin 的输家被吸收, 不再叠出双活动 run。
 - 回收只发生在下一次 claim 里, 永不定时触发。
 
+## 2026-11-26 性能视角 max 审查回修(26 条: 17 修 + 9 量过不修)
+
+实测口径(合成 60 模块 × 80 文件仓库, 81 页 × 40 引用): 引擎单命令都在秒级
+以内 —— 一轮 wiki 的耗时大头是协议形态(每页两轮 LLM 往返), 不是引擎。
+
+修了什么: `plan --themes` 2.15s→1.33s(path_match 模式侧记忆化 + 通配模式
+编译一次 + 全池命中集按模式预计算, corpus); themes 规划器补顶层上限(溢出
+根页下挂 —— 曾 61 个 module-deep 根页 > max_top_articles, 自产计划过不了
+begin); LINING 拒绝单事务落态(见并发模型); D22 改名跟进兄弟页入链;
+`reconcile --all` 的卡片冲突一个 run 装完; compose-cache 合并而非整体替换
+(多分支交替 finish 曾零命中); join_confined 对含 `..` 的路径整体真实解析
+(`符号链接/../x` 逃逸); snapshot 瞬时读失败沿用旧基线行(曾掉基线 → 下轮
+假 sources_changed 整页重写); `modules` 手工合并走三路口径(显式清空不再
+被分解结果盖回, 基线键 `module:<id>`); update 的引用集只抽一遍;
+_fence_spans 记忆化; 孤儿稿每页留最近 5 份; 其余小项(yamlite 无 '#' 快
+路径 / 轻消费方走 published_paths·published_styles / normalize_links 索引
+键去排序 / seed_depends_on 不为已播种模块展开 scope)。
+回归测试: tests/test_review_fixes11.py(28 例)。
+
+量过不修的 9 条见"已知取舍"。另有一处未列入本轮的实测热点: `update` 约一半
+时间在 expand_scope 的重复目录遍历(81 页 × 作用域目录, 1256 次展开), 改它要
+把目录树展开改成一次全仓遍历 + 前缀索引, 风险与收益待单独评估。
+
+## 2026-11-26 第十一轮 max 审查回修(25 条: 21 修 + 4 量过不修)
+
+范围含第十轮未提交的回修, 14 条落在其改动行上 —— 多为两个新特性的尾巴
+(D22 改名跟进、themes 顶层上限)。
+
+**D22 改名跟进重做**(7 条): 不再"盘上 == 旧路径集合成的结果才重合成", 改
+为按改名映射原地改写那几条链接。`_relink_drafts` 把 DB 草稿与行更新放在
+同一事务里改写(曾只改盘上文件: 下次 finish 从草稿重合成, 把死链原样写
+回); `_relink_siblings` 只改写盘上兄弟页的那几条链接(手改文件不再整页
+跳过, 合成漂移不再挡路, 用不到风格兜底链; 每条改名只读一次全分区行、只
+合成被搬的文件)。`normalize_links` 加 `renamed_only`(只动靠改名映射才
+解析到的链接)与旧 basename 兜底(裸文件名链接; 排在正常解析之后, 只多
+解析原来解析不到的)。改名批处理: 未提交的计划改动在事务复查撞车 /
+中途异常(含 Ctrl-C)时整份还原; 计划随各项的事务**即时落盘**(一个原子
+yaml 写 —— 曾连它也拖到批末: 批内后续项出错时前面已 applied 的改名停在
+旧标题, 其间并发的 begin/update 还按旧标题的计划排队), 全树索引重写仍
+只在批末做一次且进 finally; 单条 `--apply` 不再重复收尾(第十轮引入)。
+
+**D7 卡片冲突的后路**: 记录排队时把消费它的 run 记进
+`payload.rewrite_run`; 该 run 被取消、或收尾时这张卡没发布, 记录回到待
+处理(`reconcile_pending` 是只读视图, `status` 同口径; 升级前已 applied
+的旧记录没有这个键, 不受影响)。
+
+**其余正确性**: 孤儿稿轮转不把刚写出的那份算进候选(1s 粒度文件系统的
+mtime 平局曾删掉已报给 writer 的稿); corpus 全池命中集只对本语料路径
+生效(外来 pool 条目回退逐个求值, 结果不再随缓存冷暖漂移); path_match
+去掉只作用于路径侧的 normcase(Windows 上含 `/` 的通配模式全失配);
+dirty_signature 并入未跟踪文件的 (路径, size, mtime)(wiki 自身产物除
+外); compose-cache 键带分区前缀(同 page id 的分区不再互清); themes
+顶层上限换父前查树深, 无位留根时在规划阶段告警(`cap_top_roots`); 旧版
+init 写死的 `lease_minutes=30` 在 deep 工作区重跑 init 时迁到 60, 仍是
+30 的 deep 工作区 `begin` 时给提示; 读不到的跟踪文件在 finish/update
+报出来(含 chmod 000 这种不改 size/mtime、走基线短路的)。
+
+**性能**: `_plan_cards` 的非白名单依赖先在"文件名像包装模块"的候选里
+找命中, 找不到不读一个字(300 依赖 × 3000 文件实测 `_plan_cards`
+630ms→422ms, 全池 grep 304 次→4 次); compose-cache 的 commit/脏签名
+整轮只求一次(非 git 仓库曾每页 fork 一次 git); add_feature_leaf 的同目录
+伴生文件一次分桶。
+回归测试: tests/test_review_fixes12.py(20 例)。
+
+量过不修的 4 条见"已知取舍"(cite_lines 缓存 / 索引工件重建 / 文本缓存
+逐出策略 / BM25)。
+
 ## 测试
 
 ```bash
-cd pwiki && python3 -m pytest tests/ -q     # 全套(547; 各轮回修只增不减; 见 docs/code-review 各轮报告)
+cd pwiki && python3 -m pytest tests/ -q     # 全套(595; 各轮回修只增不减; 各轮回修记录见本文对应小节)
 python3 -m pytest tests/test_db.py::test_claim_atomic_no_duplicate_under_threads -q
 ```
 
@@ -114,7 +193,28 @@ test_styles 断言 references/validation.md ⊆ STYLE_PRESETS(文档防漂移)�
 
 ## 已知取舍
 
-- BM25 每查询全语料现算, 无持久索引(刻意的离线简单性)。
+- BM25 每查询全语料现算, 无持久索引(刻意的离线简单性; 0.29MB 语料
+  实测 16ms, 外推 9MB ≈0.5s/次; 2026-11-26 第十一轮按大仓库外推重提,
+  维持)。
+- finish 每次对全部 completed 页重跑 LINING(85 页 × 40 引用 ≈0.3s):
+  发布前最后一道闸 —— 跳过未变页会让两次 finish 之间被改动的引用文件
+  逃过门禁。
+- cite_lines 的行数缓存只在进程内, 每个 CLI 步骤冷读一遍(实测约
+  20µs/文件 + 19ms/MB: 3000 文件 58ms; 外推 1 万文件/数百 MB 的 deep 轮
+  finish 约 6s)。持久化要给 file_hash 表加 lines 列并把 ctx 接进 gates
+  (schema 演进 + 失效), 待大仓库有 live 基准再评估。
+- publish_run 尾部无条件重建索引工件(_index.yaml / repowiki-metadata
+  .json / generation-state.json): 实测 309 页约 35ms、1009 页约 100ms
+  (每页 3 个源)。工件里的 run_id/generated_at 逐次变化, 跳过要另备一套
+  输入签名, 不值当。
+- page_job 历史行(含稿体)不清理(审计留痕; 约每百页一轮 5MB);
+  skipped_page_ids 走覆盖索引, 60 轮 × 130 job 实测 <1ms。
+- 没有 `submit` 批量接口: 每页两轮往返是协议形态, `next --batch N` 已有;
+  新接口待单独拍板。
+- themes 的 grep 文本缓存有 64MB 帽: 超帽的大仓库里探测器会重读未缓存
+  文件(内存上限的既定取舍)。不改 LRU 逐出: 各 spec 按同一顺序循环扫描
+  全池, 缓存小于语料时 LRU 的命中率归零(每次访问都在上一轮被逐出),
+  现策略至少让先入帽的那部分恒热。
 - 单 locale/分区; 字符串已参数化但非多语言并行生成。
 - 卡片 scope 的全仓 glob('**')不进跟踪集(会整仓哈希); 具体文件仍覆盖。
 - snapshot 与 qwiki DB 不互迁(新 root 新库)。

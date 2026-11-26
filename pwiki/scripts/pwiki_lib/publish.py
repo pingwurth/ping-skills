@@ -76,7 +76,8 @@ def row_module(m) -> dict:
             "parent": m.get("parent_id", "")}
 
 
-def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
+def normalize_links(content: str, page_path: str, all_paths: set,
+                    renames: dict = None, renamed_only: bool = False) -> tuple:
     from . import gates   # _md_href/split_fences(P61/P66 同源)
     """把内部 .md 相对链接改写为由页面真实位置出发的正确相对路径。
 
@@ -87,15 +88,20 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
     (锚点保留, 路径部分照常解析改写 —— 曾整类不改写)。返回 (content, n_fixed)。
 
     代码栅栏内不改写(示例链接是内容, 不是导航); 重建从捕获组拼装 ——
-    曾用 label.replace 搜原始串, %2520 修复计数+1 而内容纹丝不动。"""
+    曾用 label.replace 搜原始串, %2520 修复计数+1 而内容纹丝不动。
+
+    renamed_only=True(D22 改名跟进改写草稿/盘上文本): 只动"靠 renames
+    才解析得到"的链接, 其余一律原样 —— 不重合成, 手改内容的其他部分不碰。"""
     page_dir = os.path.dirname(page_path)
     # 裸文件名兜底只在**全树唯一**时启用: 跨子树同名(架构/部署.md 与
     # 运维/部署.md 合法共存 —— 只有同父同名被 validate 拦)曾折叠成一条,
     # 断链被静默改写到错误子树的页, validate 还查不出来(目标确实存在)
     # r9 #62: 索引按全路径集单槽记忆 —— 每页合成曾各重建一遍(P 页树 =
     # P×O(P) 次 basename 工作, 冷缓存 finish 与 validate --fix 页页白付)
+    # 键用 frozenset(集合相等语义与原 sorted 元组一致): 排序元组是每页
+    # 一次 O(P log P), P 页 finish 累加成 O(P² log P)
     global _BY_NAME_CACHE
-    _sig = tuple(sorted(all_paths))
+    _sig = frozenset(all_paths)
     if _BY_NAME_CACHE[0] != _sig:
         _idx: dict = {}
         for p in all_paths:
@@ -103,6 +109,13 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
                 _idx.setdefault(os.path.basename(p)[:-3], []).append(p)
         _BY_NAME_CACHE = (_sig, _idx)
     by_name = _BY_NAME_CACHE[1]
+    # r11 #2: 改名映射按旧 basename 兜底 —— writer 常写的裸文件名/错相对
+    # 前缀链接解析出的 cand 不等于旧全路径, 而 by_name 里旧名已消失, 死链
+    # 曾原样留着。排在正常解析之后: 只多解析"原来解析不到"的链接(旧树里
+    # 另有同名页时仍按原样解析到它); 旧 basename 在本批改名里唯一才认
+    by_old: dict = {}
+    for _old, _new in (renames or {}).items():
+        by_old.setdefault(os.path.basename(_old)[:-3], []).append(_new)
     fixed = 0
 
     def repl(m):
@@ -120,6 +133,8 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
         from urllib.parse import unquote
         lookup = unquote(path_part)
         if not lookup.endswith(".md"):
+            if renamed_only:
+                return m.group(0)
             if raw != orig:
                 fixed += 1
                 return f"[{text}]({raw})"
@@ -127,11 +142,19 @@ def normalize_links(content: str, page_path: str, all_paths: set) -> tuple:
         # 解引用 writer 的(可能错的)相对路径, 找目标标题
         cand = posix(os.path.normpath(os.path.join(page_dir, lookup)))
         name = os.path.basename(lookup)[:-3]
-        target = None
+        target = via_rename = None
         if cand in all_paths:
             target = cand
+        elif renames and cand in renames:
+            # 改名跟进(D22): 目标已搬到别处 —— 按旧标题名在 by_name 里已
+            # 解析不到, 只有改名映射知道它去了哪
+            target = via_rename = renames[cand]
         elif len(by_name.get(name, [])) == 1:
             target = by_name[name][0]
+        elif renames and len(by_old.get(name, [])) == 1:
+            target = via_rename = by_old[name][0]
+        if renamed_only and not via_rename:
+            return m.group(0)     # 不是靠改名映射解析到的: 不动
         if not target:
             return f"[{text}]({raw})" if raw != orig else m.group(0)
         rel = posix(os.path.relpath(target, page_dir or "."))
@@ -185,9 +208,11 @@ def _toc_insert_pos(content: str):
 
 
 def compose_export_content(ctx: Ctx, p, style: str, all_paths: set,
-                           plan: dict = None) -> tuple:
+                           plan: dict = None, renames: dict = None) -> tuple:
     """(content, link_fixes): 页面按风格注入 <cite>/目录 并规范化内链。
 
+    renames= {旧路径: 新路径} 交给 normalize_links 做改名跟进(D22 和解用;
+    发布路径 renames=None)。
     链接规范化与 D23 差一钳位对**所有 kind** 生效(卡/sheet 同样有引用与
     内链; 曾对非 page 早退, 而 finish 又对该类错误全抑制 —— 坏锚点照发,
     同一引用在页面却被钳位)。注入物(<cite>/目录)仍仅限 page。
@@ -196,7 +221,8 @@ def compose_export_content(ctx: Ctx, p, style: str, all_paths: set,
     export_style 优先级: plan 级 `export_style`(人工编辑面) > config.json。"""
     from . import gates
     content = p["content"]
-    content, n_links = normalize_links(content, p["path"], all_paths)
+    content, n_links = normalize_links(content, p["path"], all_paths,
+                                       renames=renames)
     # D23 差一钳位落在发布层(lining 对 citation/off-by-one 静默, 由这里收口;
     # 只改导出文件, DB 仍存 writer 原稿)
     content, n_clamp = gates.fix_off_by_one(content, ctx.repo)
@@ -315,10 +341,10 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
         for _opid in _pub_db.published_partitions(ctx.locale):
             if _opid == pid:
                 continue
-            for p in _pub_db.published_pages(_opid):
-                if p["path"]:
-                    _others.add(os.path.normpath(
-                        os.path.join(ctx.root, p["path"])))
+            # 只要路径: 轻消费方走 published_paths(全列 published_pages 为
+            # 每个文件名拖出对方分区的整库稿体, 1 页增量 finish 也照付)
+            _others.update(os.path.normpath(os.path.join(ctx.root, _pth))
+                           for _pth in _pub_db.published_paths(_opid) if _pth)
 
     kept_ids = []
     # F36: 两个重发布循环 + 下架 + 模块同步包进单个 BEGIN IMMEDIATE ——
@@ -475,9 +501,23 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
             _cache = {}
     except (OSError, ValueError):
         _cache = {}
-    _new_cache: dict = {}
+    # 合并而不是整体替换: 这个缓存文件是同一 root 下全部分区与 locale 共用
+    # 的, 从空开始写只会留下本次 finish 那个分区的条目 —— 两个分支交替
+    # finish 时对方每次都零命中, 对全树重付一遍合成。条目在使用时按完整键
+    # + 文件 mtime 校验, 别的分区的残留无害; 只清掉本分区已不再发布的 id
+    # r11 #19: 键带分区前缀 —— 同一 root 下各分区(locale、共用计划 id 的
+    # 分支)的 page id 全同, 裸 id 记键时后跑者的 _own_ids 把先跑者的条目
+    # 全部清掉, 互相永远零命中。无 ':' 的旧键(裸 page_id)永不再命中, 顺手清
+    _own_ids = {f"{pid}:{p['page_id']}" for p in pages}
+    _new_cache: dict = {k: v for k, v in _cache.items()
+                        if ":" in k and k not in _own_ids}
+    # r11 #13: commit/脏签名整轮只求一次 —— ctx.commit 对 git 失败不缓存
+    # (r7 #13 刻意), 非 git 仓库上曾每页 fork 一次 git rev-parse
+    _commit = str(ctx.commit or "")
+    _dirty = ctx.dirty_signature()
     for p in pages:
         target = os.path.join(ctx.root, p["path"])
+        _cid = f"{pid}:{p['page_id']}"
         # 合成按行自己的盖章风格(p['style'] > 调用方兜底)—— kept 行/旧 run
         # 行带着写入时的盖章, finish 曾按统一的当前风格合成, 换风格后旧页
         # 的注入层口径被翻转(行是 sqlite3.Row, 取键不用 .get)
@@ -488,16 +528,16 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
         # 吸进 page.content(bug10 防线被绕过; plan_hash 也不含它, update
         # 直接 noop 不给重合成机会)
         _key = [str(p["page_id"]), str(p["content_hash"] or ""), row_style,
-                str(p["path"] or ""), _paths_sig, str(ctx.commit or ""),
+                str(p["path"] or ""), _paths_sig, _commit,
                 # r9 #43: 脏工作树签名 —— 未提交的源码行数改动曾保持缓存
                 # 命中, #L 钳位按旧行数发布(干净树恒 "", 不扰动既有键)
-                ctx.dirty_signature(), _export_style]
+                _dirty, _export_style]
         try:
             _st = os.stat(target)
-            _ent = _cache.get(str(p["page_id"]))
+            _ent = _cache.get(_cid)
             if isinstance(_ent, dict) and _ent.get("key") == _key \
                     and int(_st.st_mtime * 1000) == _ent.get("mtime"):
-                _new_cache[str(p["page_id"])] = _ent
+                _new_cache[_cid] = _ent
                 continue
         except OSError:
             pass
@@ -510,7 +550,7 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
             with open(target, encoding="utf-8") as fh:
                 if fh.read() == content:
                     try:
-                        _new_cache[str(p["page_id"])] = {
+                        _new_cache[_cid] = {
                             "key": _key,
                             "mtime": int(os.stat(target).st_mtime * 1000)}
                     except OSError:
@@ -521,7 +561,7 @@ def publish_run(ctx: Ctx, run, plan: dict, style: str, prune=False,
         atomic_write(target, content)
         written += 1
         try:
-            _new_cache[str(p["page_id"])] = {
+            _new_cache[_cid] = {
                 "key": _key, "mtime": int(os.stat(target).st_mtime * 1000)}
         except OSError:
             pass

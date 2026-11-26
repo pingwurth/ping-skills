@@ -321,17 +321,19 @@ def load_manual_baseline(ctx: Ctx) -> dict:
         return {}
 
 
-def save_manual_baseline(ctx: Ctx, engine_items: list) -> None:
+def save_manual_baseline(ctx: Ctx, engine_items: list, fields=None) -> None:
     """记录引擎输出快照(合并前的新规划值), 作为下次 merge_manual 的三路
     合并基线。按 id 增量并入: themes 路线记 pages+cards, layers 路线只
     再生 pages —— 卡片的既有基线不能被清掉(否则下次 themes 对卡片全部
-    误判为手改, 再生被整个卡死)。"""
+    误判为手改, 再生被整个卡死)。fields= 快照的字段集(缺省 pages/cards
+    的 MANUAL_FIELDS; modules 路线传模块的人工编辑面)。"""
     from .planner import MANUAL_FIELDS
     from .util import atomic_write
+    fields = MANUAL_FIELDS if fields is None else fields
     snap = load_manual_baseline(ctx)
     for it in engine_items:
         if isinstance(it, dict) and it.get("id"):
-            snap[str(it["id"])] = {f: it.get(f) for f in MANUAL_FIELDS}
+            snap[str(it["id"])] = {f: it.get(f) for f in fields}
     atomic_write(manual_baseline_path(ctx),
                  json.dumps(snap, ensure_ascii=False))
 
@@ -1371,6 +1373,61 @@ def build_packs(builder: Builder, corpus: Corpus, modules: dict) -> list:
 # 主流程: 主题规划(纯函数) → plan v3 页面 + 报告
 # --------------------------------------------------------------------------- #
 
+def cap_top_roots(pages: list, limits: dict, discard) -> int:
+    """顶层上限: 保优先级高的根, 溢出根页挂到子页未满(max_sub_per_parent)
+    的保留根之下; 无位的 module 回填页丢弃。返回无位可挂、仍留在顶层的
+    页数(调用方据此告警)。
+
+    总篇数的裁剪不限顶层 —— module deep-dive 回填是每模块一个根页, 60 模块
+    仓库 = 61 个根 > max_top_articles=20, 自产计划过不了 begin 的 validate
+    (seed 路由早已为溢出留根位)。下游的类型盖章会把带子篇的页升成
+    domain, 不会留成叶子; module 回填页只是补篇数的填充, 留作根页只会
+    挡住 begin。
+
+    r11 #3: 换父前查树深(挂到宿主下本页深度 1, 子树各层再 +1 —— 曾不看
+    树深, 深链挂完直接超 max_depth); 真内容页无位时留根不丢, 交调用方告警
+    (曾在 begin 才报"N 个顶层 > max_top_articles", 规划阶段一字不提)。"""
+    max_top = int(limits["max_top_articles"])
+    roots = sorted((p for p in pages if not p.get("parent")),
+                   key=lambda p: (-int(p["priority"]), p["id"]))
+    if len(roots) <= max_top:
+        return 0
+    keep, overflow = roots[:max_top], roots[max_top:]
+    max_sub = int(limits["max_sub_per_parent"])
+    max_depth = int(limits["max_depth"])
+    kids = {h["id"]: 0 for h in keep}
+    child_of: dict = {}
+    for p in pages:
+        if p.get("parent"):
+            child_of.setdefault(p["parent"], []).append(p["id"])
+            if p["parent"] in kids:
+                kids[p["parent"]] += 1
+    height: dict = {}       # 子树高度(叶 = 0)
+
+    def subtree_height(node: str) -> int:
+        if node not in height:
+            height[node] = 1 + max((subtree_height(c)
+                                    for c in child_of.get(node, ())),
+                                   default=-1)
+        return height[node]
+
+    leftover = 0
+    for page in overflow:
+        fits = 1 + subtree_height(page["id"]) <= max_depth
+        free = [h for h in keep if kids[h["id"]] < max_sub] if fits else []
+        if not free:
+            if page["id"].startswith("module-deep-") \
+                    and page["id"] not in child_of:
+                discard(page)
+            else:
+                leftover += 1     # 真内容页不丢: 留在顶层
+            continue
+        host = min(free, key=lambda h: (kids[h["id"]], keep.index(h)))
+        page["parent"] = host["id"]
+        kids[host["id"]] += 1
+    return leftover
+
+
 def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
                framework_mods: set, check_warn_only: bool = False,
                style: str = "") -> dict:
@@ -1491,6 +1548,11 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
                 priority=720, prompt=prompt_for("功能指南", "feature", style, builder.locale))
             top_family = max(families, key=lambda k: len(families[k])) \
                 if families else None
+            # r11 #17: 同目录伴生文件一次分桶 —— 曾每个叶子对全 inventory
+            # 做一遍 dirname(叶数 × 仓库文件数)
+            _by_dir: dict = defaultdict(list)
+            for x in files:
+                _by_dir[dirname(x["path"])].append(x)
 
             def add_feature_leaf(title, f, parent_id, fam_slug, hint):
                 # 两处调用点(族叶/独立功能叶)共用一份取源规则 —— 曾逐字
@@ -1501,8 +1563,7 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
                     scope=[dirname(f["path"])] if dirname(f["path"])
                     else parent["scope"],
                     source_files=[f["path"]] + pick_files(
-                        [x for x in files
-                         if dirname(x["path"]) == dirname(f["path"])],
+                        _by_dir[dirname(f["path"])],
                         ["shared", "store", "service", "api", "type"], 3),
                     priority=690, prompt=prompt_for(title, "feature",
                                                     style, builder.locale),
@@ -1562,6 +1623,16 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
         leaves.sort(key=lambda p: -p["priority"])
         for p in leaves[:5]:
             protected.add(p["id"])
+    def _discard(page):
+        builder.pages.remove(page)
+        builder.by_id.pop(page["id"], None)
+        builder.used_ids.discard(page["id"])
+        builder.used_slugs.discard(page["slug"])
+        builder.used_titles.discard(page["title"])
+        for p in builder.pages:
+            if page["id"] in p["related_pages"]:
+                p["related_pages"].remove(page["id"])
+
     while len(builder.pages) > max_pages:
         # P76: 叶判定用子计数映射(曾每删一页 O(n²) any() 嵌套扫描), related
         # 改增量移除(曾每删一页为全库重建列表)
@@ -1576,14 +1647,21 @@ def run_themes(ctx: Ctx, inv: dict, decomposed: dict, profile_name: str,
             break
         drop = min(leaves, key=lambda p: (p["priority"],
                                           len(p["source_files"]), p["id"]))
-        builder.pages.remove(drop)
-        builder.by_id.pop(drop["id"], None)
-        builder.used_ids.discard(drop["id"])
-        builder.used_slugs.discard(drop["slug"])
-        builder.used_titles.discard(drop["title"])
-        for p in builder.pages:
-            if drop["id"] in p["related_pages"]:
-                p["related_pages"].remove(drop["id"])
+        _discard(drop)
+
+    # ---------- 顶层上限: 溢出根页下挂, 无位的 module 回填页丢弃 ----------
+    from .planner import load_plan_optional, plan_limits
+    _lim = plan_limits(load_plan_optional(ctx) or {}, profile_name)
+    _leftover = cap_top_roots(builder.pages, _lim, _discard)
+    if _leftover:
+        # 默认限额下到不了这里(20 根 × 8 子位 + 20 = 180 ≥ 最大预算);
+        # 手工调小 limits 后才可能满位/超深 —— 静默留根会在 begin 才报错
+        from .util import info
+        info(f"note: {_leftover} 个溢出顶层页无位可挂(保留根的子位已满, "
+             f"或挂入后树深超 max_depth={_lim['max_depth']}), 仍留在顶层 —— "
+             f"顶层 {int(_lim['max_top_articles']) + _leftover} > "
+             f"max_top_articles={int(_lim['max_top_articles'])}: 调大 limits "
+             "的 max_sub_per_parent / max_top_articles, 或减少主题")
     ids = {p["id"] for p in builder.pages}
     for p in builder.pages:
         if p["parent"] not in ids:
@@ -1944,6 +2022,15 @@ def _plan_cards(ctx: Ctx, inv: dict, corpus: Corpus, files: list,
             score -= 30
         return score + min(deps[name], 5)
 
+    def wrapper_like(f, stem) -> bool:
+        """专属 provider/adapter/platform 包装模块的文件名形状(不读内容)。"""
+        base = os.path.basename(f["path"]).lower()
+        return bool(stem) and stem in base \
+            and base.endswith((".ts", ".tsx", ".js", ".py", ".go", ".rs",
+                               ".java", ".kt")) \
+            and not any(bad in base for bad in ("config", ".d.ts", "test",
+                                                "spec", "readme"))
+
     ranked_deps = sorted(deps, key=lambda d: (-dep_score(d), d))
     dep_limit = {"lite": 5, "standard": 8, "full": 10}[profile_name]
     for dep in ranked_deps:
@@ -1952,7 +2039,6 @@ def _plan_cards(ctx: Ctx, inv: dict, corpus: Corpus, files: list,
         if dep_score(dep) <= 0:
             continue
         token = dep.split("/")[-1].lower()
-        hits = corpus.grep(all_text, [token], limit=20)
         # 门: 普通 npm/pip 依赖只有塑造架构才配卡 —— 白名单基建, 或有专属
         # provider/adapter/platform 包装模块(而不是到处被 import)
         stem = re.split(r"[-@]", token)[0] if token else token
@@ -1962,17 +2048,17 @@ def _plan_cards(ctx: Ctx, inv: dict, corpus: Corpus, files: list,
         provider_overlap = bool(stem) and any(
             re.search(rf"(^|[/_.\-]){re.escape(pv)}([/_.\-]|$)", stem)
             for pv in PROVIDER_TITLES)
-        wrapper_hits = [
-            f for f in hits
-            if stem and stem in os.path.basename(f["path"]).lower()
-            and os.path.basename(f["path"]).lower().endswith(
-                (".ts", ".tsx", ".js", ".py", ".go", ".rs", ".java", ".kt"))
-            and not any(bad in os.path.basename(f["path"]).lower()
-                        for bad in ("config", ".d.ts", "test", "spec", "readme"))
-        ]
-        if provider_overlap or (dep.lower() not in ARCH_SHAPING_DEPS
-                                and not wrapper_hits):
+        if provider_overlap:
             continue
+        arch = dep.lower() in ARCH_SHAPING_DEPS
+        # r11 #11: 非白名单依赖先在"文件名像包装模块"的少数候选里找命中,
+        # 找不到就拒绝 —— 曾每个依赖都先扫一遍全语料文本, 再做这些只看
+        # 文件名的判定(300 依赖 × 3000 文件实测 630ms, 注定被拒的占多数)
+        if not arch:
+            wrappers = [f for f in all_text if wrapper_like(f, stem)]
+            if not wrappers or not corpus.grep(wrappers, [token], limit=20):
+                continue
+        hits = corpus.grep(all_text, [token], limit=20)
         src = [f["path"] for f in hits]
         src += [m["path"] for m in inv.get("manifests", [])
                 if isinstance(m.get("dependencies"), dict)

@@ -991,8 +991,10 @@ def test_r9_62_by_name_cache_scoped_to_paths():
 
 
 def test_r9_61_reconcile_all_batches_refresh(tmp_path, capsys, monkeypatch):
-    """--all 的 N 个改名共享一份内存计划, 只 save_plan + 刷一次索引
-    (此前每项各触发全树重写)。"""
+    """--all 的 N 个改名共享一份内存计划, 全树索引只刷一次(此前每项各触发
+    全树重写)。r11 #8 起计划本身随各项的事务即时落盘 —— 一次原子的 yaml
+    写, 便宜; 拖到批末则批内后续项出错时前面已 applied 的改名停在旧标题,
+    期间并发的 begin/update 也读到旧计划。"""
     from pwiki_lib import reconcile
     repo, root = _fixture(tmp_path)
     assert _cli(["begin", "--repo", repo.path, "--root", root]) == \
@@ -1032,4 +1034,4 @@ def test_r9_61_reconcile_all_batches_refresh(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert out.count("->") >= 2, out
     assert calls["refresh"] == 1, f"全树索引应只刷一次: {calls}"
-    assert calls["save"] == 1, f"计划应只落盘一次: {calls}"
+    assert calls["save"] == 2, f"计划应随每个已应用的事务各落盘一次: {calls}"

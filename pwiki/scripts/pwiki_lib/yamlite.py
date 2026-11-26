@@ -100,7 +100,13 @@ def yaml_dump(obj) -> str:
 
 def _strip_comment(line: str) -> str:
     """剥离行尾注释。引号只在"值起点"开引 —— 纯标量里的撇号
-    (don't / it's) 不是引号, 曾把行尾注释焊进值里。"""
+    (don't / it's) 不是引号, 曾把行尾注释焊进值里。
+
+    无 '#' 的行走快路径: 逐字符循环对它们恒等于 rstrip, 而引擎写出的
+    计划正文行全无 '#'(只有 PLAN_HEADER 有) —— 大计划的 load_plan 曾把
+    一半时间花在这里(实测 315 页计划 70ms → 13ms)。"""
+    if "#" not in line:
+        return line.rstrip()
     out = []
     quote = ""            # 当前引号字符('' = 无)
     value_start = True    # 行首视为值起点(裸标量 / "- " 列表项)

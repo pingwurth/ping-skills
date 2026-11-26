@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 
 from . import config
 from .util import posix
@@ -170,11 +171,41 @@ def _norm_path(path: str) -> str:
     return p
 
 
+_PAT_NORM_CACHE: dict = {}
+_PAT_RX_CACHE: dict = {}
+
+
+def _norm_pattern(pattern: str) -> str:
+    # 模式侧与路径侧同享记忆化: 模式集很小而调用次数极大(数千文件仓库单次
+    # plan --themes 调 path_match 数百万次), 每次重做 posix+lower 纯属白付
+    pat = _PAT_NORM_CACHE.get(pattern)
+    if pat is None:
+        pat = posix(pattern).lower()
+        _PAT_NORM_CACHE[pattern] = pat
+    return pat
+
+
+def _wild_match(pat: str):
+    """通配模式的匹配器 —— 与 fnmatch.fnmatchcase 同一翻译与锚定。"""
+    m = _PAT_RX_CACHE.get(pat)
+    if m is None:
+        m = re.compile(fnmatch.translate(pat)).match
+        _PAT_RX_CACHE[pat] = m
+    return m
+
+
 def path_match(path: str, pattern: str) -> bool:
-    p = _norm_path(path)
-    pat = posix(pattern).lower()
+    p = _PATH_NORM_CACHE.get(path)
+    if p is None:
+        p = _norm_path(path)
+    pat = _PAT_NORM_CACHE.get(pattern)
+    if pat is None:
+        pat = _norm_pattern(pattern)
     if "*" in pat or "?" in pat:
-        return fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(os.path.basename(p), pat)
+        # 两侧都已 posix+小写规范化, 不再套 os.path.normcase —— 它在 Windows
+        # 上只把路径侧的 / 翻成 \, 含 / 的通配模式(r11 #24)会全部失配
+        m = _wild_match(pat)
+        return m(p) is not None or m(p.rsplit("/", 1)[-1]) is not None
     return pat in p
 
 
@@ -292,6 +323,25 @@ class Corpus:
         # collect 记忆化: instantiate_pack 对同一 spec 反复收集(P_FRONTEND
         # 一轮扫 3 遍), (patterns, exclude) 相同直接复用
         self._collect_cache: dict = {}
+        # 模式 → 全池命中路径集(惰性): 全池 match 对同一批模式一遍遍重扫
+        # (40+ 次 × 全池 × 模式与基础排除)。全池命中集每个模式只算一次,
+        # 之后是集合成员测试; 小池(pool=)上的罕见模式不值得为它扫全池,
+        # 仍逐个求值
+        self._pat_sets: dict = {}
+
+    def _pattern_set(self, pat: str) -> frozenset:
+        hit = self._pat_sets.get(pat)
+        if hit is None:
+            hit = frozenset(f["path"] for f in self.files
+                            if path_match(f["path"], pat))
+            self._pat_sets[pat] = hit
+        return hit
+
+    def _hit(self, path: str, pat: str) -> bool:
+        # 全池命中集只覆盖 self.files: 外来 pool 条目回退逐个求值 —— 曾随
+        # 缓存冷暖漂移(某个模式预热后, 匹配的外来文件被静默丢弃, r11 #23)
+        full = self._pat_sets.get(pat) if path in self.by_path else None
+        return path in full if full is not None else path_match(path, pat)
 
     def _maybe_cache(self, cache: dict, path: str, value: str) -> str:
         """r8 #49: 超预算守卫 + 存储 + 记账三元组的单一属主 —— read 与
@@ -315,15 +365,27 @@ class Corpus:
         return self._text[path]
 
     def match(self, patterns: list, exclude: list = None, pool: list = None) -> list:
+        """模式命中 − 排除, 保持池内原序。"""
+        if pool is not None:
+            # 小池: 逐个求值(已有全池命中集的模式直接查集合)。无 patterns 的
+            # 小池也走这里 —— 底下的集合捷径对池内外来路径既不算命中, 也算
+            # 不进 exclude(r11 #23)
+            return dedupe_files([
+                f for f in pool
+                if (not patterns
+                    or any(self._hit(f["path"], pat) for pat in patterns))
+                and not (exclude and any(self._hit(f["path"], pat)
+                                         for pat in exclude))])
         base = self.files if pool is None else pool
-        if not patterns:
-            return dedupe_files([f for f in base
-                                 if not (exclude and match_any(f["path"], exclude))])
-        return dedupe_files([
-            f for f in base
-            if match_any(f["path"], patterns)
-            and not (exclude and match_any(f["path"], exclude))
-        ])
+        exc: set = set()
+        for pat in exclude or ():
+            exc |= self._pattern_set(pat)
+        inc: set = set()
+        for pat in patterns:
+            inc |= self._pattern_set(pat)
+        return dedupe_files([f for f in base
+                             if (not patterns or f["path"] in inc)
+                             and f["path"] not in exc])
 
     def read_lower(self, path: str) -> str:
         """read() 的小写视图(P72 记忆化; grep 专用; 受同一预算帽)。"""

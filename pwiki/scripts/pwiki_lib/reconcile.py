@@ -3,13 +3,16 @@
 repowiki 的 D7/D22 是"散文编排"(主 agent 手工改名/手工修卡) —— pwiki 把
 它们变成引擎命令:
   - D22 改名: 移动文件 + 更新 plan 的 title/path + 改 H1 + 重算索引;
-    引用不动(citation 只认源码路径)。零 LLM。
+    引用不动(citation 只认源码路径); 指向旧路径的内链在 DB 草稿与盘上
+    文本里按改名映射跟进。零 LLM。
   - D7 卡片冲突: 把卡片排进 regenerate 队列(术语之争以卡为准由人工定夺,
-    事实之争以行级引用证据为准 —— 冲突卡片本身重写)。
+    事实之争以行级引用证据为准 —— 冲突卡片本身重写); 该 run 被取消或
+    没发布这张卡时, 冲突记录回到待处理。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -47,33 +50,47 @@ def cmd_reconcile(args) -> int:
         return config.EXIT_OK
 
     done = []
+    _card_items: list = []
+
+    def _settle(r, status: str, outcome: str) -> None:
+        # applied→落 applied; rejected→结构性拒绝(计划里没有/空标题),
+        # 落 rejected 不复活; retry→瞬态拒绝(存在活动 run), 保留 pending
+        # 等下次。曾一律 applied —— 拒绝项从队列静默消失, writer 报的
+        # 冲突只有操作者恰好瞄到那一行输出才知道被丢
+        if not dry_run and status in ("applied", "rejected"):
+            ctx.db.reconcile_resolve(r["id"], status)
+        done.append((r["id"], r["kind"], status, outcome))
+
     # r9 #61: --all 的改名项共享一份内存计划 + 延迟收尾 —— 每项各刷一次
     # 全树索引(_refresh_indexes 拖全库内容 blob 重写四份工件)曾是 N 项
     # = N 次全量重写; 批后统一 save_plan + 刷一次
     _plan_acc: dict = None
     _needs_finalize = False
-    for r in todo:
-        payload = json.loads(r["payload"])
-        if r["kind"] == "title_mismatch":
-            status, outcome, _plan_acc = _apply_title_rename(
-                ctx, payload, dry_run, plan=_plan_acc,
-                finalize=not apply_all)
-            if status == "applied" and not dry_run:
-                _needs_finalize = True
-        else:
-            status, outcome = _apply_card_conflict(ctx, payload, dry_run)
-        # applied→落 applied; rejected→结构性拒绝(计划里没有/空标题),
-        # 落 rejected 不复活; retry→瞬态拒绝(存在活动 run), 保留 pending
-        # 等下次。曾一律 applied —— 拒绝项从队列静默消失, writer 报的
-        # 冲突只有操作者恰好瞄到那一行输出才知道被丢
-        if not dry_run:
-            if status in ("applied", "rejected"):
-                ctx.db.reconcile_resolve(r["id"], status)
-        done.append((r["id"], r["kind"], status, outcome))
-    if _needs_finalize and _plan_acc is not None:
-        from .planner import save_plan
-        save_plan(ctx, _plan_acc)
-        _refresh_indexes(ctx)
+    try:
+        for r in todo:
+            payload = json.loads(r["payload"])
+            if r["kind"] == "title_mismatch":
+                status, outcome, _plan_acc = _apply_title_rename(
+                    ctx, payload, dry_run, plan=_plan_acc,
+                    finalize=not apply_all)
+                if status == "applied" and not dry_run:
+                    _needs_finalize = True
+            else:
+                _card_items.append((r, payload))
+                continue
+            _settle(r, status, outcome)
+        # D7 卡片冲突成批排在改名之后: 一个 run 装全部冲突卡(曾每项各建一个
+        # run, 第一项之后其余全部撞活动 run 报 retry —— N 项冲突 = N 轮完整
+        # 生命周期 + N 次 reconcile --all)。先改名再建 run, 改名不被自己人挡
+        for r, status, outcome in _apply_card_conflicts(
+                ctx, _card_items, dry_run, plan=_plan_acc):
+            _settle(r, status, outcome)
+    finally:
+        # r11 #8: 批内后续项抛错/Ctrl-C 也把索引重算补上 —— 前面已 applied
+        # 的改名在 DB 行、文件与计划上即时生效(计划随各自的事务落盘),
+        # 只有全树索引是批末统一重写一次的
+        if _needs_finalize and apply_all and _plan_acc is not None:
+            _refresh_indexes(ctx)
     marks = {"applied": "->", "rejected": "-×", "retry": "-?"}
     for rid, kind, status, outcome in done:
         print(f"#{rid} [{kind}] {marks.get(status, '->')} {outcome}"
@@ -105,7 +122,8 @@ def _move_published_file(ctx: Ctx, plan: dict, pub, content: str,
     被 finish 当孤儿清走。落盘与 finish 同口径(compose_export_content):
     曾直写 DB 原文, legacy 页一改名就丢 <cite>/编号目录。
     all_paths= 调用方已取的发布路径集(改名级联曾每搬一个文件全表
-    SELECT * 拖一遍整库稿体)。"""
+    SELECT * 拖一遍整库稿体)。content 须是内链已跟进的草稿(见
+    _relink_drafts) —— 被搬页自己的内链按旧标题名已解析不到改名页。"""
     from . import publish
     old_path = str(pub["path"] or "")
     old_full = os.path.join(ctx.root, old_path) if old_path else ""
@@ -170,9 +188,9 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool,
                         plan: dict = None, finalize: bool = True) -> tuple:
     """返回 (status, msg, plan): status ∈ applied | rejected。
 
-    r9 #61: plan 可由调用方(--all 批处理)传入复用 + 延迟收尾 —— 每个
-    挂起改名各触发一次 save_plan + _refresh_indexes(全树索引重写, N 项
-    = N 次全量重写); 批内共享一份内存计划, 循环后统一落盘 + 刷一次。"""
+    r9 #61: plan 可由调用方(--all 批处理)传入复用, 索引重写延迟到批末 ——
+    每个挂起改名各刷一次 _refresh_indexes(拖全库内容 blob 重写四份工件)
+    曾是 N 项 = N 次全量重写; 计划本身随事务即时落盘(见下)。"""
     from .planner import (assign_paths, load_plan, plan_pages, save_plan)
     page_id = str(payload.get("page_id"))
     proposed = str(payload.get("proposed"))
@@ -206,12 +224,23 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool,
     # 改名会级联: 子页路径以父标题为目录段 —— 记录改名前全部页面路径
     # (仅作"哪些子页受影响"的对照; 实际旧位置以 DB 发布行为准)
     old_paths = {str(p.get("id")): str(p.get("path") or "") for p in pages}
+    # r11 #5: 改名前的整份计划快照 —— 事务内复查撞上并发 run、或事务中途
+    # 抛错/被 Ctrl-C 打断时, 还原这份(--all 里各改名项共享的)内存计划。曾
+    # 带着改动返回 retry: 另一项 applied 触发的收尾 save_plan 把这条从未
+    # 落库的改名持久化, 计划与 DB 行分叉
+    _snap = copy.deepcopy(plan)
+
+    def _restore_plan() -> None:
+        plan.clear()
+        plan.update(_snap)
+
     page["title"] = proposed
     assign_paths(plan, ctx.locale)
     new_path = str(page.get("path") or "")
 
     moved = []
     missing = []
+    relinked = []
     if not dry_run:
         # 两阶段: 先把全部受影响 DB 行改到新路径, 再统一落盘搬文件。
         # 曾边改边搬 —— 父页对着半更新的 DB 合成, 内链被改写指向即将
@@ -230,6 +259,7 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool,
             # create_run_guarded 串行化, 复查看到就放弃
             if ctx.db.active_run(pid) is not None:
                 ctx.db.rollback()
+                _restore_plan()
                 return ("retry", "存在活动 run — 先 finish/cancel 再和解"
                         "(避免发布回滚改名; 本项保留待处理)", plan)
             if pub is not None:
@@ -267,30 +297,112 @@ def _apply_title_rename(ctx: Ctx, payload: dict, dry_run: bool,
                     ctx.db.update_page_title_path(pid, cpid, cpub["title"],
                                                   newp)
                     moves.append((cpub, cpub["content"], newp))
+            # r11 #1: 内链跟进直接改写 DB 草稿, 与行更新同事务 —— 曾只重写
+            # 盘上导出文件: 下次 finish 从草稿重合成(改名改变了路径集签名,
+            # compose-cache 必然 miss)且不带改名映射, 解析不到旧名, 死链被
+            # 原样写回, 静默撤销本次修复
+            renames = {str(row["path"]): target for row, _c, target in moves
+                       if row["path"] and row["path"] != target}
+            paths_new = set(ctx.db.published_paths(pid))
+            rows = _relink_drafts(ctx, pid, paths_new, renames)
+            fixed = {rid: draft for rid, _path, draft in rows}
+            moves = [(row, fixed.get(str(row["page_id"]), content), target)
+                     for row, content, target in moves]
             ctx.db.commit()
-        except Exception:
+        except BaseException:
+            # r11 #8: Ctrl-C 也走这里 —— 未提交的改名连同计划一起还原,
+            # 批处理的收尾才不会把半截改名落盘
             ctx.db.rollback()
+            _restore_plan()
             raise
-        # 路径集取一次共用(阶段 A 后的 DB 已全部指向新路径)
-        paths_base = set(ctx.db.published_paths(pid))
+        # 计划随事务即时落盘, 不等批末: 批内后续项抛错/Ctrl-C 时已 applied
+        # 的改名不会停在旧标题(validate 报"计划页未落盘", update 把它整页
+        # 重排); 并发的 begin/update 也读不到旧标题的计划(曾整个批处理期间
+        # 都是, 按 --force 的 run 会用旧标题行把改名滚回去)
+        save_plan(ctx, plan)
         for row, content, target in moves:
             _move_published_file(ctx, plan, row, content, target,
-                                 moved, missing, all_paths=paths_base)
-        # r9 #61: finalize=False 时由 --all 批处理统一落盘/刷索引
+                                 moved, missing, all_paths=paths_new)
+        relinked = _relink_siblings(ctx, rows, paths_new, renames, moves)
+        # r9 #61: --all 批处理里只有索引重写(拖全库稿体重写四份工件)留到
+        # 批末做一次
         if finalize:
-            save_plan(ctx, plan)
             _refresh_indexes(ctx)
         ctx.db.log("manual", "reconcile_title",
                    f"{page_id}: {old_title} -> {proposed} "
                    f"({len(moved)} files moved"
                    + (f", {len(missing)} 不在旧路径未动" if missing else "")
+                   + (f", {len(relinked)} 兄弟页内链重写" if relinked else "")
                    + ")")
     msg = (f"“{old_title}”→“{proposed}”; 文件 →{new_path}"
            + (f", 移动 {len(moved)} 个文件" if not dry_run and moved else "")
            + (f", {len(missing)} 个不在旧路径(未动)"
               if not dry_run and missing else "")
+           + (f", {len(relinked)} 个兄弟页内链重写"
+              if not dry_run and relinked else "")
            + (" (dry-run)" if dry_run else ""))
     return "applied", msg, plan
+
+
+def _relink_drafts(ctx: Ctx, pid: int, paths_new: set, renames: dict) -> list:
+    """改名跟进之一(须在改名事务内调用): 把指向旧路径的内链直接改写进 DB
+    草稿。返回 [(page_id, 行路径, 改写后的草稿)], 只含真的改了的行 ——
+    调用方用它替换待搬文件的落盘内容, 并交给 _relink_siblings 跟进盘上文本。"""
+    from urllib.parse import unquote
+    from . import publish
+    if not renames:
+        return []
+    old_names = {os.path.basename(old) for old in renames}
+    out = []
+    for row in ctx.db.published_pages(pid):
+        content = str(row["content"] or "")
+        # r11 #21: 整段百分号编码的链接名, 裸名与 %20 形态两种预筛都找不到
+        # —— 解码后再筛
+        hay = unquote(content) if "%" in content else content
+        if not any(n in hay for n in old_names):
+            continue
+        new, _n = publish.normalize_links(
+            content, row["path"], paths_new, renames=renames,
+            renamed_only=True)
+        if new != content:
+            ctx.db.save_page_content(pid, row["page_id"], new)
+            out.append((str(row["page_id"]), str(row["path"] or ""), new))
+    return out
+
+
+def _relink_siblings(ctx: Ctx, rows: list, paths_new: set, renames: dict,
+                     moves: list) -> list:
+    """改名跟进之二(改名事务提交、文件搬完之后): 盘上兄弟页里指向旧路径的
+    内链按改名映射原地改写, 返回重写过的文件路径。
+
+    r11 #9/#20/#22: 直接改写盘上文本, 不再重合成。曾要求"盘上 == 旧路径集
+    合成的结果"才动: 被引源文件发布后增删行(#L 钳位变)或 export_style 翻转
+    的页都过不了, 死链被静默留下; 每个兄弟页还要两次全量合成, 外加一条与
+    publish 不同序的风格兜底链。现在只改写这几条链接 —— 手改文件的其余
+    内容原样保留; DB 草稿已由 _relink_drafts 改成同一结果, 下次 finish
+    重合成不会把死链写回。"""
+    from . import publish
+    from .util import atomic_write
+    moved_new = {os.path.normpath(os.path.join(ctx.root, t))
+                 for _r, _c, t in moves}
+    relinked = []
+    for _page_id, path, _draft in rows:
+        full = os.path.join(ctx.root, path) if path else ""
+        # 被搬的文件由 _move_published_file 按新草稿整页重写
+        if not path or os.path.normpath(full) in moved_new \
+                or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8") as fh:
+                disk = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        new, _n = publish.normalize_links(
+            disk, path, paths_new, renames=renames, renamed_only=True)
+        if new != disk:
+            atomic_write(full, new)
+            relinked.append(path)
+    return relinked
 
 
 def _refresh_indexes(ctx: Ctx) -> None:
@@ -312,58 +424,105 @@ def _refresh_indexes(ctx: Ctx) -> None:
 
 
 def _apply_card_conflict(ctx: Ctx, payload: dict, dry_run: bool) -> tuple:
-    """冲突卡片排进 regenerate 队列(单卡重写, 事实以行级证据为准)。
+    """单条 D7 冲突(见 _apply_card_conflicts)。"""
+    _r, status, msg = _apply_card_conflicts(
+        ctx, [(None, payload)], dry_run)[0]
+    return status, msg
 
-    返回 (status, msg): applied | rejected(计划里没有) | retry(有活动 run,
-    保留 pending 等下次)。"""
-    from .planner import load_plan, plan_cards, plan_hash, plan_pages
-    card_name = str(payload.get("card") or "")
-    plan = load_plan(ctx)
+
+def _apply_card_conflicts(ctx: Ctx, items: list, dry_run: bool,
+                          plan: dict = None) -> list:
+    """冲突卡片成批排进同一个 regenerate run; 返回 [(item, status, msg)]。
+
+    items= [(reconcile 行, payload), ...], 顺序保持。status:
+    applied | rejected(计划里没有) | retry(有活动 run, 保留 pending 等下次)。
+    事实以行级证据为准, 冲突卡片本身重写。
+
+    曾每项各建一个 run: --all 里第一项建完 run, 其余全部撞"存在活动 run"
+    报 retry —— N 项冲突要驱动 N 轮 next→…→finish 并重跑 N 次
+    reconcile --all 才收敛。同一张卡的重复报告只排一次。"""
+    from .planner import card_job, load_plan, plan_cards, plan_hash, plan_pages
+    plan = plan if plan is not None else load_plan(ctx)
     cards = plan_cards(plan)
-    card = next((c for c in cards if str(c.get("title")) == card_name
-                 or str(c.get("id")) == card_name), None)
-    if card is None:
-        return "rejected", f"计划里没有卡片 {card_name!r} — 拒绝"
+
+    def find(payload):
+        name = str(payload.get("card") or "")
+        return name, next((c for c in cards
+                           if str(c.get("title")) == name
+                           or str(c.get("id")) == name), None)
+
+    by_card: dict = {}       # 卡 id → (status, msg); 同一张卡的重复报告共用
+    targets = []             # 首次出现的有效卡: (卡 id, 卡, 名字)
+    for _r, payload in items:
+        _name, card = find(payload)
+        if card is not None and str(card.get("id")) not in by_card:
+            by_card[str(card.get("id"))] = None
+            targets.append((str(card.get("id")), card, _name))
     pid = ctx.partition()["id"]
-    if ctx.db.active_run(pid) is not None:
-        return ("retry", "存在活动 run — 先 finish/cancel 再和解"
-                "(避免队列交叉; 本项保留待处理)")
-    if dry_run:
-        return "applied", f"卡片“{card_name}”将重写 (dry-run)"
-    # c036: 检查与建 run 同窗口可被并发 begin 钻入 —— 守卫式创建
-    # r9 #11: create 与 queue 之间/单卡插入事务内的中断不留 0-job 僵尸
-    # run —— 该态可派发, next 误报"全部 0 个 job 已终态"+exit 0, finish
-    # 空完成(卡从未重写), 冲突记录又被活动 run 挡住无法重试。中断即取消
-    # (queue_jobs 的 BaseException 回滚 + 取消三连; 外层兜 create→queue
-    # 间隙, 双重取消是幂等 no-op)
-    from .planner import card_job
-    run_id = None
-    try:
-        run_id, raced = ctx.db.create_run_guarded(
-            pid, "regenerate", "retry", "INCREMENT",
-            "DOCUMENT_GENERATING", ctx.commit,
-            plan_hash(plan_pages(plan), cards),
-            {"locale": ctx.locale, "reason": "card_conflict"},
-            style=str(plan.get("style") or ""))
-        if run_id is None:
-            return ("retry", f"和解建 run 时发现并发活动 run {raced['id']}"
-                    f"({raced['state']}) — 本项保留待处理, 稍后重试和解")
-        # 规范化(kind='card'/card_kind/ordinal 950)在 db.queue_jobs
-        ctx.db.queue_jobs_interruptible(
-            run_id, [card_job(card, ctx.locale)],
-            style=str(plan.get("style") or ""),
-            cancel_note="reconcile queue interrupted")
-    except BaseException:
-        if run_id is not None:
-            ctx.db.cancel_run(run_id, "reconcile queue interrupted")
-        raise
-    # r8 #12: 排队窗口守卫式复查(cmd_regenerate 的 r7 #30 同款, 当年只
-    # 修了那一处)—— 并发 cancel 落在 create 与 queue 之间时 job 已插进
-    # 死 run(claim 永不派发), 而"applied"把 pending 冲突记录消费掉,
-    # 卡片永不重写; 如实报 retry 让冲突记录留待再和解
-    if not ctx.db.update_run_guarded(run_id, ("DOCUMENT_GENERATING",),
-                                     state="DOCUMENT_GENERATING"):
-        return ("retry", f"run {run_id} 排队期间被并发取消 — 本项保留待处理, "
-                "稍后重试和解")
-    ctx.db.log(run_id, "reconcile_card", card_name)
-    return "applied", f"卡片“{card_name}”排进 run {run_id} 重写 — `pwiki next`"
+
+    def land(verdicts: list) -> None:
+        for key, verdict in zip([k for k, _c, _n in targets], verdicts):
+            by_card[key] = verdict
+
+    if targets:
+        if ctx.db.active_run(pid) is not None:
+            land([("retry", "存在活动 run — 先 finish/cancel 再和解"
+                          "(避免队列交叉; 本项保留待处理)")] * len(targets))
+        elif dry_run:
+            land([("applied", f"卡片“{name}”将重写 (dry-run)")
+                  for _k, _c, name in targets])
+        else:
+            # c036: 检查与建 run 同窗口可被并发 begin 钻入 —— 守卫式创建
+            # r9 #11: create 与 queue 之间/排队事务内的中断不留 0-job 僵尸
+            # run —— 该态可派发, next 误报"全部 0 个 job 已终态"+exit 0,
+            # finish 空完成(卡从未重写), 冲突记录又被活动 run 挡住无法重试。
+            # 中断即取消
+            run_id = None
+            try:
+                run_id, raced = ctx.db.create_run_guarded(
+                    pid, "regenerate", "retry", "INCREMENT",
+                    "DOCUMENT_GENERATING", ctx.commit,
+                    plan_hash(plan_pages(plan), cards),
+                    {"locale": ctx.locale, "reason": "card_conflict"},
+                    style=str(plan.get("style") or ""))
+                if run_id is not None:
+                    # 规范化(kind='card'/card_kind/ordinal 950)在 db.queue_jobs
+                    ctx.db.queue_jobs_interruptible(
+                        run_id, [card_job(card, ctx.locale)
+                                 for _k, card, _n in targets],
+                        style=str(plan.get("style") or ""),
+                        cancel_note="reconcile queue interrupted")
+            except BaseException:
+                if run_id is not None:
+                    ctx.db.cancel_run(run_id, "reconcile queue interrupted")
+                raise
+            if run_id is None:
+                land([("retry", f"和解建 run 时发现并发活动 run "
+                                f"{raced['id']}({raced['state']}) — 本项保留"
+                                "待处理, 稍后重试和解")] * len(targets))
+            # r8 #12: 排队窗口守卫式复查 —— 并发 cancel 落在 create 与 queue
+            # 之间时 job 已插进死 run, 而"applied"把 pending 冲突记录消费
+            # 掉, 卡片永不重写; 如实报 retry 让冲突记录留待再和解
+            elif not ctx.db.update_run_guarded(
+                    run_id, ("DOCUMENT_GENERATING",),
+                    state="DOCUMENT_GENERATING"):
+                land([("retry", f"run {run_id} 排队期间被并发取消 — 本项保留"
+                                "待处理, 稍后重试和解")] * len(targets))
+            else:
+                # r11 #4: 记下消费这批记录的 run —— run 被取消、或收尾时这张
+                # 卡没发布, reconcile_pending 把记录重新当待处理(曾一经
+                # 排队即终态 applied, writer 报的冲突证据无处可再排队)
+                ctx.db.reconcile_set_run(
+                    [(r["id"], payload) for r, payload in items
+                     if r is not None and find(payload)[1] is not None], run_id)
+                for _k, _c, name in targets:
+                    ctx.db.log(run_id, "reconcile_card", name)
+                land([("applied", f"卡片“{name}”排进 run {run_id} 重写 — "
+                                  "`pwiki next`")
+                      for _k, _c, name in targets])
+    out = []
+    for r, payload in items:
+        name, card = find(payload)
+        out.append((r, *(by_card[str(card.get("id"))] if card is not None
+                         else ("rejected", f"计划里没有卡片 {name!r} — 拒绝"))))
+    return out

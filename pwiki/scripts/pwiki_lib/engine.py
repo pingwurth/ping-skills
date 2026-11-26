@@ -39,6 +39,16 @@ def _json_list(raw):
 # init
 # --------------------------------------------------------------------------- #
 
+def _legacy_lease(current, style) -> int:
+    """r11 #10: 旧版 init 给所有风格都写死通用默认 30 —— 已初始化的 deep
+    工作区里这个值是历史遗留而不是手工选择, 重跑 init 时视作未设置, 换成
+    随风格的默认; 其余值(含显式手改)照旧保留。"""
+    if current is None or (current == config.DEFAULT_LEASE_MINUTES
+                           and str(style) in config.LEASE_MINUTES_BY_STYLE):
+        return config.lease_default_for(style)
+    return current
+
+
 def cmd_init(args) -> int:
     ctx = Ctx(args).load()
     import json as _json
@@ -57,17 +67,17 @@ def cmd_init(args) -> int:
             pass   # 解析失败 Ctx.load 已给过告警, 按全新处理
         info("note: 工作区已初始化 — 保留 config.json 手工键, "
              "仅应用本次显式给出的选项")
+    style = getattr(args, "style", None) or old.get("style") or config.DEFAULT_STYLE
     cfg = {
         "repo": ctx.repo,
         "locale": ctx.locale,
         "profile": getattr(args, "profile", None)
         or old.get("profile") or "standard",
-        "style": getattr(args, "style", None)
-        or old.get("style") or config.DEFAULT_STYLE,
+        "style": style,
         "export_style": getattr(args, "export_style", None)
         or old.get("export_style") or "legacy",
-        "lease_minutes": old.get("lease_minutes",
-                                 config.DEFAULT_LEASE_MINUTES),
+        # 默认租约随初始风格(deep 页写作更慢); 显式配置照旧保留
+        "lease_minutes": _legacy_lease(old.get("lease_minutes"), style),
     }
     for k, v in old.items():
         cfg.setdefault(k, v)
@@ -203,6 +213,14 @@ def cmd_begin(args) -> int:
     print(f"  jobs: {len(items)} (knowledge first: sheets → cards → 页自底向上)")
     if not os.path.isfile(ctx.digest_path):
         info("hint: 先跑 `pwiki digest`, 所有 writer 共享一份仓库摘要")
+    # r11 #10: 随风格的默认租约到不了已初始化的工作区(重跑 init 之外的
+    # 路径不改 config.json)—— deep 页常超 30 分钟, 写作中被回收重派、整页
+    # 重写; 在此明示, 由用户决定是否迁移
+    if (str(style) in config.LEASE_MINUTES_BY_STYLE
+            and ctx.config.get("lease_minutes") == config.DEFAULT_LEASE_MINUTES):
+        info(f"note: config.json 的 lease_minutes={config.DEFAULT_LEASE_MINUTES} "
+             "是旧版通用默认, deep 页常超时被回收重写 — 改成 "
+             f"{config.lease_default_for(style)}(或重跑 `pwiki init` 自动迁移)")
     print("next: `pwiki next` 逐个取 job; `pwiki submit <id> --file PAGE.md` 交稿")
     return config.EXIT_OK
 
@@ -567,6 +585,27 @@ def _orphan_save(ctx: Ctx, page_id: str, content: str) -> str:
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, f"{safe_id}-{uuid.uuid4().hex[:6]}.md")
     atomic_write(path, content)
+    # 同一页只留最近 ORPHAN_KEEP 份(按 mtime 轮转): 卡死的"被拒即重交"
+    # 循环曾一小时堆出 2556 份稿 / 155MB, 目录从无清理也无人读。文件名
+    # 精确匹配本页前缀 —— page id 互为前缀(pack-a / pack-a-b)时 glob 会
+    # 误删邻页的稿
+    mine = re.compile(rf"^{re.escape(safe_id)}-[0-9a-f]{{6}}\.md$")
+    # r11 #7: 刚写出的这份不参与轮转 —— 1s 粒度文件系统(NFS/SMB)或同一
+    # tick 内已有 ≥KEEP 份稿时 mtime 平局, sorted 顺序任意, 新稿曾被排进
+    # 尾部删掉, 而 _orphan_die 已把该路径作为 {saved} 报给 writer。新稿
+    # 自己占一个名额, 旧稿只留 KEEP-1 份
+    fresh = os.path.basename(path)
+    try:
+        olds = sorted((os.path.join(d, f) for f in os.listdir(d)
+                       if f != fresh and mine.match(f)),
+                      key=os.path.getmtime, reverse=True)[config.ORPHAN_KEEP - 1:]
+    except OSError:
+        olds = []
+    for old in olds:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
     return path
 
 
@@ -1177,7 +1216,10 @@ def cmd_finish(args) -> int:
             # submit 撞 busy、fail/skip/cancel 全被 LINING 守卫拒绝
             # (CANCELABLE 不含 LINING), 只能手改 sqlite。补齐被中断事务
             # 的意图: 落 DOCUMENT_FAILED(可恢复态, submit/finish 均放行),
-            # 被拒项留 pending 等修稿重交
+            # 被拒项留 pending 等修稿重交。
+            # r10: 拒绝写与落态现已同事务(见下方 lining_failed 分支), 新代码
+            # 不再产生这个残局 —— 本分支留给升级前留下的旧库; 活着的 finish
+            # 在 LINING 循环期间没有 pending job, 不会被这里误判
             if not ctx.db.update_run_guarded(
                     run["id"], ("LINING",), state="DOCUMENT_FAILED",
                     error=f"lining 崩溃恢复: {counts['pending']} 个被拒 job "
@@ -1241,9 +1283,8 @@ def cmd_finish(args) -> int:
             errs = gates.blocking_errors(
                 errs, lenient=bool(args.lenient) and not args.force)
             if errs and not args.force:
+                # 只收集, 落库在循环后与 DOCUMENT_FAILED 同事务(见下)
                 lining_failed.append((job["page_id"], errs))
-                ctx.db.set_job_state(run["id"], job["page_id"], "pending",
-                                     error="lining: " + "; ".join(errs[:3]))
     except SystemExit:
         raise
     except Exception as e:   # noqa: BLE001
@@ -1271,13 +1312,34 @@ def cmd_finish(args) -> int:
     if lining_failed:
         for pid, errs in lining_failed[:20]:
             print(f"  lining rejected {pid}: {errs[0]}", file=sys.stderr)
-        # 守卫式落态(与 1074/1106 同款): 竞争的第二个 finish 已终写
-        # COMPLETED 时, 裸 UPDATE 把终态 run 复活成活动态 DOCUMENT_FAILED,
-        # 编排器看到活动 run 再派 next 重写已发布页
-        if not ctx.db.update_run_guarded(
+        # 被拒 job 置回 pending 与 DOCUMENT_FAILED 落态同装一个事务。分开写
+        # (循环内逐个置 pending)时, 活着的 finish 在整个 LINING 循环期间
+        # 就是"LINING 且 pending>0" —— 与入口的崩溃恢复分支要认的残局无法
+        # 区分, 并发的第二个 finish 会把活着的 finish 误标 DOCUMENT_FAILED,
+        # 后者随后的守卫式写入全部弹回。中途被 kill 时事务整体回滚, run
+        # 留在 LINING 且无 pending, 重跑 finish 即可
+        ctx.db.begin()
+        try:
+            for pid, errs in lining_failed:
+                ctx.db.set_job_state(run["id"], pid, "pending",
+                                     error="lining: " + "; ".join(errs[:3]))
+            # 守卫式落态(与 1074/1106 同款): 竞争的第二个 finish 已终写
+            # COMPLETED 时, 裸 UPDATE 把终态 run 复活成活动态 DOCUMENT_FAILED,
+            # 编排器看到活动 run 再派 next 重写已发布页
+            _landed = ctx.db.update_run_guarded(
                 run["id"], ("LINING",), state="DOCUMENT_FAILED",
                 error=f"lining rejected {len(lining_failed)} items",
-                finished_at=now_iso()):
+                finished_at=now_iso())
+            # r11 #6: 抢输给并发 finish 的终态写入就整体回滚 —— 曾先 commit
+            # 再判, 被拒 job 的 pending 标记落到已 COMPLETED 的死 run 上
+            if _landed:
+                ctx.db.commit()
+            else:
+                ctx.db.rollback()
+        except BaseException:
+            ctx.db.rollback()
+            raise
+        if not _landed:
             die(f"run {run['id']} 已不处于 LINING(被并发 finish 抢先终态?) — "
                 "不复活已终态的 run", config.EXIT_PRECOND)
         ctx.db.log(run["id"], "lining_failed", f"{len(lining_failed)} items")

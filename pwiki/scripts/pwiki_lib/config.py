@@ -208,7 +208,18 @@ MERMAID_FIRST = re.compile(
 # 并发认领(租约)
 # --------------------------------------------------------------------------- #
 DEFAULT_LEASE_MINUTES = 30          # LLM writer 慢, 默认宽租约
+# deep 页(400-520 行, 40-120 引用, 须读源码与知识页)写作常态超过 30 分钟:
+# 租约一到期, 轮询的 next 就把 job 回收给兄弟 writer 整页重写, 原稿沦为
+# 孤儿。init 按初始风格取默认租约 —— 显式配置与已初始化的工作区不受影响
+LEASE_MINUTES_BY_STYLE = {"deep": 60}
 ORPHAN_SUBMIT_DIR = "orphan-submits"  # claim token 失配时的孤儿稿保存目录
+# 同一页在 ORPHAN_SUBMIT_DIR 里保留的最近份数(卡死的"被拒即重交"循环曾一
+# 小时堆出 2556 份稿 / 155MB)
+ORPHAN_KEEP = 5
+
+
+def lease_default_for(style: str) -> int:
+    return LEASE_MINUTES_BY_STYLE.get(str(style or ""), DEFAULT_LEASE_MINUTES)
 
 
 # ISO 时间戳格式串(now_iso 与 iso_plus_minutes 共用 —— claim_jobs 按字符串
@@ -373,9 +384,30 @@ class Ctx:
         键里只有 HEAD commit 时, 两次 finish 之间未提交的源码行数改动
         保持缓存命中, #L 引用钳位按旧行数发布(P71 自愈假设"演化都随提交
         走", 而 update 本可在脏树上跑)。干净树恒 ""(不扰动既有键语义);
-        git 失败同 ""(不比修复前更差)。"""
+        git 失败同 ""(不比修复前更差)。
+        r11 #16: 未跟踪文件不在 diff HEAD 里 —— 被引用的新文件(未 commit)
+        此后行数变了签名照旧。并入各未跟踪文件的 (路径, size, mtime); wiki
+        自身的产物不算(root 没进 .gitignore 时它也在未跟踪集里, 每次 finish
+        都自扰, 缓存永远零命中)。"""
         if getattr(self, "_dirty_sig", None) is None:
             d = self._git(self.repo, "diff", "HEAD", "--no-color") or ""
+            try:
+                own = os.path.relpath(os.path.abspath(self.root),
+                                      os.path.abspath(self.repo))
+            except ValueError:          # 不同盘符: root 必在仓库外
+                own = ".."
+            own = "" if own.startswith("..") \
+                else own.replace(os.sep, "/").rstrip("/") + "/"
+            others = self._git(self.repo, "ls-files", "--others",
+                               "--exclude-standard", "-z") or ""
+            for name in others.split("\0"):
+                if not name or (own and name.startswith(own)):
+                    continue
+                try:
+                    st = os.stat(os.path.join(self.repo, name))
+                except OSError:
+                    continue
+                d += f"\0{name}\0{st.st_size}\0{st.st_mtime_ns}"
             self._dirty_sig = sha256_bytes(d.encode("utf-8", "ignore"))[:16] \
                 if d else ""
         return self._dirty_sig

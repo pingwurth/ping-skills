@@ -558,6 +558,16 @@ def decompose(inv: dict, max_modules: int = 40, min_files: int = 4,
 # 注册表转换(repowiki 形状 → plan v3 modules)
 # --------------------------------------------------------------------------- #
 
+# 模块的人工编辑面(cmd_modules 与分解结果合并时保留)。基线键加前缀:
+# work/manual-baseline.json 里 pages/cards 按 id 存, 模块 id 与页 id 同名
+# 是常态(page "services" / module "services")
+_MODULE_MANUAL_FIELDS = ("title", "notes", "depends_on", "related_to",
+                         "module_type", "skeleton")
+# 其中有合法空值的三个: 整行删掉也算"清空"
+_MODULE_CLEARABLE = ("notes", "depends_on", "related_to")
+_MOD_BASE_PREFIX = "module:"
+
+
 def to_plan_modules(decomposed: dict) -> list:
     """path 键控的分解结果 → plan v3 modules 列表(root id=root, parent 用 id)。"""
     mods = decomposed["modules"]
@@ -698,6 +708,8 @@ def seed_depends_on(ctx: Ctx, plan: dict) -> int:
     source_exts = config.SOURCE_EXTS
     mod_files = {}
     for m in modules:
+        if m.get("depends_on"):   # 下方消费循环即跳过 —— 不为它展开 scope
+            continue
         entries, seen = {}, set()
         for s in m.get("scope") or []:
             expand_scope(ctx.repo, entries, seen, str(s))
@@ -774,6 +786,7 @@ def cmd_modules(args) -> int:
         return config.EXIT_GATE   # D1: 无法代表 ⇒ 非零退出
 
     registry = to_plan_modules(dec)
+    engine_out = [dict(m) for m in registry]   # 合并前的引擎输出(三路合并基线)
     if os.path.isfile(ctx.plan_path):
         plan = load_plan(ctx)
         if getattr(args, "reset", False):
@@ -787,15 +800,36 @@ def cmd_modules(args) -> int:
             # 条目在加载点即报干净 EXIT_GATE, 不再等 decompose 跑完
             old_by_id = {str(m.get("id")): m
                          for m in plan.get("modules") or []}
-            # 保留人工编辑过的标题/notes/依赖(与分解结果按 id 合并, 分解赢在结构)
+            # 保留人工编辑过的标题/notes/依赖(与分解结果按 id 合并, 分解赢在
+            # 结构)。手工判定走三路口径(themes/layers 同款基线): 旧值 ≠ 上次
+            # 引擎输出快照即手改 —— 显式清空(`depends_on: []` 删掉清单里猜错
+            # 的边 / notes 置空)同样是手工。曾按"旧值非空"判定, 清空被当成
+            # "没手改", 重新分解出的非空值又把它盖回去(违反 PLAN_HEADER
+            # "绝不静默覆盖手工编辑")。无快照(升级前的工作区/快照被删)退回
+            # "非空即手工"启发式
+            from .themes import load_manual_baseline
+            _prev = {k[len(_MOD_BASE_PREFIX):]: v
+                     for k, v in load_manual_baseline(ctx).items()
+                     if k.startswith(_MOD_BASE_PREFIX)}
             for m in registry:
                 old = old_by_id.get(m["id"])
                 if not old:
                     continue
-                for field in ("title", "notes", "depends_on", "related_to",
-                              "module_type", "skeleton"):
-                    if old.get(field) not in (None, "", []):
-                        m[field] = old[field]
+                snap = _prev.get(m["id"])
+                for field in _MODULE_MANUAL_FIELDS:
+                    if snap is None:
+                        # 无快照(升级前的工作区/快照被删): 旧启发式
+                        if old.get(field) not in (None, "", []):
+                            m[field] = old[field]
+                    elif field in old:
+                        if old.get(field) != snap.get(field):
+                            m[field] = old[field]
+                    elif snap.get(field) not in (None, "", [], False) \
+                            and field in _MODULE_CLEARABLE:
+                        # 删行 = 清空(PLAN_HEADER 记载的另一种清空写法);
+                        # title/module_type/skeleton 没有合法空值, 删行按
+                        # 引擎默认
+                        m[field] = [] if isinstance(snap[field], list) else ""
         plan["modules"] = registry
         # r8 #23: 第三处裸 int() 换共享属主(planner.bump_schema_version)
         # —— 非数值 schema_version 曾在 decompose 之后、save_plan 之前
@@ -810,6 +844,12 @@ def cmd_modules(args) -> int:
             "aliases": [], "modules": registry, "pages": [], "cards": [],
         }
     save_plan(ctx, plan)
+    # 基线 = 本次引擎输出(按 id 增量并入, pages/cards 的既有基线保留) ——
+    # 下次 modules 据此区分"手改/清空"与"引擎自己的变化"
+    from .themes import save_manual_baseline
+    save_manual_baseline(
+        ctx, [dict(m, id=_MOD_BASE_PREFIX + str(m["id"])) for m in engine_out],
+        fields=_MODULE_MANUAL_FIELDS)
     # 注册表快照进 DB(modules_hash 漂移检测的基准)
     pid = ctx.partition()["id"]
     ctx.db.publish_modules(pid, plan.get("modules") or [])

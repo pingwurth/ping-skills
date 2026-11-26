@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import uuid
 
@@ -38,7 +39,8 @@ def _as_list(v) -> list:
 
 
 def snapshot_hashes(ctx: Ctx, pages: list, modules: list, cards=None,
-                    baseline: dict = None) -> dict:
+                    baseline: dict = None, cited: dict = None,
+                    unreadable: list = None) -> dict:
     """哈希全部跟踪文件: 模块 scope ∪ 条目源 ∪ 正文引用 ∪ 卡片 scope(非全仓)。
 
     (证据: Qoder mtree rhash —— 发布时对跟踪集逐文件哈希。)
@@ -48,32 +50,64 @@ def snapshot_hashes(ctx: Ctx, pages: list, modules: list, cards=None,
     复用旧哈希 —— 本机 ext4 是 ns 级 st_mtime, 人类节奏下概率可忽略;
     NFS/SMB 等 1s 粒度挂载或紧凑脚本循环写入可命中, 陈旧直到文件再被
     触碰。兜底: `update --from-commit` 走 git diff 不受此影响
-    (Ctx.file_sha 同款缓存同款取舍)。"""
+    (Ctx.file_sha 同款缓存同款取舍)。
+
+    cited: 调用方已算好的 {page_id: {引用路径}}(update 的陈旧对账要同一
+    份)—— 给了就不再对全语料重抽一遍引用。
+
+    unreadable: 给了就把"读不到、沿用旧基线"的文件追加进去(调用方用
+    report_unreadable 报给操作者)。"""
     entries, seen = {}, set()
     pages = [dict(p) if not isinstance(p, dict) else p for p in pages]
     modules = [dict(m) if not isinstance(m, dict) else m for m in modules]
     cards = [dict(c) if not isinstance(c, dict) else c for c in (cards or [])]
+
+    def keep_baseline(rel: str):
+        """瞬时读不到的**已跟踪**文件沿用旧基线行。曾静默出集: finish 随即
+        删掉它的基线行, 下轮 update 把恢复可读的它当新文件, 引用它的页全部
+        sources_changed 整页重写(NFS/SMB 抖动、chmod 000 都能触发)。真正的
+        删除走 FileNotFoundError 分支, 不受影响。"""
+        old = (baseline or {}).get(rel)
+        if old:
+            entries[rel] = dict(old)
+            # r11 #25: 沿用不再无声 —— 瞬时抖动只在这一次出现; 永久不可读
+            # 的文件每轮都在这里(或上面的基线短路分支), 却再没有别的输出提到它
+            if unreadable is not None and rel not in unreadable:
+                unreadable.append(rel)
 
     def add_file(rel: str):
         if rel in entries:
             return
         # c049: 越界路径(绝对/../)不进基线 —— 不哈希仓外文件
         full = join_confined(ctx.repo, rel)
-        if full and os.path.isfile(full):
-            try:
-                st = os.stat(full)
-                mtime = int(st.st_mtime * 1000)
-                old = baseline_sha(baseline, rel, st)
-                if old:
-                    entries[rel] = {"sha256": old,
-                                    "size": st.st_size, "mtime": mtime}
-                    return
-                sha = ctx.file_sha(full)
-                if sha:
-                    entries[rel] = {"sha256": sha,
-                                    "size": st.st_size, "mtime": mtime}
-            except OSError:
-                pass
+        if not full:
+            return
+        try:
+            st = os.stat(full)          # os.path.isfile 的本体: 只认常规文件
+            is_file = stat.S_ISREG(st.st_mode)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return                      # 真没了 / 不是文件: 出跟踪集
+        except OSError:
+            keep_baseline(rel)
+            return
+        if not is_file:
+            return
+        mtime = int(st.st_mtime * 1000)
+        old = baseline_sha(baseline, rel, st)
+        if old:
+            entries[rel] = {"sha256": old, "size": st.st_size, "mtime": mtime}
+            # r11 #25: chmod 000 不改 size/mtime —— 读不到的文件与未变文件
+            # 在基线短路上一模一样, 从此没人读它也没人提它。探一次可读性
+            # (一个 access 系统调用, 不读内容), 读不到就报给操作者
+            if unreadable is not None and rel not in unreadable \
+                    and not os.access(full, os.R_OK):
+                unreadable.append(rel)
+            return
+        sha = ctx.file_sha(full)        # '' = sha256_file 吞掉的读失败
+        if sha:
+            entries[rel] = {"sha256": sha, "size": st.st_size, "mtime": mtime}
+        else:
+            keep_baseline(rel)
 
     def add_scope(rel: str):
         rel = str(rel).strip()
@@ -93,14 +127,27 @@ def snapshot_hashes(ctx: Ctx, pages: list, modules: list, cards=None,
         for s in _as_list(p.get("source_files")):
             add_scope(str(s))
         # 栅栏内的示例引用不是证据, 不进跟踪集(与 gates 口径一致)
-        for c in extract_citations(strip_code_fences(p.get("content") or "")):
-            add_file(c["path"])
+        paths = None if cited is None else cited.get(str(p.get("page_id")))
+        if paths is None:
+            paths = [c["path"] for c in
+                     extract_citations(strip_code_fences(p.get("content") or ""))]
+        for rel in paths:
+            add_file(rel)
     for c in (cards or []):
         for s in _as_list(c.get("scope")):
             add_scope(s)
         for s in _as_list(c.get("source_files")):
             add_scope(str(s))
     return entries
+
+
+def report_unreadable(unreadable: list) -> None:
+    """沿用旧基线的读不到文件: finish/update 各报一次(见 snapshot_hashes)。"""
+    if unreadable:
+        info(f"note: {len(unreadable)} 个跟踪文件读不到(权限或瞬时 I/O), "
+             "沿用旧基线、引用它的页不标 stale: "
+             + ", ".join(unreadable[:5]) + ("…" if len(unreadable) > 5 else "")
+             + " — 每轮都出现就是永久故障: 修权限, 或从页面里移除该引用")
 
 
 def snapshot_run(ctx: Ctx, run, plan: dict, pages=None) -> str:
@@ -113,7 +160,10 @@ def snapshot_run(ctx: Ctx, run, plan: dict, pages=None) -> str:
     # 基线传入: 未变文件走 size+mtime 短路(cmd_update 同款)—— finish 曾
     # 每次全量重读重哈希跟踪集(万文件仓库的 3 页增量也是整轮 ~200MB)
     old = ctx.db.file_hashes(pid)
-    hashes = snapshot_hashes(ctx, pages, modules, cards, baseline=old)
+    unreadable: list = []
+    hashes = snapshot_hashes(ctx, pages, modules, cards, baseline=old,
+                             unreadable=unreadable)
+    report_unreadable(unreadable)
     snapshot_id = uuid.uuid4().hex[:16]
     # 增量写: 只 upsert 变化行 + 删除离集行(全表删写曾让 3 页增量 finish
     # 重写 10k 跟踪行; upsert_file_hashes 本就是为此而设)。
@@ -189,8 +239,18 @@ def cmd_update(args) -> int:
     # r7 #63: 直接传 plan 模块列表 —— snapshot_hashes 经 _as_list 解码,
     # 原垫片的 JSON 编码杂交形态是纯死工作(第三种模块行形态的维护负担)
     baseline = ctx.db.file_hashes(part["id"])
+    # 每页引用集只算一次: 跟踪集与下方 check_item 的旧值对账共用同一份
+    # (曾各算一遍 —— 对全语料的 extract_citations 每轮 update 白跑一次)。
+    # 栅栏内的示例引用不是证据(与 gates 口径一致)
+    cited_by_page = {
+        _pid: {c["path"] for c in
+               extract_citations(strip_code_fences(_pub["content"] or ""))}
+        for _pid, _pub in published.items()}
+    unreadable: list = []
     current = snapshot_hashes(ctx, list(published.values()),
-                              modules, cards, baseline=baseline)
+                              modules, cards, baseline=baseline,
+                              cited=cited_by_page, unreadable=unreadable)
+    report_unreadable(unreadable)
     changed = {p for p in current
                if p not in baseline or baseline[p]["sha256"] != current[p]["sha256"]}
     # removed = 文件真的没了; 只是离开跟踪集(条目被删)不算删除。
@@ -259,13 +319,7 @@ def cmd_update(args) -> int:
                 out.update(tmp)
         return out
 
-    # 每页引用集只算一次(check_item 与旧值对账复用; 曾与 snapshot_hashes
-    # 各算一遍)。栅栏内的示例引用不是证据(与 gates 口径一致)
-    cited_by_page = {}
-    for _pid, _pub in published.items():
-        cited_by_page[_pid] = {
-            c["path"] for c in
-            extract_citations(strip_code_fences(_pub["content"] or ""))}
+    # 引用集 cited_by_page 已在建跟踪集之前算好(见上)
 
     def check_item(item, pub, sources):
         pid = item.get("id")

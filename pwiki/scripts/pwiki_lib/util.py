@@ -63,12 +63,20 @@ def join_confined(repo: str, rel: str):
     if root is None:
         root = os.path.realpath(os.path.abspath(repo))
         _REALPATH_CACHE[repo] = root
-    lex = os.path.normpath(os.path.join(root, p))
-    # normpath 只消 `..` 字面量; 已存在的符号链接段由 realpath 收口
-    full = os.path.join(_realpath_dir(os.path.dirname(lex)),
-                        os.path.basename(lex))
-    if os.path.islink(full):
-        full = os.path.realpath(full)
+    joined = os.path.join(root, p)
+    if os.pardir in p.split("/"):
+        # 含 `..` 段只能整体真实解析(先解符号链接再回退一级): 下面的字面
+        # 折叠会把 `a/../x` 算成 <root>/x, 而 a 若是指向仓外的符号链接,
+        # OS 实际解析在仓外 —— 门禁校验的是仓内那个文件, 发布出去的链接
+        # 却跟出仓库。跟踪集/引用几乎不含 `..`, 慢路径不影响热路径
+        full = os.path.realpath(joined)
+    else:
+        lex = os.path.normpath(joined)
+        # normpath 只消 `..` 字面量; 已存在的符号链接段由 realpath 收口
+        full = os.path.join(_realpath_dir(os.path.dirname(lex)),
+                            os.path.basename(lex))
+        if os.path.islink(full):
+            full = os.path.realpath(full)
     try:
         if os.path.commonpath([root, full]) != root:
             return None

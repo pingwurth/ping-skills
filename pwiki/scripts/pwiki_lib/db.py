@@ -977,6 +977,14 @@ class WikiDB:
             "SELECT page_id FROM page WHERE partition_id=?", (pid,)).fetchall()
         return {r["page_id"] for r in rows}
 
+    def published_styles(self, pid: int) -> dict:
+        """只要 id→盖章风格(validate --content 的行戳表 —— published_pages
+        曾为建这张表拖出整库稿体)。"""
+        rows = self.conn.execute(
+            "SELECT page_id, style FROM page WHERE partition_id=?",
+            (pid,)).fetchall()
+        return {r["page_id"]: str(r["style"] or "") for r in rows}
+
     def published_kind_counts(self, pid: int) -> dict:
         rows = self.conn.execute(
             "SELECT kind, COUNT(*) AS n FROM page WHERE partition_id=? "
@@ -1125,12 +1133,63 @@ class WikiDB:
         return cur.lastrowid
 
     def reconcile_pending(self, pid: int) -> list:
+        """待处理视图(只读, status 也走这里): pending 行 + 被已终止的 run
+        消费却没发布的卡片冲突行(见 _reconcile_unpublished)。"""
         rows = self.conn.execute(
             "SELECT * FROM reconcile WHERE partition_id=? AND state='pending' "
             "ORDER BY id", (pid,)).fetchall()
-        return [dict(r) for r in rows]
+        out = [dict(r) for r in rows] + self._reconcile_unpublished(pid)
+        out.sort(key=lambda r: r["id"])
+        return out
 
     def reconcile_resolve(self, rid: int, state: str) -> None:
         self.conn.execute(
             "UPDATE reconcile SET state=?, resolved_at=? WHERE id=?",
             (state, now_iso(), rid))
+
+    def reconcile_set_run(self, consumed: list, run_id: str) -> None:
+        """卡片冲突记录排进 run 时记下这个 run: [(记录 id, payload)] →
+        payload.rewrite_run(见 _reconcile_unpublished)。run_id 列仍是"上报
+        它的 run", 含义不动 —— 升级前已 applied 的旧记录没有这个键, 不会被
+        误当成"消费它的 run 死了"而重开。"""
+        self.conn.executemany(
+            "UPDATE reconcile SET payload=? WHERE id=?",
+            [(json.dumps({**payload, "rewrite_run": run_id}, ensure_ascii=False),
+              rid) for rid, payload in consumed])
+
+    def _reconcile_unpublished(self, pid: int) -> list:
+        """r11 #4 卡片冲突记录的后路(只读): 记录排队时即置 applied; 那个 run
+        已终止却没发布这张卡(被 cancel / 该卡 job 失败或跳过)时, 记录视同
+        pending。活动中的 run 不动(等它收尾); COMPLETED = 全部卡已发布;
+        PARTLY_COMPLETED 逐卡看 job 是否 completed。"""
+        rows = self.conn.execute(
+            "SELECT * FROM reconcile WHERE partition_id=? AND state='applied' "
+            "AND kind='card_conflict'", (pid,)).fetchall()
+        out: list = []
+        seen: dict = {}       # run id → (状态, {(page_id, title)} 已 completed)
+        for r in rows:
+            try:
+                payload = json.loads(r["payload"] or "{}")
+            except ValueError:
+                continue
+            run_id = str(payload.get("rewrite_run") or "") \
+                if isinstance(payload, dict) else ""
+            if not run_id:
+                continue
+            if run_id not in seen:
+                seen[run_id] = (
+                    self.run_state(run_id) or "",
+                    {(str(j["page_id"]), str(j["title"] or ""))
+                     for j in self.conn.execute(
+                         "SELECT page_id, title FROM page_job "
+                         "WHERE run_id=? AND state='completed'",
+                         (run_id,)).fetchall()})
+            state, done = seen[run_id]
+            if state in config.ACTIVE_RUN_STATES or state == "COMPLETED":
+                continue
+            name = str(payload.get("card") or "")
+            if state == "PARTLY_COMPLETED" \
+                    and any(name and name in pair for pair in done):
+                continue
+            out.append(dict(r))
+        return out
