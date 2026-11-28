@@ -55,7 +55,7 @@ argument-hint: "[path] [--refresh|--doctor|--map]"
 | 阶段 | 命令 | 你要做的事 | 停 |
 |---|---|---|---|
 | 0 预检 | `$KW doctor --preflight` | 缺什么工具就给安装命令，停 | 缺工具 |
-| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 看目录结构；登记表里没有的栈补一份 `stacks/*.json`；提议基础设施路径的增删；已有知识源逐个问处置 | **① 技术栈、模块、扫描器、基础设施路径** |
+| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 看目录结构；登记表里没有的栈补一份 `stacks/*.json`；提议基础设施路径的增删；跨前后端的仓库提议 `tiers` 分档（前端/后端，入口索引按档分目录，必配）；已有知识源逐个问处置 | **① 技术栈、模块、扫描器、基础设施路径、分档** |
 | 2 抽取 | `codegraph init -y .`（已有索引则跳过）→ `$KW entries` → `$KW entries --write` | 按栈与种类报数量；列出"疑似漏识别"的文件并判断真伪 | **② 入口清单** |
 | 3 入口索引 | `$KW pages` → `$KW pages --write` | 抽看 3 页（Java 一个 Controller、一个 BFF 路由文件、一个 Tauri command 文件） | — |
 | 4 功能登记 | `$KW cards` → `$KW cards --write` → 改登记表 → 用户点了要写的卡就调 `knowledge-card` 技能 | 看默认提议，提议功能怎么切，给用户功能表和规模，问这次写哪几张 | **③ 功能怎么切、这次写哪几张** |
@@ -73,7 +73,7 @@ argument-hint: "[path] [--refresh|--doctor|--map]"
 
 细节在 [references/cards.md](references/cards.md)。写卡不在这里做——用户点名哪个功能，就调 `knowledge-card` 技能（定目标、登记新功能、写卡、校验、盖戳、填问题清单都在那里）。
 
-- **功能怎么切（确认点 ③）**：登记表 `knowledge/cards.json` 回答「什么算一个功能」。默认提议是一个入口索引页一个功能；你读入口注释后提议拆分或合并——按用户能做的事切，不按文件切（一个文件里混着几个功能是常态；一条入口可以属于几个功能）。把功能表给用户看：功能、入口数、入口名、为什么这么切。**停下等确认**，再改登记表。
+- **功能怎么切（确认点 ③）**：登记表 `knowledge/cards.json` 回答「什么算一个功能」。脚本打印的「一组一功能」只是小仓库兜底；你要按实际结构提案——统计（模块 → 子域）分布，按用户能做的事切：大模块拆子域、小模块一模块一功能、前端页面并进对应后端功能、路由入口逐条按组件路径分派。把功能表给用户看：功能、入口数≈、为什么这么切。**停下等确认**，确认后用一次性脚本（import `kw.cards` 的 `entry_index`/`ref_of`/`check_registry`）生成登记表，校验零问题才写。细节与实测坑见 [references/cards.md](references/cards.md)。
 - **每条入口都要有归宿**：`$KW cards` 会报「没归功能的入口」。立卡就加进 `features`，不立就写进 `skip` 并给理由。还有入口没归宿时，孤儿卡不会被删。
 - **这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把规模给用户看（每张是一次深度探索），用户点了哪几张就交给 `knowledge-card` 技能写；一张都不写也行，以后随时 `/knowledge-card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`，缺卡的清单落在 `knowledge/cards/缺卡清单.md`。
 
@@ -98,7 +98,7 @@ $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitig
 $KW selftest               自检（临时目录里搭夹具仓）
 ```
 
-所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、基础设施路径、忽略路径、调用链深度，另有可选的 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口）、`skip`（不立卡的入口与理由）。
+所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、基础设施路径、忽略路径、调用链深度，另有 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。跨前后端的仓库 `tiers` 是必配项，引导阶段 1 就要提议。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口）、`skip`（不立卡的入口与理由）。
 
 ## Reference map
 

@@ -35,9 +35,19 @@ python3 "$KW" stack --repo .
 1. **看结构**：`ls` 一级目录，对照脚本列出的模块。模块 = 含清单文件的目录。未识别的模块脚本按形态分好了：只有 TS/JS 的多半是内部库或 lint 配置，没有入口可扫，问用户一句「这些不扫入口行不行」就好；带页面文件或别的语言的才要读两三个文件判断是什么框架。
 2. **补登记表缺口**：有代码但没有任何栈命中的目录，读两三个文件判断是什么框架。是登记表里没有的栈，就照 `stacks/` 里现有文件的格式新写一份 `stacks/<栈>.json`（识别依据、入口种类、兜底正则、基础设施路径），然后重跑。**只加数据，不改 `kw.py`。**
 3. **基础设施路径**：脚本把命中 0 的提议去掉了。逐条判断剩下的合不合这个仓库的分层（Java 六边形架构的 `infrastructure/`、BFF 的 `middleware/` 与 `clients/`、Tauri 的 `db/` 等），漏的补上，不对的删掉。标了「命中面很大」的（多半是按功能拆的业务代码，如 `**/src/api/**`）提醒用户：整层算基础设施，模板会多出几百个骨架，可以只留公共的那部分。
-4. **已有知识源**：存在 `openwiki/`、`.qoder/repowiki/`、`knowledge/`、`.wiki/`、`.ua/` 时，逐个问用户「纳入 / 忽略 / 移出版本库」。过期又没有指纹机制的（如 Qoder 导出）建议移出。
+4. **分档（tiers，跨栈仓库必配）**：仓库同时有 UI 栈和服务栈（前端 + 后端）时，**必须**提议 `wiki.json` 的 `tiers` 把入口索引按层分档，否则前端页面组和后端模块混在一个平级目录里。字段是 `id`/`display`/`match`（匹配模块路径的 glob 列表——**别写成 `paths`，写错了静默全归兜底档**）：
 
-给用户看：技术栈、模块表、提议的基础设施路径、你建议的增删、已有知识源的处置表。**停下等确认。**
+   ```json
+   "tiers": [
+     { "id": "frontend", "display": "前端", "match": ["yudao-ui/**"] },
+     { "id": "backend",  "display": "后端", "match": ["**"] }
+   ]
+   ```
+
+   按序匹配、末档兜底；裸模块名要单独列出（`"app"` 与 `"app/**"` 都写）。有独立 BFF/网关层的仓库可再加一档。**改了 tiers 要重跑 `entries --write` 再 `pages --write`**——档位记在 entries.json 的组上，只重跑 pages 不会挪目录。单栈仓库不用配，但要在确认点提一句「单栈，不分档」。
+5. **已有知识源**：存在 `openwiki/`、`.qoder/repowiki/`、`knowledge/`、`.wiki/`、`.ua/` 时，逐个问用户「纳入 / 忽略 / 移出版本库」。过期又没有指纹机制的（如 Qoder 导出）建议移出。
+
+给用户看：技术栈、模块表、提议的基础设施路径、提议的分档、你建议的增删、已有知识源的处置表。**停下等确认。**
 
 确认后：
 
@@ -45,7 +55,7 @@ python3 "$KW" stack --repo .
 python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
-`wiki.json` 的字段：`stacks`、`modules`、`infra_globs`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`。
+`wiki.json` 的字段：`stacks`、`modules`、`infra_globs`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）。
 
 ## 阶段 2 · 扫描功能入口（确认点 ②）
 

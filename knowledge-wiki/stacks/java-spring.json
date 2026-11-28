@@ -70,7 +70,8 @@
       "kind": "scheduled",
       "source": "annot",
       "annotations": [
-        "Scheduled"
+        "Scheduled",
+        "XxlJob"
       ],
       "node_kinds": [
         "method"
@@ -78,8 +79,8 @@
       "group_by": "class",
       "fallback": {
         "file_glob": "**/src/main/**/*.java",
-        "pattern": "@Scheduled\\b",
-        "trigger": "@Scheduled"
+        "pattern": "@(Scheduled|XxlJob)\\b",
+        "trigger": "{line}"
       }
     },
     {
