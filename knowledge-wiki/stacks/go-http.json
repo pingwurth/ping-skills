@@ -1,0 +1,39 @@
+{
+  "id": "go-http",
+  "display": "Go · HTTP / gRPC",
+  "detect": [
+    {
+      "file": "**/go.mod",
+      "contains": "^module\\s"
+    }
+  ],
+  "languages": [
+    "go"
+  ],
+  "entry_exts": [
+    ".go"
+  ],
+  "suspect_file_glob": [],
+  "infra_globs": [
+    "**/internal/pkg/**",
+    "**/internal/platform/**",
+    "**/internal/config/**",
+    "**/internal/middleware/**",
+    "**/internal/infra/**",
+    "**/pkg/**",
+    "**/cmd/**",
+    "**/migrations/**"
+  ],
+  "entries": [
+    {
+      "kind": "http_route",
+      "source": "route",
+      "group_by": "file",
+      "fallback": {
+        "file_glob": "**/*.go",
+        "pattern": "\\.(HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH)\\(\\s*\"([A-Z]+ /[^\"]+)\"",
+        "trigger": "{m2}"
+      }
+    }
+  ]
+}

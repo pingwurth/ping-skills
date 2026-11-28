@@ -1,0 +1,32 @@
+{
+  "id": "sql-migration",
+  "display": "SQL 迁移",
+  "detect_any_file": [
+    "**/migrations/*.sql",
+    "**/migrations/**/*.sql",
+    "**/db-schema/**/*.sql",
+    "**/V*__*.sql"
+  ],
+  "languages": [
+    "sql"
+  ],
+  "entry_exts": [
+    ".sql"
+  ],
+  "suspect_file_glob": [],
+  "infra_globs": [],
+  "entry_file_glob": [
+    "**/migrations/*.sql",
+    "**/migrations/**/*.sql",
+    "**/db-schema/**/*.sql",
+    "**/V*__*.sql"
+  ],
+  "entries": [
+    {
+      "kind": "migration",
+      "source": "file",
+      "trigger": "{file}",
+      "group_by": "dir"
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+# 保鲜、体检、地图
+
+`KW=<技能目录>/scripts/kw.py`（本技能 SKILL.md 所在目录，按实际加载路径代入），全程 `--repo <仓库>`。
+
+## `--refresh`：保鲜
+
+目标：确定性层零 token 重算，agent 写的层只重写证据变了的东西。按顺序：
+
+```bash
+python3 "$KW" doctor --repo .            # 1. 先体检
+python3 "$KW" entries --repo . --write   # 2. 入口与上次做差
+python3 "$KW" pages --repo . --write     # 3. 只重写内容变了的入口索引页
+python3 "$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；过期或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
+python3 "$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 两份报告
+python3 "$KW" render --repo . --write    # 6. 走查索引、路由块
+python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 1
+```
+
+1. 体检有 FAIL：先修（回到 bootstrap.md 对应阶段），修不了就告诉用户卡在哪，不要继续。
+2. 把 `entries` 的差给用户看：新增、移除、内容变化、仅行号变化。
+3. `template` 之后如果「未归类可达文件」又冒出来了，照 template.md 的闭环问用户裁决。
+4. `cards` 报了过期的卡：把清单给用户看，问这次重写哪几张，点中的交给 `knowledge-card` 技能（重写、盖戳、填问题清单都在那里）。缺卡的清单（`knowledge/cards/缺卡清单.md`）原样列给用户——哪几个功能还没有卡，要写哪张说一声——不要主动补，也不要只报个数；有入口没归功能：问用户立卡还是写进 `skip`，照 [cards.md](cards.md) 改登记表。没启用知识卡片（体检那一项是 `skip`）就跳过。盖戳之后报「问题清单待填」：把这次重写的卡的发现填进 `knowledge/cards/问题清单.md`（重写的卡先翻它以前的行，逐条复核记 `仍在` 或 `已修`），填完再往下。
+5. `stale` 报了过期页：调 `openwiki` skill 用 update 模式；没报就不碰叙事层。
+6. 最后 `doctor`：它提醒的缺卡原样列给用户。把改动按明确路径提交（提交前让用户过一眼清单；有缺卡时 `knowledge/cards/缺卡清单.md` 一起入库）。
+
+没有过期页、入口没变、卡片都新鲜时，整个流程不花一个 token。
+
+## `--doctor`：体检项含义
+
+| 检查项 | FAIL 时 | WARN 时 |
+|---|---|---|
+| 工具（git / codegraph / graphify / openwiki / Node） | 给安装命令 | — |
+| `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write` | — |
+| CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete：索引在同步或上次没建完，重跑 `codegraph init` |
+| 入口索引 | — | 索引要的页数和盘上不一致：`pages --write` |
+| 代码模板 | — | manifest 里有产物不在盘上：`template --write` |
+| 知识卡片 | 登记表坏了 | 过期、有入口没归功能，或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；`skip` = 没启用 |
+| OpenWiki | — | 上次是 `interrupted` / `failed`：用 update 模式续跑 |
+| 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页 |
+| 地图 | — | `-- ` 表示没建：`graphify extract --code-only` |
+| `.gitignore` | — | 缺 `.codegraph/` 或 `graphify-out/`：`render --write` |
+| AGENTS.md 路由块 | — | 缺：`render --write` |
+| 项目 MCP（codegraph） | — | `-- ` 表示 `.mcp.json` 里没配；新会话里看不到 `codegraph_explore` 再加 |
+| 链接检查 | 有根绝对路径或目标不存在的链接 | 锚点对不上 |
+
+只体检、不动手：把表给用户，逐项说原因和修法，等用户说要修再修。
+
+## `--map`：地图
+
+```bash
+graphify extract --code-only          # 产物在 graphify-out/，不入库
+graphify god-nodes                    # 枢纽
+graphify query "<问题>"               # BFS 遍历；关键词是子串匹配，先用图里的词汇扩词
+```
+
+拿到社区划分和 god nodes 后，对照 `openwiki/` 的架构页：
+
+- 社区跨了页面上写的模块边界 → 这条边界值得在架构页里解释；
+- god nodes 里有架构页没提到的东西 → 提议补；
+- 都对得上 → 告诉用户地图与叙事一致。
+
+提议的页面改动先给用户看，同意后走 `openwiki` skill 改，不要直接编辑 `openwiki/*.md`（会破坏证据指纹）。
+
+Graphify 的钩子默认不装（它会在每次提交后重写 `graphify-out/`）；地图是按需重建的。

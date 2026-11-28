@@ -1,0 +1,193 @@
+# 引导脚本：逐阶段做什么、给用户看什么、停下来等什么
+
+全程 `--repo <仓库>`，或在仓库根执行。先设：
+
+```bash
+KW=<技能目录>/scripts/kw.py   # <技能目录> = 本技能 SKILL.md 所在目录，按实际加载路径代入
+```
+
+每个确认点：把脚本的输出**原样**贴给用户（可以加一句你的判断），提出需要裁决的具体问题，等明确答复。用户说"都用默认"才算同意默认值。
+
+## 阶段 0 · 预检
+
+```bash
+python3 "$KW" doctor --repo . --preflight
+```
+
+有 FAIL 就停，给出对应的安装命令：
+
+| 缺什么 | 装法 |
+|---|---|
+| codegraph | `curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh \| sh` |
+| graphify | `uv tool install graphifyy`（包名两个 y） |
+| openwiki | `npm i -g openwiki`（Node ≥ 22.22） |
+
+仓库不是 git 根：问用户真正的根在哪，后面都用它。
+
+## 阶段 1 · 认识工作空间（确认点 ①）
+
+```bash
+python3 "$KW" stack --repo .
+```
+
+你要做的：
+
+1. **看结构**：`ls` 一级目录，对照脚本列出的模块。模块 = 含清单文件的目录。未识别的模块脚本按形态分好了：只有 TS/JS 的多半是内部库或 lint 配置，没有入口可扫，问用户一句「这些不扫入口行不行」就好；带页面文件或别的语言的才要读两三个文件判断是什么框架。
+2. **补登记表缺口**：有代码但没有任何栈命中的目录，读两三个文件判断是什么框架。是登记表里没有的栈，就照 `stacks/` 里现有文件的格式新写一份 `stacks/<栈>.json`（识别依据、入口种类、兜底正则、基础设施路径），然后重跑。**只加数据，不改 `kw.py`。**
+3. **基础设施路径**：脚本把命中 0 的提议去掉了。逐条判断剩下的合不合这个仓库的分层（Java 六边形架构的 `infrastructure/`、BFF 的 `middleware/` 与 `clients/`、Tauri 的 `db/` 等），漏的补上，不对的删掉。标了「命中面很大」的（多半是按功能拆的业务代码，如 `**/src/api/**`）提醒用户：整层算基础设施，模板会多出几百个骨架，可以只留公共的那部分。
+4. **已有知识源**：存在 `openwiki/`、`.qoder/repowiki/`、`knowledge/`、`.wiki/`、`.ua/` 时，逐个问用户「纳入 / 忽略 / 移出版本库」。过期又没有指纹机制的（如 Qoder 导出）建议移出。
+
+给用户看：技术栈、模块表、提议的基础设施路径、你建议的增删、已有知识源的处置表。**停下等确认。**
+
+确认后：
+
+```bash
+python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
+```
+
+`wiki.json` 的字段：`stacks`、`modules`、`infra_globs`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`。
+
+## 阶段 2 · 扫描功能入口（确认点 ②）
+
+```bash
+codegraph init -y .                        # 已有 .codegraph/ 就跳过；看一眼 codegraph status。上万个文件的仓库要等十几分钟，先告诉用户
+python3 "$KW" entries --repo .             # 只看不写
+```
+
+给用户看：总数、按栈与种类的分布、"落在容器函数体内"的条数、"疑似漏识别"的文件。
+
+- **容器函数**：Fastify 的路由文件、Go 的 `New()` 这类——路由注册在外层函数里，回调没有被索引。调用链按文件级算是预期行为，照实说。
+- **疑似漏识别**：像入口文件却一条都没扫出来的。打开看一眼，是真的漏了就补兜底正则或登记表；不是（比如文件名碰巧匹配）就告诉用户可以忽略。
+- **前端页面**：`page_route` 是路由表里的页面，`page_file` 是没被路由引用的页面组件——后端菜单动态下发路由的后台、按目录约定路由的 uni-app 都靠它，数量大是正常的。抽看几个：不是页面的（对话框、子组件）就在登记表的 `page_file_skip_glob` 里补上目录约定，漏了的页面在 `page_file_glob` 里补，然后重跑。
+- **一条入口都没有**：栈没认全，或路由的写法登记表不支持，照输出里的提示补 `stacks/*.json`。
+- **没有被任何栈记下的候选入口**：输出里点了名（所在的模块没认出栈，或页面路由的栈不认这种写法）。多半是没登记的后端框架（NestJS 这类）的接口，或是该补 `page_file_glob` 的页面；读两三个文件确认后补 `stacks/*.json`，重跑。
+- **索引器没解析的源文件**：目录名正好是索引器的默认忽略名（`build`、`vendor`、`out`）时它不进去，这些文件没有调用链。输出里给了 `.gitignore` 的取反行，问用户要不要加：加完跑 `codegraph sync`，重跑 `entries`。
+
+索引不可用时 `kw.py` 会自动走兜底正则并在输出里说明；没有兜底定义的入口种类会被跳过并点名。**停下等确认**，然后：
+
+```bash
+python3 "$KW" entries --repo . --write
+```
+
+## 阶段 3 · 入口索引
+
+```bash
+python3 "$KW" pages --repo .
+python3 "$KW" pages --repo . --write
+```
+
+抽看几页再继续：一个 Java Controller、一个 BFF 路由文件、一个 Tauri command 文件；有前端就再看一个路由表页和一个页面文件页。检查：入口清单对不对、位置链接点得开、调用链像不像话。不对就回到阶段 1 调配置或登记表，不要手改索引页。
+
+## 阶段 4 · 功能登记（确认点 ③）
+
+入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图）。这一阶段只切功能、落登记表；写卡按需，走 `knowledge-card` 技能。登记表怎么写、卡片的状态与保鲜见 [cards.md](cards.md)。
+
+```bash
+python3 "$KW" cards --repo .              # 没有登记表：打印默认提议（第一档里一个索引页一个功能）
+python3 "$KW" cards --repo . --write      # 落盘 knowledge/cards.json
+```
+
+你要做的：
+
+1. **提议功能怎么切**：读各页入口清单上的现有注释，按用户能做的事拆分或合并（`commands/session.rs` 里常混着新建、模板、回收站、执行）。给用户看一张表：功能、入口数、入口名、为什么这么切。
+2. **停下等确认**，再改 `knowledge/cards.json`。`$KW cards` 报「没归功能的入口」时逐条定：立卡，或写进 `skip` 并给理由。
+3. **问这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把功能表和规模给用户看（每张是一次深度探索），用户点了哪几张，就调 `knowledge-card` 技能写（把功能 id 交给它）；一张都不写也行，以后随时 `/knowledge-card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`：缺卡的清单落在 `knowledge/cards/缺卡清单.md`。
+
+## 阶段 5 · 代码模板（确认点 ④ ⑤）
+
+```bash
+python3 "$KW" template --repo . --write
+```
+
+打开 `knowledge/template/README.md`，按 [template.md](template.md) 处理「未归类可达文件」和「缺注释清单」。这一关可能要来回几轮：改 `wiki.json` 或 `NOTES.md` → 重跑 → 再看报告。
+
+多包仓库先看 README 开头的「整包都没有入口的」：这些包自己没有入口、却被入口调到，多半是内部框架层。把包目录加进 `infra_globs` 比逐个文件裁决省事，提议给用户，同意了再改。
+
+## 阶段 6 · 接线（确认点 ⑥）
+
+```bash
+python3 "$KW" render --repo .              # 逐文件出 diff
+```
+
+会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 AGENTS.md 时加一行）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个建过一次就不再覆盖前两个；README 每次重生成）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标。
+
+把 diff 给用户看，**停下等确认**，然后加 `--write`。
+
+## 阶段 7 · 叙事层（确认点 ⑦）
+
+`openwiki/INSTRUCTIONS.md` 已经把规矩写好（语言、范围、相对链接、不抄代码事实）。调 `openwiki` skill：没有 `openwiki/` 就 init，有就 update。
+
+先告诉用户规模再开始：新仓库大约十几页、首轮是长会话；已有仓库看 `$KW stale` 报了几页过期。**停下等确认。**
+
+跑完后 `$KW doctor`：链接检查应当干净（OpenWiki 若写了根绝对路径，让它改成相对路径再重跑）。
+
+## 阶段 8 · 存储（确认点 ⑧）
+
+```bash
+git status --short
+```
+
+只挑本技能产生的文件，列给用户：
+
+- 入库：`knowledge/`、`openwiki/`、`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`.openwikiignore`、`Makefile`
+- 不入库：`.codegraph/`、`graphify-out/`、`knowledge/cards/子代理回报.md`（knowledge-card 写卡时的回报草稿，填完问题清单就删；留着没删也不要提交）
+
+**停下等确认**，然后按明确路径 `git add`，提交信息用 `docs(wiki): …`。仓库里有别人未提交的改动时不要顺手带上。
+
+## 阶段 9 · 演练
+
+```bash
+python3 "$KW" doctor --repo .
+python3 "$KW" stale --repo .
+python3 "$KW" cards --repo .
+```
+
+把 `$KW cards`、`doctor` 报的缺卡原样列给用户：登记表里还有哪些功能没有卡（清单在 `knowledge/cards/缺卡清单.md`）。缺卡不算没做完，但不能不说。
+
+给用户一段"以后怎么用"：
+
+> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡；新增一类入口或用某个基础设施照 `knowledge/template/` 写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-card`）。要给模板补说明，告诉我，我起草后你审。
+
+## 已有一半的仓库怎么修
+
+1. `$KW doctor`：哪一项 FAIL/WARN 就是坏的那层。
+2. 阶段 1 照走，重点是已有知识源的处置。
+3. 其余按 doctor 指的点重做，不用全跑。典型几样：
+   - `openwiki` 可执行文件不在 → 阶段 0 的装法；MCP 条目在 `~/.claude.json`。
+   - OpenWiki 上次是 `interrupted`、证据大量过期 → 阶段 7 用 update 模式续跑；续不上就向用户说明成本，由用户决定继续还是退役 `openwiki/`。
+   - 有 GitHub Actions 的 OpenWiki 工作流而托管不在 GitHub → 它不会触发，建议删掉，保鲜改走本地 `--refresh`。
+   - 已有 `knowledge/cards.json` → 阶段 4 只剩 `$KW cards` 报出来的「没归功能的入口」，登记表不用重切；缺卡与过期的卡按需用 `knowledge-card` 技能写。
+
+## 中断恢复（会话断了 / 上下文被压缩后续跑）
+
+先重读 SKILL.md 与本文件，再空跑体检与卡片，从磁盘产物推断走到哪一步——进度物化在文件里，不在对话里：
+
+```bash
+python3 "$KW" doctor --repo .
+python3 "$KW" cards --repo .
+```
+
+| 磁盘上有什么 | 说明进行到 |
+|---|---|
+| 无 `knowledge/wiki.json` | 阶段 1 之前，从头走 |
+| 有 `wiki.json`，无 `knowledge/entries/entries.json` | 停在确认点 ② 前 |
+| 有 entries，无 `knowledge/cards.json` | 阶段 3/4 之间 |
+| `cards.json` 是脚本默认提议（一页一功能、未经手改） | 停在确认点 ③，功能还没切，重新提议并问用户 |
+| `cards.json` 已定稿 | 阶段 4 已过；卡写没写、缺几张看 `$KW cards` 与缺卡清单——缺卡不拦，按需用 `knowledge-card` 技能补 |
+| 无 `knowledge/template/` | 阶段 5 之前（卡是否齐全与走到哪一步无关） |
+| 有 template，`AGENTS.md` 没有 knowledge-wiki 路由块 | 阶段 6 之前 |
+| 路由块在，无 `openwiki/` | 阶段 7 之前 |
+| 都齐，未提交 | 阶段 8 |
+
+判据原则：确认点是否已过，只看磁盘产物；没有产物就当未确认，重新问用户——冗余但安全。
+
+## 排障
+
+| 现象 | 处理 |
+|---|---|
+| `CodeGraph 索引缺表/缺列` | CodeGraph 版本与引擎预期不符。`kw.py` 会对路由类入口自动用兜底正则；索引页与模板需要索引，先 `codegraph init -y`，仍不行就按 DEVELOPERS.md 更新适配层 |
+| 索引页里某入口"索引里没有解析出调用" | CodeGraph 没解析出这条调用边，属索引覆盖问题；在索引页里如实呈现，不要脑补 |
+| 模板里"未能去除函数体的节点" | 多是宏或表达式体的边角。打开源文件看一眼，确认残留里没有业务实现；有就告诉用户，把该文件移出 `infra_globs` |
+| 链接检查报根绝对路径 | 出在 `openwiki/`，是 agent 写页时的老习惯；让 OpenWiki 用相对路径重写该页 |
+| `cards` 报没有可用的 CodeGraph 索引 | 登记表按入口名认入口，要索引。先 `codegraph init -y` |
+| `cards` 报「认不出的入口」「同名入口散在多个文件」 | 登记表里的写法和 `knowledge/entries/entries.json` 对不上：照索引页里的入口名改；有歧义的写成「文件名::入口名」 |

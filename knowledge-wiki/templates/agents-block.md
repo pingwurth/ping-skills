@@ -1,0 +1,30 @@
+<!-- knowledge-wiki:start -->
+## 知识库入口（什么问题去哪查）
+
+| 要回答的问题 | 去哪 |
+|---|---|
+| 架构、端到端流程、已知的坑 | `openwiki_search` → `openwiki_read`；或从 `openwiki/quickstart.md` 读起 |
+| 某个入口的行为与调用链 | `knowledge/entries/`：按入口所属的类/文件一页，自动生成；总索引 `knowledge/entries/entries.json` |
+| 某个功能的详细设计（接口、表、组件、主干流程） | `knowledge/cards/`：一个功能一张卡，agent 写、带证据指纹；功能与入口的对应见 `knowledge/cards.json` |
+| 写卡时发现的问题（哪些仍在、哪些已修） | `knowledge/cards/问题清单.md`：每批写卡后追加，一行一个问题，带位置 |
+| 新增一类入口、要用某个基础设施 | `knowledge/template/`：`entries/` 是入口样板，`infra/` 是基础设施骨架；说明看符号上方注释与 `NOTES.md` |
+| 符号、调用关系、改动影响面 | `codegraph_explore`（或 `codegraph callers` / `codegraph impact <符号>`） |
+| 模块划分、枢纽、跨文档连接 | `graphify query` / `graphify god-nodes` / `graphify path`，图在 `graphify-out/` |
+| 进度、需求 | 仓库自己的文档目录 |
+
+**分层与规矩**
+
+- `openwiki/`：叙事层，agent 生成，每条论断带证据指纹；别手改正文，过期靠 `--refresh` 重写。
+- `knowledge/*.md`：人工层，人写的实现走查；开头写交付坐标（commit、需求出处、验证基线）。
+- `knowledge/entries/`、`knowledge/template/`：确定性生成物，勿手改；要补说明只写 `knowledge/template/NOTES.md` 的生效区。
+- `knowledge/cards/`：agent 写的功能卡片，每条事实带证据链接；过没过期看 `kw.py cards`。手改过要重新盖戳（`kw.py cards --write`）。
+- `.codegraph/`、`graphify-out/`：本地索引，不入库。
+- 代码里能查到的事实不要写成散文。
+
+**保鲜**
+
+- `/knowledge-wiki --refresh`：体检 → 重算入口索引、卡片状态与模板（零 token）→ 过期的卡和证据变了的叙事页才交 agent 重写。每个切片交付后跑一次。
+- `/knowledge-card <功能>`：给点名的功能写卡或重写（每张是一次深度探索）；不点名就先列缺卡、过期的卡让你点。还缺哪些卡见 `knowledge/cards/缺卡清单.md`（`kw.py cards --write` 生成）。
+- `/knowledge-wiki --doctor`：只体检。
+- {{automation}}
+<!-- knowledge-wiki:end -->

@@ -1,0 +1,62 @@
+{
+  "id": "vue-uniapp",
+  "display": "Vue · uni-app",
+  "detect": [
+    {
+      "file": "**/package.json",
+      "contains": "\"@dcloudio/uni-app\"\\s*:"
+    },
+    {
+      "file": "**/manifest.json",
+      "contains": "\"(app-plus|mp-weixin)\"\\s*:"
+    }
+  ],
+  "code_detect": [
+    "\\b(?:from|import|require)\\s*\\(?:\\s*[\"']@dcloudio/uni-app"
+  ],
+  "languages": [],
+  "entry_exts": [
+    ".vue",
+    ".nvue"
+  ],
+  "suspect_file_glob": [],
+  "ignore_globs": [
+    "**/uni_modules/**",
+    "**/unpackage/**"
+  ],
+  "infra_globs": [
+    "**/src/api/**",
+    "**/src/http/**",
+    "**/src/utils/**",
+    "**/utils/**",
+    "**/src/config/**",
+    "**/src/config.*",
+    "**/src/plugins/**",
+    "**/src/i18n/**",
+    "**/src/layouts/**",
+    "**/vite.config.*"
+  ],
+  "page_file_glob": [
+    "**/pages/**/*.vue",
+    "**/pages-*/**/*.vue",
+    "**/*.nvue"
+  ],
+  "page_file_skip_glob": [
+    "**/components/**",
+    "**/widgets/**",
+    "**/modules/**",
+    "**/uni_modules/**"
+  ],
+  "entries": [
+    {
+      "kind": "page_route",
+      "source": "pages_json",
+      "file_glob": "**/pages.json",
+      "ext": [
+        ".vue",
+        ".nvue"
+      ],
+      "group_by": "file"
+    }
+  ]
+}

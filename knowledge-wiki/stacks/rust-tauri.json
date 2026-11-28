@@ -1,0 +1,44 @@
+{
+  "id": "rust-tauri",
+  "display": "Rust · Tauri",
+  "detect_any_file": [
+    "**/src-tauri/tauri.conf.json"
+  ],
+  "languages": [
+    "rust"
+  ],
+  "entry_exts": [
+    ".rs"
+  ],
+  "suspect_file_glob": [
+    "**/commands.rs",
+    "**/commands/*.rs",
+    "**/*_commands.rs"
+  ],
+  "infra_globs": [
+    "**/src-tauri/src/db/**",
+    "**/src-tauri/src/error.rs",
+    "**/src-tauri/src/platform/**",
+    "**/src-tauri/src/config*",
+    "**/src-tauri/src/logging*",
+    "**/src-tauri/src/ipc*",
+    "**/src-tauri/build.rs",
+    "**/src-tauri/capabilities/**",
+    "**/src-tauri/tauri.conf.json"
+  ],
+  "entries": [
+    {
+      "kind": "ipc_command",
+      "source": "decorator",
+      "decorators": [
+        "tauri::command"
+      ],
+      "group_by": "file",
+      "fallback": {
+        "file_glob": "**/*.rs",
+        "pattern": "#\\[tauri::command\\]",
+        "trigger": "tauri::command"
+      }
+    }
+  ]
+}

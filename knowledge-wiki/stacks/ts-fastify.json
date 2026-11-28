@@ -1,0 +1,65 @@
+{
+  "id": "ts-fastify",
+  "display": "TypeScript · Fastify",
+  "detect": [
+    {
+      "file": "**/package.json",
+      "contains": "\"fastify\"\\s*:"
+    }
+  ],
+  "code_detect": [
+    "\\b(?:from|import|require)\\s*\\(?\\s*[\"']fastify(?:[\"'/])"
+  ],
+  "imports": [
+    "fastify"
+  ],
+  "languages": [
+    "typescript",
+    "javascript"
+  ],
+  "entry_exts": [
+    ".ts",
+    ".mts",
+    ".cts",
+    ".js"
+  ],
+  "suspect_file_glob": [
+    "*routes*.ts",
+    "*Routes.ts",
+    "*plugin*.ts",
+    "*Plugin.ts"
+  ],
+  "infra_globs": [
+    "**/src/plugins/**",
+    "**/src/middleware/**",
+    "**/src/hooks/**",
+    "**/src/lib/**",
+    "**/src/shared/**",
+    "**/src/utils/**",
+    "**/src/clients/**",
+    "**/src/schemas/**",
+    "**/src/config.ts",
+    "**/src/config/**",
+    "**/src/logger*",
+    "**/src/errors*",
+    "**/test/support/**",
+    "**/test/helpers/**",
+    "**/test/utils/**",
+    "**/test/setup*",
+    "**/tests/support/**",
+    "**/tests/helpers/**",
+    "**/tests/fixtures/**"
+  ],
+  "entries": [
+    {
+      "kind": "http_route",
+      "source": "route",
+      "group_by": "file",
+      "fallback": {
+        "file_glob": "**/src/**/*.ts",
+        "pattern": "\\b(app|scope|server|router|fastify)\\.(get|post|put|patch|delete|route)\\(\\s*[\"'`]([^\"'`]+)[\"'`]",
+        "trigger": "{u2} {m3}"
+      }
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "id": "ts-react",
+  "display": "TS/JS · React",
+  "detect": [
+    {
+      "file": "**/package.json",
+      "contains": "\"react\"\\s*:"
+    }
+  ],
+  "code_detect": [
+    "\\b(?:from|import|require)\\s*\\(?\\s*[\"']react(?:[\"'/])"
+  ],
+  "languages": [
+    "tsx",
+    "jsx",
+    "javascript",
+    "typescript"
+  ],
+  "entry_exts": [
+    ".tsx",
+    ".jsx",
+    ".js",
+    ".ts"
+  ],
+  "suspect_file_glob": [
+    "**/router.tsx",
+    "**/router/index.tsx",
+    "**/routes.tsx",
+    "**/config/routes.ts",
+    "**/config/routes.js"
+  ],
+  "infra_globs": [
+    "**/src/api/**",
+    "**/src/lib/**",
+    "**/src/utils/**",
+    "**/src/i18n/**",
+    "**/src/config/**",
+    "**/src/config.*",
+    "**/src/plugins/**",
+    "**/__mocks__/**",
+    "**/test/support/**",
+    "**/test/helpers/**",
+    "**/test/setup*",
+    "**/tests/support/**",
+    "**/tests/helpers/**",
+    "**/tests/fixtures/**",
+    "**/e2e/support/**",
+    "**/vite.config.*",
+    "**/vitest.setup.*",
+    "**/next.config.*"
+  ],
+  "entries": [
+    {
+      "kind": "page_route",
+      "source": "route",
+      "handler_path": true,
+      "file_route": true,
+      "table": true,
+      "table_glob": [
+        "**/config/routes.*",
+        "**/router.*",
+        "**/router/**",
+        "**/routes.*"
+      ],
+      "component_base": "src/pages",
+      "route_file_glob": [
+        "**/app/**/route.*"
+      ],
+      "group_by": "file",
+      "fallback": {
+        "file_glob": [
+          "**/src/**",
+          "**/config/routes.*"
+        ],
+        "pattern": "<Route\\b[^>]*?\\bpath=[{\"'`]*(/[\\w\\-./:*]*)|\\bpath:\\s*[\"'`](/[\\w\\-./:*]*)[\"'`],\\s*(?:element|Component|children|index|loader|lazy)\\b",
+        "trigger": "{m1}{m2}"
+      }
+    }
+  ],
+  "page_file_glob": [
+    "**/src/pages/**/*.tsx",
+    "**/src/pages/**/*.jsx",
+    "**/src/views/**/*.tsx"
+  ],
+  "page_file_skip_glob": [
+    "**/components/**",
+    "**/widgets/**",
+    "**/__tests__/**",
+    "**/utils/**",
+    "**/util/**",
+    "**/hooks/**",
+    "**/services/**",
+    "**/service/**",
+    "**/store/**",
+    "**/stores/**",
+    "**/locales/**",
+    "**/types/**",
+    "**/models/**"
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "id": "ts-vue",
+  "display": "TS/JS · Vue",
+  "detect": [
+    {
+      "file": "**/package.json",
+      "contains": "\"vue\"\\s*:"
+    },
+    {
+      "file": "**/package.json",
+      "contains": "\"nuxt\"\\s*:"
+    }
+  ],
+  "code_detect": [
+    "\\b(?:from|import|require)\\s*\\(?\\s*[\"']vue(?:[\"'/])"
+  ],
+  "languages": [
+    "vue",
+    "typescript",
+    "javascript"
+  ],
+  "entry_exts": [
+    ".vue",
+    ".ts",
+    ".js"
+  ],
+  "suspect_file_glob": [
+    "**/router/index.ts",
+    "**/router/index.js",
+    "**/router.ts",
+    "**/router.js",
+    "**/routes.ts",
+    "**/routes.js"
+  ],
+  "infra_globs": [
+    "**/src/api/**",
+    "**/src/lib/**",
+    "**/src/utils/**",
+    "**/src/i18n/**",
+    "**/src/config/**",
+    "**/src/config.*",
+    "**/src/plugins/**",
+    "**/__mocks__/**",
+    "**/test/support/**",
+    "**/test/helpers/**",
+    "**/test/setup*",
+    "**/tests/support/**",
+    "**/tests/helpers/**",
+    "**/tests/fixtures/**",
+    "**/e2e/support/**",
+    "**/vite.config.*",
+    "**/vitest.setup.*",
+    "**/nuxt.config.*",
+    "**/vue.config.*"
+  ],
+  "page_file_glob": [
+    "**/src/views/**/index.vue",
+    "**/src/views/**/*View.vue",
+    "**/src/views/**/*Page.vue",
+    "**/src/pages/**/*.vue"
+  ],
+  "page_file_skip_glob": [
+    "**/components/**",
+    "**/modules/**",
+    "**/widgets/**"
+  ],
+  "entries": [
+    {
+      "kind": "page_route",
+      "source": "route",
+      "handler_path": true,
+      "file_route": true,
+      "table": true,
+      "group_by": "file",
+      "fallback": {
+        "file_glob": [
+          "**/router/**",
+          "**/router.ts",
+          "**/router.js",
+          "**/routes.ts",
+          "**/routes.js"
+        ],
+        "pattern": "\\bpath:\\s*[\"'`]([^\"'`]+)[\"'`]",
+        "trigger": "{m1}"
+      }
+    }
+  ],
+  "code_exts": [
+    ".vue"
+  ]
+}

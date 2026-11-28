@@ -1,0 +1,29 @@
+{
+  "id": "proto",
+  "display": "Protobuf 契约",
+  "detect_any_file": [
+    "**/*.proto"
+  ],
+  "languages": [
+    "proto"
+  ],
+  "entry_exts": [
+    ".proto"
+  ],
+  "suspect_file_glob": [],
+  "infra_globs": [
+    "**/buf.yaml",
+    "**/buf.gen.yaml",
+    "**/buf.work.yaml"
+  ],
+  "entries": [
+    {
+      "kind": "proto_service",
+      "source": "regex",
+      "file_glob": "**/*.proto",
+      "pattern": "^\\s*service\\s+(\\w+)\\s*\\{",
+      "trigger": "service {m1}",
+      "group_by": "dir"
+    }
+  ]
+}

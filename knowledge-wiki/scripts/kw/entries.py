@@ -1,0 +1,629 @@
+"""扫描功能入口：按登记表取数（先索引、后正则补），归成入口组，与上次做差。
+
+页面路由另有一套（登记表带 handler_path）：处理函数按页面文件登记，索引漏的路由由 routes.py 读路由表补上。"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from .codegraph import N, annotated_nodes
+from .routes import page_file, pages_json, resolve_import, route_table
+from .scan import node_doc, resolve_route_handler
+from .stacks import open_context, pad
+from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
+    TEST_GLOBS, file_lines, glob_regex, lang_of, matches, module_of, read_text, safe_name, short_hash,
+    stable_json, tier_of, write_if_changed,)
+
+
+def _fmt_trigger(template, m, line, path):
+    out = template
+    for gi in range(1, 5):
+        val = (m.group(gi) or "") if m and m.lastindex and gi <= m.lastindex else ""
+        out = out.replace("{m%d}" % gi, val).replace("{u%d}" % gi, val.upper())
+    out = out.replace("{line}", line.strip()[:120]).replace("{file}", path.rsplit("/", 1)[-1])
+    return " ".join(out.split())
+
+
+def _is_comment(line):
+    """兜底正则用的注释行判断——文档散文里的示例调用不该当成入口。
+    `#[` 不算（Rust 属性就是 # 开头）。"""
+    s = line.lstrip()
+    return s.startswith(("//", "*", "/*")) or (s.startswith("#") and not s.startswith("#["))
+
+
+def _leading_comment(lines, limit=5):
+    out = []
+    for raw in lines[:40]:
+        m = re.match(r"\s*(?:--|#|//)\s?(.*)$", raw)
+        if m:
+            out.append(m.group(1).strip())
+            if len(out) >= limit:
+                break
+        elif out or raw.strip():
+            break
+    return " ".join(x for x in out if x)[:300]
+
+
+def usable(path, cfg, graph):
+    """这条路径算不算代码全集：不在忽略项与测试里，也不是索引标成的生成物。"""
+    return (not matches(path, list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE) and not matches(path, TEST_GLOBS)
+            and not (graph is not None and graph.is_generated(path)))
+
+
+def _globs(pat, f):
+    return any(glob_regex(p).match(f) for p in (pat if isinstance(pat, list) else [pat]))
+
+
+# 索引的语言名里，哪些是「界面文件」：里面的路由节点页面路由的栈可以直接认
+UI_LANGS = frozenset(("vue", "tsx", "jsx"))
+
+
+class Page(N):
+    """页面路由的处理函数按页面文件路径登记：页面组件名常与文件名相同（index），拿名字用会在登记表里重名。"""
+    __slots__ = ()
+    display = property(lambda self: self.path)
+
+
+def _as_page(n):
+    if n is None:
+        return None
+    p = Page()
+    for s in N.__slots__:
+        setattr(p, s, getattr(n, s))
+    p.sig = ""            # 页面路由的处理方法一栏给页面文件，不给签名（多半只是个 `()`）
+    return p
+
+
+IMPORT = re.compile(r"\s*import\s+(?:([\w$]+)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s*['\"]([^'\"]+)['\"]")
+LOCAL_IMPORT = re.compile(r"\bconst\s+([\w$]+)\s*=\s*(?:\(\)\s*=>\s*)?import\(\s*['\"]([^'\"]+)['\"]")
+
+
+def _import_spec(lines, sym):
+    """文件里标识符 sym 是从哪导入的：import 语句，或 `const X = () => import('…')`。"""
+    for ln in lines:
+        m = IMPORT.match(ln)
+        if m:
+            names = {m.group(1): m.group(3)}
+            for part in (m.group(2) or "").split(","):
+                w = part.split()
+                if w:
+                    names[w[2] if len(w) == 3 else w[0]] = m.group(3)
+            if sym in names:
+                return names[sym]
+        m = LOCAL_IMPORT.search(ln)
+        if m and m.group(1) == sym:
+            return m.group(2)
+    return None
+
+
+def _page_node(graph, path, sym=None):
+    """页面文件的根节点：.vue 取组件节点（它就是整个文件）；别的取顶层函数——有标识符时只认同名的，
+    没有时认名字等于文件名或 default 的，再没有取最靠前的。"""
+    ns = graph.by_file.get(path, ()) if graph is not None else ()
+    comps = [n for n in ns if n.kind == "component"]
+    if comps:
+        return min(comps, key=lambda n: n.start)
+    fns = [n for n in ns if n.kind in FUNC_KINDS
+           and not any(o is not n and o.kind in FUNC_KINDS and o.start <= n.start and n.end <= o.end for o in ns)]
+    if sym:
+        return next((n for n in fns if n.name == sym), None)
+    stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+    return min(fns, key=lambda n: (n.name.lower() not in (stem, "default"), n.start)) if fns else None
+
+
+# 路由守卫里的跳转目标 next({ path: '/' })、router.push({ path: '/x' })：不是路由定义
+NAV_CALL = re.compile(r"\b(?:next|push|replace|resolve)\s*\(\s*\{\s*$")
+
+IMPORT_LINE = re.compile(r"""^\s*import\s+(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]""", re.M)
+
+
+def _imports(root, files, path):
+    """索引没解析这个文件时，按导入串找它直接依赖的代码文件（认别名与相对路径，外部包不算）。→ [仓库相对路径]"""
+    out = []
+    for m in IMPORT_LINE.finditer("\n".join(file_lines(root, path))):
+        f = resolve_import(m.group(1), path, files, root)
+        if f and f != path and f not in out and lang_of(f):
+            out.append(f)
+    return out
+
+
+def _page_file(root, files, path, r, base=None):
+    """路由对象里的组件（导入串，或导入进来的标识符）→ 页面文件的仓库相对路径；找不到返回 None。"""
+    if not (r and (r["imp"] or r["sym"])):
+        return None
+    spec = r["imp"] or _import_spec(file_lines(root, path), r["sym"])
+    return resolve_import(spec, path, files, root, base if r.get("from_base") else None) if spec else None
+
+
+def _page_imports(root, graph, files, pf):
+    """页面文件在索引里没有可用的根节点（索引没解析它，或默认导出是匿名箭头函数）：按导入串给出直接依赖，否则 None。"""
+    return _imports(root, files, pf) if pf and _page_node(graph, pf) is None else None
+
+
+def _page_handler(root, graph, files, path, r=None, route=None, here=False, base=None):
+    """页面路由 → 页面文件的根节点（按文件路径命名）。路由对象里的组件导入优先，其次索引给的边；
+    here：路由节点就在页面文件里（Nuxt、Next 的文件路由）；base：路由表里相对组件路径的起点目录。"""
+    n = None
+    if graph is not None:
+        pf = _page_file(root, files, path, r, base)
+        n = _page_node(graph, pf, r["sym"]) if pf else None
+    if n is None and route is not None:
+        calls = graph.calls.get(route.id, ())
+        for tid in [graph.route_ref.get(route.id)] + sorted(calls):
+            t = graph.nodes.get(tid)
+            if t is not None and (t.kind in FUNC_KINDS or (tid in calls and t.kind == "component")):
+                n = t
+                break
+    if n is None and here:
+        n = _page_node(graph, path)
+    return _as_page(n) if n is not None else None
+
+
+def _route_tables(root, files, cfg, graph, registry):
+    """登记表里带 table 的栈 → {栈: ({文件: {路径所在行: 路由}}, {文件: 不是路由的 path 所在行})}。"""
+    out = {}
+    for st in registry:
+        ed = next((x for x in st.get("entries", []) if x.get("table") and x.get("fallback")), None)
+        if ed:
+            rule = ed["fallback"]
+            tabs, noise = {}, {}
+            for f in files:      # table_glob 另指：兜底正则的范围可能很大（整个 src/），逐个文件读路由表太慢
+                if _globs(ed.get("table_glob") or rule["file_glob"], f) and usable(f, cfg, graph) and lang_of(f) == "ts":
+                    table, noise[f] = route_table(file_lines(root, f))
+                    for r in table:                       # 同一行可以写好几条路由：按行存成列表
+                        tabs.setdefault(f, {}).setdefault(r["line"], []).append(r)
+            out[st["id"]] = (tabs, noise)
+    return out
+
+
+IMPORT_SPEC = re.compile(r"""\b(?:from|import|require)\s*\(?\s*["']([^"']+)["']""")
+
+
+def _route_explains(root, graph, registry, tables):
+    """索引的路由节点 → {能解释它的栈}。先看文件导入的是哪个框架（登记表的 imports：express、hono、fastify…），
+    一个都对不上再看栈的路由表在那一行有没有路由、兜底正则对不对得上那一行。
+    同一个包里混着两个同语言的栈（Fastify 的服务端渲染 + Vue Router，或 Express 与 Koa）时模块分不开，只能看内容。
+    → {(文件, 行): {栈}}"""
+    libs = {st["id"]: st["imports"] for st in registry if st.get("imports")}
+    rxs = {st["id"]: re.compile(ed["fallback"]["pattern"]) for st in registry for ed in st.get("entries", [])
+           if ed.get("source") == "route" and ed.get("fallback")}
+    if len(set(rxs) | set(tables) | set(libs)) < 2 or graph is None:
+        return {}
+    out, imported = {}, {}
+    for n in graph.nodes.values():
+        if n.kind != "route":
+            continue
+        lines = file_lines(root, n.path)
+        if not 0 < n.start <= len(lines) or _is_comment(lines[n.start - 1]):
+            continue
+        if n.path not in imported:
+            imported[n.path] = set(IMPORT_SPEC.findall("\n".join(lines)))
+        by_lib = {sid for sid, names in libs.items()
+                  if any(spec == lib or spec.startswith(lib + "/") for lib in names for spec in imported[n.path])}
+        who = by_lib or ({sid for sid, rx in rxs.items() if rx.search(lines[n.start - 1])}
+                         | {sid for sid, (tabs, _) in tables.items() if n.start - 1 in tabs.get(n.path, {})})
+        if who:
+            out[(n.path, n.start)] = who
+    return out
+
+
+def scan_entries(root, files, cfg, registry, graph):
+    """扫出全部功能入口。返回 (groups, suspects, skipped)。
+
+    - 先用 CodeGraph 索引；索引不可用时用登记表里的兜底正则。
+    - 每条入口标注来源；同一路由在两边都出现时以索引为准。
+    """
+    modules = cfg.get("modules", [])
+    groups = {}
+    skipped = []
+    # 同一种语言可以有多个栈（前端路由与 BFF 路由都是 TS）：靠模块分——模块认出了哪些栈，入口就只记到它们名下；
+    # 带清单文件却一个栈都没认出的模块（没登记的框架）不归任何栈；没有清单的目录不限。
+    # 被挡下的候选入口记在 rejected 里，最后没有被别的栈记下的，随「疑似漏识别」点名，不悄悄消失
+    owners = {}
+    for st in registry:
+        for lang in st.get("languages", []):
+            owners.setdefault(lang, set()).add(st["id"])
+    claimed = {m.get("path", "."): set(m.get("stacks") or ()) for m in modules if isinstance(m, dict)}
+    scopes = {}
+    fset = set(files)
+    tables = _route_tables(root, files, cfg, graph, registry)
+    explains = _route_explains(root, graph, registry, tables)
+    page_files = set()        # 路由指向的页面文件：没建索引、认不出处理函数时也算"已挂路由"，不再当成没被引用的页面组件
+    rejected = []             # (栈, 入口种类, 文件, 行)
+    specs = {}                # 文件 → 它导入的包：登记表带 require_import 的入口种类，兜底正则只扫导入了这个框架的文件
+
+    def imports_lib(f, libs):
+        if f not in specs:
+            specs[f] = set(IMPORT_SPEC.findall("\n".join(file_lines(root, f))))
+        return any(spec == lib or spec.startswith(lib + "/") for lib in libs for spec in specs[f])
+
+    def need_import(ed, st, f):     # 接收者不限的兜底正则（.get("/x")）会撞上前端的接口封装（api.get("/users")）：只认导入了框架的文件
+        return not ed.get("require_import") or imports_lib(f, st.get("imports", []))
+
+    def stacks_of(path):
+        if path not in scopes:
+            scopes[path] = claimed.get(module_of(path, modules))
+        return scopes[path]
+
+    def foreign(st, path):        # 带清单文件的模块只记它认出的栈
+        return stacks_of(path) is not None and st["id"] not in stacks_of(path)
+
+    def add(st, ed, kind, trigger, node, path, line, end_line, source, container=False, label="", imports=None):
+        if foreign(st, path):
+            rejected.append((st["id"], kind, path, line))
+            return
+        gb = ed.get("group_by", "file")
+        cls = graph.enclosing_class(node) if (graph is not None and node is not None and gb == "class") else None
+        if cls is not None:
+            gkey, gname, title = cls.qn, cls.name, cls.name
+        elif gb == "dir":
+            gname = path.rsplit("/", 1)[0] if "/" in path else "."
+            gkey, title = gname, gname
+        else:
+            gkey, title = path, path
+            gname = path.rsplit("/", 1)[-1]
+        module = module_of(path, modules)
+        gid = "%s|%s|%s" % (st["id"], module, gkey)
+        g = groups.setdefault(gid, {
+            "id": gid, "stack": st["id"], "module": module, "tier": tier_of(module, cfg.get("tiers", [])),
+            "group": gkey, "group_name": gname, "title": title,
+            "file": "" if gb == "dir" else path, "entries": [], "_base": cls.name if cls is not None else gkey,
+        })
+        h = node
+        g["entries"].append({
+            "id": "%s|%s|%s|%s" % (kind, path, h.name if h else "", trigger),
+            "kind": kind, "trigger": trigger, "title": label, "file": path, "line": line, "end_line": end_line,
+            "handler": h.display if h else "", "handler_id": h.id if h else "",
+            "signature": " ".join((h.sig or "").split())[:240] if h else "",
+            "has_doc": bool(h and node_doc(root, h)),
+            "container": container, "source": source,
+        })
+        if imports:
+            g["entries"][-1]["imports"] = imports     # 索引没解析这个文件：调用链没有，至少给出直接依赖
+
+    for st in registry:
+        langs = set(st.get("languages", []))
+        for ed in st.get("entries", []):
+            kind, src = ed.get("kind", "entry"), ed.get("source", "regex")
+            rule = ed if src in ("regex",) else ed.get("fallback")
+            if graph is None and src in ("route", "annot", "decorator", "extends") and not rule:
+                skipped.append("%s/%s" % (st["id"], kind))
+                continue
+            if src == "route" and (graph is not None or ed.get("table")):
+                seen = {}
+                tabs, noise = tables.get(st["id"], ({}, {}))     # 索引会整片漏（Vue 2 的 .js 路由表只认出零头）：自己也读一遍路由表
+                if graph is not None:
+                    for n in graph.nodes.values():
+                        if n.kind != "route" or n.lang not in langs or not usable(n.path, cfg, graph):
+                            continue
+                        who = explains.get((n.path, n.start)) or set()
+                        if st["id"] not in who and who & (stacks_of(n.path) or set()):
+                            rejected.append((st["id"], kind, n.path, n.start))   # 同一个模块认出的别的栈能解释这一行：归它
+                            continue
+                        here = tabs.get(n.path, {}).get(n.start - 1) or []
+                        r = next((x for x in here if x["imp"] or x["sym"]), here[0] if here else None)
+                        if (ed.get("handler_path") and n.lang not in UI_LANGS and not r and not (who and st["id"] in who)
+                                and not matches(n.path, ed.get("route_file_glob", []))):
+                            rejected.append((st["id"], kind, n.path, n.start))
+                            continue      # 页面路由的栈不认领 .ts/.js 里的路由节点，除非路由表或兜底正则对得上那一行：
+                                          # 那多半是没登记的后端框架（Hono、Express）的接口，不是页面
+                        h, cont = resolve_route_handler(root, graph, n)
+                        label = ""
+                        if ed.get("handler_path"):
+                            h, cont = _page_handler(root, graph, fset, n.path, r, n, ed.get("file_route", False),
+                                                    base=ed.get("component_base")), False
+                            label = (r["title"] or r["name"] or "") if r else ""       # 路由自带的标题（meta.title）或路由名
+                        add(st, ed, kind, n.name, h, n.path, n.start, n.end, "codegraph:route", cont, label,
+                            _page_imports(root, graph, fset, n.path) if (not h and ed.get("file_route") and n.lang in UI_LANGS) else None)
+                        seen.setdefault(n.path, []).append((n.start, n.name))
+                        if h and (r or (ed.get("file_route") and n.lang in UI_LANGS)):
+                            page_files.add(h.path)
+                for f, tab in sorted(tabs.items()):     # 索引没有的（多半索引也没解析出组件）：路由表里读到的补上
+                    for ln, lst in sorted(tab.items()):
+                        if any(a == ln + 1 for a, _ in seen.get(f, [])):   # 索引的路由节点就落在 path 那一行
+                            continue
+                        seen.setdefault(f, []).extend((ln + 1, x["full"]) for x in lst)
+                        for r in lst:
+                            if r["imp"] or r["sym"]:  # 只有 component 的才是入口：纯跳转的、只用来分组的（没有 component）不算
+                                pf = _page_file(root, fset, f, r, ed.get("component_base"))
+                                if pf:
+                                    page_files.add(pf)
+                                add(st, ed, kind, r["full"], _page_handler(root, graph, fset, f, r, base=ed.get("component_base")),
+                                    f, ln + 1, ln + 1, "table", False, r["title"] or r["name"] or "",
+                                    _page_imports(root, graph, fset, pf))
+                if rule:                # 索引会漏个别路由（如某些装饰器写法）：用兜底正则补，同文件 ±3 行内已有的不重复
+                    rx = re.compile(rule["pattern"])
+                    for f in files:
+                        if not _globs(rule["file_glob"], f) or not usable(f, cfg, graph) or not need_import(ed, st, f):
+                            continue
+                        near, tol = seen.get(f, []), (0 if f in tabs else 3)   # 读过路由表的文件按行精确去重
+                        for i, line in enumerate(file_lines(root, f)):
+                            m = None if (_is_comment(line) or i in noise.get(f, ())) else rx.search(line)
+                            if m and NAV_CALL.search(line[:m.start()]):
+                                m = None
+                            # 同一条路由的索引结果就在附近（行号可能差几行）才算重复：就在同一行的直接算（子路由的相对路径拼不出
+                            # 索引给的完整路径）；差几行的要路径对得上，兜底正则不取路径的（Java 注解行）按位置算
+                            trig = _fmt_trigger(rule.get("trigger", "{line}"), m, line, f)
+                            by_path = "{m" in rule.get("trigger", "{line}") or "{u" in rule.get("trigger", "{line}")
+                            if m and not any(abs(a - i - 1) <= tol and (a == i + 1 or not by_path or nm == trig) for a, nm in near):
+                                h = graph.enclosing(f, i + 1, FUNC_KINDS) if graph is not None else None
+                                add(st, ed, kind, trig, h, f, i + 1, h.end if h else i + 1, "regex")
+            elif src == "decorator" and graph is not None:
+                names = set(ed.get("decorators", []))
+                for n in graph.nodes.values():
+                    if n.kind not in FUNC_KINDS or n.lang not in langs or not usable(n.path, cfg, graph):
+                        continue
+                    if any(d in names or any(d.startswith(x + "(") for x in names) for d in n.deco):
+                        # trigger 带函数名——入口清单要能区分同注解下的多个命令
+                        add(st, ed, kind, "%s %s" % (",".join(n.deco), n.name), n, n.path, n.start, n.end,
+                            "codegraph:decorator")
+            elif src == "annot" and graph is not None:
+                kinds = set(ed.get("node_kinds", list(FUNC_KINDS)))
+                for ref, lst in sorted(annotated_nodes(graph, ed.get("annotations", [])).items()):
+                    for n in lst:
+                        if n.kind in kinds and (not langs or n.lang in langs) and usable(n.path, cfg, graph):
+                            add(st, ed, kind, "@" + ref, n, n.path, n.start, n.end, "codegraph:annot")
+            elif src == "extends" and graph is not None:
+                rx = re.compile(ed.get("extends_pattern", ".*$"))
+                suffix = ed.get("parent_suffix", "")
+                for cid in sorted(graph.extends):
+                    c = graph.nodes[cid]
+                    if c.kind not in CLASS_KINDS or c.lang not in langs or not usable(c.path, cfg, graph):
+                        continue
+                    for pid in graph.extends[cid]:
+                        p = graph.nodes.get(pid)
+                        if not p or not rx.search(p.name):
+                            continue
+                        svc = p.name[:-len(suffix)] if suffix and p.name.endswith(suffix) else p.name
+                        # RPC 桩在父类成员里，或（新版 grpc 生成物）在父类 implements 的接口（AsyncService）里
+                        rpc_names = {m.name for m in graph.members(p)}
+                        for iid in graph.extends.get(pid, ()):  # extends 字典同时收 implements 边
+                            rpc_names |= {m.name for m in graph.members(graph.nodes[iid])}
+                        rpc_names -= {"bindService"}
+                        skip = {c.name, "bindService", "<init>", "init"}
+                        for m in graph.members(c):
+                            # 只列覆写父类（ImplBase）的 RPC——辅助方法不是入口；
+                            # 父类成员没解析出来时退回全方法口径，避免整页悄悄消失
+                            if m.name in rpc_names or (not rpc_names and m.name not in skip):
+                                add(st, ed, kind, "grpc %s.%s" % (svc, m.name), m, m.path, m.start, m.end,
+                                    "codegraph:extends")
+                        break
+            elif src == "pages_json":       # uni-app、小程序：页面清单里声明的页面
+                for f in files:
+                    if not _globs(ed["file_glob"], f) or not usable(f, cfg, graph):
+                        continue
+                    base = f.rsplit("/", 1)[0] if "/" in f else ""
+                    for p in pages_json(read_text(Path(root) / f)):
+                        pf = page_file(base, p, ed.get("ext", [".vue"]), fset)
+                        if pf:
+                            node = _page_node(graph, pf)
+                            add(st, ed, kind, "/" + p.strip("/"), _as_page(node), pf, 1, max(1, len(file_lines(root, pf))), "file",
+                                False, "", None if node else _imports(root, fset, pf))
+                            page_files.add(pf)
+            elif src == "file":
+                for f in files:
+                    if not matches(f, st.get("entry_file_glob", [])) or not usable(f, cfg, graph):
+                        continue
+                    add(st, ed, kind, f.rsplit("/", 1)[-1], None, f, 1, max(1, len(file_lines(root, f))), "file")
+            elif rule:
+                rx = re.compile(rule["pattern"])
+                for f in files:
+                    if not _globs(rule["file_glob"], f) or not usable(f, cfg, graph) or not need_import(ed, st, f):
+                        continue
+                    for i, line in enumerate(file_lines(root, f)):
+                        m = None if _is_comment(line) else rx.search(line)
+                        if not m:
+                            continue
+                        h = graph.enclosing(f, i + 1, FUNC_KINDS) if graph is not None else None
+                        add(st, ed, kind, _fmt_trigger(rule.get("trigger", "{line}"), m, line, f), h, f,
+                            i + 1, h.end if h else i + 1, "regex")
+
+    # 没被任何路由引用的页面组件（后端菜单动态下发的路由、按目录约定的页面）：按文件登记。
+    # 两个栈都认的（Vue 与 uni-app）归 page_file_glob 更少的那个——写得更具体的栈先认
+    routed = {e["file"] for g in groups.values() for e in g["entries"]} | page_files
+    routed |= {graph.nodes[e["handler_id"]].path for g in groups.values() for e in g["entries"] if e["handler_id"]}
+    for st in sorted(registry, key=lambda s: len(s.get("page_file_glob", []))):
+        for f in files:
+            if (not matches(f, st.get("page_file_glob", [])) or f in routed
+                    or matches(f, st.get("page_file_skip_glob", [])) or not usable(f, cfg, graph)):
+                continue
+            routed.add(f)
+            node = _page_node(graph, f)
+            add(st, {"group_by": "file"}, "page_file", f, _as_page(node), f, 1, max(1, len(file_lines(root, f))), "file",
+                False, "", None if node else _imports(root, fset, f))
+
+    for g in groups.values():
+        g["entries"].sort(key=lambda e: (e["file"], e["line"], e["trigger"], e["id"]))
+        files_sorted = sorted({e["file"] for e in g["entries"]})
+        g["files"] = files_sorted
+        if not g["file"]:
+            g["file"] = files_sorted[0] if files_sorted else ""
+    out = sorted(groups.values(), key=lambda g: (g["stack"], g["module"], g["group"], g["id"]))
+    _assign_pages(out)
+    kept = {(e["file"], e["line"]) for g in out for e in g["entries"]}
+    lost = {}
+    for sid, k, fpath, line in rejected:       # 被这个栈挡下、也没有被别的栈记下的候选入口
+        if (fpath, line) not in kept:
+            lost.setdefault((fpath, line), ([], set()))[0].append(sid)
+            lost[(fpath, line)][1].add(k)
+    orphan = [{"stack": "、".join(sorted(sids)), "file": fpath, "line": line, "kind": "+".join(sorted(kinds)), "why": "unowned"}
+              for (fpath, line), (stacks_, kinds) in sorted(lost.items()) for sids in [stacks_]]
+    return out, _suspects(root, files, registry, cfg, graph, out) + orphan, sorted(set(skipped))
+
+
+# CodeGraph 默认不进叫这些名字的目录（任何语言、任何层级），里面的源码它不解析，没有符号也没有调用边。
+# 只有在仓库根的 .gitignore 里写取反才能让它进去；它其余的默认忽略名（dist、target、node_modules…）本来就不在代码全集里。
+INDEXER_SKIP_DIRS = ("build", "vendor", "out")
+
+
+def indexer_skipped(files, cfg, graph):
+    """代码全集里、索引器却一个符号都没给的源文件，且路径里有它默认忽略的目录名 → ([文件], [该加进 .gitignore 的取反行])。"""
+    if graph is None:
+        return [], []
+
+    def skip_dir(f):
+        parts = f.split("/")[:-1]
+        k = next((i for i, seg in enumerate(parts) if seg in INDEXER_SKIP_DIRS), None)
+        return "/".join(parts[:k + 1]) + "/" if k is not None else None
+
+    hit = [f for f in files if lang_of(f) is not None and f not in graph.files and usable(f, cfg, graph) and skip_dir(f)]
+    dirs = sorted({skip_dir(f) for f in hit})
+    return hit, sorted({"!**/" + d[d.index("src/"):] if "src/" in d else "!" + d for d in dirs})
+
+
+def module_slug(module):
+    return safe_name(module.replace("/", "."), 80) if module not in ("", ".") else "root"
+
+
+def _assign_pages(groups):
+    """索引页路径：knowledge/entries/[tier/]<模块>/<组名>.md；同模块同名加短哈希。只留路径的相对部分。"""
+    used = {}
+    for g in groups:
+        mod = g["module"].rstrip("/")
+        base = g["_base"]
+        if mod and mod != "." and base.startswith(mod + "/"):
+            base = base[len(mod) + 1:]
+        if base == g["file"] and "." in base.rsplit("/", 1)[-1]:
+            base = base.rsplit(".", 1)[0]
+        g.pop("_base", None)
+        used.setdefault((module_slug(g["module"]), safe_name(base.replace("/", "."), 90) or "unnamed"), []).append(g)
+    for (mslug, name), lst in used.items():
+        for g in lst:
+            suffix = "" if len(lst) == 1 else "~" + short_hash(g["id"])
+            pre = (g.get("tier") + "/") if g.get("tier") else ""
+            g["page"] = "%s/%s%s/%s%s.md" % (ENTRIES_DIR, pre, mslug, name, suffix)
+
+
+def _suspects(root, files, registry, cfg, graph, groups):
+    """像入口文件却一条入口都没扫出来的文件（测试文件不算）。
+    页面路由的栈还要求文件里出现路由的写法：`router/index.ts` 多半只是 createRouter，不算漏识别。"""
+    have = {e["file"] for g in groups for e in g["entries"]}
+    out = []
+    for st in registry:
+        rxs = [re.compile(ed["fallback"]["pattern"]) for ed in st.get("entries", [])
+               if ed.get("handler_path") and ed.get("fallback")]
+        for pat in st.get("suspect_file_glob", []):
+            for f in files:
+                if not glob_regex(pat).match(f) or f in have or not usable(f, cfg, graph) or matches(f, TEST_GLOBS):
+                    continue
+                if rxs and not any(rx.search(ln) for rx in rxs for ln in file_lines(root, f) if not _is_comment(ln)):
+                    continue
+                out.append({"stack": st["id"], "file": f})
+    return sorted(out, key=lambda s: (s["stack"], s["file"]))
+
+
+def diff_entries(old, new):
+    """与上次比较。只动行号算 moved，其余算 changed。"""
+    def flat(doc):
+        return {e["id"]: e for g in doc.get("groups", []) for e in g["entries"]}
+    o, n = flat(old), flat(new)
+    added = sorted(set(n) - set(o))
+    removed = sorted(set(o) - set(n))
+    changed, moved = [], []
+    for k in sorted(set(o) & set(n)):
+        a, b = o[k], n[k]
+        if any(a.get(f) != b.get(f) for f in ("trigger", "title", "handler", "signature", "has_doc", "file")):
+            changed.append(k)
+        elif (a.get("line"), a.get("end_line")) != (b.get("line"), b.get("end_line")):
+            moved.append(k)
+    og = {g["id"] for g in old.get("groups", [])}
+    ng = {g["id"] for g in new.get("groups", [])}
+    return {"added": added, "removed": removed, "changed": changed, "moved": moved,
+            "groups_new": sorted(ng - og), "groups_gone": sorted(og - ng)}
+
+
+def cmd_entries(args):
+    root, files, cfg, registry, graph = open_context(args)
+    groups, suspects, skipped = scan_entries(root, files, cfg, registry, graph)
+    doc = {"kw_version": KW_VERSION, "index": "codegraph" if graph is not None else "regex-fallback",
+           "groups": groups}
+    old = {}
+    prev = root / ENTRIES_NAME
+    if prev.exists():
+        try:
+            old = json.loads(prev.read_text(encoding="utf-8"))
+        except ValueError:
+            old = {}
+    d = diff_entries(old, doc)
+    unparsed, negations = indexer_skipped(files, cfg, graph)
+    if args.json:
+        sys.stdout.write(stable_json({"groups": groups, "suspects": suspects, "skipped": skipped, "diff": d,
+                                      "indexer_skipped": {"files": unparsed, "gitignore": negations}}))
+        return 0
+    total = sum(len(g["entries"]) for g in groups)
+    by = {}
+    for g in groups:
+        for e in g["entries"]:
+            k = (g["stack"], e["kind"])
+            by[k] = by.get(k, 0) + 1
+    out = ["功能入口：%d 条，%d 张索引页；索引来源：%s" % (total, len(groups), doc["index"]), ""]
+    out.append("  %s %s %6s %6s" % (pad("栈", 16), pad("入口种类", 22), "入口数", "页数"))
+    if not total:
+        out.append("  没扫到任何入口：先看 `kw.py stack` 的模块表——栈没认出来，或路由的写法登记表不支持"
+                   "（小程序的页面清单、后端菜单动态下发的路由），要补 stacks/*.json。")
+    gc = {}
+    for g in groups:
+        for k in {e["kind"] for e in g["entries"]}:
+            gc[(g["stack"], k)] = gc.get((g["stack"], k), 0) + 1
+    for (st, kind), n in sorted(by.items()):
+        out.append("  %s %s %6d %6d" % (pad(st, 16), pad(kind, 22), n, gc[(st, kind)]))
+    tiers = cfg.get("tiers", [])
+    if tiers:
+        tt, disp = {}, {t_.get("id"): t_.get("display", t_.get("id")) for t_ in tiers}
+        for g in groups:
+            pg, en = tt.get(g.get("tier"), (0, 0))
+            tt[g.get("tier")] = (pg + 1, en + len(g["entries"]))
+        out.append("  分层：" + "；".join("%s %s：%d 页 / %d 条入口" % (disp.get(k, k), k, v[0], v[1])
+                                           for k, v in sorted(tt.items(), key=lambda x: x[0] or "")))
+        out.append("")
+    cont = sum(1 for g in groups for e in g["entries"] if e["container"])
+    noh = sum(1 for g in groups for e in g["entries"] if not e["handler_id"])
+    out.append("")
+    out.append("  其中：入口落在容器函数体内 %d 条（调用链按文件级算）；没有处理函数 %d 条（迁移、proto 这类文件型入口，"
+               "或索引没解析出来）" % (cont, noh))
+    if unparsed:
+        out.append("  索引器没解析 %d 个源文件：目录名正好是它默认忽略的（%s），这些文件没有调用链。"
+                   "要调用链，在仓库根的 .gitignore 末尾加取反，再跑 codegraph sync："
+                   % (len(unparsed), "、".join(sorted({seg for f in unparsed for seg in f.split("/")[:-1]
+                                                        if seg in INDEXER_SKIP_DIRS}))))
+        for ln in negations[:8]:
+            out.append("    " + ln)
+        if len(negations) > 8:
+            out.append("    … 另 %d 行，--json 查看" % (len(negations) - 8))
+        out.append("    （取反只放行这些源码目录；它们底下若有被别的规则忽略的产物，会变成未跟踪文件）")
+    if skipped:
+        out.append("  索引不可用，以下入口定义没有兜底正则、被跳过：%s" % "、".join(skipped))
+    files_only = [s for s in suspects if not s.get("line")]
+    orphans = [s for s in suspects if s.get("line")]
+    if files_only:
+        out.append("")
+        out.append("疑似漏识别（像入口文件却没扫出入口，确认点 ②）：")
+        for s in files_only[:25]:
+            out.append("  - [%s] %s" % (s["stack"], s["file"]))
+        if len(files_only) > 25:
+            out.append("  … 另 %d 个，--json 查看" % (len(files_only) - 25))
+    if orphans:
+        out.append("")
+        out.append("有 %d 条候选入口没有被任何栈记下（所在的模块没认出栈，或页面路由的栈不认这种写法）——"
+                   "多半是没登记的后端框架（NestJS 这类），读两三个文件确认后补 stacks/*.json，重跑：" % len(orphans))
+        for s in orphans[:15]:
+            out.append("  - [%s] %s:L%d %s" % (s["stack"], s["file"], s["line"], s["kind"]))
+        if len(orphans) > 15:
+            out.append("  … 另 %d 条，--json 查看" % (len(orphans) - 15))
+    if old:
+        out.append("")
+        out.append("与上次比较：新增 %d，移除 %d，内容变化 %d，仅行号变化 %d；新页 %d，消失的页 %d"
+                   % (len(d["added"]), len(d["removed"]), len(d["changed"]), len(d["moved"]),
+                      len(d["groups_new"]), len(d["groups_gone"])))
+    if args.write:
+        res = write_if_changed(root / ENTRIES_NAME, stable_json(doc))
+        out.append("")
+        out.append("entries.json：%s" % ("已写入" if res == "written" else "无变化"))
+    else:
+        out.append("")
+        out.append("（未写文件；确认后加 --write 落盘 entries.json）")
+    sys.stdout.write("\n".join(out) + "\n")
+    return 0

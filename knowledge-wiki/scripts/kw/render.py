@@ -1,0 +1,166 @@
+"""接线文件：AGENTS 路由块、CLAUDE.md 指针、.gitignore、OpenWiki 说明、走查索引。默认只出 diff。"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from .stacks import load_registry
+from .util import (AGENTS_END, AGENTS_START, ENTRIES_NAME, KW_HOME, KwError, detect_host,
+    gitignored, load_config, read_text, repo_files, write_if_changed,)
+
+
+MAKE_BLOCK_START = "# knowledge-wiki:start"
+
+
+MAKE_BLOCK_END = "# knowledge-wiki:end"
+
+
+MAKE_BLOCK = "\n".join([
+    MAKE_BLOCK_START,
+    f"KW ?= {KW_HOME / 'scripts' / 'kw.py'}",
+    ".PHONY: wiki-doctor wiki-entries wiki-pages wiki-cards wiki-template wiki-stale",
+    "wiki-doctor:",
+    "\tpython3 $(KW) doctor --repo .",
+    "wiki-entries:",
+    "\tpython3 $(KW) entries --repo . --write",
+    "wiki-pages:",
+    "\tpython3 $(KW) pages --repo . --write",
+    "wiki-cards:",
+    "\tpython3 $(KW) cards --repo . --write",
+    "wiki-template:",
+    "\tpython3 $(KW) template --repo . --write",
+    "wiki-stale:",
+    "\tpython3 $(KW) stale --repo .",
+    MAKE_BLOCK_END,
+    "",
+])
+
+
+CLAUDE_MARK = "<!-- knowledge-wiki:claude -->"
+
+
+def _template(name):
+    p = KW_HOME / "templates" / name
+    if not p.exists():
+        raise KwError("缺模板 %s（技能目录不完整）" % p)
+    return p.read_text(encoding="utf-8")
+
+
+def _fill(text, vars_):
+    def sub(m):
+        return str(vars_.get(m.group(1), ""))
+    return re.sub(r"\{\{\s*(\w+)\s*\}\}", sub, text)
+
+
+def _replace_block(text, start, end, block):
+    if start in text and end in text:
+        i, j = text.index(start), text.index(end) + len(end)
+        return text[:i] + block.rstrip("\n") + text[j:]
+    return text.rstrip("\n") + "\n\n" + block if text.strip() else block
+
+
+def plan_render(root, files, cfg):
+    """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。"""
+    host = cfg.get("host") or detect_host(root)
+    mods = cfg.get("modules", [])
+    reg = {s["id"]: s for s in load_registry(cfg.get("stacks", []))}
+    entries = Path(root) / ENTRIES_NAME
+    groups = json.loads(entries.read_text(encoding="utf-8")).get("groups", []) if entries.exists() else []
+    plan = []
+
+    def put(rel, new):
+        plan.append((rel, new))
+
+    def create_only(rel, new):       # 建过一次就归用户维护，不再覆盖
+        put(rel, None if (Path(root) / rel).exists() else new)
+
+    auto = ("托管在 GitHub：可以接 OpenWiki 官方的 GitHub Actions 工作流自动更新；本地仍以 `--refresh` 为准。"
+            if host == "github" else "托管不在 GitHub（%s）：没有官方 CI 可接，保鲜只在本地跑。" % host)
+    agents = Path(root) / "AGENTS.md"
+    old = agents.read_text(encoding="utf-8") if agents.exists() else ""
+    put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, _fill(_template("agents-block.md"), {"automation": auto})))
+    cm = Path(root) / "CLAUDE.md"
+    if cm.exists():
+        text = cm.read_text(encoding="utf-8")
+        if "@AGENTS.md" not in text:
+            put("CLAUDE.md", text.rstrip("\n") + "\n\n## 知识库入口\n\n%s\n@AGENTS.md\n" % CLAUDE_MARK)
+    miss = [e for e in (".codegraph/", "graphify-out/") if not gitignored(root, e)]
+    if miss:
+        gi = Path(root) / ".gitignore"
+        gtext = gi.read_text(encoding="utf-8") if gi.exists() else ""
+        put(".gitignore", gtext.rstrip("\n") + ("\n" if gtext.strip() else "")
+            + "\n# knowledge-wiki：本地索引\n" + "\n".join(miss) + "\n")
+
+    counts = {}
+    for g in groups:
+        k = (g["stack"], g["module"])
+        counts[k] = counts.get(k, 0) + len(g["entries"])
+    topics = ["- %s · %s：%d 个入口" % (st, m, n)
+              for (st, m), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md") if (Path(root) / name).exists()]
+    create_only("openwiki/INSTRUCTIONS.md", _fill(_template("openwiki-INSTRUCTIONS.md"), {
+        "language": cfg.get("language", "zh-CN"),
+        "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),
+        "modules": "、".join(m["path"] for m in mods if m.get("path") not in (".", "")) or "（单模块仓库）",
+        "ignored": "、".join("`%s`" % g for g in cfg.get("ignore_globs", [])) or "（无）",
+        "pitfalls": "、".join(pit) or "（暂无，写第一篇走查时补）",
+        "topics": "\n".join(topics) or "（先跑 kw.py entries --write）",
+    }))
+    if cfg.get("ignore_globs"):
+        create_only(".openwikiignore", "# knowledge-wiki 生成：这些路径不读、不写进 wiki\n"
+                    + "\n".join(cfg["ignore_globs"]) + "\n")
+    walk = []
+    kdir = Path(root) / "knowledge"
+    for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
+        if p_.name == "README.md":
+            continue
+        head = read_text(p_).split("\n")[:12]
+        what = next((re.sub(r"^>\s*\*\*是什么\*\*[:：]\s*", "", l).strip() for l in head if "**是什么**" in l), "")
+        co = next((re.sub(r"^>\s*\*\*交付坐标\*\*[:：]\s*", "", l).strip("` ") for l in head if "**交付坐标**" in l), "")
+        walk.append("| [%s](%s) | %s | %s |" % (p_.name, p_.name, what or "—", co or "—"))
+    put("knowledge/README.md", _fill(_template("knowledge-README.md"),
+                                     {"walkthroughs": "\n".join(walk) or "| （还没有） | | |"}))
+    return plan
+
+
+def cmd_render(args):
+    import difflib
+    root = Path(args.repo).resolve()
+    files, root = repo_files(root)
+    cfg = load_config(root)
+    plan = plan_render(root, files, cfg)
+    if args.makefile:
+        mk = Path(root) / "Makefile"
+        if not mk.exists():
+            raise KwError("没有 Makefile，无处加目标")
+        old = mk.read_text(encoding="utf-8")
+        plan.append(("Makefile", _replace_block(old, MAKE_BLOCK_START, MAKE_BLOCK_END, MAKE_BLOCK)))
+    out, n_new, n_chg, n_same = [], 0, 0, 0
+    for rel, new in plan:
+        p = Path(root) / rel
+        old = p.read_text(encoding="utf-8") if p.exists() else ""
+        if new is None or new == old:
+            n_same += 1
+            continue
+        created = not p.exists()
+        n_new += 1 if created else 0
+        n_chg += 0 if created else 1
+        out.append("%s %s" % ("新增" if created else "修改", rel))
+        if not args.write:
+            diff = list(difflib.unified_diff(old.split("\n"), new.split("\n"), lineterm="", n=1))
+            for line in diff[2:202]:
+                out.append("    " + line.replace("\t", "    <TAB>"))
+            if len(diff) > 202:
+                out.append("    … 另 %d 行" % (len(diff) - 202))
+    if args.write:
+        for rel, new in plan:
+            if new is not None:
+                write_if_changed(Path(root) / rel, new)
+        out.append("已写入：新增 %d，修改 %d，未变 %d。" % (n_new, n_chg, n_same))
+    else:
+        out.append("（未写文件；确认后加 --write。要加 Makefile 目标再加 --makefile。未变 %d 个。）" % n_same)
+    sys.stdout.write("\n".join(out) + "\n")
+    return 0

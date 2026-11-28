@@ -1,0 +1,129 @@
+{
+  "id": "java-spring",
+  "display": "Java · Spring Boot",
+  "detect": [
+    {
+      "file": "**/build.gradle.kts",
+      "contains": "springframework\\.boot|spring-boot"
+    },
+    {
+      "file": "**/build.gradle",
+      "contains": "springframework\\.boot|spring-boot"
+    },
+    {
+      "file": "**/pom.xml",
+      "contains": "spring-boot-starter|springframework\\.boot"
+    }
+  ],
+  "code_detect": [
+    "@RestController\\b",
+    "@Controller\\b",
+    "@SpringBootApplication\\b"
+  ],
+  "languages": [
+    "java",
+    "kotlin"
+  ],
+  "entry_exts": [
+    ".java",
+    ".kt"
+  ],
+  "suspect_file_glob": [
+    "*Controller.java",
+    "*Resource.java",
+    "*Job.java",
+    "*Listener.java",
+    "*Scheduler.java"
+  ],
+  "infra_globs": [
+    "**/infrastructure/**",
+    "**/config/**",
+    "**/src/main/resources/**",
+    "**/src/test/resources/**",
+    "**/*Application.java",
+    "**/*Config.java",
+    "**/*Configuration.java",
+    "**/*Properties.java",
+    "**/*Advice.java",
+    "**/*ExceptionHandler.java",
+    "**/*Filter.java",
+    "**/*Interceptor.java",
+    "**/*TestSupport.java",
+    "**/*TestBase.java",
+    "**/*TestConfig.java",
+    "**/*Fixtures.java",
+    "**/*ITSupport.java",
+    "**/gradle/**"
+  ],
+  "entries": [
+    {
+      "kind": "http_route",
+      "source": "route",
+      "group_by": "class",
+      "fallback": {
+        "file_glob": "**/src/main/**/*.java",
+        "pattern": "@(Get|Post|Put|Delete|Patch)Mapping\\b",
+        "trigger": "{line}"
+      }
+    },
+    {
+      "kind": "scheduled",
+      "source": "annot",
+      "annotations": [
+        "Scheduled"
+      ],
+      "node_kinds": [
+        "method"
+      ],
+      "group_by": "class",
+      "fallback": {
+        "file_glob": "**/src/main/**/*.java",
+        "pattern": "@Scheduled\\b",
+        "trigger": "@Scheduled"
+      }
+    },
+    {
+      "kind": "event_listener",
+      "source": "annot",
+      "annotations": [
+        "EventListener",
+        "TransactionalEventListener",
+        "KafkaListener",
+        "RabbitListener",
+        "JmsListener"
+      ],
+      "node_kinds": [
+        "method"
+      ],
+      "group_by": "class",
+      "fallback": {
+        "file_glob": "**/src/main/**/*.java",
+        "pattern": "@(EventListener|TransactionalEventListener|KafkaListener|RabbitListener|JmsListener)\\b",
+        "trigger": "{line}"
+      }
+    },
+    {
+      "kind": "app_main",
+      "source": "annot",
+      "annotations": [
+        "SpringBootApplication"
+      ],
+      "node_kinds": [
+        "class"
+      ],
+      "group_by": "class",
+      "fallback": {
+        "file_glob": "**/src/main/**/*.java",
+        "pattern": "@SpringBootApplication\\b",
+        "trigger": "@SpringBootApplication"
+      }
+    },
+    {
+      "kind": "grpc_method",
+      "source": "extends",
+      "extends_pattern": "ImplBase$",
+      "parent_suffix": "ImplBase",
+      "group_by": "class"
+    }
+  ]
+}

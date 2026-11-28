@@ -1,0 +1,48 @@
+{
+  "id": "python-fastapi",
+  "display": "Python · FastAPI / Flask",
+  "detect": [
+    {
+      "file": "**/pyproject.toml",
+      "contains": "fastapi|starlette|flask|litestar"
+    }
+  ],
+  "code_detect": [
+    "(?m)^\\s*(?:from (?:fastapi|flask|litestar)\\b|import (?:fastapi|flask|litestar)\\b)"
+  ],
+  "languages": [
+    "python"
+  ],
+  "entry_exts": [
+    ".py"
+  ],
+  "suspect_file_glob": [
+    "*router*.py",
+    "*routes*.py",
+    "*api*.py"
+  ],
+  "infra_globs": [
+    "**/app/core/**",
+    "**/app/config.py",
+    "**/app/config/**",
+    "**/app/common/**",
+    "**/app/db/**",
+    "**/app/infra/**",
+    "**/app/settings.py",
+    "**/tests/conftest.py",
+    "**/alembic/**",
+    "**/migrations/**"
+  ],
+  "entries": [
+    {
+      "kind": "http_route",
+      "source": "route",
+      "group_by": "file",
+      "fallback": {
+        "file_glob": "**/*.py",
+        "pattern": "@[\\w.]*(get|post|put|patch|delete)\\(\\s*[\"']([^\"']+)[\"']",
+        "trigger": "{u1} {m2}"
+      }
+    }
+  ]
+}
