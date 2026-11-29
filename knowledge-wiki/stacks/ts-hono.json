@@ -31,26 +31,75 @@
     "*router*.js",
     "*Router.js"
   ],
-  "infra_globs": [
-    "**/src/plugins/**",
-    "**/src/middleware/**",
-    "**/src/hooks/**",
-    "**/src/lib/**",
-    "**/src/shared/**",
-    "**/src/utils/**",
-    "**/src/clients/**",
-    "**/src/schemas/**",
-    "**/src/config.ts",
-    "**/src/config/**",
-    "**/src/logger*",
-    "**/src/errors*",
-    "**/test/support/**",
-    "**/test/helpers/**",
-    "**/test/utils/**",
-    "**/test/setup*",
-    "**/tests/support/**",
-    "**/tests/helpers/**",
-    "**/tests/fixtures/**"
+  "roles": [
+    {
+      "id": "route",
+      "display": "路由文件",
+      "match": [
+        {
+          "entry_kind": [
+            "http_route"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plugin",
+      "display": "插件（plugin）",
+      "match": [
+        {
+          "glob": [
+            "**/src/plugins/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "middleware",
+      "display": "中间件（middleware）",
+      "match": [
+        {
+          "glob": [
+            "**/src/middleware/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "client",
+      "display": "下游客户端（client）",
+      "match": [
+        {
+          "glob": [
+            "**/src/clients/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "schema",
+      "display": "请求 / 响应的 schema",
+      "match": [
+        {
+          "glob": [
+            "**/src/schemas/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lib",
+      "display": "公共工具",
+      "match": [
+        {
+          "glob": [
+            "**/src/lib/**",
+            "**/src/utils/**",
+            "**/src/shared/**"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

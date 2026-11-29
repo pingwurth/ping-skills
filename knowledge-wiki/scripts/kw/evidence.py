@@ -10,16 +10,21 @@ import json
 import posixpath
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 from .util import CARDS_DIR, EVIDENCE_NAME, file_lines, read_text
 
 
-# 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`
+# 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
 LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d+)(?:-L?(\d+))?\)")
 
-CODE_REF = re.compile(r"`([^\s`:]+):L(\d+)(?:-L?(\d+))?`")
+CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
 
-FRONT_RE = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+# 行数 × 行段超过这个数就不逐窗口找漂移了（见 find_window）
+WINDOW_CAP = 4 * 10 ** 6
+
+# 开头容得下 BOM 与 CRLF：Windows 上保存、或 git autocrlf 检出的卡片也是卡片
+FRONT_RE = re.compile(r"\A﻿?---\r?\n(.*?)\r?\n---\r?\n", re.S)
 
 LABEL = {"missing": "缺卡", "invalid": "开头不对", "unstamped": "待盖戳", "stale": "过期", "fresh": "新鲜"}
 
@@ -45,21 +50,35 @@ def load_evidence(root):
     return doc if isinstance(doc, dict) else {}
 
 
-def parse_refs(text, base):
-    """卡片里的证据 → [(仓库相对路径, 起, 止, 原文, 是不是链接)]，去重后稳定排序。
+def _refs(text, base, root=None):
+    """文本里每处证据 → [(match, 证据)]，按出现位置排。证据 = (仓库相对路径, 起, 止, 原文, 是不是链接)。
 
-    链接的相对路径按卡片所在目录还原；反引号里直接写仓库相对路径。"""
-    out = {}
+    链接的相对路径按卡片所在目录还原；引擎给索引页的链接是转义过的（括号、空格、中文），卡片照抄它，所以解回来——
+    手写的链接文件名里本来就带 %20 这种字样时，原样找得到的文件就不解码（给了 root 才做这一步）。
+    反引号里直接写仓库相对路径；一格反引号里夹着散文塞了两处引用的（`a.rs:L10 and b.rs:L20`）不是证据。"""
+    out = []
     for m in LINK_REF.finditer(text):
         if re.match(r"^[a-z][a-z0-9+.\-]*:", m.group(1), re.I):
             continue                           # 外部链接不是证据
         start = int(m.group(2))
         path = posixpath.normpath(posixpath.join(base, m.group(1)))
-        out[(path, start, int(m.group(3) or start))] = (path, start, int(m.group(3) or start), m.group(0)[2:-1], True)
+        decoded = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
+        if decoded != path and not (root is not None and (Path(root) / path).is_file()):
+            path = decoded
+        out.append((m, (path, start, int(m.group(3) or start), m.group(0)[2:-1], True)))
     for m in CODE_REF.finditer(text):
+        if re.search(r":L\d", m.group(1)):
+            continue                           # 一格反引号里两处引用夹着散文
         start = int(m.group(2))
-        out[(m.group(1), start, int(m.group(3) or start))] = (
-            m.group(1), start, int(m.group(3) or start), m.group(0)[1:-1], False)
+        out.append((m, (m.group(1), start, int(m.group(3) or start), m.group(0)[1:-1], False)))
+    return sorted(out, key=lambda x: x[0].start())
+
+
+def parse_refs(text, base, root=None):
+    """卡片里的证据 → [(仓库相对路径, 起, 止, 原文, 是不是链接)]，同一行段只留一条，稳定排序。"""
+    out = {}
+    for _, ref in _refs(text, base, root):
+        out[(ref[0], ref[1], ref[2])] = ref
     return [out[k] for k in sorted(out)]
 
 
@@ -77,7 +96,10 @@ def text_hash(text):
 
 
 def find_window(lines, start, span, want):
-    """行号漂移：被引用的 span 行原文搬到了哪里。多处命中取离原位置最近的；找不到返回 None。"""
+    """行号漂移：被引用的 span 行原文搬到了哪里。多处命中取离原位置最近的；找不到返回 None。
+    shortcut: 行数 × 行段超过 400 万就不找了、当过期（宽引用在大文件里逐窗口重哈希要跑上几分钟），真遇到再换滚动哈希"""
+    if span * len(lines) > WINDOW_CAP:
+        return None
     best = None
     for i in range(len(lines) - span + 1):
         if (range_hash(lines, i + 1, i + span) == want
@@ -98,7 +120,7 @@ def front_id(text):
 def evidence_of(root, text, rel):
     """一张卡当下的证据表：{路径:L起-L止: 内容指纹}。"""
     return {ref_key(r): range_hash(file_lines(root, r[0]), r[1], r[2])
-            for r in parse_refs(text, posixpath.dirname(rel))}
+            for r in parse_refs(text, posixpath.dirname(rel), root)}
 
 
 def wide_refs(refs):
@@ -118,7 +140,7 @@ def inspect(root, rel, fid, record):
     text = read_text(path)
     if front_id(text) != fid:
         return "invalid", {}, [], "开头的 front matter 要有 kind: feature_card 和 card: %s" % fid
-    refs = parse_refs(text, posixpath.dirname(rel))
+    refs = parse_refs(text, posixpath.dirname(rel), root)
     if not refs:
         return "invalid", {}, [], "卡片里没有证据链接"
     lost = lost_sections(text)
@@ -142,25 +164,35 @@ def inspect(root, rel, fid, record):
         if old == current[ref_key(r)]:
             moved[ref_key(r)] = old
             continue
-        start = find_window(file_lines(root, r[0]), r[1], r[2] - r[1] + 1, old)
+        lines = file_lines(root, r[0])
+        span = r[2] - r[1] + 1
+        start = find_window(lines, r[1], span, old)
         if start is None:
+            if span * len(lines) > WINDOW_CAP:    # 不是真变了，是太宽没找：不用整卡重写
+                return "stale", {}, [], ("%s 太宽，不逐窗口找漂移（%d 行的引用 × %d 行的文件，超过上限）：内容未必变了——"
+                                         "证据收到 %d 行以内、行号对到现在的位置，再重新盖戳"
+                                         % (ref_key(r), span, len(lines), min(80, max(1, WINDOW_CAP // len(lines)))))
             return "stale", {}, [], "%s 的内容变了" % ref_key(r)
         moved["%s:L%d-L%d" % (r[0], start, start + r[2] - r[1])] = old
         drift.append((r, start))
     return "fresh", moved, drift, ""
 
 
-def apply_drift(text, drift):
-    """把漂移的行号改到原文现在所在的位置。"""
-    for ref, start in drift:
-        _, old_start, old_end, raw, is_link = ref
-        nums = "L%d" % start if old_end == old_start else "L%d-L%d" % (start, start + old_end - old_start)
-        head = raw.rsplit("#" if is_link else ":", 1)[0]
-        if is_link:
-            text = text.replace("(%s)" % raw, "(%s#%s)" % (head, nums))
-        else:
-            text = text.replace("`%s`" % raw, "`%s:%s`" % (head, nums))
-    return text
+def apply_drift(text, drift, base, root=None):
+    """把漂移的行号改到原文现在所在的位置。按出现的位置逐处改：同一行段的链接与反引号两种写法都改到，
+    两条证据前后互换时也不会把刚改好的那一处再改回去。root 要与 inspect 用的同一个：路径怎么还原得两边一致。"""
+    move = {(r[0], r[1], r[2]): start for r, start in drift}
+    out, last = [], 0
+    for m, r in _refs(text, base, root):
+        start = move.get((r[0], r[1], r[2]))
+        if start is None:
+            continue
+        nums = "L%d" % start if r[1] == r[2] else "L%d-L%d" % (start, start + r[2] - r[1])
+        out.append(text[last:m.start()])
+        out.append("](%s#%s)" % (m.group(1), nums) if r[4] else "`%s:%s`" % (m.group(1), nums))
+        last = m.end()
+    out.append(text[last:])
+    return "".join(out)
 
 
 def stray_cards(root, wanted, ids):

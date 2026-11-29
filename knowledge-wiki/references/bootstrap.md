@@ -33,8 +33,8 @@ python3 "$KW" stack --repo .
 你要做的：
 
 1. **看结构**：`ls` 一级目录，对照脚本列出的模块。模块 = 含清单文件的目录。未识别的模块脚本按形态分好了：只有 TS/JS 的多半是内部库或 lint 配置，没有入口可扫，问用户一句「这些不扫入口行不行」就好；带页面文件或别的语言的才要读两三个文件判断是什么框架。
-2. **补登记表缺口**：有代码但没有任何栈命中的目录，读两三个文件判断是什么框架。是登记表里没有的栈，就照 `stacks/` 里现有文件的格式新写一份 `stacks/<栈>.json`（识别依据、入口种类、兜底正则、基础设施路径），然后重跑。**只加数据，不改 `kw.py`。**
-3. **基础设施路径**：脚本把命中 0 的提议去掉了。逐条判断剩下的合不合这个仓库的分层（Java 六边形架构的 `infrastructure/`、BFF 的 `middleware/` 与 `clients/`、Tauri 的 `db/` 等），漏的补上，不对的删掉。标了「命中面很大」的（多半是按功能拆的业务代码，如 `**/src/api/**`）提醒用户：整层算基础设施，模板会多出几百个骨架，可以只留公共的那部分。
+2. **补登记表缺口**：有代码但没有任何栈命中的目录，读两三个文件判断是什么框架。是登记表里没有的栈，就照 `stacks/` 里现有文件的格式新写一份 `stacks/<栈>.json`（识别依据、入口种类、兜底正则、默认角色），然后重跑。**只加数据，不改 `kw.py`。**
+3. **角色**：代码模板按「模块 × 角色」各一份。脚本列出登记表默认角色在各模块的命中数，对照这个仓库的分层看合不合。该有模板却没人认的（脚本单列了「没归角色的文件」），在 `wiki.json` 的 `roles` 里加一条——按目录、类型名后缀或注解认；叫法不同的，用同一个 `id` 覆盖默认角色。例：芋道的 `XxxDO`、`XxxVO` 默认角色就认；六边形架构里的 `*Store`、`*Repository` 端口要自己加。
 4. **分档（tiers，跨栈仓库必配）**：仓库同时有 UI 栈和服务栈（前端 + 后端）时，**必须**提议 `wiki.json` 的 `tiers` 把入口索引按层分档，否则前端页面组和后端模块混在一个平级目录里。字段是 `id`/`display`/`match`（匹配模块路径的 glob 列表——**别写成 `paths`，写错了静默全归兜底档**）：
 
    ```json
@@ -46,8 +46,9 @@ python3 "$KW" stack --repo .
 
    按序匹配、末档兜底；裸模块名要单独列出（`"app"` 与 `"app/**"` 都写）。有独立 BFF/网关层的仓库可再加一档。**改了 tiers 要重跑 `entries --write` 再 `pages --write`**——档位记在 entries.json 的组上，只重跑 pages 不会挪目录。单栈仓库不用配，但要在确认点提一句「单栈，不分档」。
 5. **已有知识源**：存在 `openwiki/`、`.qoder/repowiki/`、`knowledge/`、`.wiki/`、`.ua/` 时，逐个问用户「纳入 / 忽略 / 移出版本库」。过期又没有指纹机制的（如 Qoder 导出）建议移出。
+6. **`ignore_globs` 带上本地索引目录**：`.codegraph/`、`graphify-out/`、`.claude/` 要加进 `wiki.json` 的 `ignore_globs`（它就是 `.openwikiignore` 的内容）。否则 OpenWiki 在生成期间检测到源码快照变化（codegraph 文件监听一直在写库），finish 后元数据永远停在 `interrupted`，`doctor` 一直提醒「需要重跑更新」——页面与证据实际都完好，纯假阳性。
 
-给用户看：技术栈、模块表、提议的基础设施路径、提议的分档、你建议的增删、已有知识源的处置表。**停下等确认。**
+给用户看：技术栈、模块表、角色表、提议的分档、你建议的增删、已有知识源的处置表。**停下等确认。**
 
 确认后：
 
@@ -55,7 +56,7 @@ python3 "$KW" stack --repo .
 python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
-`wiki.json` 的字段：`stacks`、`modules`、`infra_globs`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）。
+`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）。
 
 ## 阶段 2 · 扫描功能入口（确认点 ②）
 
@@ -106,12 +107,10 @@ python3 "$KW" cards --repo . --write      # 落盘 knowledge/cards.json
 ## 阶段 5 · 代码模板（确认点 ④ ⑤）
 
 ```bash
-python3 "$KW" template --repo . --write
+python3 "$KW" template --repo .             # 只看不写：模块 × 角色的表、没归角色的文件
 ```
 
-打开 `knowledge/template/README.md`，按 [template.md](template.md) 处理「未归类可达文件」和「缺注释清单」。这一关可能要来回几轮：改 `wiki.json` 或 `NOTES.md` → 重跑 → 再看报告。
-
-多包仓库先看 README 开头的「整包都没有入口的」：这些包自己没有入口、却被入口调到，多半是内部框架层。把包目录加进 `infra_globs` 比逐个文件裁决省事，提议给用户，同意了再改。
+把「模块 × 角色」表和「没归角色的文件」给用户看（长的先按目录归并），按 [template.md](template.md) 过确认点 ④：哪类加角色、哪类不用管，由用户定。改完重跑到剩下的都是用户认下不用管的，再 `--write`。接着是确认点 ⑤：README 的「还没有说明的角色模板」，用户点了才起草补注。这一关可能要来回几轮：改 `wiki.json` 或 `NOTES.md` → 重跑 → 再看报告。
 
 ## 阶段 6 · 接线（确认点 ⑥）
 
@@ -156,7 +155,7 @@ python3 "$KW" cards --repo .
 
 给用户一段"以后怎么用"：
 
-> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡；新增一类入口或用某个基础设施照 `knowledge/template/` 写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-card`）。要给模板补说明，告诉我，我起草后你审。
+> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡；要新增一个 Controller、Service 或别的同类文件，照 `knowledge/template/` 里所属角色的模板写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-card`）。要给模板补说明，告诉我，我起草后你审。
 
 ## 已有一半的仓库怎么修
 
@@ -197,7 +196,8 @@ python3 "$KW" cards --repo .
 |---|---|
 | `CodeGraph 索引缺表/缺列` | CodeGraph 版本与引擎预期不符。`kw.py` 会对路由类入口自动用兜底正则；索引页与模板需要索引，先 `codegraph init -y`，仍不行就按 DEVELOPERS.md 更新适配层 |
 | 索引页里某入口"索引里没有解析出调用" | CodeGraph 没解析出这条调用边，属索引覆盖问题；在索引页里如实呈现，不要脑补 |
-| 模板里"未能去除函数体的节点" | 多是宏或表达式体的边角。打开源文件看一眼，确认残留里没有业务实现；有就告诉用户，把该文件移出 `infra_globs` |
+| 模板里"未能去除函数体的节点" | 多是宏或表达式体的边角。打开源文件看一眼，确认残留里没有业务实现；有就告诉用户，把那个文件加进 `ignore_globs` |
+| 模板的「没归角色的文件」很多 | 多半是按功能分的包，或 `@Component` 这类什么都装的注解。按目录归并后给用户看，由用户定加角色还是不用管 |
 | 链接检查报根绝对路径 | 出在 `openwiki/`，是 agent 写页时的老习惯；让 OpenWiki 用相对路径重写该页 |
 | `cards` 报没有可用的 CodeGraph 索引 | 登记表按入口名认入口，要索引。先 `codegraph init -y` |
-| `cards` 报「认不出的入口」「同名入口散在多个文件」 | 登记表里的写法和 `knowledge/entries/entries.json` 对不上：照索引页里的入口名改；有歧义的写成「文件名::入口名」 |
+| `cards` 报「认不出的入口」「同名入口散在多个文件」 | 登记表里的写法和 `knowledge/entries/entries.json` 对不上：照索引页里的入口名改；有歧义的写成「文件名::入口名」（不同目录下还有同名文件时写全路径） |

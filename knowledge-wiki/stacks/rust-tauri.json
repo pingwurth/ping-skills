@@ -15,16 +15,63 @@
     "**/commands/*.rs",
     "**/*_commands.rs"
   ],
-  "infra_globs": [
-    "**/src-tauri/src/db/**",
-    "**/src-tauri/src/error.rs",
-    "**/src-tauri/src/platform/**",
-    "**/src-tauri/src/config*",
-    "**/src-tauri/src/logging*",
-    "**/src-tauri/src/ipc*",
-    "**/src-tauri/build.rs",
-    "**/src-tauri/capabilities/**",
-    "**/src-tauri/tauri.conf.json"
+  "roles": [
+    {
+      "id": "command",
+      "display": "command 文件（IPC 入口）",
+      "match": [
+        {
+          "entry_kind": [
+            "ipc_command"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "db",
+      "display": "本地存储（db）",
+      "match": [
+        {
+          "glob": [
+            "**/src-tauri/src/db/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "platform",
+      "display": "平台适配（platform）",
+      "match": [
+        {
+          "glob": [
+            "**/src-tauri/src/platform/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "state",
+      "display": "应用状态（state）",
+      "match": [
+        {
+          "glob": [
+            "**/src-tauri/src/state/**",
+            "**/src-tauri/src/state.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "error",
+      "display": "错误类型",
+      "match": [
+        {
+          "glob": [
+            "**/src-tauri/src/error.rs"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

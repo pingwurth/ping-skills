@@ -11,11 +11,6 @@
     ".proto"
   ],
   "suspect_file_glob": [],
-  "infra_globs": [
-    "**/buf.yaml",
-    "**/buf.gen.yaml",
-    "**/buf.work.yaml"
-  ],
   "entries": [
     {
       "kind": "proto_service",

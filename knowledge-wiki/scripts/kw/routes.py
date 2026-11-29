@@ -32,7 +32,7 @@ def tokens(lines):
     """JS/TS 的记号流 → [(行号 0 基, 记号)]。标识符、字符串字面量（连引号）、单字符符号；跳过注释与正则字面量。"""
     text = "\n".join(lines)
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
-    i, n, prev = 0, len(text), ""
+    i, n, prev, prev2 = 0, len(text), "", ""      # prev2 是再前一个记号：`=>` 的最后一个记号是 >，得回头看它前面是不是 =
     while i < n:
         c = text[i]
         if c.isspace():
@@ -57,7 +57,7 @@ def tokens(lines):
             while j < n and (text[j].isalnum() or text[j] in "_$"):
                 j += 1
             tok, i = text[i:j], j
-        elif c == "/" and (prev in _BEFORE_RE):
+        elif c == "/" and (prev in _BEFORE_RE or (prev == ">" and prev2 == "=")):
             j, cls = i + 1, False
             while j < n:
                 if text[j] == "\\":
@@ -72,12 +72,12 @@ def tokens(lines):
                 j += 1
             i = j + 1
             yield (at, "/re/")
-            prev = "/re/"
+            prev2, prev = prev, "/re/"
             continue
         else:
             tok, i = c, i + 1
         yield (at, tok)
-        prev = tok
+        prev2, prev = prev, tok
 
 
 def _is_str(t):
@@ -174,10 +174,12 @@ def _strip_json(text):
                 continue
             if c == q:
                 q = ""
-            out.append(c)
+                out.extend((c, chr(2)))
+            else:
+                out.append(c)
         elif c in "\"'":
             q = c
-            out.append(c)
+            out.extend((chr(1), c))
         elif text[i:i + 2] == "//":
             j = text.find("\n", i)
             i = n if j < 0 else j
@@ -189,7 +191,11 @@ def _strip_json(text):
         else:
             out.append(c)
         i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    def strip(s):
+        return re.sub(r",(\s*[}\]])", r"\1", s)
+
+    parts = "".join(out).split(chr(1))       # chr(1) 开一个字符串、chr(2) 关一个：尾逗号只在那之外去
+    return strip(parts[0]) + "".join(s + strip(rest) for s, _, rest in (p.partition(chr(2)) for p in parts[1:]))
 
 
 def loose_json(text):

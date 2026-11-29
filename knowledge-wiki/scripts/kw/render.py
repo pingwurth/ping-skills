@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from pathlib import Path
 
 from .stacks import load_registry
-from .util import (AGENTS_END, AGENTS_START, ENTRIES_NAME, KW_HOME, KwError, detect_host,
-    gitignored, load_config, read_text, repo_files, write_if_changed,)
+from .util import (AGENTS_END, AGENTS_START, ENTRIES_NAME, KW_HOME, KwError, agents_pointer, bare_line, cr_to_lf, detect_host,
+    entry_groups, eol_of, gitignored, load_config, read_exact, read_text, repo_files, write_if_changed,)
 
 
 MAKE_BLOCK_START = "# knowledge-wiki:start"
@@ -56,10 +55,14 @@ def _fill(text, vars_):
 
 
 def _replace_block(text, start, end, block):
-    if start in text and end in text:
-        i, j = text.index(start), text.index(end) + len(end)
-        return text[:i] + block.rstrip("\n") + text[j:]
-    return text.rstrip("\n") + "\n\n" + block if text.strip() else block
+    """把 start..end 标记块换成 block，新块沿用文件原本的行尾。有 start 却找不到它后面的 end，是标记被手改坏了：不猜，报错。"""
+    i, eol = text.find(start), eol_of(text)
+    if i < 0:
+        return text.rstrip("\r\n") + eol * 2 + block.replace("\n", eol) if text.strip() else block
+    j = text.find(end, i + len(start))        # 只认 start 之后的 end：上方文档里引用了标记原文不算
+    if j < 0:
+        raise KwError("接线文件里 %s 之后找不到 %s：标记被手改坏了，补上 end 标记（或删掉那半截旧块）再重跑" % (start, end))
+    return text[:i] + block.rstrip("\n").replace("\n", eol) + text[j + len(end):]
 
 
 def plan_render(root, files, cfg):
@@ -68,7 +71,7 @@ def plan_render(root, files, cfg):
     mods = cfg.get("modules", [])
     reg = {s["id"]: s for s in load_registry(cfg.get("stacks", []))}
     entries = Path(root) / ENTRIES_NAME
-    groups = json.loads(entries.read_text(encoding="utf-8")).get("groups", []) if entries.exists() else []
+    groups = entry_groups(root) if entries.exists() else []
     plan = []
 
     def put(rel, new):
@@ -80,19 +83,27 @@ def plan_render(root, files, cfg):
     auto = ("托管在 GitHub：可以接 OpenWiki 官方的 GitHub Actions 工作流自动更新；本地仍以 `--refresh` 为准。"
             if host == "github" else "托管不在 GitHub（%s）：没有官方 CI 可接，保鲜只在本地跑。" % host)
     agents = Path(root) / "AGENTS.md"
-    old = agents.read_text(encoding="utf-8") if agents.exists() else ""
+    old = read_exact(agents) if agents.exists() else ""
     put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, _fill(_template("agents-block.md"), {"automation": auto})))
     cm = Path(root) / "CLAUDE.md"
     if cm.exists():
-        text = cm.read_text(encoding="utf-8")
-        if "@AGENTS.md" not in text:
-            put("CLAUDE.md", text.rstrip("\n") + "\n\n## 知识库入口\n\n%s\n@AGENTS.md\n" % CLAUDE_MARK)
+        text = read_exact(cm)
+        if not agents_pointer(text):          # 只认 `@AGENTS.md` 独占一行、且不在围栏里（体检查的也是它）
+            eol = eol_of(text)
+            at = bare_line(text, CLAUDE_MARK)
+            if at >= 0:                      # 那一节还在、只是指针行没了：把这一行补回标记后面，不再追加一节
+                ls = cr_to_lf(text).split("\n")
+                ls.insert(at + 1, "@AGENTS.md" + ("\r" if ls[at].endswith("\r") else ""))
+                put("CLAUDE.md", "\n".join(ls))
+            else:                            # 没有标记，或标记只在围栏里当示例：在文末追加一节，指针不能落进围栏
+                put("CLAUDE.md", text.rstrip("\r\n") + eol * 2 + eol.join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
     miss = [e for e in (".codegraph/", "graphify-out/") if not gitignored(root, e)]
     if miss:
         gi = Path(root) / ".gitignore"
-        gtext = gi.read_text(encoding="utf-8") if gi.exists() else ""
-        put(".gitignore", gtext.rstrip("\n") + ("\n" if gtext.strip() else "")
-            + "\n# knowledge-wiki：本地索引\n" + "\n".join(miss) + "\n")
+        gtext = read_exact(gi) if gi.exists() else ""
+        eol = eol_of(gtext)
+        put(".gitignore", gtext.rstrip("\r\n") + (eol if gtext.strip() else "")
+            + eol.join(["", "# knowledge-wiki：本地索引"] + miss + [""]))
 
     counts = {}
     for g in groups:
@@ -136,12 +147,12 @@ def cmd_render(args):
         mk = Path(root) / "Makefile"
         if not mk.exists():
             raise KwError("没有 Makefile，无处加目标")
-        old = mk.read_text(encoding="utf-8")
+        old = read_exact(mk)
         plan.append(("Makefile", _replace_block(old, MAKE_BLOCK_START, MAKE_BLOCK_END, MAKE_BLOCK)))
     out, n_new, n_chg, n_same = [], 0, 0, 0
     for rel, new in plan:
         p = Path(root) / rel
-        old = p.read_text(encoding="utf-8") if p.exists() else ""
+        old = read_exact(p) if p.exists() and new is not None else ""     # 不归我们动的文件（new 为 None）不去读：它是什么编码都不该拦住接线
         if new is None or new == old:
             n_same += 1
             continue
@@ -150,7 +161,8 @@ def cmd_render(args):
         n_chg += 0 if created else 1
         out.append("%s %s" % ("新增" if created else "修改", rel))
         if not args.write:
-            diff = list(difflib.unified_diff(old.split("\n"), new.split("\n"), lineterm="", n=1))
+            diff = list(difflib.unified_diff(old.replace("\r\n", "\n").split("\n"),
+                                             new.replace("\r\n", "\n").split("\n"), lineterm="", n=1))
             for line in diff[2:202]:
                 out.append("    " + line.replace("\t", "    <TAB>"))
             if len(diff) > 202:

@@ -4,28 +4,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import posixpath
 import re
 import shutil
+import sqlite3
 import tempfile
 from pathlib import Path
 
 from .pages import boundary_tags, build_page, first_para, openapi_index, proto_rpc_index
-from .cards import propose_registry
+from .cards import ID_RE, check_registry, entry_index, propose_registry, ref_of
 from .cli import main
 from .brief import upstream
 from .codegraph import Graph, N, open_graph
 from .doctor import check_links, doctor, has_tool
 from .entries import diff_entries, indexer_skipped, scan_entries
-from .evidence import SECTIONS
+from .evidence import SECTIONS, apply_drift, find_window, front_id, lost_sections, parse_refs, inspect, range_hash, text_hash
+from .findings import PENDING, open_section, pending_findings
 from .fixtures import FIXTURE, GO_SAMPLE, JAVA_SAMPLE, PY_SAMPLE, ROUTE_SAMPLE, RUST_SAMPLE, TS_SAMPLE, VUE_OPTIONS_SAMPLE, VUE_SAMPLE
-from .routes import pages_json, resolve_import, route_table, tokens
+from .routes import _strip_json, pages_json, resolve_import, route_table, tokens
+from .roles import (_sig_parts, _split_params, assign_roles, load_roles, pick_representative, rel_dir, rel_path, role_facts,
+    stack_exts, type_decls)
+from .scan import code_chars
 from .skeleton import skeletonize
 from .stacks import detect_modules, detect_stacks, load_registry
 from .stale import openwiki_stale
-from .template import SKEL_SUFFIX, build_template, template_readme
+from .template import SKEL_SUFFIX, build_template, template_readme, unroled_rows
 from .util import (AGENTS_END, AGENTS_START, CARDS_NAME, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME,
-    FINDINGS_NAME, IndexUnavailable, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, TEMPLATE_DIR, detect_host, matches,
-    module_of, repo_files, run, stable_json, write_if_changed,)
+    FINDINGS_NAME, GROUP_SHAPE, IndexUnavailable, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, TEMPLATE_DIR, agents_pointer,
+    call_depth, detect_host, eol_of, entry_groups, gitignored, matches, module_of, repo_files, run, stable_json, write_if_changed,
+    KwError,)
 
 
 class _FakeGraph(Graph):
@@ -125,6 +133,15 @@ def _t_skeleton(ok):
     ok(not re.search(r"BIZ_", text), "py: 函数体去掉")
     ok('"""返回 pong。"""' in text and text.index("返回 pong") < text.index("pass") and "@router.get(\"/ping\")" in text, "py: docstring 与装饰器保留，无 docstring 的补 pass")
     ok("KEEP_CONST" in text and "def tail():" in text and st["unresolved"] == [], "py: 模块级常量保留；行尾带注释的 def 也处理得了")
+    stub = ('"""模块。"""\nclass Port(Protocol):\n    async def get(self, k: str) -> bytes | None: ...\n'
+            '    async def put(\n        self, k: str, v: bytes,\n    ) -> bool:\n        ...\n\n\ndef real():\n    return BIZ_REAL\n')
+    lines = stub.split("\n")
+    g1 = _fn("d/port.py", "method", "get", lines, r"async def get", r"async def get")
+    p1 = _fn("d/port.py", "method", "put", lines, r"async def put\(", r"^\s+\.\.\.$")
+    r1 = _fn("d/port.py", "function", "real", lines, r"^def real", r"return BIZ_REAL")
+    text, st = _skel(stub, "d/port.py", "python", [g1, p1, r1])
+    ok("BIZ_REAL" not in text and st["unresolved"] == [] and st["replaced"] == 1 and text.count("...") == 2,
+       "py: Protocol 的桩（函数体是省略号）算声明，不报「没能去掉」")
     text5, st5 = _skel(RUST_SAMPLE, "d/commands.rs", "rust", [getn, items])
     ok("BIZ_TESTMOD" not in text5 and "mod tests {" in text5 and st5["test_mods"] == 1,
        "rust: 内联测试模块整块折叠，不算基础设施")
@@ -178,6 +195,54 @@ public class DemoProperties {
     ok(text7 == lombok and st7["generated"] == 3 and not st7["unresolved"] and not st7["gaps"],
        "java: Lombok 生成的 equals / getter / setter 没有源码，不当作去不掉的函数体，也不催补注释（%s）" % st7)
 
+    # ---- JS 的正则字面量、跨行的模板串、单引号字符串：里面的括号不是代码，否则函数体被判定在正则或字符串的 } 处闭合
+    lex = "\n".join([
+        "export function clean(s: string) {",
+        "  const u = s.replace(/}/g, '').trim() + BIZ_REGEX;",
+        "  const w = x / y / z + BIZ_DIV;",
+        "  return `${u}",
+        "}; ${BIZ_TEMPLATE}`;",
+        "}",
+        "export function cut(s: string) {",
+        "  return s.replace(')}', '').join(BIZ_QUOTE);",
+        "}",
+        "export function spaced(s: string) {",
+        "  const re = /}/g;",
+        "  return /}/.test(s.replace(re, '')) + BIZ_SPACE;",      # 斜杠前面是空格：最常见的写法
+        "}",
+        "export function pick(s: string) {",
+        "  const x = foo",
+        "  return /}/.test(s) + BIZ_X;",                            # 上一行以标识符结尾、没有分号：return 仍是关键字
+        "}",
+        "export function pick2(s: string) {",
+        "  const isBad = (t: string) =>",
+        "    /}/.test(t)",
+        "  return isBad(s) + BIZ_Y",                                # 箭头后面换行再接正则
+        "}",
+        "export function noted(s: string) {",
+        "  const a = foo /* c */",
+        "  return /* c */ /}/.test(s) + BIZ_NOTE;",                # 块注释不改变判定：return 隔着注释仍是关键字，后面是正则
+        "}", ""])
+    p, lines = "d/lex.ts", lex.split("\n")
+    text, st = _skel(lex, p, "ts", [_fn(p, "function", "clean", lines, r"^export function clean", r"^}$"),
+                                    _fn(p, "function", "cut", lines, r"^export function cut", r"^}$"),
+                                    _fn(p, "function", "spaced", lines, r"^export function spaced", r"^}$"),
+                                    _fn(p, "function", "pick", lines, r"^export function pick\(", r"^}$"),
+                                    _fn(p, "function", "pick2", lines, r"^export function pick2", r"^}$"),
+                                    _fn(p, "function", "noted", lines, r"^export function noted", r"^}$")])
+    ok("BIZ_" not in text and st["replaced"] == 6 and st["unresolved"] == [],
+       "ts: 正则字面量、跨行模板串、单引号字符串里的括号不是代码，函数体在真正的 } 处闭合（%s）" % st)
+    ok("}" in "".join(c for _, _, c in code_chars(["{ x ` oops", "} BIZ"], 0, 1, "python"))
+       and "}" not in "".join(c for _, _, c in code_chars(["{ x ` oops", "} BIZ"], 0, 1, "ts")),
+       "code_chars: 反引号只在 ts / vue / go 里跨行，别的语言到行尾就复位")
+    pyq = "def tail_q(x='(x'):\n    return BIZ_PYQ + x\n"
+    p, lines = "d/pyq.py", pyq.split("\n")
+    text, st = _skel(pyq, p, "python", [_fn(p, "function", "tail_q", lines, r"^def tail_q", r"return BIZ_PYQ")])
+    ok("BIZ_" not in text and st["unresolved"] == [], "py: 单引号字符串里的括号不是代码（%s）" % st)
+    sc = '<template>\n  <view>BIZ_SC</view>\n</template>\n<script setup lang="ts">\nconst a = BIZ_SCRIPT;\n</script>\n<style scoped />\n'
+    text, _ = _skel(sc, "d/Sc.vue", "vue", [])
+    ok("BIZ_" not in text and "<style scoped />" in text, "vue: 自闭合的空块没有内容可折，也不崩")
+
     # ---- 确定性
     again, _ = _skel(JAVA_SAMPLE, "d/WebConfig.java", "java", [cls, ping, plain, base])
     ok(again == _skel(JAVA_SAMPLE, "d/WebConfig.java", "java", [cls, ping, plain, base])[0], "determinism: 同样输入两遍输出一致")
@@ -197,6 +262,370 @@ def _t_routes(ok):
        "routes: 正则字面量里的斜杠不当成注释（%s）" % toks[-12:])
     ok(pages_json('{\n  // 注释\n  "pages": [{"path": "pages/index/index",},],\n "subPackages": [{"root": "pkg/", "pages": [{"path": "list"}]}]\n}')
        == ["pages/index/index", "pkg/list"], "routes: pages.json 认注释、尾逗号与分包")
+    ok(_strip_json('{"t": "A,}B", "arr": ["a",], // c\n}') == '{"t": "A,}B", "arr": ["a"] \n}',
+       "routes: 去尾逗号、去注释只动字符串外面的")
+    ok(_strip_json("[1, 2,]") == "[1, 2]", "routes: 第一个字符串之前的尾逗号也去")
+
+
+def _t_evidence(ok):
+    """证据的解析与行号漂移、卡片的开头：纯函数，不读仓库。"""
+    base = "knowledge/cards/frontend/app"
+    text = ("[p](../../../../app/%28app%29/page.tsx#L1-L3) 见 `src/a.rs:L2-L2` 与 [a](../../../../src/a.rs#L2-L2)、"
+            "[b](../../../../src/a.rs#L3-L3)；`my dir/Foo.java:L3-L5`\n")
+    refs = parse_refs(text, base)
+    ok([r[:3] for r in refs] == [("app/(app)/page.tsx", 1, 3), ("my dir/Foo.java", 3, 5), ("src/a.rs", 2, 2), ("src/a.rs", 3, 3)],
+       "evidence: 链接里的转义解回来、带空格的反引号路径也认、同一行段的两种写法算一条（%s）" % [r[:3] for r in refs])
+    moved = apply_drift(text, [(("src/a.rs", 2, 2, "", True), 4)], base)
+    ok("`src/a.rs:L4`" in moved and "#L4)" in moved and "L2" not in moved and "#L3-L3)" in moved,
+       "evidence: 行号漂移时同一行段的链接与反引号两种写法都改到")
+    swapped = apply_drift(text, [(("src/a.rs", 2, 2, "", True), 3), (("src/a.rs", 3, 3, "", True), 2)], base)
+    ok(swapped.count("#L3)") == 1 and swapped.count("#L2)") == 1 and "`src/a.rs:L3`" in swapped,
+       "evidence: 两条证据前后互换时各改各的，不会都指到同一行段（%s）" % swapped.strip())
+    head = chr(0xFEFF) + "---\r\nkind: feature_card\r\ncard: demo\r\n---\r\n\r\n## 1. 功能全貌\r\n"
+    ok(front_id(head) == "demo" and lost_sections(head)[0] == "第 2 节 接口", "evidence: 带 BOM、CRLF 的开头也认得出")
+    prose = "见 `a.rs:L10 and b.rs:L20` 与 `x.py:L1\ny.py:L2`"
+    ok(parse_refs(prose, ".") == [], "evidence: 一格反引号里两处引用夹着散文、跨了行的，都不算证据（%s）" % parse_refs(prose, "."))
+    big = ["x%d" % i for i in range(5000)]
+    ok(find_window(big, 1, 1000, range_hash(big, 4001, 5000)) is None          # 1000 × 5000 超过上限：原文在也不找
+       and find_window(big[:2000], 1, 500, range_hash(big, 1501, 2000)) == 1501,  # 500 × 2000 没超：找得到
+       "evidence: 宽引用在大文件里不逐窗口重哈希；没超上限的照常找得到")
+    d = Path(tempfile.mkdtemp(prefix="kw-selftest-wide-"))
+    try:
+        (d / "big.txt").write_text("".join("line %d\n" % i for i in range(5000)), encoding="utf-8")
+        (d / "pct%20dir").mkdir()
+        (d / "pct%20dir" / "a%20b.rs").write_text("1\n2\n3\n", encoding="utf-8")
+        (d / "knowledge/cards").mkdir(parents=True)
+        card, skel = d / "knowledge/cards/w.md", "---\nkind: feature_card\ncard: w\n---\n\n" + "\n".join(
+            "## %d. %s\n\n本功能不涉及。\n" % (i, n) for i, n in enumerate(SECTIONS, 1))
+
+        def note_of(link, span, want="0" * 64, key=None):
+            """写一张只引 link（相对卡片目录）的卡，带着 want 这个旧指纹去看它的现状。"""
+            path = posixpath.normpath(posixpath.join("knowledge/cards", "..", "..", link))
+            text = skel + "见 [b](../../%s#L1-L%d)。\n" % (link, span)
+            LINE_CACHE.clear()
+            card.write_text(text, encoding="utf-8")
+            return inspect(d, "knowledge/cards/w.md", "w",
+                           {"card": text_hash(text), "evidence": {key or "%s:L1-L%d" % (path, span): want}})
+
+        wide = note_of("big.txt", 1000)
+        ok(wide[0] == "stale" and wide[3].startswith("big.txt:L1-L1000 太宽") and "收到 80 行以内" in wide[3],
+           "evidence: 太宽没找与真的变了分开说——前者把引用收窄、行号对上就能恢复，不用整卡重写（%s）" % wide[3])
+        ok(note_of("big.txt", 3)[3] == "big.txt:L1-L3 的内容变了", "evidence: 没超上限、原文找不到的才是内容变了")
+        (d / "huge.txt").write_text("".join("h%d\n" % i for i in range(60000)), encoding="utf-8")      # 60001 行
+        ok("收到 66 行以内" in note_of("huge.txt", 80)[3],
+           "evidence: 大文件里 80 行的引用也会超上限——说明里给的数是这个文件里做得到的（60001 × 66 不超），"
+           "不是一句照做了也没用的「收窄到 80 行」")
+        real = range_hash(["1", "2", "3", ""], 1, 2)
+        ok(note_of("pct%20dir/a%20b.rs", 2, real)[0] == "fresh"
+           and note_of("pct%2520dir/a%2520b.rs", 2, real, "pct%20dir/a%20b.rs:L1-L2")[0] == "fresh",
+           "evidence: 文件名里本来就带 %20 的，原样找得到就不解码；转义过的链接照旧解码")
+        note_of("pct%20dir/a%20b.rs", 2, real)                                     # 卡片里留着手写的、字面 %20 的链接
+        ok(not [f for f in check_links(d, ["knowledge"]) if "a%20b.rs" in f["url"]],
+           "links: 链接检查与证据解析同一条规矩——原样找得到的目标不算坏链，卡片说新鲜、体检就不能说目标不存在")
+    finally:
+        shutil.rmtree(str(d), ignore_errors=True)
+        LINE_CACHE.clear()
+
+
+def _t_registry(ok):
+    """登记表认入口的写法、默认提议的功能 id、入口 id 与索引器取反行：不读仓库的用例。"""
+    def entry(mod):
+        return {"id": mod + "|1", "handler": "UserController::getUser", "file": "src/%s/UserController.java" % mod,
+                "line": 3, "trigger": "GET /u"}
+
+    groups = [{"tier": "t", "module": m, "entries": [entry(m)]} for m in ("a", "b")]
+    index = entry_index(groups)
+    feats, probs = check_registry({"features": [{"id": "x", "title": "X", "entries": [ref_of(entry("a"), index)]}]}, groups)
+    ok(ref_of(entry("a"), index) == "src/a/UserController.java::getUser" and not probs["ambiguous"] and not probs["unknown"]
+       and [g["module"] for g, _ in feats[0]["picked"]] == ["a"],
+       "cards: 不同目录下的同名文件要写全路径「文件路径::入口名」才分得开（%s）" % feats[0]["refs"])
+    _, probs = check_registry({"features": [{"id": "x", "title": "X", "entries": ["UserController.java::getUser"]}]}, groups)
+    ok(len(probs["ambiguous"]) == 1, "cards: 不同目录下还有同名文件时，只写「文件名::入口名」报有歧义")
+    page = lambda i, g: {"id": i, "group": g, "group_name": g.rsplit("/", 1)[-1], "module": ".", "entries": []}   # noqa: E731
+    ids = [f["id"] for f in propose_registry(
+        [page("a", "src/views/订单管理/index.vue"), page("b", "src/views/收货地址/index.vue")], {})["features"]]
+    ok(all(ID_RE.match(i) for i in ids) and len(set(ids)) == 2,
+       "cards: 默认提议的功能 id 只含小写字母、数字、连字符；纯中文的组名分不开时用短哈希（%s）" % ids)
+    d = Path(tempfile.mkdtemp(prefix="kw-selftest-ids-"))
+    try:
+        (d / "Twins.java").write_text('@GetMapping("/x")\nvoid a() {}\n@GetMapping("/x")\nvoid a() {}\n', encoding="utf-8")
+        reg = [{"id": "s", "languages": ["java"], "entries": [
+            {"kind": "http_route", "source": "regex", "file_glob": "**/*.java", "pattern": r'@GetMapping\("(\S+)"\)', "trigger": "GET {m1}"}]}]
+        got, _, _ = scan_entries(d, ["Twins.java"], {"modules": [], "ignore_globs": []}, reg, None)
+        ids = [e["id"] for g in got for e in g["entries"]]
+    finally:
+        shutil.rmtree(str(d), ignore_errors=True)
+        LINE_CACHE.clear()
+    ok(len(ids) == 2 and len(set(ids)) == 2,
+       "entries: 同一条触发在同一文件里出现两次，id 不重复——做差与归功能都不吞掉一条（%s）" % ids)
+    g = _FakeGraph([])
+    g.files = {}
+    _, negs = indexer_skipped(["admin/src/views/build/index.vue", "mysrc/build/util/Foo.java"], {"ignore_globs": []}, g)
+    ok(negs == ["!**/src/views/build/", "!mysrc/build/"],
+       "entries: .gitignore 取反行从名为 src 的那一段起，mysrc/ 这种只含 src 字样的整段放行（%s）" % negs)
+    at_root = [{"tier": "t", "module": m, "entries": [{"id": m + "|1", "handler": "run", "file": f, "line": 1, "trigger": "run"}]}
+               for m, f in ((".", "main.rs"), ("cmd", "cmd/main.rs"))]
+    index = entry_index(at_root)
+    refs = [ref_of(x["entries"][0], index) for x in at_root]
+    feats, probs = check_registry({"features": [{"id": "x", "title": "X", "entries": refs}]}, at_root)
+    ok(refs == ["./main.rs::run", "cmd/main.rs::run"] and [g["module"] for g, _ in feats[0]["picked"]] == [".", "cmd"]
+       and not probs["ambiguous"] and not probs["unknown"],
+       "cards: 仓库根下的文件与别处的同名文件分不开时写 ./main.rs::入口名——它的全路径与文件名是同一个写法（%s）" % refs)
+    ok(eol_of("a\nb\nc\r\nd\n") == "\n" and eol_of("a\r\nb\r\nc\n") == "\r\n" and eol_of("a\r\nb\r\n") == "\r\n"
+       and eol_of("a\r\nb") == "\r\n" and eol_of("") == "\n",
+       "util: 行尾按多数行算——LF 为主混一行 CRLF 的算 LF，CRLF 为主、末行被 LF 工具追加过的算 CRLF")
+    ok(agents_pointer("# x\n\n@AGENTS.md\n") and not agents_pointer("# 提一句 @AGENTS.md 的写法\n")
+       and not agents_pointer("see" + chr(12) + "@AGENTS.md") and not agents_pointer("")
+       and agents_pointer("# proj\r\r@AGENTS.md\r") and not agents_pointer("```\n@AGENTS.md\n```"),
+       "util: CLAUDE.md 的指针只认 `@AGENTS.md` 独占一行——只按真换行分行（夹个换页符不算），只有 CR 的也认，"
+       "``` 围栏里的示例不算")
+    try:
+        call_depth({"call_depth": "all"})
+        cd = ""
+    except KwError as e:
+        cd = str(e)
+    ok(call_depth({}) == 3 and call_depth({"call_depth": "2"}) == 2 and "call_depth" in cd,
+       "util: call_depth 手改成非数字时给一句话，pages / template / brief 不裸崩")
+    d = Path(tempfile.mkdtemp(prefix="kw-selftest-misc-"))
+    try:
+        (d / ".gitignore").write_bytes(b"**/.codegraph/**/\ngraphify-out/**/\n")
+        (d / "knowledge/entries").mkdir(parents=True)
+        (d / "knowledge/cards").mkdir()
+        bad = ""
+        empty = dict({k: "" for k in GROUP_SHAPE}, entries=[], files=[])          # 键都在、类型都对，就是组里没有入口
+        for body in ('{"groups": [{}]}', '{"groups": [{"entries": []}]}', '{"groups": [{"entries": [{"handler": null}]}]}',
+                     stable_json({"groups": [empty]})):
+            (d / ENTRIES_NAME).write_text(body, encoding="utf-8")      # 手改瘦身过的入口索引：组缺键、入口缺键、值的类型不对、空组
+            try:
+                entry_groups(d)
+            except KwError as e:
+                bad += str(e)
+        ok(gitignored(d, ".codegraph/") and gitignored(d, "graphify-out/") and bad.count("形状不对") == 4,
+           "util: .gitignore 的 **/ 前缀、/** 与 /**/ 后缀都算同一项；入口索引缺键、类型不对、空组都给一句话，不给 KeyError / IndexError 堆栈（%s）"
+           % bad[:60])
+        (d / FINDINGS_NAME).write_bytes(b"| a | b |\r\n")
+        open_section(d, ["x"])
+        crlf = (d / FINDINGS_NAME).read_bytes()
+        gbk = b"| a | " + "（待补）".encode("gbk") + b" | | | |\n"       # GBK 的清单里留着没填的行
+        (d / FINDINGS_NAME).write_bytes(gbk)
+        refused = ""
+        for attempt in (lambda: open_section(d, ["y"]), lambda: pending_findings(d, {"a"}, {"a"})):
+            try:
+                attempt()
+            except KwError as e:
+                refused += str(e)
+        ok(crlf.startswith(b"| a | b |\r\n") and crlf.count(b"\n") == crlf.count(b"\r\n")
+           and ("| x | %s |" % PENDING).encode("utf-8") in crlf,
+           "findings: 问题清单是 CRLF 的，追加的一节也是 CRLF（%r）" % crlf[-40:])
+        ok(refused.count("读不了") == 2 and (d / FINDINGS_NAME).read_bytes() == gbk,
+           "findings: 问题清单不是 UTF-8——写的路径报错、一个字节不动；只读的路径也报「读不了」，"
+           "不把解码出的替换符当成「已填」而给出没事的假结论")
+        (d / FINDINGS_NAME).write_bytes("| a | b |\r## 第 1 批 · x\r".encode("utf-8"))       # 只有 CR 的旧行尾
+        open_section(d, ["y"])
+        cr = (d / FINDINGS_NAME).read_bytes()
+        ok(b"\r" not in cr and "第 2 批".encode("utf-8") in cr,
+           "findings: 只有 CR 的旧式行尾统一成 LF，批号接着往下数、不重复（%r）" % cr[-50:])
+        (d / FINDINGS_NAME).write_bytes(("| a | %s | | | |\r| b | %s | | | |\r" % (PENDING, PENDING)).encode("utf-8"))
+        ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["a", "b"],
+           "findings: 只有 CR 的行尾，读路径也分行——每一行的待补都认得出，不把后面的行并进第一行")
+        (d / "Order.java").write_text("a\nb\nc\n", encoding="utf-8")
+        ol = ["a", "b", "c"]
+        late, early = _fn("Order.java", "route", "/x", ol, r"^c$", r"^c$"), _fn("Order.java", "route", "/x", ol, r"^a$", r"^a$")
+        late.lang = early.lang = "java"
+        g = _FakeGraph([late, early])            # 索引里行号大的那条先插入
+        g.files, g.route_ref, g.calls = {}, {}, {}
+        order, _, _ = scan_entries(d, ["Order.java"], {"modules": [], "ignore_globs": []}, [{"id": "s", "languages": ["java"], "entries": [
+            {"kind": "http_route", "source": "route", "fallback": {"file_glob": "**/*.none", "pattern": "NEVER", "trigger": "{line}"}}]}], g)
+        numbered = {e["line"]: e["id"].rsplit("|", 1)[-1] for x in order for e in x["entries"]}
+        (d / "Dup.ts").write_text('app.get("/users", h)\n', encoding="utf-8")
+        both = [{"id": s, "languages": ["typescript"], "entries": [
+            {"kind": "http_route", "source": "regex", "file_glob": "**/*.ts", "pattern": r'\.get\("(\S+)"', "trigger": "GET {m1}"}]}
+            for s in ("stA", "stB")]                  # 两个同语言的栈都认下同一条入口
+        twice, _, _ = scan_entries(d, ["Dup.ts"], {"modules": [], "ignore_globs": []}, both, None)
+        across = sorted(e["id"].rsplit("|", 1)[-1] for x in twice for e in x["entries"])
+    finally:
+        shutil.rmtree(str(d), ignore_errors=True)
+        LINE_CACHE.clear()
+    ok(numbered == {1: "/x", 3: "/x#2"},
+       "entries: 编号按行号排，不看索引里的插入顺序——索引重建后裸 id 与 #2 不对调（%s）" % numbered)
+    ok(across == ["GET /users", "GET /users#2"],
+       "entries: 两个栈认下同一条入口时 id 也不重复——编号跨组统一，做差与归功能才不吞掉一条（%s）" % across)
+
+
+class _cached(object):
+    """把手写的文件塞进行缓存：roles 的函数只读缓存里的行。用完清掉。"""
+
+    def __init__(self, texts):
+        self.texts = texts
+
+    def __enter__(self):
+        LINE_CACHE.update({p: t.split("\n") for p, t in self.texts.items()})
+
+    def __exit__(self, *exc):
+        for p in self.texts:
+            LINE_CACHE.pop(p, None)
+
+
+def _t_roles(ok):
+    """认角色、选代表、统计同类的共识：手写的文件和节点，不碰磁盘上的索引。"""
+    reg = [{"id": "java-spring", "entry_exts": [".java", ".kt"], "roles": [
+        {"id": "controller", "display": "Controller", "match": [{"annotations": ["RestController"]}]},
+        {"id": "service", "display": "Service", "match": [{"annotations": ["Service"]}]}]},
+        {"id": "ts-fastify", "entry_exts": [".ts"], "roles": [
+            {"id": "route", "display": "路由文件", "match": [{"entry_kind": ["http_route"]}]}]}]
+
+    # ---- 顶层类型
+    src = "\n".join([
+        "package demo;", "", "import x.y.Z;", "", "/** 说明里的 @param 不算注解 */",
+        "@org.springframework.web.bind.annotation.RestController", '@RequestMapping(value = "/a",', '        produces = "application/json")',
+        "public class AController {", "    @Deprecated", "    static class Inner {}", "}", "",
+        "record Point(int x, int y) implements Comparable<Point> {", "}", "",
+        "interface Port extends Base, Other {", "}", "", "enum State {", "    ON", "}", "",
+        "@Service class SameLine {}", "data class Foo(val a: String) : Base(), Iface", ""])
+    ds = type_decls(src.split("\n"))
+    ok([(d["kind"], d["name"]) for d in ds] == [("class", "AController"), ("record", "Point"), ("interface", "Port"), ("enum", "State"),
+                                                 ("class", "SameLine"), ("class", "Foo")],
+       "roles: 顶格的 class / record / interface / enum 都认得出，缩进的嵌套类型不算（%s）" % [(d["kind"], d["name"]) for d in ds])
+    ok(ds[0]["anns"] == ["RestController", "RequestMapping"] and ds[0]["line"] == 9 and ds[0]["public"] and ds[0]["supers"] == [],
+       "roles: 注解取声明上方的（带多行参数、限定名），说明里的 @param 不算")
+    ok(ds[1]["supers"] == ["Comparable"] and ds[2]["supers"] == ["Base", "Other"] and ds[4]["anns"] == ["Service"]
+       and not ds[4]["public"] and ds[5]["supers"] == ["Base", "Iface"] and ds[5]["anns"] == [],
+       "roles: 继承与实现的类型名（泛型参数里的 extends 不算）；与声明同一行的注解、Kotlin 的冒号也认")
+
+    # ---- 读角色
+    rm = load_roles({"roles": [{"id": "service", "stack": "java-spring", "display": "Svc", "match": [{"annotations": ["Component"]}]},
+                               {"id": "model", "stack": "java-spring", "match": [{"decl": ["record"]}]}]}, reg)
+    ok([r["id"] for r in rm["java-spring"]] == ["controller", "service", "model"] and rm["java-spring"][1]["display"] == "Svc"
+       and rm["java-spring"][1]["match"] == [("annotations", ["Component"])] and rm["java-spring"][0]["stack"] == "java-spring",
+       "roles: wiki.json 里 id 相同的覆盖默认角色，其余追加在该栈默认角色后面")
+    errs = []
+    for bad in ({"id": "X", "stack": "java-spring", "match": [{"glob": "**"}]},
+                {"id": "x", "stack": "nope", "match": [{"glob": "**"}]},
+                {"id": "x", "stack": "java-spring", "match": [{"colour": "red"}]},
+                {"id": "x", "stack": "java-spring", "match": [{"suffix": "("}]},
+                {"id": "x", "stack": "java-spring", "match": []},
+                {"id": "x", "match": [{"glob": "**"}]}):
+        try:
+            load_roles({"roles": [bad]}, reg)
+            errs.append("(没报错)")
+        except KwError as e:
+            errs.append(str(e))
+    ok(len(errs) == 6 and all("roles" in e and "没报错" not in e for e in errs),
+       "roles: id 不合法、栈没认出、认法不认识、正则写错、没有认法、没说哪个栈——各报一句话（%s）" % errs)
+
+    # ---- 圈同类
+    texts = {"svc/api/AController.java": "@RestController\nclass AController {\n}\n",
+             "svc/api/Both.java": "@RestController\n@Service\nclass Both {\n}\n",
+             "svc/api/AControllerTest.java": "@RestController\nclass AControllerTest {\n}\n",
+             "svc/app/Svc.java": "@Service\nclass Svc {\n}\n",
+             "svc/model/Pt.java": "record Pt(int x) {\n}\n",
+             "svc/web/Other.java": "class Other {\n}\n",
+             "svc/web/Routes.ts": "export const r = 1;\n",
+             "svc/tool.py": "def f():\n    pass\n"}
+    cfg = {"modules": [{"path": "svc", "stacks": ["java-spring", "ts-fastify"]}, {"path": "pkg", "stacks": []}]}
+    rm2 = load_roles({"roles": [{"id": "model", "stack": "java-spring", "match": [{"decl": ["record"]}]}]}, reg)
+    with _cached(texts):
+        mem, un, sk = assign_roles(".", sorted(texts), cfg, rm2, stack_exts(reg), set(texts), {"svc/web/Routes.ts": {"http_route"}})
+    files_of = lambda mid: mem[("svc", mid)]["files"]
+    ok(files_of("controller") == ["svc/api/AController.java", "svc/api/Both.java"] and files_of("model") == ["svc/model/Pt.java"]
+       and files_of("route") == ["svc/web/Routes.ts"] and files_of("service") == ["svc/app/Svc.java"]
+       and sorted(mem) == [("svc", "controller"), ("svc", "model"), ("svc", "route"), ("svc", "service")],
+       "roles: 注解、声明形式、入口种类各认各的；一个文件只归第一个认它的角色；测试用例不进模板")
+    ok(un == {"svc": {"web": ["svc/web/Other.java"]}} and dict(sk["svc"]) == {".py": 1},
+       "roles: 没人认的进「没归角色」；语言不属于这个模块认出的栈的只记个数（%s %s）" % (un, sk))
+    ok(rel_path("svc/api/a/F.java", "svc") == "api/a/F.java" and rel_path("x/F.java", ".") == "x/F.java", "roles: 模块相对路径")
+
+    # ---- 选代表
+    tA, tB, tC = "function a() {}\n", "function b() {}\nfunction bb() {}\n", "function c() {}\nfunction cc() {}\nfunction ccc() {}\n"
+
+    def mk(path, text, names, doc=""):
+        return [_fn(path, "function", n, text.split("\n"), r"function %s\(" % n, r"\}$", doc=doc) for n in names]
+    three = ["a/A.ts", "a/B.ts", "a/C.ts"]
+    with _cached({"a/A.ts": tA, "a/B.ts": tB, "a/C.ts": tC}):
+        bare = _FakeGraph(mk("a/A.ts", tA, ["a"]) + mk("a/B.ts", tB, ["b", "bb"]) + mk("a/C.ts", tC, ["c", "cc", "ccc"]))
+        ok(pick_representative(".", three, bare) == "a/B.ts", "roles: 都没有注释时，取函数数最接近中位数的")
+        docd = _FakeGraph(mk("a/A.ts", tA, ["a"]) + mk("a/B.ts", tB, ["b", "bb"]) + mk("a/C.ts", tC, ["c", "cc", "ccc"], doc="有说明"))
+        ok(pick_representative(".", three, docd) == "a/C.ts", "roles: 有注释的符号最多的优先")
+    with _cached({"a/A.ts": tA, "a/Z.ts": tA.replace("a()", "z()")}):
+        tie = _FakeGraph(mk("a/A.ts", tA, ["a"]) + mk("a/Z.ts", tA.replace("a()", "z()"), ["z"]))
+        ok(pick_representative(".", ["a/Z.ts", "a/A.ts"], tie) == "a/A.ts", "roles: 都一样时按路径字典序")
+
+    # ---- 统计共识与变体
+    ok(_sig_parts('ResponseEntity<M> (@RequestHeader(value = "a,b") String t, Map<String, X> m)') == (
+        '@RequestHeader(value = "a,b") String t, Map<String, X> m', "ResponseEntity<M>", "")
+       and _split_params('@RequestHeader(value = "a,b") String t, @Value("${x:y}") String v, Map<String, X> m') == [
+           '@RequestHeader(value = "a,b") String t', '@Value("${x:y}") String v', "Map<String, X> m"],
+       "roles: 签名按最外层括号切开，注解参数、字符串、泛型里的逗号不算")
+    J1 = ('@RestController\n@RequestMapping("/one")\npublic class One {\n'
+          '    public One(AService a, @Value("${t:}") String token) {\n    }\n'
+          '    @GetMapping("/a")\n    public ResponseEntity<Map<String, Object>> get(@RequestParam String q) {\n        return null;\n    }\n}\n')
+    J2 = ('@RestController\n@Validated\npublic class Two {\n    public Two(BStore b) {\n    }\n'
+          '    @PatchMapping("/b")\n    public void patch() {\n    }\n'
+          '    @Override\n    public String toString() {\n        return "";\n    }\n}\n')
+    J3 = '@RestController\npublic class Three {\n    public Three(CService c) {\n    }\n}\n'
+    nodes = []
+    for path, text, names in (("m/One.java", J1, ["One", "get"]), ("m/Three.java", J3, ["Three"]), ("m/Two.java", J2, ["Two", "patch", "toString"])):
+        for n in names:
+            node = _fn(path, "method", n, text.split("\n"), r"    public .*\b%s\(" % n, r"^    \}$")
+            node.sig = {"One": '(AService a, @Value("${t:}") String token)', "get": "ResponseEntity<Map<String, Object>> (@RequestParam String q)",
+                        "Three": "(CService c)", "Two": "(BStore b)", "patch": "void ()", "toString": "String ()"}[n]
+            nodes.append(node)
+    deco = {n.id: {a} for n, a in zip(nodes, ["", "GetMapping", "", "", "PatchMapping", "Override"]) if a}
+    js = ["m/One.java", "m/Three.java", "m/Two.java"]
+    with _cached(dict(zip(js, [J1, J3, J2]))):
+        facts = dict(role_facts(".", ".", js, "m/One.java", _FakeGraph(nodes), deco, [("m/One.java", '@GetMapping("/a")')]))
+    ok(facts["类注解"] == ["@RestController 3/3", "@RequestMapping 1/3", "@Validated 1/3"] and facts["类型"] == ["class 3/3"],
+       "roles: 类注解几个里几个（%s）" % facts["类注解"])
+    ok(facts["注入"] == ["*Service 2/3", "其它 2 项不足 2 个"], "roles: 注入按类型名归类，只出现一次的并起来（%s）" % facts["注入"])
+    ok(facts["函数注解"] == ["@GetMapping 1", "@PatchMapping 1"] and facts["参数注解"] == ["@RequestParam 1", "@Value 1"]
+       and facts["返回类型"] == ["ResponseEntity 1", "String 1", "void 1"],
+       "roles: 函数注解不算 @Override；参数注解、返回类型（Java 的返回类型写在括号前）（%s）" % facts)
+    ok(facts["入口方法"] == [] and facts["代表里没有的写法"] == [
+        "方法上 @PatchMapping 1 处（m/Two.java:L7）", "类上 @Validated 1 处（m/Two.java:L2）"],
+       "roles: 代表里没有的写法带出处；有注解可数时入口方法不重复列（%s）" % facts["代表里没有的写法"])
+    t = "export function a(): Promise<X> {\n}\nexport function b(): string {\n}\n"
+    g = "func Ctx(ctx context.Context) (int, error) {\n}\n"
+    r = "#[tauri::command]\npub fn open() -> Result<()> {\n}\n"
+    tn = mk("r/a.ts", t, ["a", "b"])
+    tn[0].sig, tn[1].sig = "(): Promise<X>", "(): string"
+    gn = _fn("r/c.go", "function", "Ctx", g.split("\n"), r"^func Ctx", r"^\}$")
+    gn.sig = "(ctx context.Context) (int, error)"
+    rn = _fn("r/d.rs", "function", "open", r.split("\n"), r"^pub fn open", r"^\}$")
+    rn.sig, rn.deco = "() -> Result<()>", ["tauri::command"]
+    with _cached({"r/a.ts": t, "r/c.go": g, "r/d.rs": r}):
+        mixed = ["r/a.ts", "r/c.go", "r/d.rs"]
+        f2 = dict(role_facts(".", ".", mixed, "r/a.ts", _FakeGraph(tn + [gn, rn]), {}, [("r/a.ts", "GET /x"), ("r/a.ts", "POST /y")]))
+        f3 = dict(role_facts(".", ".", mixed[:2], "r/a.ts", _FakeGraph(tn + [gn]), {}, [("r/a.ts", "GET /x"), ("r/a.ts", "POST /y")]))
+    ok(f2["函数注解"] == ["#[tauri::command] 1"] and f2["返回类型"] == ["(多值) 1", "Promise 1", "Result 1", "string 1"]
+       and f2["入口方法"] == [] and f3["入口方法"] == ["GET 1", "POST 1"],
+       "roles: TS / Go / Rust 的签名写法各不相同；Rust 的属性按 #[x] 记；没有注解可数时列入口方法（%s）" % f2)
+
+    # ---- 手改残留的光杆 @、一行多注解、嵌套泛型、模块根下的文件
+    ok([d["name"] for d in type_decls(["@", "public class Foo {", "}"])] == ["Foo"]
+       and type_decls(["@Service", "@", "public class S {", "}"])[0]["ann_at"] == {"Service": 1}
+       and type_decls(["@Foo(1)", "@A @B", "public class C {", "}"])[0]["ann_at"] == {"A": 2, "B": 2, "Foo": 1},
+       "roles: 光杆的 @（合并冲突的残留）不崩，也不抢别的注解的行号；一行写几个注解，各记各的行号")
+    sneaky = type_decls(['@DS(Mapper.DATA_SOURCE) // 先开启 @Transactional 事务', '@PreAuthorize("@ss.hasPermission(\'x\')")',
+                         "public class S {", "}"])[0]
+    ok(sneaky["anns"] == ["DS", "PreAuthorize"] and sneaky["ann_at"] == {"DS": 1, "PreAuthorize": 2},
+       "roles: 注解行尾的说明、注解参数的字符串里提到的 @X 不是注解——不计数，证据也不指到一行其实没有它的代码上")
+    ok(type_decls(["class Foo implements Registry<Map<String, Integer>> {", "}"])[0]["supers"] == ["Registry"],
+       "roles: 嵌套的泛型一遍一遍剥干净，Map 不漏进「继承/实现」")
+    ok(rel_dir("svc/Main.java", "svc") == "." and rel_dir("svc/api/A.java", "svc") == "api",
+       "roles: 模块根下的文件，目录是 `.`，不是文件名")
+    two = [{"id": "va", "entry_exts": [".vue", ".nvue"], "roles": [
+        {"id": "page", "display": "页面", "match": [{"entry_kind": ["page_route", "page_file"]}]}]},
+        {"id": "vb", "entry_exts": [".vue", ".nvue"], "roles": [
+            {"id": "page", "display": "页面", "match": [{"entry_kind": ["page_route"]}]}]}]
+    page = "<template>\n  <view />\n</template>\n"
+    with _cached({"m/A.vue": page, "m/N.nvue": page}):
+        mem3, un3, sk3 = assign_roles(".", ["m/A.vue", "m/N.nvue"], {"modules": [{"path": "m", "stacks": ["va", "vb"]}]},
+                                      load_roles({}, two), stack_exts(two), {"m/A.vue", "m/N.nvue"},
+                                      {"m/A.vue": {"page_file"}, "m/N.nvue": {"page_route"}})
+    ok(sorted(mem3) == [("m", "page")] and mem3[("m", "page")]["files"] == ["m/A.vue", "m/N.nvue"]
+       and mem3[("m", "page")]["role"]["match"] == [("entry_kind", ["page_route", "page_file"])] and not un3 and not sk3,
+       "roles: 几个栈都定义的角色（page）留排在前面的栈的定义，后面的栈不覆盖；.nvue 页面不会被整个丢掉（%s %s %s）"
+       % (sorted(mem3), un3, sk3))
 
 
 def _t_repo(ok, with_index):
@@ -320,6 +749,18 @@ def _t_repo(ok, with_index):
                 graph = None
             ok(graph is not None, "index: 夹具仓建起了 CodeGraph 索引")
             if graph is not None:
+                def locked(self):                 # codegraph sync 正写库时，读方在 _load 的查询上撞到 database is locked
+                    raise sqlite3.OperationalError("database is locked")
+                real_load, guarded = Graph._load, ""
+                Graph._load = locked
+                try:
+                    open_graph(root)
+                except IndexUnavailable as e:
+                    guarded = str(e)
+                finally:
+                    Graph._load = real_load
+                ok("database is locked" in guarded,
+                   "codegraph: 读索引途中出错也归成 IndexUnavailable——兜底正则与一句话诊断才接得上，不给裸堆栈")
                 groups, suspects, skipped = scan_entries(root, files, cfg, load_registry(ids), graph)
                 got = {}
                 for g in groups:
@@ -410,6 +851,9 @@ def _t_repo(ok, with_index):
                     write_if_changed(d / g["page"], texts[g["id"]])
                 jpage = [g for g in groups if g["file"].endswith("PingController.java")][0]
                 tj = texts[jpage["id"]]
+                ghost = dict(jpage, entries=[dict(jpage["entries"][0], handler_id="gone", has_doc=True)])
+                ok("- `PingController::ping`：回 pong。" not in build_page(root, ghost, graph, cfg, ctx),
+                   "pages: 索引重建后对不上的节点不列说明，也不崩")
                 ok("| `GET /ping` |" in tj and "`pong`" in tj and "PingService.java" in tj, "pages: Java 索引页有入口清单与调用链")
                 ok("PingControllerTest.java" in tj, "pages: 认出调用边能到达的测试")
                 ok("OpenAPI `ping`" in tj, "pages: 对上 OpenAPI operation")
@@ -430,26 +874,37 @@ def _t_repo(ok, with_index):
                 ok(any("%28group%29/info/page.tsx" in t for t in texts.values()),
                    "pages: 路径里的括号、空格在链接里转义（Next 的路由分组目录）")
 
-                out, stats = build_template(root, files, cfg, graph, groups)
-                stats["outputs"] = sorted(out)
+                out, stats = build_template(root, files, cfg, graph, groups, load_registry(ids))
                 out[TEMPLATE_DIR + "/README.md"] = template_readme(stats)
-                sk = out["%s/infra/svc/src/main/java/demo/infra/config/WebConfig.java%s" % (TEMPLATE_DIR, SKEL_SUFFIX)]
-                ok("BIZ_WIRE" not in sk and "class WebConfig" in sk and "TODO(实现)" in sk, "template: 基础设施骨架去掉了函数体")
-                ok(not any("WebConfigTest.java" in k for k in out), "template: 测试用例不算基础设施，哪怕它落在基础设施路径下")
-                ex = [k for k in out if "/entries/java-spring--http_route--" in k][0]
-                ok('ping()' in out[ex] and "BIZ_CONTROLLER" not in out[ex] and "BIZ_HELPER" not in out[ex] and "@GetMapping" in out[ex],
-                   "template: Java 入口样板留注解与签名")
-                ex = [k for k in out if "/entries/ts-fastify--http_route--" in k][0]
-                ok('app.get("/ping"' in out[ex] and "BIZ_ROUTE" not in out[ex], "template: TS 入口样板留路由注册、去回调体")
-                ex = [k for k in out if "/entries/go-http--http_route--" in k][0]
-                ok('mux.HandleFunc("GET /healthz"' in out[ex] and "BIZ_GO" not in out[ex], "template: Go 入口样板留路由表")
-                for vex in [k for k in out if "/entries/ts-vue--" in k]:
-                    ok("BIZ_" not in out[vex], "template: Vue 入口样板 %s 没有业务代码" % vex.rsplit("/", 1)[-1])
+                got = {(r["module"], r["id"]): out[r["output"]] for r in stats["roles"]}
+                stack_of = {(r["module"], r["id"]): r["stack"] for r in stats["roles"]}
+                sk = got[("svc", "config")]
+                ok("BIZ_WIRE" not in sk and "class WebConfig" in sk and "TODO(实现)" in sk and "同类 1 个" in sk,
+                   "template: 角色模板里代表文件的函数体换成了 TODO")
+                ok(not any("WebConfigTest.java" in k or "/src/test/" in k for k in got.values()), "template: 测试不进角色模板")
+                ex = got[("svc", "controller")]
+                ok('ping()' in ex and "BIZ_CONTROLLER" not in ex and "BIZ_HELPER" not in ex and "@GetMapping 1" in ex
+                   and "@RestController 1/1" in ex, "template: Java 的 Controller 模板留注解与签名，文件头是同类的共识")
+                ex = got[("svc", "grpc")]
+                ok("rpc(" in ex and "BIZ_GRPC" not in ex, "template: gRPC 服务按「继承 ImplBase」认角色，去掉函数体")
+                ex = got[("svc", "service")]
+                ok("class VersionService" in ex and 'return "v1"' not in ex and "@Transactional 1" in ex and "@Service 2/2" in ex
+                   and "demo/api/PingService.java" in ex,
+                   "template: 同类 2 个——有注释的当代表，另一个列在文件末尾")
+                ok('app.get("/ping"' in got[("web", "route")] and "BIZ_ROUTE" not in got[("web", "route")],
+                   "template: TS 路由文件留路由注册、去回调体")
+                ok('mux.HandleFunc("GET /healthz"' in got[("api", "transport")] and "BIZ_GO" not in got[("api", "transport")],
+                   "template: Go 的路由装配留路由表")
+                vue = [k for k in got if stack_of[k] == "ts-vue"]
+                ok(vue and all("BIZ_" not in got[k] for k in vue), "template: Vue 的 %d 份角色模板都没有业务代码" % len(vue))
                 rtext, _ = skeletonize(root, "admin/src/router/index.ts", graph, "ts", {"notes": {}, "reach": {}, "usable": set(files)})
                 ok('{ path: "/", name: "Dashboard"' in rtext and "component: DashboardView" in rtext,
                    "template: Vue 路由表骨架留路由")
-                rex = out[TEMPLATE_DIR + "/entries/ts-vue--page_file--ReportsView.vue" + SKEL_SUFFIX]
-                ok("<!-- TODO(实现)" in rex and "报表页" in rex, "template: .vue 页面也出入口样板，模板折成一行")
+                pages = [k for k in got if k[1] == "page"]
+                ok(pages and any("<!-- TODO(实现)" in got[k] for k in pages), "template: .vue 页面的角色模板把 template / style 折成一行")
+                ok("DashboardView.vue" in got[("admin", "page")] and ("admin", "router") in got
+                   and not any("views/DashboardView.vue" in f for _, _, fs in unroled_rows(stats["unroled"]) for f in fs),
+                   "template: 路由挂上的页面组件归「页面」角色、路由表归「路由表」角色——入口种类记在处理函数所在的文件上，不是路由表上")
                 vctx = {"notes": {}, "reach": {}, "usable": set(files)}
                 vtext, vst = skeletonize(root, "admin/src/views/DashboardView.vue", graph, "vue", vctx)
                 ok("BIZ_" not in vtext and "<!-- TODO(实现)" in vtext and vst["unresolved"] == [],
@@ -461,30 +916,40 @@ def _t_repo(ok, with_index):
                    "pages: 索引没解析出处理函数的入口，索引页列出按导入串找的直接依赖")
                 ups, _ = upstream(root, files, cfg, graph, ["useStats"], set(), cap=60)
                 ok(any(f.endswith("views/DashboardView.vue") for f, *_ in ups["useStats"]), "upstream: .vue 文件也进上游调用点")
-                ex = [k for k in out if "/entries/ts-react--page_route--" in k][0]
-                ok('path: "/settings"' in out[ex] and "BIZ_HOME" not in out[ex], "template: React 入口样板留路由表、去函数体")
-                ok(TEMPLATE_DIR + "/infra/ui/src/api/client.ts" + SKEL_SUFFIX in out, "template: 前端 api 客户端算基础设施")
+                _, uts = upstream(root, files, cfg, graph, ["pong"], set(), cap=60)
+                ok(uts.get("pong", {}).get("svc/src/test/java/demo/api/PingControllerTest.java") == 1,
+                   "upstream: 入口名在测试文件里的出处另算一类线索，brief 的「测试里另有」才出得来（%s）" % uts)
+                react = [k for k in got if stack_of[k] == "ts-react"]
+                ok(("ui", "page") in got and ("ui", "hook") in got and ("ui", "api") in got and all("BIZ_" not in got[k] for k in react),
+                   "template: React 的页面、hook、接口客户端各成角色，没有业务代码")
                 rd = out[TEMPLATE_DIR + "/README.md"]
-                ok("`bot/**`" in rd and "整包都没有入口" in rd, "template: 自己没有入口、却被入口调到的包，按模块归并并提议整包算基础设施")
-                ok(not any("BIZ_" in v for k, v in out.items() if k.endswith(SKEL_SUFFIX)), "template: 所有骨架里都没有业务代码")
+                ok("| svc | Controller | 1 |" in rd and "没归角色的文件" in rd and "svc/src/main/java/demo/model/Version.java" in rd,
+                   "template: README 第一张表是模块 × 角色，没人认的文件点名（顶层 record）")
+                ok(not any(k.startswith((TEMPLATE_DIR + "/infra/", TEMPLATE_DIR + "/entries/")) for k in out)
+                   and not any("BIZ_" in v for k, v in out.items() if k.endswith(SKEL_SUFFIX)), "template: 只出 roles/，所有模板里都没有业务代码")
                 unparsed, negations = indexer_skipped(files, cfg, graph)
                 ok("admin/src/views/build/index.vue" in unparsed and "!**/src/views/build/" in negations
                    and not [f for f in unparsed if "/build/" not in f and "/vendor/" not in f],
                    "entries: 索引器因为目录名默认忽略而没解析的源文件被点名，并给出 .gitignore 取反行（%s）" % negations)
                 ok(stats["unresolved"] == [], "template: 没有去不掉的函数体")
-                out2, _ = build_template(root, files, cfg, graph, groups)
+                out2, _ = build_template(root, files, cfg, graph, groups, load_registry(ids))
                 ok(out2 == {k: v for k, v in out.items() if k.endswith(SKEL_SUFFIX)}, "template: 两遍输出一致")
 
                 # ---- 带着写盘的完整流程 + 体检
+                # 旧格式的产物（按文件复制的骨架）还列在旧 manifest 里：重跑后要被清掉
+                (d / (TEMPLATE_DIR + "/infra/legacy")).mkdir(parents=True)
+                (d / (TEMPLATE_DIR + "/infra/legacy/X.java.tmpl")).write_text("// 旧产物\n", encoding="utf-8")
+                (d / (TEMPLATE_DIR + "/manifest.json")).write_text(
+                    stable_json({"kw_version": KW_VERSION, "files": [TEMPLATE_DIR + "/infra/legacy/X.java.tmpl"]}), encoding="utf-8")
                 for argv in (["entries", "--write"], ["pages", "--write"], ["template", "--write"]):
                     with contextlib.redirect_stdout(io.StringIO()):
                         rc = main(argv + ["--repo", str(d)])
                     ok(rc == 0, "%s --write: 退出码 0" % argv[0])
                 # --write 必须真的落盘，不能只打报告（曾经因为提前 return 变成空操作）
                 ok((d / (TEMPLATE_DIR + "/manifest.json")).exists() and (d / (TEMPLATE_DIR + "/README.md")).exists()
-                   and (d / NOTES_NAME).exists()
-                   and (d / (TEMPLATE_DIR + "/entries/java-spring--http_route--PingController.java" + SKEL_SUFFIX)).exists(),
-                   "template --write: 产物真的落盘（manifest、README、NOTES.md、入口样板）")
+                   and (d / NOTES_NAME).exists() and (d / (TEMPLATE_DIR + "/roles/svc/controller.java.tmpl")).exists(),
+                   "template --write: 产物真的落盘（manifest、README、NOTES.md、角色模板）")
+                ok(not (d / (TEMPLATE_DIR + "/infra")).exists(), "template --write: 旧 manifest 里不再产出的骨架被清掉，空目录也清掉")
                 ok((d / ENTRIES_NAME).exists() and len(list((d / ENTRIES_DIR).rglob("*.md"))) == len(groups),
                    "entries / pages --write: 索引与全部索引页落盘")
                 ok(any(g["page"].startswith(ENTRIES_DIR + "/frontend/") for g in groups)
@@ -497,18 +962,32 @@ def _t_repo(ok, with_index):
                     again = buf.getvalue()
                     quiet = "无变化" in again if argv[0] == "entries" else "新写/改写 0" in again
                     ok(quiet and "已创建" not in again, "%s --write: 第二遍零改动（幂等）" % argv[0])
-                # NOTES.md 真的会被读：生效区进骨架，草稿区不进（曾经因解析顺序错，整份被跳过）
+                # NOTES.md 真的会被读：生效区进模板，草稿区不进（曾经因解析顺序错，整份被跳过）
                 (d / NOTES_NAME).write_text(
-                    "# 补注\n\n## 生效区\n\n### svc/src/main/java/demo/infra/config/WebConfig.java::wire\n"
-                    "- 如何用：只在装配时调用\n\n## 草稿区（LLM 写这里）\n\n"
+                    "# 补注\n\n## 生效区\n\n### svc::service\n- 什么时候用：一个角色一条说明\n\n"
+                    "### svc/src/main/java/demo/infra/config/WebConfig.java::wire\n- 如何用：只在装配时调用\n\n"
+                    "### svc/src/main/java/demo/api/PingService.java::pong\n- 如何用：同类其它文件上的补注\n\n"
+                    "## 草稿区（LLM 写这里）\n\n"
                     "### svc/src/main/java/demo/infra/config/WebConfig.java::WebConfig\n- 什么时候用：草稿内容不该进模板\n",
                     encoding="utf-8")
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     main(["template", "--repo", str(d), "--write"])
-                skel = (d / (TEMPLATE_DIR + "/infra/svc/src/main/java/demo/infra/config/WebConfig.java" + SKEL_SUFFIX)).read_text(encoding="utf-8")
-                ok("生效区 1 条，草稿区待审 1 条" in buf.getvalue() and "如何用：只在装配时调用" in skel
-                   and "草稿内容不该进模板" not in skel, "template: 读 NOTES.md——生效区进骨架，草稿区不进")
+                skel = (d / (TEMPLATE_DIR + "/roles/svc/config.java.tmpl")).read_text(encoding="utf-8")
+                svc = (d / (TEMPLATE_DIR + "/roles/svc/service.java.tmpl")).read_text(encoding="utf-8")
+                ok("角色级 1 条，符号级 2 条，草稿区待审 1 条，对不上符号 0 条" in buf.getvalue()
+                   and "如何用：只在装配时调用" in skel and "草稿内容不该进模板" not in skel + svc
+                   and "[补注]（knowledge/template/NOTES.md 里的 svc::service）" in svc and "- 什么时候用：一个角色一条说明" in svc
+                   and "同类其它文件上的补注 ───" in svc and "PingService.java::pong" in svc,
+                   "template: 读 NOTES.md——角色级的进文件头、同类其它文件上的附在末尾、草稿区不进")
+                notes_bytes = (d / NOTES_NAME).read_bytes()
+                (d / NOTES_NAME).write_bytes(b"# \xce\xd2\n")                        # 补注被存成了 GBK
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = main(["template", "--repo", str(d)])
+                ok(rc == 3 and "不是 UTF-8" in buf.getvalue(),
+                   "template: NOTES.md 不是 UTF-8 时给一句话、退出码 3——模板体系里唯一的人写输入，不裸崩")
+                (d / NOTES_NAME).write_bytes(notes_bytes)
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     rc = main(["render", "--repo", str(d)])
@@ -527,6 +1006,95 @@ def _t_repo(ok, with_index):
                 ok(".codegraph/" in (d / ".gitignore").read_text(encoding="utf-8") and "graphify-out/" in (d / ".gitignore").read_text(encoding="utf-8"),
                    "render: .gitignore 补了本地索引")
                 ok("@AGENTS.md" in (d / "CLAUDE.md").read_text(encoding="utf-8"), "render: CLAUDE.md 指到 AGENTS.md")
+
+                # ---- 接线不动原文件的行尾；标记被手改坏了就报错；.gitignore 里等价的写法不重复追加
+                crlf = ("# 原有说明\r\n\r\n" + AGENTS_START + "\r\n旧块\r\n" + AGENTS_END + "\r\n").encode("utf-8")
+                (d / "AGENTS.md").write_bytes(crlf)
+                (d / ".gitignore").write_bytes(b"/.codegraph/\n/graphify-out/\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                raw = (d / "AGENTS.md").read_bytes()
+                ok(rc == 0 and raw.startswith("# 原有说明\r\n\r\n".encode("utf-8")) and "旧块".encode("utf-8") not in raw
+                   and raw.count(AGENTS_START.encode("utf-8")) == 1 and raw.count(b"\n") == raw.count(b"\r\n")
+                   and (d / ".gitignore").read_bytes() == b"/.codegraph/\n/graphify-out/\n",
+                   "render: 只动标记块、保住原文件的 CRLF；.gitignore 里带开头斜杠的等价写法算已有，不重复追加")
+                broken = ("# 原有说明\r\n\r\n" + AGENTS_START + "\r\n半截\r\n").encode("utf-8")
+                (d / "AGENTS.md").write_bytes(broken)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                ok(rc == 3 and "手改坏了" in buf.getvalue() and (d / "AGENTS.md").read_bytes() == broken,
+                   "render: 有 start 没 end 的标记不追加第二份、不拼出重复段——报错让人先修标记")
+                ok(any(r[0] == "fail" and r[1] == "AGENTS.md 路由块" and "end 标记" in r[2] for r in doctor(d)[0]),
+                   "doctor: 有 start 没 end 的路由块算失败——render 会拒绝写入，体检不能报 ok、再开一张兑现不了的药方")
+                (d / "AGENTS.md").write_bytes(crlf)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main(["render", "--repo", str(d), "--write"])
+                ok(any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0])
+                   and any(r[0] == "fail" and r[1] == "仓库根" for r in doctor(d, at=d / "sub")[0])
+                   and gitignored(d, ".codegraph/") and gitignored(d, "graphify-out/"),
+                   "doctor: 查 CLAUDE.md 的指针；不在 git 仓库根时报失败；.gitignore 的等价写法算已忽略")
+                # ---- 体检提醒缺指针，render 就得补得上；接线文件不是 UTF-8 时两边说法一致；标记原文出现在 start 之前不算坏
+                cm_text = (d / "CLAUDE.md").read_text(encoding="utf-8")
+                (d / "CLAUDE.md").write_text(cm_text.replace("@AGENTS.md\n", ""), encoding="utf-8")     # 标记还在、指针行被手删
+                ok(any(r[0] == "warn" and r[1] == "CLAUDE.md 指针" for r in doctor(d)[0]), "doctor: CLAUDE.md 的指针行被手删了要提醒")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                fixed = (d / "CLAUDE.md").read_text(encoding="utf-8")
+                ok(rc == 0 and fixed.count("@AGENTS.md") == 1 and fixed.count("## 知识库入口") == 1
+                   and fixed.count("<!-- knowledge-wiki:claude -->") == 1
+                   and any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0]),
+                   "render: 体检提醒了缺指针，render --write 就得补得上——标记在、指针缺的只补那一行，不再追加一节")
+                (d / "CLAUDE.md").write_text("# 项目\n\n```\n<!-- knowledge-wiki:claude -->\n```\n", encoding="utf-8")   # 标记只在围栏里当示例
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                fixed = (d / "CLAUDE.md").read_text(encoding="utf-8")
+                ok(rc == 0 and "```\n<!-- knowledge-wiki:claude -->\n```" in fixed and fixed.rstrip().endswith("@AGENTS.md")
+                   and fixed.count("## 知识库入口") == 1 and any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0]),
+                   "render: 标记只在 ``` 围栏里当示例的，指针不往围栏里插——在文末追加一节；体检也不把围栏里的那一行当成指针")
+                (d / "CLAUDE.md").write_text(cm_text, encoding="utf-8")
+                ow_bytes = (d / "openwiki/INSTRUCTIONS.md").read_bytes()
+                (d / "openwiki/INSTRUCTIONS.md").write_bytes(b"# caf\xe9\n")                             # 归用户维护的文件转存成了 GBK
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = main(["render", "--repo", str(d)])
+                ok(rc == 0, "render: 不归我们动的文件（建过一次就归用户）读不了也不拦——连只看 diff 都不该被它中止")
+                (d / "openwiki/INSTRUCTIONS.md").write_bytes(ow_bytes)
+                (d / "CLAUDE.md").write_bytes(b"# caf\xe9\n")                                           # GBK 的 CLAUDE.md
+                gi_bytes = (d / ".gitignore").read_bytes()
+                (d / ".gitignore").write_bytes(b"# caf\xe9\n")                                          # GBK 的 .gitignore
+                rows = doctor(d)[0]
+                ok(all(any(r[0] == "fail" and r[1] == n and "不是 UTF-8" in r[2] for r in rows)
+                       for n in ("CLAUDE.md 读不了", ".gitignore 读不了"))
+                   and not any(r[1] in ("CLAUDE.md 指针", ".gitignore") for r in rows),
+                   "doctor: 读不了的接线文件（CLAUDE.md、.gitignore）各报一项失败、写明不是 UTF-8，不再开「去 render」的药方")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                ok(rc == 3 and "读不了" in buf.getvalue(),
+                   "render: 接线文件不是 UTF-8 就停、退出码 3——与体检的说法一致")
+                (d / ".gitignore").write_bytes(gi_bytes)
+                (d / "CLAUDE.md").write_text(cm_text, encoding="utf-8")
+                if getattr(os, "geteuid", lambda: 0)() != 0:                # root 不受权限位约束，这项没法测；Windows 没有这个函数
+                    (d / "AGENTS.md").chmod(0)
+                    rows = doctor(d)[0]
+                    (d / "AGENTS.md").chmod(0o644)
+                    ok(any(r[0] == "fail" and r[1] == "AGENTS.md 读不了" and "不是 UTF-8" not in r[2] for r in rows),
+                       "doctor: 没有读权限的接线文件照实说读不了，不说成编码问题")
+                doc = ("文档里引用了标记原文：" + AGENTS_END + "\n\n" + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n").encode("utf-8")
+                (d / "AGENTS.md").write_bytes(doc)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                raw = (d / "AGENTS.md").read_bytes()
+                ok(rc == 0 and raw.startswith("文档里引用了标记原文：".encode("utf-8")) and "旧块".encode("utf-8") not in raw
+                   and raw.count(AGENTS_END.encode("utf-8")) == 2,
+                   "render: 只认 start 之后的 end 标记——上方文档里引用了标记原文不算坏")
+                (d / "AGENTS.md").write_bytes(b"# a\n\nb\r\n\n" + AGENTS_START.encode("utf-8") + b"\nold\n" + AGENTS_END.encode("utf-8") + b"\n")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                raw = (d / "AGENTS.md").read_bytes()
+                ok(rc == 0 and raw.count(b"\r\n") == 1 and b"old" not in raw,
+                   "render: 以 LF 为主、混了一行 CRLF 的文件，新块照 LF 写——不被那一行带偏")
 
                 # ---- stale
                 good = hashlib.sha256((d / "README.md").read_bytes()).hexdigest()
@@ -557,6 +1125,7 @@ def _t_repo(ok, with_index):
                 ctrl_file = d / "svc/src/main/java/demo/api/PingController.java"
                 before = ctrl_file.read_text(encoding="utf-8")
                 ctrl_file.write_text(before.replace("    /** 回 pong。 */", "    // 新增的一行\n    /** 回 pong。 */"), encoding="utf-8")
+                LINE_CACHE.clear()             # 改了文件：行缓存里还是旧内容，不清的话扫的是旧字节
                 synced = run(["codegraph", "sync", "-q", str(d)], timeout=120) is not None
                 g2 = open_graph(root)
                 groups2, _, _ = scan_entries(root, files, cfg, load_registry(ids), g2)
@@ -594,6 +1163,16 @@ def _t_repo(ok, with_index):
                 ok("app/src/ipc.ts" in flow and "`loadItems`" in flow and "`mountPage`" in flow
                    and "app/src-tauri/src/commands.rs" not in flow,
                    "cards --brief: 上游调用点——入口名在哪、所在函数被谁调用；入口自己所在的文件不算")
+                good_cfg = (d / CONFIG_NAME).read_text(encoding="utf-8")
+                (d / CONFIG_NAME).write_text(good_cfg.replace('"call_depth": 3', '"call_depth": "all"'), encoding="utf-8")
+                rcs = {}
+                for argv in (["pages"], ["template"], ["cards", "--brief", "items"]):      # wiki.json 的 call_depth 被手改成非数字
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        rcs["brief" if "--brief" in argv else argv[0]] = main(argv + ["--repo", str(d)])
+                ok('"call_depth": 3' in good_cfg and rcs == {"pages": 3, "template": 3, "brief": 3},
+                   "pages / template / brief: call_depth 不是数字时给一句话、退出码 3，不裸崩（%s）" % rcs)
+                (d / CONFIG_NAME).write_text(good_cfg, encoding="utf-8")
                 rc, out = cards_run(["cards"])
                 ok(rc == 0 and "缺卡 1 张" in out and "items「取数」" in out and "收尾时把这份清单告诉用户" in out,
                    "cards: 登记了功能却没有卡片 → 点名报缺卡，但不拦（退出码 0）")
@@ -619,6 +1198,12 @@ def _t_repo(ok, with_index):
                 ok(rc == 1 and "待盖戳 1" in out and "加 --write 盖戳" in out
                    and not (d / EVIDENCE_NAME).exists() and not (d / FINDINGS_NAME).exists(),
                    "cards: 刚写的卡是待盖戳，不落盘、退出码 1（没盖戳就不会在问题清单里留位）")
+                gbk = b"| a | \xce\xd2 |\n"                      # 人维护的流水存成了 GBK
+                (d / FINDINGS_NAME).write_bytes(gbk)
+                rc, out = cards_run(["cards", "--write"])
+                ok(rc == 3 and "读不了" in out and not (d / EVIDENCE_NAME).exists() and (d / FINDINGS_NAME).read_bytes() == gbk,
+                   "cards --write: 问题清单读不了（不是 UTF-8）就什么都不写——不把人维护的流水按替换符重写")
+                (d / FINDINGS_NAME).unlink()
                 rc, out = cards_run(["cards", "--write"])
                 ev = (d / EVIDENCE_NAME).read_text(encoding="utf-8")
                 log = (d / FINDINGS_NAME).read_text(encoding="utf-8")
@@ -632,6 +1217,12 @@ def _t_repo(ok, with_index):
                    and (d / EVIDENCE_NAME).read_text(encoding="utf-8") == ev
                    and (d / FINDINGS_NAME).read_text(encoding="utf-8") == log,
                    "cards: 第二遍零改动（幂等），但问题清单没填就退出码 1")
+                gbk_log = b"| items | " + "（待补）".encode("gbk") + b" | | | |\n"     # GBK 的清单里留着没填的行
+                (d / FINDINGS_NAME).write_bytes(gbk_log)
+                rc, out = cards_run(["cards"])
+                ok(rc == 3 and "读不了" in out and "问题清单待填" not in out and (d / FINDINGS_NAME).read_bytes() == gbk_log,
+                   "cards（只读）: 问题清单不是 UTF-8 就报「读不了」——不把解码出的替换符当成「已填」、给出没事的假结论")
+                (d / FINDINGS_NAME).write_text(log, encoding="utf-8")
                 (d / FINDINGS_NAME).write_text(log.replace(
                     "| items | （待补） | | | |",
                     "| items | 取不到条目时界面没有提示 | 没接上 | app/src/ipc.ts:L5 | 新发现 |"), encoding="utf-8")
@@ -709,7 +1300,7 @@ def _t_repo(ok, with_index):
                 hook_file.write_text("// 文件改短了，索引里节点的行范围还伸在外面\n", encoding="utf-8")
                 LINE_CACHE.clear()
                 rfiles, _ = repo_files(root)
-                _, rstats = build_template(root, rfiles, rcfg, rgraph, rgroups)
+                _, rstats = build_template(root, rfiles, rcfg, rgraph, rgroups, load_registry(ids))
                 ok(rstats["stale"] and all(k.startswith("ui/src/hooks/useOrders.ts::useOrders") for k in rstats["stale"]),
                    "stale index: 节点的行范围伸到文件外面——模板不崩，节点单列出来（%s）" % rstats["stale"])
                 hook_file.write_text(hook_text, encoding="utf-8")
@@ -720,6 +1311,39 @@ def _t_repo(ok, with_index):
                                               encoding="utf-8")
                 rows, _ = doctor(d)
                 ok(any(r[0] == "warn" and "0 条入口" in r[2] for r in rows), "doctor: 一条入口都没有时提醒，不报 ok")
+                # ---- 入口索引坏了：给一句话、退出码 3，不给堆栈
+                (d / ENTRIES_NAME).write_text('{"groups": [', encoding="utf-8")
+                rc, out = cards_run(["cards"])
+                ok(rc == 3 and "重生成" in out, "cards / pages / template / render: 入口索引不是合法 JSON 时报一句话（%s）" % out.strip())
+                rows, _ = doctor(d)
+                ok(any(r[0] == "fail" and r[1] == ENTRIES_NAME for r in rows) and not [r for r in rows if "0 条入口" in r[2]]
+                   and not any(r[1] == "入口索引" for r in rows),
+                   "doctor: 入口索引不是合法 JSON 算失败项，且不再同时提醒「0 条入口」或让人去跑 pages --write——几张药方指向相反")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["entries", "--write", "--repo", str(d)])
+                ok(rc == 0 and entry_groups(d),
+                   "entries --write: 上次的索引坏了就当没有、直接重建——别的命令开给坏索引的药方正是这一条，它自己不能崩")
+                good_entries = (d / ENTRIES_NAME).read_text(encoding="utf-8")
+                hollow = stable_json({"groups": [dict(json.loads(good_entries)["groups"][0], entries=[])]})   # 键都在，就是组里没有入口
+                rcs = {}
+                for body in ('{"groups": [{}]}', '{"groups": [{"entries": [{"handler": null}]}]}', hollow):   # 手改瘦身过的索引
+                    (d / ENTRIES_NAME).write_text(body, encoding="utf-8")
+                    for cmd in ("doctor", "render", "pages", "template", "cards"):
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            rcs[cmd] = main([cmd, "--repo", str(d)])
+                ok(rcs == {"doctor": 1, "render": 3, "pages": 3, "template": 3, "cards": 3},
+                   "doctor / render / pages / template / cards: 入口索引的组缺键、入口缺键、空组，都是一句话、没有裸堆栈（%s）" % rcs)
+                # ---- 手改过的 page 不能让 pages --write 覆盖别的文件
+                hijacked = json.loads(good_entries)
+                hijacked["groups"][0]["page"] = "AGENTS.md"
+                (d / ENTRIES_NAME).write_text(stable_json(hijacked), encoding="utf-8")
+                agents_before = (d / "AGENTS.md").read_bytes()
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = main(["pages", "--write", "--repo", str(d)])
+                ok(rc == 3 and "越出" in buf.getvalue() and (d / "AGENTS.md").read_bytes() == agents_before,
+                   "pages --write: 索引页只写 knowledge/entries/ 之下——手改过的 page 指向别的文件就拒写，别的文件一个字节不动")
+                (d / ENTRIES_NAME).write_text(good_entries, encoding="utf-8")
         else:
             ok(True, "integration: 本机没有 codegraph，跳过带索引的用例")
     finally:
@@ -738,6 +1362,11 @@ def cmd_selftest(args):
     _t_skeleton(ok)
     print("路由表（按文本读，不依赖索引）")
     _t_routes(ok)
+    print("证据与登记表（纯函数）")
+    _t_evidence(ok)
+    _t_registry(ok)
+    print("角色（手写的文件与节点，不依赖索引）")
+    _t_roles(ok)
     print("夹具仓（%s索引）" % ("带" if has_tool("codegraph") else "不带"))
     _t_repo(ok, has_tool("codegraph"))
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))

@@ -314,6 +314,28 @@ public class PingService {
     }
 }
 """,
+    "svc/src/main/java/demo/api/VersionService.java": """package demo.api;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/** 版本服务：Service 里的第二个，带着 PingService 没有的注解。 */
+@Service
+public class VersionService {
+
+    /** 当前版本。 */
+    @Transactional
+    public String version() {
+        return "v1";
+    }
+}
+""",
+    "svc/src/main/java/demo/model/Version.java": """package demo.model;
+
+/** 版本号：顶层 record，登记表的默认角色不认它。 */
+public record Version(String number) {
+}
+""",
     "svc/src/test/java/demo/infra/config/WebConfigTest.java": """package demo.infra.config;
 
 class WebConfigTest {

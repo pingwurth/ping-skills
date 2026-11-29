@@ -8,15 +8,26 @@ import re
 from .util import FUNC_KINDS, file_lines, lang_of
 
 
-def code_chars(lines, li, end_li, hash_comment=False):
+# JS/TS 的正则字面量：这些字符或关键字后面的 / 开的是正则，里面的括号与 // 都不是代码（判定与 routes.tokens() 一致）
+_RE_AFTER = frozenset("(,=:[!&|?{;")
+_RE_WORDS = frozenset("return typeof instanceof in of new delete void case do else yield await".split())
+
+
+def code_chars(lines, li, end_li, lang=None, hash_comment=False):
     """逐个产出有效字符 (行号0基, 列, 字符)，跳过注释与字符串字面量。
 
-    适用于花括号语言；hash_comment=True 时把 # 当行注释（Python）。
-    Rust 的生命周期（'a）不当成字符字面量；多行字符串按行尾截断。
+    适用于花括号语言；hash_comment=True 时把 # 当行注释（Python）。lang 取 lang_of 的值：
+    ts / vue 连正则字面量一起跳过；只有 rust 把 'a 当生命周期而不是字符串——别的语言里单引号包起来的都是字符串
+    （TS 的 '/ping'、Python 的 '('）。单双引号的字符串按行尾截断；反引号的只在 ts / vue / go 里可以跨行
+    （JS 的模板串、Go 的原始串）——别的语言没有反引号字符串，一行里的杂散反引号不能把后面几行都吞掉。
     """
     state = None
     quote = ""
     n = len(lines)
+    regex = lang in ("ts", "vue")
+    # 上一个非空白字符、再前一个、最近一个完整的标识符、它是否还在延续：判断 / 是不是正则字面量的开头
+    # （`=>` 以 > 结尾、> 不在集合里，要看再前一个是不是 =）
+    prev, prev2, word, in_word = "", "", "", False
     while li <= end_li and li < n:
         line = lines[li]
         j = 0
@@ -46,10 +57,9 @@ def code_chars(lines, li, end_li, hash_comment=False):
                     if line[k] == quote:
                         break
                     k += 1
-                state = None
                 if k >= length:
                     break
-                j = k + 1
+                state, prev, prev2, word, in_word, j = None, quote, "", "", False, k + 1
                 continue
             two = line[j:j + 2]
             if two == "//" or (hash_comment and c == "#"):
@@ -58,13 +68,29 @@ def code_chars(lines, li, end_li, hash_comment=False):
                 state = "block"
                 j += 2
                 continue
+            if regex and c == "/" and (prev in _RE_AFTER or (prev == ">" and prev2 == "=") or word in _RE_WORDS):
+                k, cls = j + 1, False
+                while k < length:
+                    if line[k] == "\\":
+                        k += 2
+                        continue
+                    if line[k] == "[":
+                        cls = True
+                    elif line[k] == "]":
+                        cls = False
+                    elif line[k] == "/" and not cls:
+                        break
+                    k += 1
+                if k < length:                  # 这一行里闭合的才是正则字面量（JS 的正则不能跨行），否则只是个除号
+                    prev, prev2, word, in_word, j = "/", "", "", False, k + 1
+                    continue
             if c == '"' and line[j:j + 3] == '"""':
                 state = "tstr"
                 j += 3
                 continue
             if c in "\"'`":
                 # Rust：'a / 'static 是生命周期，不是字符字面量
-                if c == "'" and j + 2 < length and line[j + 2] != "'" and line[j + 1] != "\\":
+                if c == "'" and lang in (None, "rust") and j + 2 < length and line[j + 2] != "'" and line[j + 1] != "\\":
                     yield (li, j, c)
                     j += 1
                     continue
@@ -73,20 +99,27 @@ def code_chars(lines, li, end_li, hash_comment=False):
                 j += 1
                 continue
             yield (li, j, c)
+            if c.isspace():         # 空白不算「上一个有效字符」，但会截断标识符：`return x` 是两个词，不是 returnx
+                in_word = False
+            else:
+                ident = c.isalnum() or c in "_$"
+                prev, prev2 = c, prev
+                word, in_word = (word + c if in_word else c) if ident else "", ident
             j += 1
+        in_word = False             # 标识符不能跨行：上一行以 foo 结尾、这一行 return /}/，关键字仍是 return 而不是 fooreturn
         li += 1
-        if state == "str":
+        if state == "str" and (quote != "`" or lang not in ("ts", "vue", "go")):
             state = None
 
 
-def last_closed_pair(lines, s, e):
+def last_closed_pair(lines, s, e, lang=None):
     """[s,e]（1 基行号）内最后闭合的一对花括号 → (开行,开列,闭行,闭列)（0 基）；没有返回 None。
 
     函数体总是范围内最后闭合的一对，所以它就是函数体。
     """
     stack = []
     last = None
-    for li, col, c in code_chars(lines, s - 1, e - 1):
+    for li, col, c in code_chars(lines, s - 1, e - 1, lang):
         if c == "{":
             stack.append((li, col))
         elif c == "}" and stack:
@@ -95,10 +128,10 @@ def last_closed_pair(lines, s, e):
     return last
 
 
-def match_brace(lines, li, col, end_li):
+def match_brace(lines, li, col, end_li, lang=None):
     """从 lines[li][col] 处的 { 向后找配对的 } → (闭行,闭列)；找不到返回 None。"""
     depth = 0
-    for l2, c2, ch in code_chars(lines, li, end_li):
+    for l2, c2, ch in code_chars(lines, li, end_li, lang):
         if l2 == li and c2 < col:
             continue
         if ch == "{":
@@ -118,7 +151,7 @@ def resolve_route_handler(root, graph, route):
     enc = graph.enclosing(route.path, route.start, FUNC_KINDS)
     if enc is None:
         return None, False
-    pair = last_closed_pair(file_lines(root, enc.path), enc.start, enc.end)
+    pair = last_closed_pair(file_lines(root, enc.path), enc.start, enc.end, lang_of(enc.path))
     if pair and route.start > pair[0] + 1:
         return enc, True
     return enc, False

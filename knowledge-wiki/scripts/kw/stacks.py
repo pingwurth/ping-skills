@@ -1,4 +1,4 @@
-"""技术栈登记表与配置：识别栈与模块，提议扫描器和基础设施路径，写出 knowledge/wiki.json。
+"""技术栈登记表与配置：识别栈与模块，提议扫描器和默认角色，写出 knowledge/wiki.json。
 
 也放各生成器共用的上下文装载（open_context）。"""
 
@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .codegraph import open_graph
+from .roles import assign_roles, load_roles, stack_exts
 from .routes import loose_json
 from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_HOME, KW_VERSION,
     MANIFEST_NAMES, detect_host, glob_regex, lang_of, load_config, matches, module_of, read_text, repo_files,
@@ -196,15 +197,20 @@ def cmd_stack(args):
         del s_["evidence"][60:]
     ts_js, no_code, rest = unknown_modules(files, mods)
     host = detect_host(root)
-    infra = []
-    for g in sorted({g for s in found for g in reg[s["id"]].get("infra_globs", [])}):
-        infra.append({"glob": g, "files": sum(1 for f in files if glob_regex(g).match(f))})
+    # 角色：代码模板按「模块 × 角色」各出一份。这里是登记表默认角色在各模块的命中数；
+    # 靠入口种类认的角色（路由文件、页面）要等有了入口索引才看得出，不在这里
+    rcfg = {"modules": mods}
+    role_map = load_roles(rcfg, registry)
+    members, unroled, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
+    hits = [{"module": m, "role": v["role"]["id"], "files": len(v["files"])} for (m, _), v in sorted(members.items())]
     result = {
         "kw_version": KW_VERSION,
         "host": host,
         "stacks": found,
         "modules": mods,
-        "infra_globs": infra,
+        "roles": {s["id"]: [r["id"] for r in role_map.get(s["id"], [])] for s in found},
+        "role_hits": hits,
+        "unroled": {m: {d: len(fs) for d, fs in sorted(ds.items())} for m, ds in sorted(unroled.items())},
         "generated_dirs": generated,
         "ignore_globs": ignore,
         "unknown_modules": {"ts_js": ts_js, "no_code": no_code, "rest": rest},
@@ -249,21 +255,24 @@ def cmd_stack(args):
             out.append("  %d 个带页面文件或别的语言（%s）——读两三个文件判断是什么框架，不认识的就补 stacks/*.json。"
                        % (len(rest), "、".join(rest[:8]) + (" 等" if len(rest) > 8 else "")))
     out.append("")
-    out.append("提议的基础设施路径（确认点 ①）")
-    for it in infra:
-        if it["files"]:
-            out.append("  %5d  %3d%%  %s" % (it["files"], it["files"] * 100 // max(1, len(files)), it["glob"]))
-    zero = [it["glob"] for it in infra if not it["files"]]
-    if zero:
-        out.append("  另有 %d 条命中 0（--json 可看），已从提议里去掉。" % len(zero))
-    broad = [it["glob"] for it in infra if it["files"] and it["files"] * 10 >= len(files)]
-    if broad:
-        out.append("  命中面很大（一成以上的文件）：%s——整层算基础设施的话，模板会多出成百上千个骨架；"
-                   "多半是按功能拆的业务代码（比如每个功能一份的接口定义），确认时留意，必要时只留公共的那部分。" % "、".join(broad))
+    out.append("角色（确认点 ①）：代码模板按「模块 × 角色」各出一份。下面是登记表里默认角色的命中数")
+    for s in found:
+        ids = [r["id"] for r in role_map.get(s["id"], [])]
+        if ids:
+            out.append("  %-16s %s" % (s["id"], "、".join(ids)))
+    by_mod = {}
+    for h in hits:
+        by_mod.setdefault(h["module"], []).append("%s %d" % (h["role"], h["files"]))
+    for m in sorted(by_mod):
+        out.append("    %s  %s" % (pad(m, 44), "、".join(by_mod[m])))
+    unc = {m: sum(len(v) for v in d.values()) for m, d in unroled.items()}
+    if unc:
+        out.append("  没归角色的文件 %d 个：%s——要出模板的，在 %s 的 roles 里加角色；"
+                   "不想要的不用管。" % (sum(unc.values()), "、".join("%s %d" % kv for kv in sorted(unc.items())), CONFIG_NAME))
     out.append("")
     out.append("待确认：")
     out.append("  1. 技术栈与模块对不对？没识别到的栈要补登记表。")
-    out.append("  2. 基础设施路径要加要减？（命中 0 的可以删）")
+    out.append("  2. 角色要不要增删改名？仓库自己的叫法写进 %s 的 roles。" % CONFIG_NAME)
     out.append("  3. 输出语言（默认 zh-CN）。")
     if args.write:
         path = root / CONFIG_NAME
@@ -277,7 +286,6 @@ def cmd_stack(args):
                 "language": "zh-CN",
                 "stacks": sorted(s["id"] for s in found),
                 "modules": [{"path": m["path"], "stacks": m["stacks"]} for m in mods],
-                "infra_globs": [it["glob"] for it in infra if it["files"]],
                 "ignore_globs": ignore,
                 "call_depth": 3,
             }

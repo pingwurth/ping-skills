@@ -46,14 +46,14 @@ def _generated(lines, n):
     return n.start == n.end and 0 < n.start <= len(lines) and "(" not in lines[n.start - 1]
 
 
-def _brace_body_edit(lines, node):
+def _brace_body_edit(lines, node, lang):
     """→ ("block", 开行,开列,闭行,闭列) | ("arrow", 行,列) | None（无函数体的声明）。"""
-    pair = last_closed_pair(lines, node.start, node.end)
+    pair = last_closed_pair(lines, node.start, node.end, lang)
     # 索引给的方法节点有时连带外层对象的收尾（`},`）：函数体之后只剩收括号的，函数体仍是最后闭合的那一对
     if pair and (pair[2] == node.end - 1 or all(_CLOSERS.match(x) for x in lines[pair[2] + 1:node.end])):
         return ("block",) + pair
     depth = 0
-    for li, col, c in code_chars(lines, node.start - 1, node.end - 1):
+    for li, col, c in code_chars(lines, node.start - 1, node.end - 1, lang):
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -78,7 +78,7 @@ def _arrow_replacement(lines, node, li, col, lang):
     """表达式体箭头函数：=> 表达式 → => TODO。保留末行收尾的 ; 或 )。"""
     last = lines[node.end - 1]
     cut = -1
-    for l2, c2, ch in code_chars(lines, node.start - 1, node.end - 1):
+    for l2, c2, ch in code_chars(lines, node.start - 1, node.end - 1, lang):
         if l2 == node.end - 1 and ch in ");" and c2 > (col if l2 == li else -1):
             cut = c2
     suffix = last[cut:] if cut >= 0 else ""
@@ -95,13 +95,15 @@ def _python_edit(lines, node):
     if li > lim:
         return None
     depth, hdr = 0, None
-    for l2, col, c in code_chars(lines, li, node.end - 1, hash_comment=True):
+    for l2, col, c in code_chars(lines, li, node.end - 1, "python", hash_comment=True):
         if c in "([{":
             depth += 1
         elif c in ")]}":
             depth -= 1
         elif c == ":" and depth == 0:
             rest = lines[l2][col + 1:].strip()
+            if rest == "...":                         # Protocol / 抽象的桩：函数体就是一个省略号，没有东西可去
+                return (node.start, node.start, [], False)
             if not rest or rest.startswith("#"):       # 行尾可以跟注释
                 hdr = l2
             break
@@ -111,6 +113,8 @@ def _python_edit(lines, node):
     k = b0
     while k <= node.end - 1 and not lines[k].strip():
         k += 1
+    if k == node.end - 1 and lines[k].strip() == "...":   # 省略号另起一行的桩，同理
+        return (node.start, node.start, [], False)
     doc_end = None
     if k <= node.end - 1:
         s = lines[k].strip()
@@ -151,20 +155,20 @@ def _callback_edits(lines, s, e, lang, unit, skip=frozenset(), obj_methods=False
     obj_methods（单文件组件用）：再管选项对象里的方法 `deptName(val) {…}`、`data: () => ({…})`——
     索引不给它们建节点，watch、computed 里的逻辑会原样留下。
 
-    索引不给回调建节点，所以入口样板里要靠这一步把回调体也去掉。
+    索引不给回调建节点，所以角色模板里要靠这一步把回调体也去掉。
     skip 里是已建节点函数自己的函数体括号位置，留给节点处理（容器函数要保留装配结构）。
     返回 [(起始行, 结束行, 新行)]，可能嵌套，由调用方去重。
     """
     marks = {"ts": ("=>", "function"), "java": ("->",), "go": ("func(",)}.get(lang, ())
     if not marks:
         return []
-    chars = [(li, col, c) for li, col, c in code_chars(lines, s, e) if not c.isspace()]
+    chars = [(li, col, c) for li, col, c in code_chars(lines, s, e, lang) if not c.isspace()]
     edits = []
 
     def emit(li, col):
         if (li, col) in skip:
             return
-        close = match_brace(lines, li, col, e)
+        close = match_brace(lines, li, col, e, lang)
         if close and close[0] > li:
             edits.append((li, close[0] + 1,
                           _block_replacement(lines, (li, col, close[0], close[1]), lang, unit)))
@@ -273,7 +277,7 @@ def _init_block_edits(lines, lang, unit):
         if not (re.match(r"^\s*(static\s+)?\{\s*$", raw) or re.match(r"^\s*init\s*(\(\))?\s*\{\s*$", raw)):
             continue
         col = raw.index("{")
-        close = match_brace(lines, i, col, len(lines) - 1)
+        close = match_brace(lines, i, col, len(lines) - 1, lang)
         if close and close[0] > i:
             edits.append((i, close[0] + 1, _block_replacement(lines, (i, col, close[0], close[1]), lang, unit)))
     return edits
@@ -325,7 +329,7 @@ def _rust_test_modules(lines, unit):
             j -= 1
         if not cfg_test:
             continue
-        close = match_brace(lines, i, col, len(lines) - 1)
+        close = match_brace(lines, i, col, len(lines) - 1, "rust")
         if close:
             ind = indent_of(raw)
             edits.append((i, close[0] + 1, [
@@ -408,6 +412,8 @@ def _vue_edits(lines, blocks, nodes):
             continue
         stub = "<!-- %s -->" % TODO_IMPL if tag == "template" else "/* %s */" % TODO_IMPL
         if a == b:
+            if lines[a].rstrip().endswith("/>"):      # 自闭合的空块（<style scoped />）：没有内容可折
+                continue
             head, tail = lines[a][:lines[a].index(">") + 1], lines[a][lines[a].rindex("</"):]
             if lines[a][len(head):len(lines[a]) - len(tail)].strip():
                 edits.append((a, a + 1, [head, indent_of(lines[a]) + "  " + stub, tail]))
@@ -445,7 +451,7 @@ def skeletonize(root, path, graph, lang, ctx, container_ids=frozenset()):
         if n.kind not in FUNC_KINDS or n.start - 1 <= covered or in_tests(n):
             continue
         if n.id in container_ids and lang != "python":
-            pair = last_closed_pair(lines, n.start, n.end)
+            pair = last_closed_pair(lines, n.start, n.end, lang)
             containers.append((pair[0] + 1 if pair else n.start, n.end - 1))
             covered = n.end - 1
             continue
@@ -457,9 +463,10 @@ def skeletonize(root, path, graph, lang, ctx, container_ids=frozenset()):
             a, b, new, did = r
             replaced += 1 if did else 0
         else:
-            ed = _brace_body_edit(lines, n)
+            ed = _brace_body_edit(lines, n, lang)
             if ed is None:
-                if n.end > n.start or lines[n.start - 1].rstrip().endswith(";"):
+                # Go 的接口方法既没有函数体也没有分号（type Store interface { Get(…) (T, error) }），同样是声明
+                if n.end > n.start or lines[n.start - 1].rstrip().endswith(";") or lang == "go":
                     decl += 1
                 else:
                     unresolved.append(n)
@@ -477,7 +484,7 @@ def skeletonize(root, path, graph, lang, ctx, container_ids=frozenset()):
         openers = set()
         for n in graph.by_file.get(path, ()):
             if n.kind in FUNC_KINDS:
-                pr = last_closed_pair(lines, n.start, n.end)
+                pr = last_closed_pair(lines, n.start, n.end, lang)
                 if pr:
                     openers.add((pr[0], pr[1]))
         spans = [(a + 1, b) for t, a, b in blocks if t == "script"] if blocks else [(0, len(lines) - 1)]

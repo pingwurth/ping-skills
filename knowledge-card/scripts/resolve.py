@@ -22,9 +22,9 @@ if not (KW_SCRIPTS / "kw" / "cards.py").is_file():
     raise SystemExit("找不到引擎 %s：knowledge-card 依赖 knowledge-wiki，两个技能要装在同一个 skills 目录下" % KW_SCRIPTS)
 sys.path.insert(0, str(KW_SCRIPTS))
 
-from kw.cards import check_registry, entry_index, load_registry, resolve_ref, spread  # noqa: E402
+from kw.cards import check_registry, entry_index, load_registry, qualified_ref, resolve_ref, spread  # noqa: E402
 from kw.evidence import LABEL, inspect, load_evidence  # noqa: E402
-from kw.util import ENTRIES_NAME, KwError  # noqa: E402
+from kw.util import ENTRIES_NAME, KwError, entry_groups  # noqa: E402
 
 
 CARDS_JSON = "knowledge/cards.json"
@@ -36,10 +36,11 @@ def entry_label(entry):
     return entry["handler"].rsplit("::", 1)[-1] or entry["file"]
 
 
-def suggest_ref(entry):
-    """新登记时建议的写法：带处理函数的入口一律「文件名::入口名」——以后别处出现同名入口，登记表也不会因此写坏。"""
+def suggest_ref(entry, index):
+    """新登记时建议的写法：带处理函数的入口一律带文件名——以后别处出现同名入口，登记表也不会因此写坏。
+    写法以引擎为准（kw.cards.qualified_ref）：不同目录下还有同名文件时给全路径，仓库根下的文件写成 ./main.rs。"""
     name = entry_label(entry)
-    return name if name == entry["file"] else "%s::%s" % (entry["file"].rsplit("/", 1)[-1], name)
+    return name if name == entry["file"] else qualified_ref(entry, index)
 
 
 def shown(entry, index):
@@ -137,8 +138,9 @@ def report(root, evidence, query, kind, feats, hits, reg, features, groups):
                     % (KW_SCRIPTS / "kw.py", KW_SCRIPTS / "kw.py"),
                     "  否则换功能 id、入口名或标题里的词；全部功能：python3 %s cards --repo ." % (KW_SCRIPTS / "kw.py")]
     if kind == "ambiguous":
-        L.append("  同名入口散在多个文件，带上文件名再点（文件名::入口名）：")
-        return L + ["  - %s::%s（%s:L%d）" % (e["file"].rsplit("/", 1)[-1], entry_label(e), e["file"], e["line"])
+        L.append("  同名入口散在多个文件，带上文件名再点（文件名::入口名；不同目录下还有同名文件时写全路径，"
+                 "仓库根下的文件写 ./文件名::入口名）：")
+        return L + ["  - %s（%s:L%d）" % (qualified_ref(e, index), e["file"], e["line"])   # 每条给的都是它自己分得开的那种写法
                     for _, e in hits[:LISTED]] + _more(len(hits))
     if hits:
         L.append("  对上的入口：")
@@ -157,8 +159,8 @@ def report(root, evidence, query, kind, feats, hits, reg, features, groups):
         L.append("  入口还没归功能。先登记再写卡：挑出属于这个功能的入口，往 `%s` 的 `features` 里加一项" % CARDS_JSON)
         names = []                                        # 新登记的建议写法：文件名::入口名，或没有处理函数的写文件路径
         for _, e in hits:
-            if suggest_ref(e) not in names:
-                names.append(suggest_ref(e))
+            if suggest_ref(e, index) not in names:
+                names.append(suggest_ref(e, index))
         L.append("  起手可以这样：%s" % json.dumps(
             {"id": id_hint(names[0]) if len(hits) == 1 else "〈id〉", "title": "〈读入口的注释定〉",
              "entries": names[:3] + (["…"] if len(names) > 3 else [])}, ensure_ascii=False))
@@ -187,7 +189,7 @@ def main(argv=None):
         if not (root / ENTRIES_NAME).exists():
             print("还没有 %s：先用 /knowledge-wiki 走完阶段 0–3（认识工作空间、扫入口、入口索引）" % ENTRIES_NAME)
             return 1
-        groups = json.loads((root / ENTRIES_NAME).read_text(encoding="utf-8")).get("groups", [])
+        groups = entry_groups(root)
         features, _ = check_registry(reg, groups)
         evidence = load_evidence(root)
     except (KwError, OSError, ValueError) as e:
@@ -214,6 +216,10 @@ def selftest():
         entry("c.rs|1", "Index", 6), entry("d.rs|1", "Index", 7),
         entry("routes.ts|1", "adminRoutes", 8, "POST /login"), entry("routes.ts|2", "adminRoutes", 9, "GET /me"),
         entry("Reward.java|1", "ReferralRewardExecutor::execute", 10),
+        entry("svc/UserController.java|1", "UserController::getUser", 11),      # 不同目录下的同名文件
+        entry("api/UserController.java|1", "UserController::getUser", 12),
+        {"id": "root|1", "handler": "run", "file": "main.rs", "line": 13, "trigger": ""},      # 仓库根下的文件，与 cmd/main.rs 同名
+        {"id": "cmd|1", "handler": "run", "file": "cmd/main.rs", "line": 14, "trigger": ""},
         entry("x.vue|1", "src/x.vue", 1)]}]     # 页面路由：处理函数一栏写的是页面文件的路径
     reg = {"tiers": ["frontend"], "features": [
         {"id": "trash", "title": "回收站", "entries": ["trash_plan", "trash_restore"]},
@@ -254,6 +260,23 @@ def selftest():
        "HTTP 路由只报路由那一条，不带上同一个处理函数的别的路由")
     ok(run("ReferralReward"), ("new", [], ["ReferralRewardExecutor::execute"]), "类名里的词，对到入口")
     ok(run("referralrewardexecutor::execute"), ("new", [], ["ReferralRewardExecutor::execute"]), "带类名的入口名，大小写随手敲")
+    ok(run("UserController.java::getUser"), ("ambiguous", [], ["UserController::getUser", "UserController::getUser"]),
+       "不同目录下的同名文件：只写文件名还是有歧义")
+    ok(run("src/api/UserController.java::getUser"), ("new", [], ["UserController::getUser"]),
+       "不同目录下的同名文件：写全路径分得开")
+    kind, feats, hits = resolve("src/api/UserController.java::getUser", reg, feat_all, groups)
+    ok('"entries": ["src/api/UserController.java::getUser"]' in "\n".join(
+        report(None, None, "src/api/UserController.java::getUser", kind, feats, hits, reg, feat_all, groups)), True,
+       "新登记的起手：文件名分不开时直接给全路径")
+    ok(run("./main.rs::run"), ("new", [], ["run"]), "仓库根下的文件与别处的同名文件：写 ./main.rs::入口名分得开")
+    kind, feats, hits = resolve("./main.rs::run", reg, feat_all, groups)
+    ok('"entries": ["./main.rs::run"]' in "\n".join(
+        report(None, None, "./main.rs::run", kind, feats, hits, reg, feat_all, groups)), True,
+       "新登记的起手：仓库根下的文件给 ./ 开头的全路径")
+    kind, feats, hits = resolve("run", reg, feat_all, groups)
+    lines = "\n".join(report(None, None, "run", kind, feats, hits, reg, feat_all, groups))
+    ok(kind == "ambiguous" and "- ./main.rs::run（main.rs:L13）" in lines and "- cmd/main.rs::run（cmd/main.rs:L14）" in lines, True,
+       "同名入口散在多个文件时，每一条都给出它自己分得开的写法，不让人去猜")
     print("id_hint:")
     ok([id_hint(x) for x in ("trash_restore", "Handlers::CreatePublication", "proto/billing/v1/billing.proto", "__")],
        ["trash-restore", "create-publication", "billing", "feature"], "入口名折成 id")

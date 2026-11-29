@@ -12,7 +12,7 @@
 | **Graphify**（`graphify-out/`） | 模块怎么分、哪些是枢纽、文档和代码怎么连 | Leiden 社区发现、god nodes、任意两点最短路；不返回源码、默认无向图，所以替代不了检索，只当地图 |
 | **入口索引**（`knowledge/entries/`） | 某个入口的行为与调用链 | 按入口所属的类/文件成页，全部来自索引：入口清单、逐入口 L1 被调用方、深层可达、边界点、测试、契约、关联页。零 LLM |
 | **知识卡片**（`knowledge/cards/`） | 某个功能的详细设计：从哪进、碰到哪些接口和表、主干怎么走 | 跨进程边界的链路（IPC、HTTP）索引推不出来，要 agent 读代码归拢。登记表保证每条入口都有归宿；证据指纹只盯被引用的行段，内容变了才重写这张卡 |
-| **代码模板**（`knowledge/template/`） | 新增一类入口、用某个基础设施时照着什么写 | 命中基础设施路径的文件去掉函数体，保留声明、签名、注解、注释；每类入口挑一个代表文件做样板。说明来自已有注释、脚本生成的用法事实、人审过的补注 |
+| **代码模板**（`knowledge/template/`） | 要新增一个 Controller、Service、Mapper、PO……时照着什么写 | 每个模块每种角色一份：挑一个代表文件去掉函数体（保留声明、签名、注解、注释），文件头写同类全部文件的共识与变体。说明来自已有注释、脚本统计的事实、人审过的补注 |
 | **OpenWiki**（`openwiki/`） | 架构、端到端流程、已知的坑 | agent 写的叙事页，每条论断挂「证据路径 + 内容指纹」；指纹变了才重写该页；Markdown 入库，任何 agent 都读得了 |
 | **人工走查**（`knowledge/*.md`） | 某个已交付功能怎么实现的、交付坐标是什么 | 机器写不出来的决策与教训 |
 
@@ -40,7 +40,7 @@ knowledge/
 ├── <主题>-实现走查.md           人工层
 ├── entries/                    entries.json + [tier/]<模块>/<组名>.md（生成；wiki.json 配了 tiers 才有 tier 一层）
 ├── cards/                     [tier/][模块/]<功能 id>.md（agent 写）+ evidence.json（指纹，脚本写）+ 问题清单.md（每批写卡发现的问题：脚本留位、agent 填）
-└── template/                  NOTES.md（人写）+ README.md、manifest.json、infra/、entries/（生成）
+└── template/                  NOTES.md（人写）+ README.md、manifest.json、roles/<模块>/<角色>.tmpl（生成）
 openwiki/                      叙事层（OpenWiki 管理）+ INSTRUCTIONS.md（本技能给的定稿）
 .openwikiignore                本技能生成的忽略清单（建过一次归用户）
 .codegraph/  graphify-out/     本地索引，不入库

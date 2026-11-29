@@ -21,17 +21,87 @@
     "*routes*.py",
     "*api*.py"
   ],
-  "infra_globs": [
-    "**/app/core/**",
-    "**/app/config.py",
-    "**/app/config/**",
-    "**/app/common/**",
-    "**/app/db/**",
-    "**/app/infra/**",
-    "**/app/settings.py",
-    "**/tests/conftest.py",
-    "**/alembic/**",
-    "**/migrations/**"
+  "roles": [
+    {
+      "id": "router",
+      "display": "路由（router）",
+      "match": [
+        {
+          "entry_kind": [
+            "http_route"
+          ]
+        },
+        {
+          "glob": [
+            "**/app/api/**",
+            "**/app/routers/**",
+            "**/app/routes/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "service",
+      "display": "service",
+      "match": [
+        {
+          "glob": [
+            "**/app/services/**",
+            "**/app/service/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "schema",
+      "display": "入参 / 出参模型（schema）",
+      "match": [
+        {
+          "glob": [
+            "**/app/schemas/**",
+            "**/app/models/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "repository",
+      "display": "repository",
+      "match": [
+        {
+          "glob": [
+            "**/app/repositories/**",
+            "**/app/repository/**",
+            "**/app/db/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "deps",
+      "display": "依赖注入（deps）",
+      "match": [
+        {
+          "glob": [
+            "**/app/dependencies.py",
+            "**/app/deps.py"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "core",
+      "display": "公共基础（core）",
+      "match": [
+        {
+          "glob": [
+            "**/app/core/**",
+            "**/app/config.py",
+            "**/app/common/**"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

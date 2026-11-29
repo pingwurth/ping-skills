@@ -13,8 +13,9 @@ from .codegraph import open_graph
 from .cards import cards_summary
 from .evidence import LABEL
 from .stale import openwiki_stale
-from .util import (AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, IndexUnavailable,
-    TEMPLATE_DIR, KwError, gitignored, read_text, repo_files, repo_root, run, stable_json,)
+from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, IndexUnavailable,
+    TEMPLATE_DIR, KwError, agents_pointer, entry_groups, gitignored, read_exact, read_text, repo_files, repo_root, run,
+    stable_json,)
 
 
 LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -73,7 +74,9 @@ def check_links(root, rel_dirs):
                     continue
                 if not path and not anchor:
                     continue
-                target = (f.parent / unquote(path)).resolve() if path else f
+                target = (f.parent / path).resolve() if path else f      # 原样找得到就不解码：文件名里本来就带 %20 的
+                if path and not target.exists():                         # （与 evidence.parse_refs 同一条规矩，卡片说新鲜、这里就不能说目标不存在）
+                    target = (f.parent / unquote(path)).resolve()
                 if path and not target.exists():
                     out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
                                 "hint": "目标不存在"})
@@ -102,8 +105,8 @@ def _between(text, start, end):
     return text[i + len(start):j] if i >= 0 and j > i else None
 
 
-def doctor(root, preflight=False):
-    """→ [(状态, 检查项, 说明)]。状态：ok / warn / fail / skip。"""
+def doctor(root, preflight=False, at=None):
+    """→ [(状态, 检查项, 说明)]。状态：ok / warn / fail / skip。at 是用户指的目录，root 是上升到的 git 顶层。"""
     rows = []
 
     def add(st, name, detail=""):
@@ -119,8 +122,10 @@ def doctor(root, preflight=False):
     need(ow, "openwiki", "未安装：npm i -g openwiki（需 Node >= 22.22）")
     if ow:
         add("ok" if _node_ok() else "fail", "Node >= 22.22", "" if _node_ok() else "openwiki 需要更新的 Node")
+    # 是不是仓库根由 git 说了算（--show-prefix 在顶层是空的）：拿路径字符串硬比，macOS 上大小写敲得不一样就误报
     top = run(["git", "-C", str(root), "rev-parse", "--show-toplevel"])
-    need(bool(top) and Path(top.strip()) == Path(root), "仓库根", "当前目录不是 git 仓库根")
+    prefix = run(["git", "-C", str(at or root), "rev-parse", "--show-prefix"])
+    need(bool(top) and prefix is not None and not prefix.strip(), "仓库根", "当前目录不是 git 仓库根")
     if preflight:
         return rows, []
 
@@ -140,18 +145,19 @@ def doctor(root, preflight=False):
         gone = {n.path for n in graph.nodes.values()} - set(repo_files(root)[0])
         add("warn" if gone else "ok", "索引与文件对得上", "" if not gone else
             "索引里有 %d 个文件已经不在代码全集里（索引过期：索引页会漏调用链、模板会跳过这些节点）：codegraph sync" % len(gone))
-    groups = []
+    groups, broken = [], False
     if entries.exists():
         try:
-            groups = json.loads(entries.read_text(encoding="utf-8")).get("groups", [])
-        except ValueError:
-            add("fail", ENTRIES_NAME, "不是合法 JSON")
-    if entries.exists() and not groups:
+            groups = entry_groups(root)
+        except KwError as e:
+            broken = True                     # 读坏了与真是 0 条是两回事：别一边让重生成、一边让补栈识别
+            add("fail", ENTRIES_NAME, str(e))
+    if entries.exists() and not groups and not broken:
         add("warn", ENTRIES_NAME, "0 条入口：栈没认全，或路由的写法登记表不支持——看 kw.py entries 的提示、kw.py stack 的模块表")
     pages = sorted(p for p in (Path(root) / ENTRIES_DIR).rglob("*.md")) if (Path(root) / ENTRIES_DIR).is_dir() else []
     want = {g["page"] for g in groups}
     have = {p.relative_to(root).as_posix() for p in pages}
-    if groups or pages:
+    if (groups or pages) and not broken:      # 读坏了只留「再生成」一张药方：pages --write 对坏索引自己也进不去
         add("ok" if want == have else "warn", "入口索引",
            "%d 张" % len(pages) if want == have else "索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want), len(have)))
     tpl = Path(root) / TEMPLATE_DIR
@@ -207,11 +213,29 @@ def doctor(root, preflight=False):
         add("skip", "OpenWiki", "openwiki/ 不存在：叙事层还没建")
     add("ok" if (Path(root) / "graphify-out" / "graph.json").exists() else "skip", "地图",
        "" if (Path(root) / "graphify-out" / "graph.json").exists() else "未建：graphify extract --code-only")
-    gi = [gitignored(root, e) for e in (".codegraph/", "graphify-out/")]
-    add("ok" if all(gi) else "warn", ".gitignore", "" if all(gi) else "缺 .codegraph/ 或 graphify-out/：kw.py render --write")
-    ag = Path(root) / "AGENTS.md"
-    has_block = ag.exists() and AGENTS_START in ag.read_text(encoding="utf-8")
-    add("ok" if has_block else "warn", "AGENTS.md 路由块", "" if has_block else "缺 knowledge-wiki 路由块：kw.py render --write")
+    texts, unreadable = {}, {}
+    for p in (Path(root) / "AGENTS.md", Path(root) / "CLAUDE.md", Path(root) / ".gitignore"):
+        if p.exists():                        # 接线文件 render 要原样读、读完写回：它读不了，体检就照实说原因，别开「去 render」的药方
+            try:
+                texts[p.name] = read_exact(p)
+            except KwError as e:
+                unreadable[p.name] = str(e)
+                add("fail", "%s 读不了" % p.name, "%s；render 也会因此停下，先修好它再 kw.py render --write" % e)
+    if ".gitignore" not in unreadable:
+        gi = [gitignored(root, e) for e in (".codegraph/", "graphify-out/")]
+        add("ok" if all(gi) else "warn", ".gitignore", "" if all(gi) else "缺 .codegraph/ 或 graphify-out/：kw.py render --write")
+    ag = texts.get("AGENTS.md", "")
+    if not (Path(root) / "AGENTS.md").exists() or "AGENTS.md" in texts:
+        pos = ag.find(AGENTS_START)
+        if pos >= 0 and ag.find(AGENTS_END, pos + len(AGENTS_START)) < 0:    # 与 render 同一条判定：有 start、后面没 end，render 会拒绝写入
+            add("fail", "AGENTS.md 路由块", "有 start 却没有 end 标记（被手改坏了）：render 会拒绝写入，先手工补上 end 标记")
+        else:
+            add("ok" if pos >= 0 else "warn", "AGENTS.md 路由块",
+               "" if pos >= 0 else "缺 knowledge-wiki 路由块：kw.py render --write")
+    cm = texts.get("CLAUDE.md")
+    if cm is not None:                        # 指针没接上，新会话不会被路由到 AGENTS.md：别的检查项都发现不了
+        add("ok" if agents_pointer(cm) else "warn", "CLAUDE.md 指针",
+           "" if agents_pointer(cm) else "缺 @AGENTS.md 指针：kw.py render --write")
     mcp = Path(root) / ".mcp.json"
     wired = False
     if mcp.exists():
@@ -229,8 +253,9 @@ def doctor(root, preflight=False):
 
 
 def cmd_doctor(args):
-    root = repo_root(Path(args.repo).resolve())
-    rows, findings = doctor(root, preflight=args.preflight)
+    at = Path(args.repo).resolve()
+    root = repo_root(at)
+    rows, findings = doctor(root, preflight=args.preflight, at=at)
     if args.json:
         sys.stdout.write(stable_json({"rows": rows, "links": findings}))
         return 1 if any(r[0] == "fail" for r in rows) else 0

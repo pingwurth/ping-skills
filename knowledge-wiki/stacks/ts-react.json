@@ -29,25 +29,85 @@
     "**/config/routes.ts",
     "**/config/routes.js"
   ],
-  "infra_globs": [
-    "**/src/api/**",
-    "**/src/lib/**",
-    "**/src/utils/**",
-    "**/src/i18n/**",
-    "**/src/config/**",
-    "**/src/config.*",
-    "**/src/plugins/**",
-    "**/__mocks__/**",
-    "**/test/support/**",
-    "**/test/helpers/**",
-    "**/test/setup*",
-    "**/tests/support/**",
-    "**/tests/helpers/**",
-    "**/tests/fixtures/**",
-    "**/e2e/support/**",
-    "**/vite.config.*",
-    "**/vitest.setup.*",
-    "**/next.config.*"
+  "roles": [
+    {
+      "id": "page",
+      "display": "页面",
+      "match": [
+        {
+          "entry_kind": [
+            "page_route",
+            "page_file"
+          ]
+        },
+        {
+          "glob": [
+            "**/app/**/page.*"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "component",
+      "display": "组件",
+      "match": [
+        {
+          "glob": [
+            "**/src/components/**",
+            "**/src/pages/**/components/**",
+            "**/src/views/**/components/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hook",
+      "display": "hook",
+      "match": [
+        {
+          "glob": [
+            "**/src/hooks/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "store",
+      "display": "状态（store）",
+      "match": [
+        {
+          "glob": [
+            "**/src/store/**",
+            "**/src/stores/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "display": "接口客户端（api）",
+      "match": [
+        {
+          "glob": [
+            "**/src/api/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lib",
+      "display": "公共工具",
+      "match": [
+        {
+          "glob": [
+            "**/src/lib/**",
+            "**/src/utils/**",
+            "**/src/i18n/**",
+            "**/src/config/**"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

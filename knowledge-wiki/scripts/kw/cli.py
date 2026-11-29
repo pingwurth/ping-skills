@@ -20,7 +20,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="kw", description="knowledge-wiki 的确定性引擎")
     sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("stack", help="识别技术栈与模块，提议扫描器与基础设施路径")
+    p = sub.add_parser("stack", help="识别技术栈与模块，提议扫描器与默认角色")
     p.add_argument("--repo", default=".")
     p.add_argument("--json", action="store_true")
     p.add_argument("--write", action="store_true", help="确认后写出 knowledge/wiki.json")
@@ -42,7 +42,7 @@ def main(argv=None):
                    help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移、删孤儿卡")
     p.add_argument("--brief", metavar="ID", help="打印这个功能的 brief")
     p.set_defaults(fn="cmd_cards")
-    p = sub.add_parser("template", help="生成代码模板：基础设施骨架 + 入口样板 + 两份报告")
+    p = sub.add_parser("template", help="生成代码模板：模块 × 角色各一份，加没归角色的文件等报告")
     p.add_argument("--repo", default=".")
     p.add_argument("--write", action="store_true")
     p.set_defaults(fn="cmd_template")

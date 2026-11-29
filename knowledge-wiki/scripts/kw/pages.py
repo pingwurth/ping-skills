@@ -11,7 +11,7 @@ from functools import lru_cache
 from .scan import node_doc
 from .stacks import open_context
 from .util import (ENTRIES_DIR, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, TEST_GLOBS,
-    file_lines, matches, md_path, write_if_changed,)
+    call_depth, entry_groups, file_lines, matches, md_path, write_if_changed,)
 
 
 BOUNDARIES = [
@@ -148,7 +148,7 @@ def _by_file(graph, ids, name_cap=6):
 def build_page(root, group, graph, cfg, ctx):
     es = group["entries"]
     page = group["page"]
-    depth = int(cfg.get("call_depth", 3))
+    depth = call_depth(cfg)
     L = ["---", "kind: entry_group", "stack: %s" % group["stack"],
          "group: %s" % json.dumps(group["group"], ensure_ascii=False),
          "module: %s" % json.dumps(group["module"], ensure_ascii=False)]
@@ -174,10 +174,13 @@ def build_page(root, group, graph, cfg, ctx):
         L += ["", "入口上的现有说明：", ""]
         seen = set()
         for e in docs:
+            node = graph.nodes.get(e["handler_id"])
+            if node is None:                # 索引重建过、节点 id 变了：这份说明不列（重跑 kw.py entries --write 跟上）
+                continue
             if e["handler_id"] in seen:
                 continue
             seen.add(e["handler_id"])
-            para = first_para(node_doc(root, graph.nodes[e["handler_id"]]))
+            para = first_para(node_doc(root, node))
             if para:
                 L.append("- %s：%s" % (code(e["handler"] or e["trigger"]), para))
 
@@ -296,8 +299,7 @@ def cmd_pages(args):
     prev = root / ENTRIES_NAME
     if not prev.exists():
         raise KwError("缺 %s：先运行 kw.py entries --write" % ENTRIES_NAME)
-    doc = json.loads(prev.read_text(encoding="utf-8"))
-    groups = doc.get("groups", [])
+    groups = entry_groups(root)
     if graph is None:
         raise IndexUnavailable("没有可用的 CodeGraph 索引：索引页要靠它算调用链。先运行 codegraph init -y")
     ctx = {"openapi": openapi_index(root, files), "proto": proto_rpc_index(root, files), "pages": {}, "by_handler": {},
@@ -308,12 +310,16 @@ def cmd_pages(args):
     written = same = 0
     sizes = []
     want = set()
+    # 索引页只写 knowledge/entries/ 之下：entries.json 里手改过的 page 不能让 --write 覆盖别的文件（AGENTS.md、卡片…）。先全查再写
+    entries_dir = str((root / ENTRIES_DIR).resolve()) + os.sep
+    outside = [g["page"] for g in groups if not str((root / g["page"]).resolve()).startswith(entries_dir)]
+    if outside:
+        raise KwError("索引页路径越出 %s：%s（%s 里的 page 被手改过，先运行 kw.py entries --write 重生成）" % (
+            ENTRIES_DIR, "、".join(outside[:3]), ENTRIES_NAME))
     for g in groups:
         text = build_page(root, g, graph, cfg, ctx)
         sizes.append(text.count("\n"))
         target = (root / g["page"]).resolve()
-        if not str(target).startswith(str(root) + os.sep):
-            raise KwError("索引页路径越界：%s" % g["page"])
         want.add(g["page"])
         if args.write:
             if write_if_changed(target, text) == "written":

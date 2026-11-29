@@ -14,15 +14,103 @@
     ".go"
   ],
   "suspect_file_glob": [],
-  "infra_globs": [
-    "**/internal/pkg/**",
-    "**/internal/platform/**",
-    "**/internal/config/**",
-    "**/internal/middleware/**",
-    "**/internal/infra/**",
-    "**/pkg/**",
-    "**/cmd/**",
-    "**/migrations/**"
+  "roles": [
+    {
+      "id": "transport",
+      "display": "路由装配（transport）",
+      "match": [
+        {
+          "entry_kind": [
+            "http_route"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "handler",
+      "display": "handler",
+      "match": [
+        {
+          "glob": [
+            "**/internal/handler/**",
+            "**/internal/handlers/**",
+            "**/internal/api/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "service",
+      "display": "service",
+      "match": [
+        {
+          "glob": [
+            "**/internal/service/**",
+            "**/internal/services/**",
+            "**/internal/usecase/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "store",
+      "display": "store / repository",
+      "match": [
+        {
+          "glob": [
+            "**/internal/store/**",
+            "**/internal/repository/**",
+            "**/internal/repo/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "domain",
+      "display": "领域模型（domain）",
+      "match": [
+        {
+          "glob": [
+            "**/internal/domain/**",
+            "**/internal/model/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "client",
+      "display": "下游客户端（client）",
+      "match": [
+        {
+          "glob": [
+            "**/internal/client/**",
+            "**/internal/clients/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "config",
+      "display": "配置",
+      "match": [
+        {
+          "glob": [
+            "**/internal/config/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cmd",
+      "display": "程序入口（cmd）",
+      "match": [
+        {
+          "glob": [
+            "**/cmd/**"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

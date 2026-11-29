@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from pathlib import Path
@@ -14,7 +13,7 @@ from .routes import page_file, pages_json, resolve_import, route_table
 from .scan import node_doc, resolve_route_handler
 from .stacks import open_context, pad
 from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
-    TEST_GLOBS, file_lines, glob_regex, lang_of, matches, module_of, read_text, safe_name, short_hash,
+    TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches, module_of, read_text, safe_name, short_hash,
     stable_json, tier_of, write_if_changed,)
 
 
@@ -435,8 +434,13 @@ def scan_entries(root, files, cfg, registry, graph):
             add(st, {"group_by": "file"}, "page_file", f, _as_page(node), f, 1, max(1, len(file_lines(root, f))), "file",
                 False, "", None if node else _imports(root, fset, f))
 
-    for g in groups.values():
+    seen = {}                       # 入口 id 里没有栈与组：两个栈认下同一条入口时 id 也会重，所以跨组统一编号
+    for g in sorted(groups.values(), key=lambda g: g["id"]):
         g["entries"].sort(key=lambda e: (e["file"], e["line"], e["trigger"], e["id"]))
+        for e in g["entries"]:       # 同一条触发在同一文件里出现不止一次（同路径的两条路由、重载的方法）：第几个就编号，
+            seen[e["id"]] = seen.get(e["id"], 0) + 1      # 按排好的顺序编、行号小的在前：索引重建后节点顺序变了也不对调
+            if seen[e["id"]] > 1:
+                e["id"] = "%s#%d" % (e["id"], seen[e["id"]])
         files_sorted = sorted({e["file"] for e in g["entries"]})
         g["files"] = files_sorted
         if not g["file"]:
@@ -471,7 +475,13 @@ def indexer_skipped(files, cfg, graph):
 
     hit = [f for f in files if lang_of(f) is not None and f not in graph.files and usable(f, cfg, graph) and skip_dir(f)]
     dirs = sorted({skip_dir(f) for f in hit})
-    return hit, sorted({"!**/" + d[d.index("src/"):] if "src/" in d else "!" + d for d in dirs})
+
+    def negate(d):          # 从名为 src 的那一段起放行；mysrc/ 这种只是名字里含 src 的目录整段放行
+        segs = d.split("/")
+        at = segs.index("src") if "src" in segs else 0
+        return ("!**/" if "src" in segs else "!") + "/".join(segs[at:])
+
+    return hit, sorted(negate(d) for d in dirs)
 
 
 def module_slug(module):
@@ -542,10 +552,10 @@ def cmd_entries(args):
            "groups": groups}
     old = {}
     prev = root / ENTRIES_NAME
-    if prev.exists():
+    if prev.exists():                 # 上次的索引坏了（手改过）就当没有、直接重建：别的命令开给坏索引的药方正是这一条
         try:
-            old = json.loads(prev.read_text(encoding="utf-8"))
-        except ValueError:
+            old = {"groups": entry_groups(root)}
+        except KwError:
             old = {}
     d = diff_entries(old, doc)
     unparsed, negations = indexer_skipped(files, cfg, graph)

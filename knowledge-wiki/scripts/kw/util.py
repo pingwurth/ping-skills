@@ -1,4 +1,4 @@
-"""通用工具：常量、路径 glob、仓库文件清单、稳定输出、配置读写、错误类型。
+"""通用工具：常量、路径 glob、仓库文件清单、稳定输出、配置与入口索引读取、错误类型。
 
 其它模块都依赖这里；这里不依赖任何兄弟模块。"""
 
@@ -215,6 +215,17 @@ def read_text(path, cap=4 * 1024 * 1024):
     return data.decode("utf-8", "replace")
 
 
+def read_exact(path):
+    """要写回去的文件（接线文件）原样读成文本：行尾不翻译，保住 CRLF；UTF-8 解不了就抛 KwError——
+    宁可停下，不把别人的文件按替换后的内容写坏。"""
+    try:
+        return Path(path).read_bytes().decode("utf-8")
+    except OSError as e:
+        raise KwError("%s 读不了（%s）" % (path, e))
+    except UnicodeDecodeError as e:
+        raise KwError("%s 不是 UTF-8，读不了（%s）：先转成 UTF-8" % (path, e))
+
+
 def stable_json(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
@@ -277,6 +288,71 @@ def load_config(root):
         raise ConfigMissing("%s 不是合法 JSON：%s" % (CONFIG_NAME, e))
 
 
+def entry_groups(root):
+    """knowledge/entries/entries.json 里的入口组；文件坏了（不是 JSON、形状不对）抛 KwError。"""
+    try:
+        doc = json.loads((Path(root) / ENTRIES_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise KwError("%s 读不了，先运行 kw.py entries --write 重生成：%s" % (ENTRIES_NAME, e))
+    groups = doc.get("groups", []) if isinstance(doc, dict) else None
+    if groups is None or not isinstance(groups, list):
+        raise KwError("%s 里 groups 要是列表，先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
+    if any(not _shaped(g, GROUP_SHAPE) or not isinstance(g.get("tier"), (str, type(None))) or not g["entries"]
+           or not all(_shaped(e, ENTRY_SHAPE) for e in g["entries"]) for g in groups):
+        raise KwError("%s 里的入口组形状不对（缺键、类型不对，或组里没有入口），先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
+    return groups
+
+
+def call_depth(cfg):
+    """调用链深度（wiki.json 的 call_depth，默认 3）。手改成非数字就给一句话，别让 pages / template / brief 裸崩。"""
+    try:
+        return int(cfg.get("call_depth", 3))
+    except (TypeError, ValueError):
+        raise KwError("%s 里 call_depth 要是整数（如 3），现在是 %r" % (CONFIG_NAME, cfg.get("call_depth")))
+
+
+# entries.json 里每个入口组、每条入口都得有的键与类型（cmd_entries 写的就是这些）。下游各命令都是直接下标取，
+# 手改瘦身过的文件在这里拦下，别让它们 KeyError；少一个键多半是旧版本写的，重跑 entries --write 就对。
+GROUP_SHAPE = {"id": str, "stack": str, "module": str, "group": str, "group_name": str, "title": str, "file": str,
+               "entries": list, "files": list, "page": str}
+ENTRY_SHAPE = {"id": str, "kind": str, "trigger": str, "title": str, "file": str, "line": int, "end_line": int,
+               "handler": str, "handler_id": str, "signature": str, "has_doc": bool, "container": bool, "source": str}
+
+
+def _shaped(obj, shape):
+    """obj 是 dict，shape 里的键都在、类型也对（bool 不算 int，null 不算 str）。"""
+    return isinstance(obj, dict) and all(type(obj.get(k)) is t for k, t in shape.items())
+
+
+def eol_of(text):
+    """文本原本的行尾，按多数行算：LF 为主混了一行 CRLF 的算 LF；CRLF 为主、末行被 LF 工具追加过的算 CRLF。"""
+    crlf = text.count("\r\n")
+    return "\r\n" if crlf > text.count("\n") - crlf else "\n"
+
+
+def cr_to_lf(text):
+    """只有 CR 的旧式行尾统一成 \\n（`(?m)^` 与按 \\n 分行都不认 CR）；混合行尾的原样返回。"""
+    return text.replace("\r", "\n") if "\r" in text and "\n" not in text else text
+
+
+def bare_line(text, want):
+    """`want` 独占一行、且不在 ``` 围栏里的那一行是第几行（0 基）；没有返回 -1。
+    围栏里的只是示例：CLAUDE.md 引用一段「怎么接线」的代码块时，里面的标记与指针行都不算数。"""
+    fence = False
+    for i, line in enumerate(cr_to_lf(text).split("\n")):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif not fence and line.strip() == want:
+            return i
+    return -1
+
+
+def agents_pointer(text):
+    """CLAUDE.md 里有没有引进 AGENTS.md 的那一行（`@AGENTS.md` 独占一行，render 写的就是这个样子）。
+    只按真换行分行：splitlines 还会把 \\x0b、\\x0c 这些当成行尾，一行里夹一个就算「独占一行」了。"""
+    return bare_line(text, "@AGENTS.md") >= 0
+
+
 def module_of(path, modules):
     """文件属于哪个模块：取路径前缀最长的模块；都不是就取一级目录。"""
     best = None
@@ -305,7 +381,7 @@ def file_lines(root, path):
 SKELETON_LANG = {
     ".java": "java", ".kt": "kotlin", ".ts": "ts", ".tsx": "ts", ".mts": "ts", ".cts": "ts",
     ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".cjs": "ts", ".go": "go", ".rs": "rust", ".py": "python",
-    ".vue": "vue",
+    ".vue": "vue", ".nvue": "vue",        # .nvue：uni-app 的原生渲染页面，栈登记表里有它，这里不认的话模板层当它不存在
 }
 
 
@@ -315,5 +391,15 @@ def lang_of(path):
 
 
 def gitignored(root, entry):
+    """`.gitignore` 里有没有这一项：`/.codegraph/`、`**/.codegraph/`、`**/.codegraph/**`、`.codegraph/**/`、`.codegraph`、
+    `.codegraph/` 是同一项。"""
+    def norm(s):
+        s = s.strip()
+        s = s[3:] if s.startswith("**/") else s
+        s = s.strip("/")
+        while s.endswith("/**"):            # 结尾的 /**、/**/ 逐个剥掉
+            s = s[:-3]
+        return s.strip("/")
+
     p = Path(root) / ".gitignore"
-    return p.exists() and any(l.strip() == entry for l in p.read_text(encoding="utf-8").split("\n"))
+    return p.exists() and any(norm(l) == norm(entry) for l in read_text(p).split("\n"))

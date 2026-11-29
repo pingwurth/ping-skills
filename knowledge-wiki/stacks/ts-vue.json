@@ -32,26 +32,81 @@
     "**/routes.ts",
     "**/routes.js"
   ],
-  "infra_globs": [
-    "**/src/api/**",
-    "**/src/lib/**",
-    "**/src/utils/**",
-    "**/src/i18n/**",
-    "**/src/config/**",
-    "**/src/config.*",
-    "**/src/plugins/**",
-    "**/__mocks__/**",
-    "**/test/support/**",
-    "**/test/helpers/**",
-    "**/test/setup*",
-    "**/tests/support/**",
-    "**/tests/helpers/**",
-    "**/tests/fixtures/**",
-    "**/e2e/support/**",
-    "**/vite.config.*",
-    "**/vitest.setup.*",
-    "**/nuxt.config.*",
-    "**/vue.config.*"
+  "roles": [
+    {
+      "id": "page",
+      "display": "页面",
+      "match": [
+        {
+          "entry_kind": [
+            "page_route",
+            "page_file"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "component",
+      "display": "组件",
+      "match": [
+        {
+          "glob": [
+            "**/src/components/**",
+            "**/src/views/**/components/**",
+            "**/src/pages/**/components/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "composable",
+      "display": "composable / hook",
+      "match": [
+        {
+          "glob": [
+            "**/src/composables/**",
+            "**/src/hooks/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "store",
+      "display": "状态（store）",
+      "match": [
+        {
+          "glob": [
+            "**/src/store/**",
+            "**/src/stores/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "display": "接口客户端（api）",
+      "match": [
+        {
+          "glob": [
+            "**/src/api/**",
+            "**/src/http/**"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "router",
+      "display": "路由表",
+      "match": [
+        {
+          "glob": [
+            "**/src/router/**",
+            "**/src/router.ts",
+            "**/src/router.js"
+          ]
+        }
+      ]
+    }
   ],
   "page_file_glob": [
     "**/src/views/**/index.vue",

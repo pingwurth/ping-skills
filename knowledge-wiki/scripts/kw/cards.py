@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -17,14 +19,14 @@ from .evidence import LABEL, apply_drift, evidence_of, inspect, load_evidence, s
 from .findings import open_section, pending_findings
 from .stacks import open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, MISSING_NAME, IndexUnavailable,
-    KwError, read_text, safe_name, stable_json, write_if_changed)
+    KwError, entry_groups, read_exact, short_hash, stable_json, write_if_changed)
 
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
 
 # 登记表写错的四类（写错了就不给 --write）；uncovered 只是待补
 WRONG = (("bad_id", "功能 id 不合规（只能小写字母、数字、连字符）"), ("dup", "功能 id 重复"),
-         ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」"))
+         ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」；不同目录下还有同名文件时写全路径「文件路径::入口名」，仓库根下的文件写「./文件名::入口名」"))
 
 
 def load_registry(root):
@@ -42,33 +44,48 @@ def load_registry(root):
     return doc
 
 
+def root_path(file):
+    """仓库根下的文件写成 ./main.rs：不带目录的话，它的「全路径」和文件名是同一个写法，分不开。"""
+    return file if "/" in file else "./" + file
+
+
 def entry_index(groups):
-    """入口的三本字典，键依次是入口名、「文件名::入口名」、文件路径（只收没有处理函数的入口）。"""
+    """入口的三本字典，键依次是入口名、「文件名::入口名」、文件路径（只收没有处理函数的入口）。
+    不同目录下的同名文件靠「文件名::入口名」还是分不开，所以带全路径的写法也登记一条。"""
     by_name, by_qual, by_file = {}, {}, {}
     for g in groups:
         for e in g["entries"]:
             name = e["handler"].rsplit("::", 1)[-1]
             if name:
                 by_name.setdefault(name, []).append((g, e))
-                by_qual.setdefault("%s::%s" % (e["file"].rsplit("/", 1)[-1], name), []).append((g, e))
+                base = "%s::%s" % (e["file"].rsplit("/", 1)[-1], name)
+                by_qual.setdefault(base, []).append((g, e))
+                full = "%s::%s" % (root_path(e["file"]), name)
+                if full != base:
+                    by_qual.setdefault(full, []).append((g, e))
             else:
                 by_file.setdefault(e["file"], []).append((g, e))
     return by_name, by_qual, by_file
 
 
 def spread(hits):
-    """同名入口散在多个文件：登记时要写成「文件名::入口名」。同一个文件里重名不算（按平台各写一份的命令）。"""
+    """同名入口散在多个文件：登记时要写成「文件名::入口名」（不同目录下还有同名文件时写全路径）。同一个文件里重名不算（按平台各写一份的命令）。"""
     return len({e["file"] for _, e in hits}) > 1
 
 
+def qualified_ref(entry, index):
+    """带文件名的写法「文件名::入口名」；不同目录下还有同名文件时写全路径。"""
+    name = entry["handler"].rsplit("::", 1)[-1]
+    qual = "%s::%s" % (entry["file"].rsplit("/", 1)[-1], name)
+    return qual if not spread(index[1].get(qual, [])) else "%s::%s" % (root_path(entry["file"]), name)
+
+
 def ref_of(entry, index):
-    """一条入口在登记表里的写法：入口名；散在多个文件时带文件名；没有处理函数的写文件路径。"""
+    """一条入口在登记表里的写法：入口名；重名时带文件名，不同目录下还有同名文件时带全路径；没有处理函数的写文件路径。"""
     name = entry["handler"].rsplit("::", 1)[-1]
     if not name:
         return entry["file"]
-    if spread(index[0].get(name, [])):
-        return "%s::%s" % (entry["file"].rsplit("/", 1)[-1], name)
-    return name
+    return qualified_ref(entry, index) if spread(index[0].get(name, [])) else name
 
 
 def resolve_ref(ref, index):
@@ -148,6 +165,9 @@ def propose_registry(groups, cfg):
 
     noise = ("src", "views", "pages")        # 人人都有的目录名：带进 id 只会变长（web-antd-src-views-crm-product-index）
 
+    def ascii_id(s):          # 功能 id 只能是小写字母、数字、连字符：中文目录名（src/views/订单管理）折成连字符
+        return re.sub(r"[^0-9a-z]+", "-", s.lower()).strip("-")[:60] or "feature"
+
     def dirs_of(g, full):
         return [d for d in g["group"].split("/")[:-1] if full or d not in noise]
 
@@ -156,7 +176,7 @@ def propose_registry(groups, cfg):
         return "-".join(dirs[len(dirs) - up:] + [kebab(g["group_name"].rsplit(".", 1)[0])])
     level = {g["id"]: 0 for g in picked}
     full = {g["id"]: False for g in picked}
-    ids = {g["id"]: safe_name(stem(g, 0, False), 60) for g in picked}
+    ids = {g["id"]: ascii_id(stem(g, 0, False)) for g in picked}
     while True:               # 同名的组不止一个（三个 commands.rs、几百个 index.vue）：还重名就再带一级父目录
         counts = {}
         for i in ids.values():
@@ -172,10 +192,16 @@ def propose_registry(groups, cfg):
                 full[gid], level[gid] = True, len(dirs_of(g, False)) + 1
             else:
                 continue
-            ids[gid] = safe_name(stem(g, level[gid], full[gid]), 60)
+            ids[gid] = ascii_id(stem(g, level[gid], full[gid]))
             deeper = True
         if not deeper:
             break
+    counts = {}
+    for i in ids.values():
+        counts[i] = counts.get(i, 0) + 1
+    for gid, i in ids.items():         # 名字全折没了的（纯中文的组名）带上几级父目录也分不开：用短哈希
+        if counts[i] > 1:
+            ids[gid] = "%s-%s" % (i[:51], short_hash(gid))
     features = []
     for g in picked:
         refs = []
@@ -258,7 +284,7 @@ def cmd_cards(args):
     prev = root / ENTRIES_NAME
     if not prev.exists():
         raise KwError("缺 %s：先运行 kw.py entries --write" % ENTRIES_NAME)
-    groups = json.loads(prev.read_text(encoding="utf-8")).get("groups", [])
+    groups = entry_groups(root)
     if graph is None:
         raise IndexUnavailable("没有可用的 CodeGraph 索引：登记表按入口名认入口，先运行 codegraph init -y")
     reg = load_registry(root)
@@ -335,14 +361,21 @@ def cmd_cards(args):
     if wrong:
         raise KwError("登记表写错了，先改 %s 再 --write：%s" % (
             CARDS_NAME, "；".join("%s：%s" % (text, "、".join(problems[k][:5])) for k, text in WRONG if problems[k])))
+    # 卡片路径拼自 wiki.json 的 tiers 与登记表的 id：落盘前守住「只写 knowledge/ 之下」
+    cards_dir = str((root / CARDS_DIR).resolve()) + os.sep
+    outside = [f["card"] for f in features if not str((root / f["card"]).resolve()).startswith(cards_dir)]
+    if outside:
+        raise KwError("卡片路径越出 %s（wiki.json 里 tiers 的 id 不能带路径分隔符）：%s" % (CARDS_DIR, "、".join(outside[:5])))
+    if (root / FINDINGS_NAME).exists():
+        read_exact(root / FINDINGS_NAME)        # 问题清单读不了（不是 UTF-8）就什么都先别写：它是人维护的流水
     stamped = repaired = 0
     fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
     for f, (state, _, drift, _) in zip(features, states):
         if state not in ("unstamped", "fresh"):
             continue
-        path, text = root / f["card"], read_text(root / f["card"])
+        path, text = root / f["card"], read_exact(root / f["card"])     # 要写回去：严格解码，坏了就停，不按替换后的内容盖戳
         if drift:
-            text = apply_drift(text, drift)
+            text = apply_drift(text, drift, posixpath.dirname(f["card"]), root)
             write_if_changed(path, text)
             repaired += len(drift)
         if state == "unstamped" or drift:

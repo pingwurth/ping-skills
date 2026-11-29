@@ -1,7 +1,7 @@
 ---
 name: knowledge-wiki
 description: >-
-  Bootstrap and keep fresh a repository's code knowledge wiki — AGENTS.md routing, deterministic entry scanning into an entry index (knowledge/entries/) and a code template (business-free scaffolding skeleton),
+  Bootstrap and keep fresh a repository's code knowledge wiki — AGENTS.md routing, deterministic entry scanning into an entry index (knowledge/entries/) and code templates (one per module × role: a business-free representative skeleton plus what its peers agree on),
   LLM-written feature cards (knowledge/cards/: detailed design per feature, with evidence fingerprints),
   an OpenWiki narrative layer, a hand-written knowledge/ layer, a CodeGraph index and a Graphify
   map. Use when the user arrives at a new repository and wants a knowledge base or onboarding,
@@ -20,7 +20,7 @@ argument-hint: "[path] [--refresh|--doctor|--map]"
 | 入口 | `AGENTS.md` 的 `knowledge-wiki` 路由块 | `kw.py render` |
 | 入口索引 | `knowledge/entries/`：每个功能入口所属的类/文件一页，带调用链与证据 | `kw.py entries` + `pages`（零 LLM） |
 | 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图），每条事实带证据 | agent 按需写（`knowledge-card` 技能）；`kw.py cards` 管名单与指纹 |
-| 代码模板 | `knowledge/template/`：基础设施骨架 + 每类入口一份样板，函数体只有 TODO | `kw.py template`（零 LLM）；说明来自 `NOTES.md` |
+| 代码模板 | `knowledge/template/`：每个模块每种角色一份模板（Controller、Service、Mapper……），代表文件的骨架加同类的共识与变体，函数体只有 TODO | `kw.py template`（零 LLM）；说明来自 `NOTES.md` |
 | 叙事 | `openwiki/`：架构、流程、坑，每条论断带证据指纹 | `openwiki` skill（agent 写） |
 | 人工 | `knowledge/*.md`：人写的实现走查 | 人 |
 | 索引 | `.codegraph/`（检索与抽取源）、`graphify-out/`（地图），不入库 | CodeGraph、Graphify |
@@ -55,11 +55,11 @@ argument-hint: "[path] [--refresh|--doctor|--map]"
 | 阶段 | 命令 | 你要做的事 | 停 |
 |---|---|---|---|
 | 0 预检 | `$KW doctor --preflight` | 缺什么工具就给安装命令，停 | 缺工具 |
-| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 看目录结构；登记表里没有的栈补一份 `stacks/*.json`；提议基础设施路径的增删；跨前后端的仓库提议 `tiers` 分档（前端/后端，入口索引按档分目录，必配）；已有知识源逐个问处置 | **① 技术栈、模块、扫描器、基础设施路径、分档** |
+| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 看目录结构；登记表里没有的栈补一份 `stacks/*.json`；看默认角色在各模块的命中数，仓库自己的叫法写进 `wiki.json` 的 `roles`；跨前后端的仓库提议 `tiers` 分档（前端/后端，入口索引按档分目录，必配）；已有知识源逐个问处置 | **① 技术栈、模块、扫描器、角色、分档** |
 | 2 抽取 | `codegraph init -y .`（已有索引则跳过）→ `$KW entries` → `$KW entries --write` | 按栈与种类报数量；列出"疑似漏识别"的文件并判断真伪 | **② 入口清单** |
 | 3 入口索引 | `$KW pages` → `$KW pages --write` | 抽看 3 页（Java 一个 Controller、一个 BFF 路由文件、一个 Tauri command 文件） | — |
 | 4 功能登记 | `$KW cards` → `$KW cards --write` → 改登记表 → 用户点了要写的卡就调 `knowledge-card` 技能 | 看默认提议，提议功能怎么切，给用户功能表和规模，问这次写哪几张 | **③ 功能怎么切、这次写哪几张** |
-| 5 模板 | `$KW template` → `$KW template --write` | 打开 `knowledge/template/README.md`，处理两份报告，见 [references/template.md](references/template.md) | **④ 未归类可达文件逐类裁决**；**⑤ 补注草稿审阅** |
+| 5 模板 | `$KW template` → `$KW template --write` | 把「模块 × 角色」表和「没归角色的文件」给用户看，见 [references/template.md](references/template.md) | **④ 角色表与没归角色的文件**；**⑤ 补注草稿审阅** |
 | 6 接线 | `$KW render` → `$KW render --write`（有 Makefile 且用户要就加 `--makefile`） | 逐文件给用户看 diff | **⑥ 接线文件** |
 | 7 叙事 | 调 `openwiki` skill（没有 `openwiki/` 用 init，有则 update） | 先告知预计页数；生成的规矩已写进 `openwiki/INSTRUCTIONS.md` | **⑦ 叙事层规模** |
 | 8 存储 | `git status --short` | 列出入库清单；`openwiki/`、`knowledge/`、`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`.openwikiignore` | **⑧ 提交** |
@@ -73,32 +73,32 @@ argument-hint: "[path] [--refresh|--doctor|--map]"
 
 细节在 [references/cards.md](references/cards.md)。写卡不在这里做——用户点名哪个功能，就调 `knowledge-card` 技能（定目标、登记新功能、写卡、校验、盖戳、填问题清单都在那里）。
 
-- **功能怎么切（确认点 ③）**：登记表 `knowledge/cards.json` 回答「什么算一个功能」。脚本打印的「一组一功能」只是小仓库兜底；你要按实际结构提案——统计（模块 → 子域）分布，按用户能做的事切：大模块拆子域、小模块一模块一功能、前端页面并进对应后端功能、路由入口逐条按组件路径分派。把功能表给用户看：功能、入口数≈、为什么这么切。**停下等确认**，确认后用一次性脚本（import `kw.cards` 的 `entry_index`/`ref_of`/`check_registry`）生成登记表，校验零问题才写。细节与实测坑见 [references/cards.md](references/cards.md)。
+- **功能怎么切（确认点 ③）**：登记表 `knowledge/cards.json` 回答「什么算一个功能」。脚本打印的「一组一功能」只是小仓库兜底；你要按实际结构提案——统计（模块 → 子域）分布，按用户能做的事切：大模块拆子域、小模块一模块一功能、前端页面并进对应后端功能、路由入口逐条按组件路径分派。把功能表给用户看：功能、入口数≈、为什么这么切。**停下等确认**，确认后用一次性脚本（import `kw.cards` 的 `entry_index`/`ref_of`/`check_registry`；用 `python3 -B` 跑——技能目录里不留 `__pycache__`）生成登记表，校验零问题才写。细节与实测坑见 [references/cards.md](references/cards.md)。
 - **每条入口都要有归宿**：`$KW cards` 会报「没归功能的入口」。立卡就加进 `features`，不立就写进 `skip` 并给理由。还有入口没归宿时，孤儿卡不会被删。
 - **这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把规模给用户看（每张是一次深度探索），用户点了哪几张就交给 `knowledge-card` 技能写；一张都不写也行，以后随时 `/knowledge-card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`，缺卡的清单落在 `knowledge/cards/缺卡清单.md`。
 
 ## 模板那一关的要点
 
-- **未归类可达文件**（确认点 ④）：脚本按"被多少入口组触达"排好序。你先把它们按目录归并再给用户看，用户裁决后改 `wiki.json`（`infra_globs` 或 `ignore_globs`），重跑 `$KW template --write`，直到清单为空或剩下的都是用户认下的业务代码。
-- **补注**（确认点 ⑤）：缺注释清单里既没有现有注释、也没有补注的符号。用户同意后才由你起草，**只写进 `NOTES.md` 的草稿区**；用户审过，你再按指示把条目挪进生效区。
-- 起草补注前先读该符号的源码与模板里自动生成的用法事实；写不出"什么时候用"就留空，不要编。
+- **角色表**（确认点 ④）：模板按「模块 × 角色」各一份。把表和「没归角色的文件」给用户看（长的先按目录归并），由用户裁决：加角色（改 `wiki.json` 的 `roles`）还是不用管；改完重跑 `$KW template --write`。
+- **补注**（确认点 ⑤）：README 的「还没有说明的角色模板」列着缺说明的角色，键可以直接抄。用户同意后才由你起草，**只写进 `NOTES.md` 的草稿区**；用户审过，你再按指示把条目挪进生效区。
+- 起草前先读代表文件的源码与模板文件头的共识与变体；写不出「什么时候用」就留空，不要编。
 
 ## 快速参考
 
 ```
-$KW stack [--write]        认识工作空间：栈、模块、基础设施路径；--write 生成 knowledge/wiki.json
+$KW stack [--write]        认识工作空间：栈、模块、角色；--write 生成 knowledge/wiki.json
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
-$KW cards [--write]        知识卡片：功能登记表、状态与证据指纹；过期、待盖戳或问题清单没填退出码 1；缺卡不拦，但点名列出，--write 时记进 knowledge/cards/缺卡清单.md
+$KW cards [--write]        知识卡片：功能登记表、状态与证据指纹；过期、开头不对、待盖戳、入口没归功能、卡放错位置或问题清单没填退出码 1；缺卡不拦，但点名列出，--write 时记进 knowledge/cards/缺卡清单.md
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
-$KW template [--write]     生成代码模板 + README（未归类、缺注释两份报告）
+$KW template [--write]     生成代码模板（模块 × 角色各一份）+ README（没归角色的文件、还没有说明的模板）
 $KW stale                  OpenWiki 证据指纹比对，列出过期页（有过期退出码 1）
 $KW doctor [--preflight]   体检
 $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitignore、OpenWiki 说明、knowledge/README
 $KW selftest               自检（临时目录里搭夹具仓）
 ```
 
-所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、基础设施路径、忽略路径、调用链深度，另有 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。跨前后端的仓库 `tiers` 是必配项，引导阶段 1 就要提议。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口）、`skip`（不立卡的入口与理由）。
+所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、忽略路径、调用链深度、`roles`（可选：覆盖或追加登记表的默认角色），另有 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。跨前后端的仓库 `tiers` 是必配项，引导阶段 1 就要提议。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口）、`skip`（不立卡的入口与理由）。
 
 ## Reference map
 

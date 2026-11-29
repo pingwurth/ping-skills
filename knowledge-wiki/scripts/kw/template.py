@@ -1,4 +1,4 @@
-"""代码模板的组装：选基础设施文件与入口样板，调 skeleton 出骨架，写 README 的两份报告。
+"""代码模板的组装：模块 × 角色各一份——挑代表文件，调 skeleton 出骨架，拼上同类的共识与变体，写 README 的几份报告。
 补注只读 NOTES.md 的生效区。"""
 
 from __future__ import annotations
@@ -6,144 +6,148 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 
+from .codegraph import decorates_of
+from .roles import (assign_roles, display_width, load_roles, pick_representative, rel_path,
+    role_facts, stack_exts,)
 from .skeleton import comment_prefix, parse_notes, skeletonize
 from .stacks import open_context
-from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError,
-    NOTES_NAME, TEMPLATE_DIR, TEST_CASE_GLOBS, TEST_GLOBS, lang_of, matches, md_path, module_of,
-    stable_json, write_if_changed,)
+from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, NOTES_NAME, TEMPLATE_DIR,
+    call_depth, entry_groups, lang_of, matches, md_path, read_exact, stable_json, write_if_changed,)
 
 
 SKEL_SUFFIX = ".tmpl"
 
+_WIDTH = 108
 
-def _header(lang, source, extra=""):
-    p = comment_prefix(lang).strip()
-    pad = "=" * 12
-    out = ["%s %s 知识库·代码模板（自动生成，勿手改） %s" % (p, pad, pad),
-           "%s 来源：%s" % (p, source)]
-    for line in extra.split("\n"):
-        if line:
-            out.append("%s %s" % (p, line))
-    out += ["%s 只保留声明、签名、注解与注释；函数体一律是 TODO，不含任何业务实现。" % p,
-            "%s 什么时候用 / 如何用 / 遵循什么规范：看符号上方注释；要补说明，写 knowledge/template/NOTES.md 的生效区再重跑。" % p,
-            "%s 文件名带 %s 后缀是为了不让构建与 lint 把它当源码；复制使用时去掉后缀。" % (p, SKEL_SUFFIX),
-           ""]
+
+def _fold(first, cont, items, sep="、", width=_WIDTH):
+    """条目用分隔符连起来，放不下就折行：第一行以 first 开头，后面的以 cont 开头。"""
+    out, line = [], first
+    for it in items:
+        if line not in (first, cont) and display_width(line + it + sep) > width:
+            out.append(line)
+            line = cont
+        line += it + sep
+    out.append(line[:-len(sep)] if line.endswith(sep) else line)
     return out
 
 
-def pick_exemplars(groups, ctx):
-    """每 (栈, 入口种类) 选一个代表：有注释的入口最多 → 入口数最接近中位数 → 路径字典序。"""
-    by = {}
-    for g in groups:
-        for kind in sorted({e["kind"] for e in g["entries"]}):
-            es = [e for e in g["entries"] if e["kind"] == kind]
-            f = g["file"] or sorted({e["file"] for e in es})[0]
-            if not f or f not in ctx["usable"] or lang_of(f) is None or matches(f, TEST_GLOBS):
-                continue
-            by.setdefault((g["stack"], kind), []).append((g, f, es))
-    out = []
-    for (stack, kind), lst in sorted(by.items()):
-        ns = sorted(len(x[2]) for x in lst)
-        med = ns[len(ns) // 2]
-        g, f, es = sorted(lst, key=lambda x: (-sum(1 for e in x[2] if e["has_doc"]),
-                                              abs(len(x[2]) - med), x[1], x[0]["group"]))[0]
-        out.append({"stack": stack, "kind": kind, "source": f, "group": g, "entries": len(es), "candidates": len(lst)})
-    return out
+def _wrap(lang, prefix, items):
+    """条目拼成该语言的注释行：第一行带 prefix，折行的缩进到 prefix 之后。"""
+    p = comment_prefix(lang)
+    return _fold(p + prefix, p + " " * display_width(prefix), items)
 
 
-def build_template(root, files, cfg, graph, groups):
+def _c(lang, text):
+    """一行注释；空文本给光杆注释符（补注里的空行）。"""
+    return comment_prefix(lang) + text if text else comment_prefix(lang).rstrip()
+
+
+def role_template(lang, module, role, files, rep, text, facts, note, sib_notes):
+    """一份角色模板：文件头（角色、同类的共识与变体、说明）→ 代表文件的骨架 → 同类其它文件 → 那些文件上的补注。"""
+    key = "%s::%s" % (module, role["id"])
+    L = [_c(lang, "============ 知识库·代码模板（自动生成，勿手改） ============"),
+         _c(lang, "角色：%s ｜ 模块：%s ｜ 同类 %d 个" % (role["display"], module, len(files))),
+         _c(lang, "代表：%s" % rel_path(rep, module))]
+    for label, items in facts:
+        if items:
+            L += _wrap(lang, "[自动生成] %s：" % label, items)
+    if note:
+        L.append(_c(lang, "[补注]（%s 里的 %s）" % (NOTES_NAME, key)))
+        L += [_c(lang, t) for t in note]
+    else:
+        L.append(_c(lang, "说明（什么时候用 / 如何用 / 遵循什么规范）：写 %s 的「### %s」再重跑。" % (NOTES_NAME, key)))
+    L += [_c(lang, "只保留声明、签名、注解与注释；函数体一律是 TODO，不含任何业务实现。"),
+          _c(lang, "文件名带 %s 后缀是为了不让构建与 lint 把它当源码；复制使用时去掉后缀。" % SKEL_SUFFIX)]
+    body = text.split("\n")
+    while body and not body[-1].strip():
+        body.pop()
+    tail, sibs = [], [f for f in files if f != rep]
+    if sibs:
+        tail += ["", _c(lang, "─── 同类其它 %d 个文件 ───" % len(sibs))]
+        tail += _wrap(lang, "", [rel_path(f, module) for f in sibs])
+    if sib_notes:
+        tail += ["", _c(lang, "─── 同类其它文件上的补注 ───")]
+        for k in sorted(sib_notes):
+            tail.append(_c(lang, k))
+            tail += [_c(lang, t) for t in sib_notes[k]]
+    return "\n".join(L + [""] + body + tail + [""])
+
+
+def build_template(root, files, cfg, graph, groups, registry):
     """→ (产物 {相对路径: 文本}, 报告 dict)。不写盘。"""
     ignore = list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE
     usable = {f for f in files if not matches(f, ignore) and not graph.is_generated(f)}
-    infra = sorted(f for f in usable
-                   if matches(f, cfg.get("infra_globs", [])) and not matches(f, TEST_CASE_GLOBS))
-    code_infra = [f for f in infra if lang_of(f) is not None]
     notes_path = root / NOTES_NAME
-    notes, draft = parse_notes(notes_path.read_text(encoding="utf-8") if notes_path.exists() else "")
+    notes, draft = parse_notes(read_exact(notes_path) if notes_path.exists() else "")     # 人写的输入：不是 UTF-8 就给一句话
 
-    depth = int(cfg.get("call_depth", 3))
-    reach, reach_groups, reach_mods = {}, {}, {}
+    depth = call_depth(cfg)
+    reach = {}                         # 符号 id → 触达它的入口组名：骨架符号上方的「被入口触达」
     for g in groups:
         seeds = sorted({e["handler_id"] for e in g["entries"] if e["handler_id"]})
         for nid in graph.closure(seeds, depth):
             reach.setdefault(nid, set()).add(g["group_name"])
-            p = graph.nodes[nid].path
-            reach_groups.setdefault(p, set()).add(g["group_name"])
-            reach_mods.setdefault(p, set()).add(g["module"])
+
+    kinds, triggers = {}, []           # 文件 → 它有的入口种类（角色的一种认法）；(文件, 触发词) 给入口方法的统计
+    for g in groups:
+        for e in g["entries"]:
+            # 记在处理函数所在的文件上，没有处理函数才记在入口文件上：页面路由声明在路由表里、处理函数是页面组件，
+            # 记到路由表上就成了「路由表文件是页面」，页面组件反倒没有任何入口种类、认不到页面角色
+            at = graph.nodes[e["handler_id"]].path if e["handler_id"] in graph.nodes else e["file"]
+            kinds.setdefault(at, set()).add(e["kind"])
+            triggers.append((at, e.get("trigger", "")))
+    members, unroled, skipped = assign_roles(root, files, cfg, load_roles(cfg, registry), stack_exts(registry),
+                                             usable, kinds)
+    deco = decorates_of(graph)
 
     ctx = {"notes": notes, "draft": draft, "reach": reach, "usable": usable}
-    out, stats = {}, {"infra": len(infra), "code": 0, "by_lang": {}, "replaced": 0, "decl": 0,
-                      "gaps": [], "unresolved": [], "stale": [], "generated": 0, "other": [], "exemplars": [],
-                      "test_mods": 0}
-    for f in code_infra:
-        lang = lang_of(f)
-        text, st = skeletonize(root, f, graph, lang, ctx)
-        out["%s/infra/%s%s" % (TEMPLATE_DIR, f, SKEL_SUFFIX)] = "\n".join(_header(lang, f) + text.split("\n"))
-        stats["code"] += 1
-        stats["by_lang"][lang] = stats["by_lang"].get(lang, 0) + 1
-        stats["replaced"] += st["replaced"]
-        stats["decl"] += st["decl"]
+    out, stats = {}, {"roles": [], "files": 0, "replaced": 0, "decl": 0, "gaps": [], "unresolved": [], "stale": [],
+                      "generated": 0, "test_mods": 0, "unroled": unroled, "skipped": skipped}
+    for (module, rid), m in sorted(members.items()):
+        role, fs = m["role"], m["files"]
+        rep = pick_representative(root, fs, graph)
+        lang = lang_of(rep)
+        containers = {e["handler_id"] for g in groups for e in g["entries"] if e["container"] and e["file"] == rep}
+        text, st = skeletonize(root, rep, graph, lang, ctx, containers)
+        key, fset = "%s::%s" % (module, rid), set(fs)
+        sib_notes = {k: v for k, v in notes.items() if k.split("::", 1)[0] in fset - {rep}}
+        ctx.setdefault("seen", set()).add(key)        # 角色级的补注与同类其它文件上的补注都对得上号，不算孤儿
+        ctx["seen"].update(sib_notes)
+        facts = role_facts(root, module, fs, rep, graph, deco, [t for t in triggers if t[0] in fset])
+        rel = "%s/roles/%s/%s.%s%s" % (TEMPLATE_DIR, module if module != "." else "_root", rid,
+                                       rep.rsplit(".", 1)[-1].lower(), SKEL_SUFFIX)
+        out[rel] = role_template(lang, module, role, fs, rep, text, facts, notes.get(key) or [], sib_notes)
+        stats["roles"].append({"module": module, "id": rid, "display": role["display"], "stack": role["stack"],
+                               "files": len(fs), "output": rel, "rep": rep, "note": bool(notes.get(key))})
+        stats["files"] += len(fs)
+        for k in ("replaced", "decl", "generated", "test_mods"):
+            stats[k] += st[k]
         stats["gaps"] += st["gaps"]
-        stats["unresolved"] += st["unresolved"]
-        stats["stale"] += st["stale"]
-        stats["generated"] += st["generated"]
-        stats["test_mods"] += st.get("test_mods", 0)
-    stats["other"] = [f for f in infra if lang_of(f) is None]
-
-    for ex in pick_exemplars(groups, {"usable": usable}):
-        containers = {e["handler_id"] for e in ex["group"]["entries"] if e["container"]}
-        lang = lang_of(ex["source"])
-        text, st = skeletonize(root, ex["source"], graph, lang, ctx, containers)
-        name = "%s/entries/%s--%s--%s%s" % (TEMPLATE_DIR, ex["stack"], ex["kind"], ex["source"].rsplit("/", 1)[-1], SKEL_SUFFIX)
-        out[name] = "\n".join(_header(lang, ex["source"], "入口样板：%s / %s（%d 个候选里选出，含 %d 个入口）"
-                                      % (ex["stack"], ex["kind"], ex["candidates"], ex["entries"])) + text.split("\n"))
-        ex["output"] = name
-        stats["exemplars"].append(ex)
-        stats["replaced"] += st["replaced"]
-        stats["unresolved"] += ["%s (%s)" % (u, ex["source"]) for u in st["unresolved"]]
-        stats["stale"] += ["%s (%s)" % (u, ex["source"]) for u in st["stale"]]
-        stats["generated"] += st["generated"]
-
-    infra_set = set(infra)
-    mods_cfg = cfg.get("modules", [])
-    unclassified = []
-    for p, names in reach_groups.items():
-        if p in infra_set or lang_of(p) is None or p not in usable:
-            continue
-        if module_of(p, mods_cfg) in reach_mods[p]:
-            continue
-        unclassified.append({"file": p, "groups": len(names), "examples": sorted(names)[:3]})
-    unclassified.sort(key=lambda u: (-u["groups"], u["file"]))
-    stats["unclassified"] = unclassified
-    stats["entry_mods"] = {g["module"] for g in groups}
-    stats["notes"] = {"active": len(notes), "draft": len(draft),
-                      "orphan": sorted(k for k in notes if k not in ctx.get("seen", set()))}
-    stats["modules"] = mods_cfg
+        stats["unresolved"] += ["%s (%s)" % (u, rep) for u in st["unresolved"]]
+        stats["stale"] += ["%s (%s)" % (u, rep) for u in st["stale"]]
+    rkeys = {("%s::%s" % (r["module"], r["id"])) for r in stats["roles"]}
+    stats["notes"] = {"role": sum(1 for k in rkeys if k in notes), "sym": sum(1 for k in notes if k not in rkeys),
+                      "draft": len(draft), "orphan": sorted(k for k in notes if k not in ctx.get("seen", set()))}
     return out, stats
 
 
-def group_unclassified(unc, modules, entry_mods):
-    """未归类可达文件按所属模块归并 → [{"module", "files", "hits", "package", "examples"}]，按被触达的次数降序。
-    package：这个模块是带清单文件的包，自己又没有入口——多半是内部框架层，整包算基础设施比逐个文件裁决省事。"""
-    by = {}
-    for u in unc:
-        m = module_of(u["file"], modules)
-        g = by.setdefault(m, {"module": m, "files": 0, "hits": 0, "examples": []})
-        g["files"] += 1
-        g["hits"] += u["groups"]
-        g["examples"] = (g["examples"] + u["examples"])[:3]
-    known = {m.get("path") for m in modules if isinstance(m, dict)}
-    for g in by.values():
-        g["package"] = g["module"] in known and g["module"] not in entry_mods
-    return sorted(by.values(), key=lambda g: (-g["hits"], g["module"]))
+def unroled_rows(unroled):
+    """没归角色的文件 → [(模块, 目录, [文件])]，文件多的目录在前。"""
+    return [(m, d, fs) for m in sorted(unroled) for d, fs in sorted(unroled[m].items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+
+
+def _by_stack(roles):
+    return "、".join("%s %d" % kv for kv in sorted(Counter(r["stack"] for r in roles).items()))
 
 
 NOTES_DEFAULT = """# 补注（NOTES）
 
 代码模板里「什么时候用 / 如何用 / 遵循什么规范」的说明来自这里，是模板中唯一的人写内容。
 
-- 键写成 `### 仓库相对路径::符号名`（写类名也可以，对全类生效）。
+- 模板按「模块 × 角色」各一份。给整份模板写说明：键写成 `### 模块路径::角色`（例 `### services/billing-service::controller`）。
+- 给代表文件里的某个符号写说明：键写成 `### 仓库相对路径::符号名`（写类名也可以，对全类生效）。
 - 生成器只读 **生效区**；同一份代码 + 同一份补注，必得同一份模板。
 - LLM 只能往 **草稿区** 写；审过的条目才挪进生效区（原样剪贴即可）。
 
@@ -155,79 +159,73 @@ NOTES_DEFAULT = """# 补注（NOTES）
 
 
 def template_readme(stats):
-    by = stats["by_lang"]
-    nt = stats["notes"]
+    nt, roles = stats["notes"], stats["roles"]
+    rows = unroled_rows(stats["unroled"])
+    un = sum(len(fs) for _, _, fs in rows)
+    no_note = sorted((r for r in roles if not r["note"]), key=lambda r: (-r["files"], r["module"], r["id"]))
     L = ["# 代码模板（自动生成）", "",
          "> 由 `kw.py template` 生成，勿手改。",
-         "> 补注（什么时候用 / 如何用 / 遵循什么规范）写在 [NOTES.md](NOTES.md) 的生效区，重跑后并入；LLM 只能写草稿区。",
-         "> 骨架文件带 `%s` 后缀，防止被构建与 lint 当成源码；复制使用时去掉后缀。" % SKEL_SUFFIX, ""]
-    L.append("- 基础设施骨架：%d 个代码文件（%s）；另有 %d 个非代码基础设施文件，只在下方列路径。" % (
-        stats["code"], "、".join("%s %d" % kv for kv in sorted(by.items())) or "无", len(stats["other"])))
-    L.append("- 入口样板：%d 份。" % len(stats["exemplars"]))
+         "> 每个模块的每种角色一份模板：代表文件的骨架（函数体只有 TODO），加从同类全部文件统计出的共识与变体。",
+         "> 说明写在 [NOTES.md](NOTES.md) 的生效区（`### 模块::角色`，或 `### 路径::符号`），重跑后并入；LLM 只能写草稿区。",
+         "> 模板文件带 `%s` 后缀，防止被构建与 lint 当成源码；复制使用时去掉后缀。" % SKEL_SUFFIX, ""]
+    L.append("- 角色模板：%d 份，覆盖 %d 个文件（%s）。" % (len(roles), stats["files"], _by_stack(roles) or "无"))
     L.append("- 去掉函数体 %d 处；本就没有函数体的声明 %d 处；没能去掉的 %d 处。" % (
         stats["replaced"], stats["decl"], len(stats["unresolved"])))
-    L.append("- 补注：生效区 %d 条，草稿区 %d 条待审，对不上符号的 %d 条。" % (
-        nt["active"], nt["draft"], len(nt["orphan"])))
-    L.append("- 缺注释的骨架符号：%d 个（见文末）。" % len(stats["gaps"]))
+    L.append("- 补注：角色级 %d 条，符号级 %d 条，草稿区 %d 条待审，对不上符号的 %d 条。" % (
+        nt["role"], nt["sym"], nt["draft"], len(nt["orphan"])))
+    L.append("- 没归角色的文件：%d 个；还没有说明的角色模板：%d 份。" % (un, len(no_note)))
     if stats["generated"]:
         L.append("- 注解处理器生成的成员（Lombok 的 `@Data` 等）：%d 个，源码里没有，跳过。" % stats["generated"])
     if stats["stale"]:
         L.append("- 索引与文件对不上的节点：%d 个（索引过期，先跑 `codegraph sync`）。" % len(stats["stale"]))
 
-    L += ["", "## 入口样板（新增一类入口时照着写）", "",
-          "每个栈的每种入口选一个代表文件，去掉处理函数体；装配结构（路由注册、注解）保留。", "",
-          "| 栈 | 入口种类 | 样板 | 取自 | 入口数 |", "|---|---|---|---|---|"]
-    for e in stats["exemplars"]:
-        name = e["output"].rsplit("/", 1)[-1]
-        L.append("| %s | `%s` | [%s](entries/%s) | [%s](%s) | %d |" % (
-            e["stack"], e["kind"], name, name, e["source"], md_path("../../" + e["source"]), e["entries"]))
+    L += ["", "## 角色模板", "",
+          "新增同类文件时照着所属角色的模板写：文件头是同类的共识与变体（注解几个里几个、注入什么、返回什么），下面是代表文件的骨架。",
+          "角色怎么认、要不要增删改名，改 [wiki.json](../wiki.json) 的 `roles`；各栈的默认角色在技能的 `stacks/` 登记表里。", "",
+          "| 模块 | 角色 | 同类 | 模板 | 代表文件 | 说明 |", "|---|---|---|---|---|---|"]
+    for r in roles:
+        name = r["output"].rsplit("/", 1)[-1]
+        L.append("| %s | %s | %d | [%s](%s) | [%s](%s) | %s |" % (
+            r["module"], r["display"], r["files"], name, md_path(r["output"][len(TEMPLATE_DIR) + 1:]),
+            r["rep"].rsplit("/", 1)[-1], md_path("../../" + r["rep"]), "有" if r["note"] else "TODO(文档)"))
 
-    by_mod = {}
-    pre = TEMPLATE_DIR + "/infra/"
-    for rel in sorted(k for k in stats["outputs"] if k.startswith(pre)):
-        f = rel[len(pre):-len(SKEL_SUFFIX)]
-        by_mod.setdefault(module_of(f, stats["modules"]), []).append(f)
-    L += ["", "## 基础设施骨架", ""]
-    for m in sorted(by_mod):
-        L += ["### %s" % m, ""]
-        for f in by_mod[m]:
-            L.append("- [%s](%s) ← [%s](%s)" % (f, md_path("infra/" + f + SKEL_SUFFIX), f, md_path("../../" + f)))
-    if stats["other"]:
-        L += ["", "### 非代码基础设施文件（不复制，按路径去看）", ""]
-        for f in stats["other"][:400]:
-            L.append("- [%s](%s)" % (f, md_path("../../" + f)))
-        if len(stats["other"]) > 400:
-            L.append("- … 另 %d 个" % (len(stats["other"]) - 400))
+    L += ["", "## 没归角色的文件（确认点 ④）", "",
+          "出得了骨架、却没有任何角色认领的文件。要出模板就在 [wiki.json](../wiki.json) 的 `roles` 里加角色；"
+          "不想要的不用管。", ""]
+    if rows:
+        L += ["| 模块 | 目录 | 文件数 | 示例 |", "|---|---|---|---|"]
+        for m, d, fs in rows[:150]:
+            L.append("| %s | `%s` | %d | %s |" % (m, d.replace("|", "\\|"), len(fs), "、".join(
+                "[%s](%s)" % (f.rsplit("/", 1)[-1], md_path("../../" + f)) for f in fs[:2])))
+        if len(rows) > 150:
+            L.append("| … | | 另 %d 处 | |" % (len(rows) - 150))
+    else:
+        L.append("（空。）")
+    skipped = stats["skipped"]
+    if skipped:
+        L += ["", "没参与的文件（语言不属于所在模块认出的栈，多半是还没登记的栈）：%s。" % "、".join(
+            "%s %d（%s）" % (m, sum(c.values()), " ".join(sorted(c))) for m, c in sorted(skipped.items()))]
 
-    L += ["", "## 未归类可达文件（确认点 ④）", "",
-          "从入口沿调用链可达，但不属于入口所在模块、也没归为基础设施的文件。逐条裁决：归基础设施 / 属于业务 / 忽略——"
-          "改 [wiki.json](../wiki.json) 的 `infra_globs` 或 `ignore_globs` 后重跑。", ""]
-    unc = stats["unclassified"]
-    if unc:
-        pk = [g for g in group_unclassified(unc, stats["modules"], stats["entry_mods"]) if g["package"]]
-        if pk:
-            L += "**整包都没有入口的**（多半是内部框架层）——把整个包算基础设施最省事：在 [wiki.json](../wiki.json) 的 `infra_globs` 里加包目录，重跑：",
-            L += ["- `%s/**`：%d 个文件，被入口触达 %d 次（%s）" % (g["module"], g["files"], g["hits"], "、".join(g["examples"]))
-                  for g in pk[:12]]
-            L.append("")
-        L += ["| 触达它的入口组 | 文件 | 入口组示例 |", "|---|---|---|"]
-        for u in unc[:150]:
-            L.append("| %d | [%s](%s) | %s |" % (u["groups"], u["file"], md_path("../../" + u["file"]), "、".join(u["examples"])))
-        if len(unc) > 150:
-            L.append("| … | 另 %d 个 | |" % (len(unc) - 150))
+    L += ["", "## 还没有说明的角色模板（确认点 ⑤）", "",
+          "同类越多越值得先写。键照抄到 [NOTES.md](NOTES.md) 的生效区（LLM 起草的只能进草稿区）。", ""]
+    if no_note:
+        L += ["| 同类 | 模块 | 角色 | 补注的键 |", "|---|---|---|---|"]
+        for r in no_note[:200]:
+            L.append("| %d | %s | %s | `%s::%s` |" % (r["files"], r["module"], r["display"], r["module"], r["id"]))
+        if len(no_note) > 200:
+            L.append("| … | | | 另 %d 份 |" % (len(no_note) - 200))
     else:
         L.append("（空。）")
 
     gaps = sorted(stats["gaps"], key=lambda g: (-g["callers"], g["symbol"]))
-    L += ["", "## 缺注释清单", "",
-          "既没有现有注释、也没有补注的骨架符号；调用方越多越值得先补。", "",
-          "| 调用方数 | 符号 |", "|---|---|"]
-    for g in gaps[:300]:
+    L += ["", "## 代表文件里还没有说明的符号", "",
+          "既没有现有注释、也没有补注的函数（`### 路径::符号`）；调用方越多越值得先补。共 %d 个，列前 %d 个。" % (
+              len(gaps), min(len(gaps), 200)), "", "| 调用方数 | 符号 |", "|---|---|"]
+    for g in gaps[:200]:
         L.append("| %d | `%s` |" % (g["callers"], g["symbol"].replace("|", "\\|")))
-    if len(gaps) > 300:
-        L.append("| … | 另 %d 个 |" % (len(gaps) - 300))
     if nt["orphan"]:
-        L += ["", "### 对不上符号的补注（键写错了，或该文件已不在基础设施路径里）", ""]
+        L += ["", "### 对不上符号的补注", "",
+              "键写错了，或那个文件既不是哪个角色的代表、也不在哪个角色的同类里：改键还是删条目由你定。", ""]
         for k in nt["orphan"][:50]:
             L.append("- `%s`" % k)
     if stats["stale"]:
@@ -250,46 +248,51 @@ def cmd_template(args):
         raise KwError("缺 %s：先运行 kw.py entries --write" % ENTRIES_NAME)
     if graph is None:
         raise IndexUnavailable("没有可用的 CodeGraph 索引：骨架靠它定位函数体。先运行 codegraph init -y")
-    groups = json.loads(prev.read_text(encoding="utf-8")).get("groups", [])
-    mods_cfg = cfg.get("modules", [])
-    out, stats = build_template(root, files, cfg, graph, groups)
-    stats["outputs"] = sorted(out)
+    groups = entry_groups(root)
+    out, stats = build_template(root, files, cfg, graph, groups, registry)
     out[TEMPLATE_DIR + "/README.md"] = template_readme(stats)
     out[TEMPLATE_DIR + "/manifest.json"] = stable_json({"kw_version": KW_VERSION, "files": sorted(out)})
-    nt = stats["notes"]
-    lines = [
-        "基础设施路径命中 %d 个文件：代码 %d 个出骨架（%s），非代码 %d 个只列路径。" % (
-            stats["infra"], stats["code"],
-            "、".join("%s %d" % kv for kv in sorted(stats["by_lang"].items())) or "无", len(stats["other"])),
-        "入口样板 %d 份；去掉函数体 %d 处，没能去掉 %d 处；折叠内联测试模块 %d 个。" % (
-            len(stats["exemplars"]), stats["replaced"], len(stats["unresolved"]), stats["test_mods"]),
-        "补注：生效区 %d 条，草稿区待审 %d 条，对不上符号 %d 条。" % (nt["active"], nt["draft"], len(nt["orphan"])),
-        "未归类可达文件 %d 个（确认点 ④）；缺注释的骨架符号 %d 个。" % (len(stats["unclassified"]), len(stats["gaps"])),
-    ]
+    nt, roles = stats["notes"], stats["roles"]
+    rows = unroled_rows(stats["unroled"])
+    no_note = sorted((r for r in roles if not r["note"]), key=lambda r: (-r["files"], r["module"], r["id"]))
+    lines = ["角色模板 %d 份，覆盖 %d 个文件（%s）；没归角色的文件 %d 个（确认点 ④）。" % (
+        len(roles), stats["files"], _by_stack(roles) or "无", sum(len(fs) for _, _, fs in rows))]
+    by_mod = {}
+    for r in roles:
+        by_mod.setdefault(r["module"], []).append(r)
+    for m in sorted(by_mod):
+        lines += _fold("  %s  " % m, " " * (len("  %s  " % m)), [
+            "%s %d" % (r["display"], r["files"]) for r in sorted(by_mod[m], key=lambda r: (-r["files"], r["id"]))],
+            width=100)
+    lines.append("去掉函数体 %d 处，没能去掉 %d 处；折叠内联测试模块 %d 个。" % (
+        stats["replaced"], len(stats["unresolved"]), stats["test_mods"]))
+    lines.append("补注：角色级 %d 条，符号级 %d 条，草稿区待审 %d 条，对不上符号 %d 条。" % (
+        nt["role"], nt["sym"], nt["draft"], len(nt["orphan"])))
     if stats["stale"]:
         lines.append("索引与文件对不上 %d 处：索引过期了，先跑 codegraph sync 再重跑。" % len(stats["stale"]))
-    unc = stats["unclassified"]
-    if unc:
-        pk = [g for g in group_unclassified(unc, mods_cfg, stats["entry_mods"]) if g["package"]]
-        if pk:
-            lines.append("")
-            lines.append("整包都没有入口、却被入口调用到的包 %d 个（多半是内部框架层）——整包算基础设施最省事，在 wiki.json 的 infra_globs 里加包目录：" % len(pk))
-            for g in pk[:10]:
-                lines.append("  %s/**   %d 个文件，被入口触达 %d 次" % (g["module"], g["files"], g["hits"]))
-        lines.append("")
-        lines.append("未归类可达文件 %d 个（确认点 ④），按触达它的入口组数排，前 25：" % len(unc))
-        for u in unc[:25]:
-            lines.append("  %4d  %s" % (u["groups"], u["file"]))
-    gaps = sorted(stats["gaps"], key=lambda g: -g["callers"])
+    skipped = stats["skipped"]
+    if skipped:
+        lines.append("没参与（语言不属于所在模块认出的栈）：%s。" % "、".join(
+            "%s %d" % (m, sum(c.values())) for m, c in sorted(skipped.items())))
     lines.append("")
-    lines.append("缺注释的骨架符号 %d 个（确认点 ⑤），按调用方数排，前 15：" % len(gaps))
-    for g in gaps[:15]:
-        lines.append("  %4d  %s" % (g["callers"], g["symbol"]))
+    lines.append("还没归角色的目录（确认点 ④），文件多的在前，前 25 处：")
+    for m, d, fs in rows[:25]:
+        lines.append("  %4d  %s  %s  （例：%s）" % (len(fs), m, d, fs[0].rsplit("/", 1)[-1]))
+    lines.append("")
+    lines.append("还没有说明的角色模板 %d 份（确认点 ⑤），按同类数排，前 15：" % len(no_note))
+    for r in no_note[:15]:
+        lines.append("  %4d  %s::%s  %s" % (r["files"], r["module"], r["id"], r["display"]))
     if not args.write:
         lines.append("")
         lines.append("（未写文件；确认后加 --write。完整报告会写进 %s/README.md）" % TEMPLATE_DIR)
         sys.stdout.write("\n".join(lines) + "\n")
         return 0
+    base = root / TEMPLATE_DIR
+    mf = base / "manifest.json"
+    try:                                   # 旧清单要在写新清单之前读：写在后面，读到的就是新的，过期产物永远删不掉
+        old = json.loads(mf.read_text(encoding="utf-8")).get("files", []) if mf.exists() else []
+    except ValueError:
+        old = []
     written = same = 0
     for rel in sorted(out):
         target = (root / rel).resolve()
@@ -300,22 +303,16 @@ def cmd_template(args):
         else:
             same += 1
     removed = []
-    mf = root / TEMPLATE_DIR / "manifest.json"
-    if mf.exists():
-        try:
-            old = json.loads(mf.read_text(encoding="utf-8")).get("files", [])
-        except ValueError:
-            old = []
-        notes_real = (root / NOTES_NAME).resolve()
-        for rel in old:
-            victim = root / rel
-            if rel not in out and victim.is_file() and victim.resolve() != notes_real:
-                victim.unlink()
-                removed.append(rel)
-        base = root / TEMPLATE_DIR
-        for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
-            if not any(d.iterdir()):
-                d.rmdir()
+    notes_real, base_real = (root / NOTES_NAME).resolve(), base.resolve()
+    for rel in old:
+        victim = root / rel
+        real = victim.resolve()
+        if rel not in out and str(real).startswith(str(base_real) + os.sep) and victim.is_file() and real != notes_real:
+            victim.unlink()
+            removed.append(rel)
+    for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
+        if not any(d.iterdir()):
+            d.rmdir()
     created = ""
     if not (root / NOTES_NAME).exists():
         write_if_changed(root / NOTES_NAME, NOTES_DEFAULT)

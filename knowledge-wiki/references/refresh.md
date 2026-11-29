@@ -10,15 +10,15 @@
 python3 "$KW" doctor --repo .            # 1. 先体检
 python3 "$KW" entries --repo . --write   # 2. 入口与上次做差
 python3 "$KW" pages --repo . --write     # 3. 只重写内容变了的入口索引页
-python3 "$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；过期或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
-python3 "$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 两份报告
+python3 "$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；卡有问题（过期、开头不对、待盖戳、放错位置）、入口没归功能或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
+python3 "$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 的「没归角色的文件」「还没有说明的角色模板」
 python3 "$KW" render --repo . --write    # 6. 走查索引、路由块
 python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 1
 ```
 
 1. 体检有 FAIL：先修（回到 bootstrap.md 对应阶段），修不了就告诉用户卡在哪，不要继续。
 2. 把 `entries` 的差给用户看：新增、移除、内容变化、仅行号变化。
-3. `template` 之后如果「未归类可达文件」又冒出来了，照 template.md 的闭环问用户裁决。
+3. `template` 之后如果「没归角色的文件」里多了一大类，照 template.md 的闭环问用户裁决（加角色还是不用管）；「还没有说明的角色模板」要不要起草补注，也问用户。
 4. `cards` 报了过期的卡：把清单给用户看，问这次重写哪几张，点中的交给 `knowledge-card` 技能（重写、盖戳、填问题清单都在那里）。缺卡的清单（`knowledge/cards/缺卡清单.md`）原样列给用户——哪几个功能还没有卡，要写哪张说一声——不要主动补，也不要只报个数；有入口没归功能：问用户立卡还是写进 `skip`，照 [cards.md](cards.md) 改登记表。没启用知识卡片（体检那一项是 `skip`）就跳过。盖戳之后报「问题清单待填」：把这次重写的卡的发现填进 `knowledge/cards/问题清单.md`（重写的卡先翻它以前的行，逐条复核记 `仍在` 或 `已修`），填完再往下。
 5. `stale` 报了过期页：调 `openwiki` skill 用 update 模式；没报就不碰叙事层。
 6. 最后 `doctor`：它提醒的缺卡原样列给用户。把改动按明确路径提交（提交前让用户过一眼清单；有缺卡时 `knowledge/cards/缺卡清单.md` 一起入库）。
@@ -30,7 +30,8 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 | 检查项 | FAIL 时 | WARN 时 |
 |---|---|---|
 | 工具（git / codegraph / graphify / openwiki / Node） | 给安装命令 | — |
-| `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write` | — |
+| `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write`；`entries.json` 坏了（不是合法 JSON，或被手改得缺键）：重跑 `entries --write`，它会把坏文件当没有、直接重建 | — |
+| 仓库根 | `--repo` 指的不是 git 仓库根（体检是上升到 git 顶层之后做的）：在真正的仓库根重跑 | — |
 | CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete：索引在同步或上次没建完，重跑 `codegraph init` |
 | 入口索引 | — | 索引要的页数和盘上不一致：`pages --write` |
 | 代码模板 | — | manifest 里有产物不在盘上：`template --write` |
@@ -39,7 +40,9 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 | 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页 |
 | 地图 | — | `-- ` 表示没建：`graphify extract --code-only` |
 | `.gitignore` | — | 缺 `.codegraph/` 或 `graphify-out/`：`render --write` |
-| AGENTS.md 路由块 | — | 缺：`render --write` |
+| AGENTS.md 路由块 | 有 start 却没有 end 标记（被手改坏了，`render` 会拒绝写入）：先手工补上 end 标记 | 缺：`render --write` |
+| `AGENTS.md` / `CLAUDE.md` / `.gitignore` 读不了 | 照说明里的原因修（「不是 UTF-8」先转码，「没有读权限」先改权限）再 `render --write`——render 遇到它也会停 | — |
+| CLAUDE.md 指针 | — | `CLAUDE.md` 里没有 `@AGENTS.md` 独占一行：`render --write` |
 | 项目 MCP（codegraph） | — | `-- ` 表示 `.mcp.json` 里没配；新会话里看不到 `codegraph_explore` 再加 |
 | 链接检查 | 有根绝对路径或目标不存在的链接 | 锚点对不上 |
 

@@ -35,25 +35,143 @@
     "*Listener.java",
     "*Scheduler.java"
   ],
-  "infra_globs": [
-    "**/infrastructure/**",
-    "**/config/**",
-    "**/src/main/resources/**",
-    "**/src/test/resources/**",
-    "**/*Application.java",
-    "**/*Config.java",
-    "**/*Configuration.java",
-    "**/*Properties.java",
-    "**/*Advice.java",
-    "**/*ExceptionHandler.java",
-    "**/*Filter.java",
-    "**/*Interceptor.java",
-    "**/*TestSupport.java",
-    "**/*TestBase.java",
-    "**/*TestConfig.java",
-    "**/*Fixtures.java",
-    "**/*ITSupport.java",
-    "**/gradle/**"
+  "roles": [
+    {
+      "id": "controller",
+      "display": "Controller",
+      "match": [
+        {
+          "annotations": [
+            "RestController",
+            "Controller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "advice",
+      "display": "异常处理（ControllerAdvice）",
+      "match": [
+        {
+          "annotations": [
+            "RestControllerAdvice",
+            "ControllerAdvice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grpc",
+      "display": "gRPC 服务",
+      "match": [
+        {
+          "extends": "ImplBase$"
+        }
+      ]
+    },
+    {
+      "id": "service",
+      "display": "Service",
+      "match": [
+        {
+          "annotations": [
+            "Service"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mapper",
+      "display": "Mapper / Repository",
+      "match": [
+        {
+          "annotations": [
+            "Mapper",
+            "Repository"
+          ]
+        },
+        {
+          "extends": "^(BaseMapper\\w*|JpaRepository|CrudRepository|ListCrudRepository|\\w*Repository)$"
+        }
+      ]
+    },
+    {
+      "id": "po",
+      "display": "PO / Entity",
+      "match": [
+        {
+          "annotations": [
+            "Entity",
+            "TableName",
+            "Document"
+          ]
+        },
+        {
+          "suffix": ".*(?:PO|DO|Entity)$"
+        }
+      ]
+    },
+    {
+      "id": "bo",
+      "display": "BO",
+      "match": [
+        {
+          "suffix": ".*BO$"
+        }
+      ]
+    },
+    {
+      "id": "vo",
+      "display": "VO",
+      "match": [
+        {
+          "suffix": ".*VO$"
+        }
+      ]
+    },
+    {
+      "id": "dto",
+      "display": "DTO",
+      "match": [
+        {
+          "suffix": ".*DTO$"
+        }
+      ]
+    },
+    {
+      "id": "config",
+      "display": "Config",
+      "match": [
+        {
+          "annotations": [
+            "Configuration"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "app_main",
+      "display": "启动类",
+      "match": [
+        {
+          "annotations": [
+            "SpringBootApplication"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "display": "定时任务 / 事件监听",
+      "match": [
+        {
+          "entry_kind": [
+            "scheduled",
+            "event_listener"
+          ]
+        }
+      ]
+    }
   ],
   "entries": [
     {

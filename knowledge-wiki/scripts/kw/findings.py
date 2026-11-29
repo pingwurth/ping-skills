@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .util import FINDINGS_NAME, read_text
+from .util import FINDINGS_NAME, cr_to_lf, eol_of, read_exact, write_if_changed
 
 
 PENDING = "（待补）"
@@ -40,12 +40,13 @@ def pending_findings(root, ids, present):
     """发现还没记进问题清单的卡片 → 排序后的 id 列表。
 
     清单里一行「待补」没换成真话（或者问题一格是空的）就算没记；清单还不存在时，盘上已有的卡全算。
-    `present` 是盘上已有的卡的 id。"""
+    `present` 是盘上已有的卡的 id。清单不是 UTF-8 时同样报「读不了」：宽容解码会把「（待补）」变成替换符，
+    没填的行就被当成已填，只读的 `cards` 与体检会给出「没事」的假结论，而 `--write` 又拒写——两条读路径得一致。"""
     path = Path(root) / FINDINGS_NAME
     if not path.exists():
         return sorted(present)
     pend = set()
-    for line in read_text(path).split("\n"):
+    for line in cr_to_lf(read_exact(path)).split("\n"):     # 只有 CR 的旧式行尾也归一：不然整个文件算一行，只认得出第一行
         if not line.startswith("|"):
             continue
         cells = _cells(line)
@@ -56,13 +57,14 @@ def pending_findings(root, ids, present):
 
 
 def open_section(root, new_ids):
-    """在问题清单文末追加一节，每张卡一行「待补」；清单还不存在就先写抬头。"""
+    """在问题清单文末追加一节，每张卡一行「待补」；清单还不存在就先写抬头。
+    清单是人维护的流水、读完要写回去：严格解码（不是 UTF-8 就抛 KwError，不按替换符重写），追加的部分沿用它的行尾。"""
     path = Path(root) / FINDINGS_NAME
-    text = read_text(path) if path.exists() else ""
-    head = HEAD if not text.strip() else text.rstrip("\n") + "\n"
+    text = cr_to_lf(read_exact(path)) if path.exists() else ""     # 只有 CR 的旧行尾：`^## ` 数不出批号、行尾也接不上，统一成 LF 再追加
+    eol = eol_of(text)
+    head = HEAD if not text.strip() else text.rstrip("\r\n") + eol
     n = len(re.findall(r"(?m)^## ", text)) + 1
     lines = ["", "## 第 %d 批 · %s" % (n, "、".join(new_ids)), "",
              "| " + " | ".join(ROW_HEAD) + " |", "|" + "---|" * len(ROW_HEAD)]
     lines += ["| %s | %s | | | |" % (i, PENDING) for i in new_ids]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(head + "\n".join(lines) + "\n", encoding="utf-8")
+    write_if_changed(path, head + eol.join(lines) + eol)

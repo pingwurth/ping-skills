@@ -9,7 +9,7 @@ import re
 from .entries import usable
 from .pages import code, first_para
 from .scan import node_doc
-from .util import FUNC_KINDS, KW_HOME, TEST_GLOBS, file_lines, lang_of, matches
+from .util import FUNC_KINDS, KW_HOME, TEST_GLOBS, call_depth, file_lines, lang_of, matches
 
 
 def upstream(root, files, cfg, graph, names, own, cap=8):
@@ -21,14 +21,15 @@ def upstream(root, files, cfg, graph, names, own, cap=8):
     if not names:
         return {}, {}
     rx = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(n) for n in names))
-    depth = max(0, int(cfg.get("call_depth", 3)) - 1)
+    depth = max(0, call_depth(cfg) - 1)
     hits, tests = {}, {}
     for f in files:
-        if f in own or lang_of(f) is None or not usable(f, cfg, graph):
+        test_file = matches(f, TEST_GLOBS)    # 测试文件不走 usable（它把测试排除在外）：入口名在测试里的出处另算一类线索
+        if f in own or lang_of(f) is None or not (test_file or usable(f, cfg, graph)):
             continue
         for i, line in enumerate(file_lines(root, f)):
             for name in set(rx.findall(line)):
-                if matches(f, TEST_GLOBS):
+                if test_file:
                     tests.setdefault(name, {}).setdefault(f, set()).add(i + 1)
                 else:
                     hits.setdefault(name, []).append((f, i + 1))

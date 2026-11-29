@@ -14,7 +14,6 @@
     ".sql"
   ],
   "suspect_file_glob": [],
-  "infra_globs": [],
   "entry_file_glob": [
     "**/migrations/*.sql",
     "**/migrations/**/*.sql",

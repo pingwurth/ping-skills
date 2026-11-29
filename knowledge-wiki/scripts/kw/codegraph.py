@@ -175,10 +175,10 @@ def open_graph(root):
             if not cols <= have:
                 raise IndexUnavailable("CodeGraph 索引表 %s 缺列 %s（版本不兼容，需兜底正则）"
                                        % (t, sorted(cols - have)))
+        return Graph(conn)              # _load 的查询也在守护之内：codegraph sync 正写库时这里会是 database is locked
     except sqlite3.Error as e:
         conn.close()
         raise IndexUnavailable("读 CodeGraph 索引失败：%s" % e)
-    return Graph(conn)
 
 
 def annotated_nodes(graph, names):
@@ -198,4 +198,21 @@ def annotated_nodes(graph, names):
             out.setdefault(ref, []).append(graph.nodes[nid])
     for lst in out.values():
         lst.sort(key=lambda n: (n.path, n.start, n.name))
+    return out
+
+
+def decorates_of(graph):
+    """{节点 id: {注解名}}：unresolved_refs(decorates) 的反向表（Java 的注解、Python 的装饰器），名字取最后一段。
+    没有索引连接（自检的手写节点）或读不了时是空的。"""
+    if graph is None or graph.conn is None:
+        return {}
+    try:
+        rows = graph.conn.execute("select from_node_id, reference_name from unresolved_refs "
+                                  "where reference_kind = 'decorates'").fetchall()
+    except sqlite3.Error:
+        return {}
+    out = {}
+    for nid, ref in rows:
+        if ref:
+            out.setdefault(nid, set()).add(ref.rsplit(".", 1)[-1])
     return out
