@@ -201,7 +201,7 @@ def cmd_stack(args):
     # 靠入口种类认的角色（路由文件、页面）要等有了入口索引才看得出，不在这里
     rcfg = {"modules": mods}
     role_map = load_roles(rcfg, registry)
-    members, unroled, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
+    members, unroled, _, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
     hits = [{"module": m, "role": v["role"]["id"], "files": len(v["files"])} for (m, _), v in sorted(members.items())]
     result = {
         "kw_version": KW_VERSION,

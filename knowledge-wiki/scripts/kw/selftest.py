@@ -18,11 +18,12 @@ from .cli import main
 from .brief import upstream
 from .codegraph import Graph, N, open_graph
 from .doctor import check_links, doctor, has_tool
-from .entries import diff_entries, indexer_skipped, scan_entries
+from .entries import _extras, diff_entries, indexer_skipped, scan_entries
 from .evidence import SECTIONS, apply_drift, find_window, front_id, lost_sections, parse_refs, inspect, range_hash, text_hash
 from .findings import PENDING, open_section, pending_findings
 from .fixtures import FIXTURE, GO_SAMPLE, JAVA_SAMPLE, PY_SAMPLE, ROUTE_SAMPLE, RUST_SAMPLE, TS_SAMPLE, VUE_OPTIONS_SAMPLE, VUE_SAMPLE
 from .routes import _strip_json, pages_json, resolve_import, route_table, tokens
+from .resolve import id_hint, report, resolve, shown
 from .roles import (_sig_parts, _split_params, assign_roles, load_roles, pick_representative, rel_dir, rel_path, role_facts,
     stack_exts, type_decls)
 from .scan import code_chars
@@ -452,6 +453,71 @@ def _t_registry(ok):
        "entries: 两个栈认下同一条入口时 id 也不重复——编号跨组统一，做差与归功能才不吞掉一条（%s）" % across)
 
 
+def _t_resolve(ok):
+    """定目标：功能 id、入口、标题或入口里的词怎么对到登记表上。不读仓库。"""
+    def entry(fid, handler, line, trigger=""):
+        return {"id": fid, "handler": handler, "file": "src/" + fid.split("|")[0], "line": line, "trigger": trigger}
+
+    groups = [{"tier": "frontend", "module": "app", "entries": [
+        entry("a.rs|1", "trash_plan", 1), entry("a.rs|2", "trash_restore", 2),
+        entry("b.rs|1", "read_asset", 3), entry("b.rs|2", "save_asset", 4), entry("b.rs|3", "show_window", 5),
+        entry("c.rs|1", "Index", 6), entry("d.rs|1", "Index", 7),
+        entry("routes.ts|1", "adminRoutes", 8, "POST /login"), entry("routes.ts|2", "adminRoutes", 9, "GET /me"),
+        entry("Reward.java|1", "ReferralRewardExecutor::execute", 10),
+        entry("svc/UserController.java|1", "UserController::getUser", 11),      # 不同目录下的同名文件
+        entry("api/UserController.java|1", "UserController::getUser", 12),
+        {"id": "root|1", "handler": "run", "file": "main.rs", "line": 13, "trigger": ""},      # 仓库根下的文件，与 cmd/main.rs 同名
+        {"id": "cmd|1", "handler": "run", "file": "cmd/main.rs", "line": 14, "trigger": ""},
+        entry("x.vue|1", "src/x.vue", 1)]}]     # 页面路由：处理函数一栏写的是页面文件的路径
+    reg = {"tiers": ["frontend"], "features": [
+        {"id": "trash", "title": "回收站", "entries": ["trash_plan", "trash_restore"]},
+        {"id": "assets", "title": "配图资产", "entries": ["read_asset", "save_asset", "src/x.vue"]},
+        {"id": "new-steps", "title": "新建 / 编辑 Steps", "entries": ["read_asset"]}], "skip": {"show_window": "纯窗口管理"}}
+
+    def go(q):                 # 一个词 → (种类, 功能 id, 入口给人看的名字)
+        features, _ = check_registry(reg, groups)
+        kind, feats, hits = resolve(q, reg, features, groups)
+        return kind, [f["id"] for f in feats], [shown(e, entry_index(groups)) for _, e in hits]
+
+    def said(q):               # 报告全文：只问不碰磁盘的结果（没归功能、同名入口散在多个文件）
+        features, _ = check_registry(reg, groups)
+        kind, feats, hits = resolve(q, reg, features, groups)
+        return "\n".join(report(None, None, q, kind, feats, hits, reg, features, groups))
+
+    ok(go("trash") == ("feature", ["trash"], []), "resolve: 功能 id")
+    ok(go("TRASH_RESTORE") == ("feature", ["trash"], ["trash_restore"]), "resolve: 入口名，大小写随手敲")
+    ok(go("read_asset") == ("feature", ["assets", "new-steps"], ["read_asset"]), "resolve: 一条入口归在几个功能")
+    ok(go("src/x.vue") == ("feature", ["assets"], ["src/x.vue"]), "resolve: 没有处理函数的入口写文件路径")
+    ok(go("get /me") == ("new", [], ["adminRoutes GET /me"]), "resolve: HTTP 路由，大小写随手敲")
+    ok(go("回收") == ("feature", ["trash"], []), "resolve: 标题里的词")
+    ok(go("STEP") == ("feature", ["new-steps"], []), "resolve: id 里的词")
+    ok(go("save_") == ("feature", ["assets"], ["save_asset"]), "resolve: 入口名里的词，对上已登记的功能")
+    ok(go("show_window") == ("skipped", [], ["show_window"]), "resolve: 登记在 skip 里")
+    ok(go("c.rs::Index") == ("new", [], ["Index"]), "resolve: 入口没归功能")
+    ok('"entries": ["c.rs::Index"]' in said("c.rs::Index"),
+       "resolve: 新登记的起手——带处理函数的入口直接带文件名，不怕以后别处重名")
+    ok(go("Index") == ("ambiguous", [], ["Index", "Index"]), "resolve: 同名入口散在多个文件")
+    ok(go("zzz") == ("none", [], []), "resolve: 都没找到")
+    ok(go("POST /login") == ("new", [], ["adminRoutes POST /login"]),
+       "resolve: HTTP 路由只报路由那一条，不带上同一个处理函数的别的路由")
+    ok(go("ReferralReward") == ("new", [], ["ReferralRewardExecutor::execute"]), "resolve: 类名里的词，对到入口")
+    ok(go("referralrewardexecutor::execute") == ("new", [], ["ReferralRewardExecutor::execute"]), "resolve: 带类名的入口名，大小写随手敲")
+    ok(go("UserController.java::getUser") == ("ambiguous", [], ["UserController::getUser", "UserController::getUser"]),
+       "resolve: 不同目录下的同名文件——只写文件名还是有歧义")
+    ok(go("src/api/UserController.java::getUser") == ("new", [], ["UserController::getUser"]),
+       "resolve: 不同目录下的同名文件——写全路径分得开")
+    ok('"entries": ["src/api/UserController.java::getUser"]' in said("src/api/UserController.java::getUser"),
+       "resolve: 新登记的起手——文件名分不开时直接给全路径")
+    ok(go("./main.rs::run") == ("new", [], ["run"]), "resolve: 仓库根下的文件与别处的同名文件——写 ./main.rs::入口名分得开")
+    ok('"entries": ["./main.rs::run"]' in said("./main.rs::run"), "resolve: 新登记的起手——仓库根下的文件给 ./ 开头的全路径")
+    said_run = said("run")
+    ok(go("run") == ("ambiguous", [], ["run", "run"]) and "- ./main.rs::run（main.rs:L13）" in said_run
+       and "- cmd/main.rs::run（cmd/main.rs:L14）" in said_run,
+       "resolve: 同名入口散在多个文件时，每一条都给出它自己分得开的写法，不让人去猜")
+    ok([id_hint(x) for x in ("trash_restore", "Handlers::CreatePublication", "proto/billing/v1/billing.proto", "__")]
+       == ["trash-restore", "create-publication", "billing", "feature"], "resolve: 入口名折成 id")
+
+
 class _cached(object):
     """把手写的文件塞进行缓存：roles 的函数只读缓存里的行。用完清掉。"""
 
@@ -525,7 +591,7 @@ def _t_roles(ok):
     cfg = {"modules": [{"path": "svc", "stacks": ["java-spring", "ts-fastify"]}, {"path": "pkg", "stacks": []}]}
     rm2 = load_roles({"roles": [{"id": "model", "stack": "java-spring", "match": [{"decl": ["record"]}]}]}, reg)
     with _cached(texts):
-        mem, un, sk = assign_roles(".", sorted(texts), cfg, rm2, stack_exts(reg), set(texts), {"svc/web/Routes.ts": {"http_route"}})
+        mem, un, sk, _ = assign_roles(".", sorted(texts), cfg, rm2, stack_exts(reg), set(texts), {"svc/web/Routes.ts": {"http_route"}})
     files_of = lambda mid: mem[("svc", mid)]["files"]
     ok(files_of("controller") == ["svc/api/AController.java", "svc/api/Both.java"] and files_of("model") == ["svc/model/Pt.java"]
        and files_of("route") == ["svc/web/Routes.ts"] and files_of("service") == ["svc/app/Svc.java"]
@@ -533,6 +599,39 @@ def _t_roles(ok):
        "roles: 注解、声明形式、入口种类各认各的；一个文件只归第一个认它的角色；测试用例不进模板")
     ok(un == {"svc": {"web": ["svc/web/Other.java"]}} and dict(sk["svc"]) == {".py": 1},
        "roles: 没人认的进「没归角色」；语言不属于这个模块认出的栈的只记个数（%s %s）" % (un, sk))
+    texts4 = dict(texts, **{"pkg/gen.py": "def g():\n    pass\n"})
+    rm4 = load_roles({"roles": [{"id": "pytool", "stack": "java-spring", "match": [{"glob": ["svc/tool.py", "pkg/**"]}]}]}, reg)
+    with _cached(texts4):
+        mem4, un4, sk4, _ = assign_roles(".", sorted(texts4), cfg, rm4, stack_exts(reg), set(texts4), {})
+    ok(mem4.get(("svc", "pytool"), {}).get("files") == ["svc/tool.py"]
+       and mem4.get(("pkg", "pytool"), {}).get("files") == ["pkg/gen.py"] and not sk4,
+       "roles: wiki.json 里纯 glob 的角色认得了模块栈不覆盖的语言、没认出栈的模块（%s %s）" % (sorted(mem4), sk4))
+    ctl = lambda ov: load_roles({"roles": [dict({"id": "ctl2", "stack": "java-spring",
+                                                 "match": [{"glob": "svc/api/AController.java"}]},
+                                                **({"overlap": ov} if ov else {}))]}, reg)
+    with _cached(texts):
+        mo, _, _, oo = assign_roles(".", sorted(texts), cfg, ctl(None), stack_exts(reg), set(texts), {})
+        mc, _, _, oc = assign_roles(".", sorted(texts), cfg, ctl("coexist"), stack_exts(reg), set(texts), {})
+        mp, _, _, op = assign_roles(".", sorted(texts), cfg, ctl("preempt"), stack_exts(reg), set(texts), {})
+    ok(mo.get(("svc", "ctl2")) is None and mo[("svc", "controller")]["files"] == ["svc/api/AController.java", "svc/api/Both.java"]
+       and oo == {("svc", "ctl2"): [("svc/api/AController.java", "controller")]},
+       "roles: 点名角色撞上现有角色、没写 overlap——文件照归原角色，重叠报出来等用户裁决（%s）" % oo)
+    ok(mc[("svc", "ctl2")]["files"] == ["svc/api/AController.java"] and not oc
+       and mc[("svc", "controller")]["files"] == ["svc/api/AController.java", "svc/api/Both.java"],
+       "roles: overlap=coexist——点名的与原角色两份并存")
+    ok(mp[("svc", "ctl2")]["files"] == ["svc/api/AController.java"] and not op
+       and mp[("svc", "controller")]["files"] == ["svc/api/Both.java"],
+       "roles: overlap=preempt——点名的先认，文件离开原角色")
+    errs = []
+    for bad in ({"id": "x", "stack": "java-spring", "match": [{"glob": "**"}], "overlap": "both"},
+                {"id": "x", "stack": "java-spring", "match": [{"decl": ["record"]}], "overlap": "coexist"}):
+        try:
+            load_roles({"roles": [bad]}, reg)
+            errs.append("(没报错)")
+        except KwError as e:
+            errs.append(str(e))
+    ok(len(errs) == 2 and all("没报错" not in e for e in errs),
+       "roles: overlap 取值不对、非纯 glob 角色写 overlap——各报一句话（%s）" % errs)
     ok(rel_path("svc/api/a/F.java", "svc") == "api/a/F.java" and rel_path("x/F.java", ".") == "x/F.java", "roles: 模块相对路径")
 
     # ---- 选代表
@@ -619,7 +718,7 @@ def _t_roles(ok):
             {"id": "page", "display": "页面", "match": [{"entry_kind": ["page_route"]}]}]}]
     page = "<template>\n  <view />\n</template>\n"
     with _cached({"m/A.vue": page, "m/N.nvue": page}):
-        mem3, un3, sk3 = assign_roles(".", ["m/A.vue", "m/N.nvue"], {"modules": [{"path": "m", "stacks": ["va", "vb"]}]},
+        mem3, un3, sk3, _ = assign_roles(".", ["m/A.vue", "m/N.nvue"], {"modules": [{"path": "m", "stacks": ["va", "vb"]}]},
                                       load_roles({}, two), stack_exts(two), {"m/A.vue", "m/N.nvue"},
                                       {"m/A.vue": {"page_file"}, "m/N.nvue": {"page_route"}})
     ok(sorted(mem3) == [("m", "page")] and mem3[("m", "page")]["files"] == ["m/A.vue", "m/N.nvue"]
@@ -691,6 +790,24 @@ def _t_repo(ok, with_index):
         # glob
         ok(matches("a/infrastructure/x/Y.java", ["**/infrastructure/**"]) and not matches("a/infrastructure.java", ["**/infrastructure/**"])
            and matches("x/gen/a.pb.go", ["*.pb.go"]), "glob: ** 与按文件名匹配")
+        # extra_entries（wiki.json 里用户点名的入口）的形状
+        errs = []
+        for bad in ("nope", {"glob": "misc/**", "file": "misc/hook.go"}, {"glob": "misc/**"},
+                    {"glob": "misc/**", "kind": "Http"}, {"file": "nope/X.java", "kind": "x"},
+                    {"glob": [""], "kind": "x"}, {"file": "misc/hook.go", "kind": "x", "trigger": ""}):
+            try:
+                _extras({"extra_entries": [bad]}, files)
+                errs.append("(没报错)")
+            except KwError as e:
+                errs.append(str(e))
+        ok(len(errs) == 7 and all("extra_entries" in e and "没报错" not in e for e in errs),
+           "extra_entries: 不是对象、glob 与 file 同写、缺 kind、kind 大写、file 不在代码全集、空 glob、空 trigger——各报一句话（%s）" % errs)
+        ok(_extras({"extra_entries": [{"glob": "misc/*.go", "kind": "http_route"},
+                                      {"file": "bot/src/server.ts", "kind": "cli", "symbol": "main"}]}, files)
+           == [({"glob": "misc/*.go", "kind": "http_route"}, ["misc/hook.go"]),
+               ({"file": "bot/src/server.ts", "kind": "cli", "symbol": "main"}, ["bot/src/server.ts"])],
+           "extra_entries: glob 展开排序、file 原样；空命中不报（glob 留给将来的文件）")
+        ok(_extras({}, files) == [], "extra_entries: 没写就当没有")
         fset = set(files)
         ok(resolve_import("@/views/SettingsView.vue", "admin/src/router/index.ts", fset, root) == "admin/src/views/SettingsView.vue"
            and resolve_import("../views/SettingsView.vue", "admin/src/router/index.ts", fset, root) == "admin/src/views/SettingsView.vue"
@@ -822,6 +939,27 @@ def _t_repo(ok, with_index):
                    == [("bot/src/index.ts", hook), ("bot/src/server.ts", hook2), ("misc/hook.go", hook3)],
                    "entries: 没登记的框架的接口不被任何栈认领，随疑似漏识别点名、不悄悄消失（%s）"
                    % [x for x in suspects if x.get("why")])
+                # ---- wiki.json 里用户点名的入口（extra_entries）：重扫后它们就是普通入口
+                cfg["extra_entries"] = [{"glob": "misc/hook.go", "kind": "http_route", "symbol": "Hook"},
+                                        {"file": "bot/src/server.ts", "kind": "http_route", "trigger": "GET /bot/items"}]
+                write_if_changed(d / CONFIG_NAME, stable_json(cfg))
+                groups, suspects, skipped = scan_entries(root, files, cfg, load_registry(ids), graph)
+                mg = {g["group"]: g for g in groups if g["stack"] == "manual"}
+                ok(sorted(mg) == ["bot/src/server.ts", "misc/hook.go"],
+                   "extra_entries: 用户点名的入口各成一组（%s）" % sorted(mg))
+                hk = next(e for g in groups if g["stack"] == "manual" for e in g["entries"] if e["handler"])
+                ok(hk["file"] == "misc/hook.go" and hk["handler"].rsplit("::", 1)[-1] == "Hook" and hk["has_doc"]
+                   and hk["signature"] and hk["source"] == "manual",
+                   "extra_entries: 写了 symbol 且索引里找得到 → 挂上处理函数（签名、说明齐全）（%s）" % hk["handler"])
+                bl = next(e for g in groups if g["stack"] == "manual" for e in g["entries"] if not e["handler"])
+                ok(bl["trigger"] == "GET /bot/items" and bl["file"] == "bot/src/server.ts" and bl["line"] == 1,
+                   "extra_entries: 只写 file → 按整文件登记（%s）" % bl["trigger"])
+                ok(all(g["tier"] == "backend" for g in mg.values())
+                   and mg["misc/hook.go"]["page"].endswith("/misc/hook.go.md")
+                   and mg["bot/src/server.ts"]["page"].endswith("/bot/src.server.ts.md"),
+                   "extra_entries: 模块、档、索引页路径照常归位（%s）" % sorted(g["page"] for g in mg.values()))
+                ok(sorted((s["file"], s["line"]) for s in suspects if s.get("why")) == [("bot/src/index.ts", hook)],
+                   "extra_entries: 点过名的文件退出疑似漏识别，没点名的照旧点名（%s）" % [s for s in suspects if s.get("why")])
                 ok(("ts-hono", "GET /api/hello") in by and ("ts-hono", "GET /api/v2") in by
                    and ("ts-fastify", "GET /api/hello") not in by,
                    "entries: Hono 的接口——索引给的接收者认得的那条，加上只扫导入文件的兜底正则补的（%s）"
@@ -873,6 +1011,9 @@ def _t_repo(ok, with_index):
                 ok(not check_links(root, ["knowledge"]), "pages: 索引页里的链接全是相对的且目标存在")
                 ok(any("%28group%29/info/page.tsx" in t for t in texts.values()),
                    "pages: 路径里的括号、空格在链接里转义（Next 的路由分组目录）")
+                mt, mb = texts[mg["misc/hook.go"]["id"]], texts[mg["bot/src/server.ts"]["id"]]
+                ok("### `Hook` →" in mt and "## 调用链" in mt and "`http_route` 是文件/契约型入口" in mb,
+                   "pages: 用户点名的入口照常出索引页——symbol 条带调用链，file 条标注文件型入口")
 
                 out, stats = build_template(root, files, cfg, graph, groups, load_registry(ids))
                 out[TEMPLATE_DIR + "/README.md"] = template_readme(stats)
@@ -934,6 +1075,17 @@ def _t_repo(ok, with_index):
                 ok(stats["unresolved"] == [], "template: 没有去不掉的函数体")
                 out2, _ = build_template(root, files, cfg, graph, groups, load_registry(ids))
                 ok(out2 == {k: v for k, v in out.items() if k.endswith(SKEL_SUFFIX)}, "template: 两遍输出一致")
+                cfg2 = dict(cfg, roles=[{"id": "hookfile", "stack": "go-http", "match": [{"glob": "misc/hook.go"}]}])
+                out3, stats3 = build_template(root, files, cfg2, graph, groups, load_registry(ids))
+                got3 = {(r["module"], r["id"]): out3[r["output"]] for r in stats3["roles"]}
+                ok(("misc", "hookfile") in got3 and "func Hook" in got3[("misc", "hookfile")]
+                   and "BIZ_MISC_HOOK" not in got3[("misc", "hookfile")] and stats3["unresolved"] == [],
+                   "template: wiki.json 里纯 glob 的角色认领了没认出栈的模块里的文件，出模板且无业务代码")
+                cfg3 = dict(cfg, roles=[{"id": "pingfile", "stack": "java-spring",
+                                         "match": [{"glob": "svc/src/main/java/demo/api/PingController.java"}]}])
+                _, stats4 = build_template(root, files, cfg3, graph, groups, load_registry(ids))
+                ok(stats4["overlap"] == {("svc", "pingfile"): [("svc/src/main/java/demo/api/PingController.java", "controller")]},
+                   "template: 点名角色撞上现有角色 → 报告带出来等用户裁决，文件照归原角色（%s）" % stats4["overlap"])
 
                 # ---- 带着写盘的完整流程 + 体检
                 # 旧格式的产物（按文件复制的骨架）还列在旧 manifest 里：重跑后要被清掉
@@ -1154,6 +1306,11 @@ def _t_repo(ok, with_index):
                    "cards --write: 默认提议落盘时缺卡清单也落盘——这时每个功能都缺卡")
                 (d / CARDS_NAME).write_text(stable_json({"tiers": ["frontend"], "features": [
                     {"id": "items", "title": "取数", "entries": ["get_items"]}], "skip": {}}), encoding="utf-8")
+                rc, out = cards_run(["resolve", "get_items"])
+                ok(rc == 0 and "items「取数」" in out and "items.md：缺卡" in out,
+                   "resolve: 入口名对到功能，报出入口与卡的状态（%s）" % out.strip().splitlines()[-1])
+                rc, out = cards_run(["resolve", "zzz"])
+                ok(rc == 1 and "都没有" in out, "resolve: 都没找到——要用户点，退出码 1")
                 rc, out = cards_run(["cards", "--brief", "items"])
                 ok("## 入口（1 条）" in out and "`get_items`" in out and "取不到就给空的" in out
                    and "entries/frontend/app/src-tauri.src.commands.rs.md" in out
@@ -1315,6 +1472,8 @@ def _t_repo(ok, with_index):
                 (d / ENTRIES_NAME).write_text('{"groups": [', encoding="utf-8")
                 rc, out = cards_run(["cards"])
                 ok(rc == 3 and "重生成" in out, "cards / pages / template / render: 入口索引不是合法 JSON 时报一句话（%s）" % out.strip())
+                rc, out = cards_run(["resolve", "items"])
+                ok(rc == 3 and "重生成" in out, "resolve: 入口索引不是合法 JSON 时报一句话、退出码 3，不裸崩（%s）" % out.strip())
                 rows, _ = doctor(d)
                 ok(any(r[0] == "fail" and r[1] == ENTRIES_NAME for r in rows) and not [r for r in rows if "0 条入口" in r[2]]
                    and not any(r[1] == "入口索引" for r in rows),
@@ -1362,9 +1521,10 @@ def cmd_selftest(args):
     _t_skeleton(ok)
     print("路由表（按文本读，不依赖索引）")
     _t_routes(ok)
-    print("证据与登记表（纯函数）")
+    print("证据、登记表与定目标（纯函数）")
     _t_evidence(ok)
     _t_registry(ok)
+    _t_resolve(ok)
     print("角色（手写的文件与节点，不依赖索引）")
     _t_roles(ok)
     print("夹具仓（%s索引）" % ("带" if has_tool("codegraph") else "不带"))

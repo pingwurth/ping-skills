@@ -54,7 +54,7 @@ openwiki/                      叙事层（OpenWiki 管理）+ INSTRUCTIONS.md�
 |---|---|---|
 | 索引 | CodeGraph 文件监听自动 | 无 |
 | 入口索引、模板、接线 | `$KW entries/pages/template/render --write` | 秒级，零 token |
-| 知识卡片 | `$KW cards` 算出过期的卡；有才问用户要不要重写（`knowledge-card` 技能）；缺卡按需写 | 行号漂移脚本自动改；只重写证据内容变了的卡 |
+| 知识卡片 | `$KW cards` 算出过期的卡；有才问用户要不要重写（SKILL.md 的「写卡」）；缺卡按需写 | 行号漂移脚本自动改；只重写证据内容变了的卡 |
 | 叙事 | `$KW stale` 算出证据变了的页；有才唤起 agent | 只重写过期页 |
 
 托管平台决定自动化上限：GitHub 可以接 OpenWiki 官方的 GitHub Actions 工作流；Gitee 等只能本地保鲜。`kw.py stack` 会识别并写进路由块。

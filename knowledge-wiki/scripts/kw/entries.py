@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -54,6 +55,50 @@ def usable(path, cfg, graph):
 
 def _globs(pat, f):
     return any(glob_regex(p).match(f) for p in (pat if isinstance(pat, list) else [pat]))
+
+
+# wiki.json 里 extra_entries（用户点名的入口）合成的伪栈：不受模块栈归属限制
+MANUAL_STACK = {"id": "manual"}
+
+KIND_RE = re.compile(r"[a-z0-9_]{1,32}")
+
+
+def _extras(cfg, files):
+    """wiki.json 的 extra_entries → [(这条, 命中的代码文件…)]。用户点名要进入口索引的代码，
+    一时补不了 stacks 登记表时的轻量通路；`file` 指的文件必须存在（明确的用户意图），
+    `glob` 空命中不报（可能匹配将来的文件）。"""
+    raw = cfg.get("extra_entries") or []
+    if not isinstance(raw, list):
+        raise KwError("wiki.json 的 extra_entries 要是列表：%s" % json.dumps(raw, ensure_ascii=False)[:120])
+    fset = set(files)
+    out = []
+    for i, spec in enumerate(raw):
+        def bad(why):
+            shown = json.dumps(spec, ensure_ascii=False)[:120] if isinstance(spec, (dict, list)) else spec
+            raise KwError("wiki.json 的 extra_entries 第 %d 条%s：%s" % (i + 1, why, shown))
+        if not isinstance(spec, dict):
+            bad("要是对象")
+        has_glob, has_file = "glob" in spec, "file" in spec
+        if has_glob == has_file:
+            bad("要恰好写 glob 或 file 之一")
+        kind = spec.get("kind")
+        if not isinstance(kind, str) or not KIND_RE.fullmatch(kind):
+            bad("的 kind 要是小写字母、数字、下划线（如 http_route）")
+        for k in ("trigger", "symbol"):
+            if k in spec and (not isinstance(spec[k], str) or not spec[k]):
+                bad("的 %s 要是非空字符串" % k)
+        if has_file:
+            if not isinstance(spec["file"], str) or not spec["file"]:
+                bad("的 file 要是非空字符串")
+            if spec["file"] not in fset:
+                bad("的 file 指的 %s 不在代码全集里（不存在，或被 ignore_globs 忽略）" % spec["file"])
+            out.append((spec, [spec["file"]]))
+        else:
+            pats = spec["glob"] if isinstance(spec["glob"], list) else [spec["glob"]]
+            if not pats or not all(isinstance(p, str) and p for p in pats):
+                bad("的 glob 要是非空字符串或字符串列表")
+            out.append((spec, sorted(f for f in files if _globs(pats, f))))
+    return out
 
 
 # 索引的语言名里，哪些是「界面文件」：里面的路由节点页面路由的栈可以直接认
@@ -230,6 +275,8 @@ def scan_entries(root, files, cfg, registry, graph):
     fset = set(files)
     tables = _route_tables(root, files, cfg, graph, registry)
     explains = _route_explains(root, graph, registry, tables)
+    extras = _extras(cfg, files)
+    manual_files = {f for _, hits in extras for f in hits}      # 点过名的文件：里面没被认领的候选不再当孤儿点名
     page_files = set()        # 路由指向的页面文件：没建索引、认不出处理函数时也算"已挂路由"，不再当成没被引用的页面组件
     rejected = []             # (栈, 入口种类, 文件, 行)
     specs = {}                # 文件 → 它导入的包：登记表带 require_import 的入口种类，兜底正则只扫导入了这个框架的文件
@@ -250,8 +297,9 @@ def scan_entries(root, files, cfg, registry, graph):
     def foreign(st, path):        # 带清单文件的模块只记它认出的栈
         return stacks_of(path) is not None and st["id"] not in stacks_of(path)
 
-    def add(st, ed, kind, trigger, node, path, line, end_line, source, container=False, label="", imports=None):
-        if foreign(st, path):
+    def add(st, ed, kind, trigger, node, path, line, end_line, source, container=False, label="", imports=None,
+            any_module=False):
+        if not any_module and foreign(st, path):
             rejected.append((st["id"], kind, path, line))
             return
         gb = ed.get("group_by", "file")
@@ -420,6 +468,22 @@ def scan_entries(root, files, cfg, registry, graph):
                         add(st, ed, kind, _fmt_trigger(rule.get("trigger", "{line}"), m, line, f), h, f,
                             i + 1, h.end if h else i + 1, "regex")
 
+    # wiki.json 里用户点名的入口（extra_entries）：登记表的写法不认识、或用户直接指着的代码。
+    # 写了 symbol 且索引里找得到 → 挂处理函数（有签名、说明与调用链）；否则按整文件登记，不丢
+    for spec, hits in extras:
+        for f in hits:
+            sym = spec.get("symbol")
+            ns = graph.by_file.get(f, ()) if graph is not None else ()
+            node = next((n for n in ns if n.name == sym and n.kind in FUNC_KINDS),
+                        next((n for n in ns if n.name == sym), None)) if sym else None
+            if node is not None:
+                add(MANUAL_STACK, {"group_by": "file"}, spec["kind"], spec.get("trigger") or sym,
+                    node, f, node.start, node.end, "manual", any_module=True)
+            else:
+                add(MANUAL_STACK, {"group_by": "file"}, spec["kind"], spec.get("trigger") or f.rsplit("/", 1)[-1],
+                    None, f, 1, max(1, len(file_lines(root, f))), "manual", any_module=True,
+                    imports=_imports(root, fset, f) or None)
+
     # 没被任何路由引用的页面组件（后端菜单动态下发的路由、按目录约定的页面）：按文件登记。
     # 两个栈都认的（Vue 与 uni-app）归 page_file_glob 更少的那个——写得更具体的栈先认
     routed = {e["file"] for g in groups.values() for e in g["entries"]} | page_files
@@ -450,7 +514,7 @@ def scan_entries(root, files, cfg, registry, graph):
     kept = {(e["file"], e["line"]) for g in out for e in g["entries"]}
     lost = {}
     for sid, k, fpath, line in rejected:       # 被这个栈挡下、也没有被别的栈记下的候选入口
-        if (fpath, line) not in kept:
+        if (fpath, line) not in kept and fpath not in manual_files:
             lost.setdefault((fpath, line), ([], set()))[0].append(sid)
             lost[(fpath, line)][1].add(k)
     orphan = [{"stack": "、".join(sorted(sids)), "file": fpath, "line": line, "kind": "+".join(sorted(kinds)), "why": "unowned"}

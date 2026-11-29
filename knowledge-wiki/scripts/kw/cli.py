@@ -14,6 +14,7 @@ from .template import cmd_template
 from .stale import cmd_stale
 from .doctor import cmd_doctor
 from .render import cmd_render
+from .resolve import cmd_resolve
 
 
 def main(argv=None):
@@ -42,6 +43,10 @@ def main(argv=None):
                    help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移、删孤儿卡")
     p.add_argument("--brief", metavar="ID", help="打印这个功能的 brief")
     p.set_defaults(fn="cmd_cards")
+    p = sub.add_parser("resolve", help="把用户点的功能对到登记表上：功能 id、入口名或标题里的词 → 功能、入口与卡片状态")
+    p.add_argument("--repo", default=".")
+    p.add_argument("queries", nargs="*", metavar="功能", help="功能 id、入口名、HTTP 路由，或标题 / 入口名里的词")
+    p.set_defaults(fn="cmd_resolve")
     p = sub.add_parser("template", help="生成代码模板：模块 × 角色各一份，加没归角色的文件等报告")
     p.add_argument("--repo", default=".")
     p.add_argument("--write", action="store_true")
@@ -81,6 +86,7 @@ COMMANDS = {
     "cmd_entries": cmd_entries,
     "cmd_pages": cmd_pages,
     "cmd_cards": cmd_cards,
+    "cmd_resolve": cmd_resolve,
     "cmd_template": cmd_template,
     "cmd_stale": cmd_stale,
     "cmd_doctor": cmd_doctor,

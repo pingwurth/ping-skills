@@ -98,13 +98,13 @@ def build_template(root, files, cfg, graph, groups, registry):
             at = graph.nodes[e["handler_id"]].path if e["handler_id"] in graph.nodes else e["file"]
             kinds.setdefault(at, set()).add(e["kind"])
             triggers.append((at, e.get("trigger", "")))
-    members, unroled, skipped = assign_roles(root, files, cfg, load_roles(cfg, registry), stack_exts(registry),
-                                             usable, kinds)
+    members, unroled, skipped, overlap = assign_roles(root, files, cfg, load_roles(cfg, registry), stack_exts(registry),
+                                                      usable, kinds)
     deco = decorates_of(graph)
 
     ctx = {"notes": notes, "draft": draft, "reach": reach, "usable": usable}
     out, stats = {}, {"roles": [], "files": 0, "replaced": 0, "decl": 0, "gaps": [], "unresolved": [], "stale": [],
-                      "generated": 0, "test_mods": 0, "unroled": unroled, "skipped": skipped}
+                      "generated": 0, "test_mods": 0, "unroled": unroled, "skipped": skipped, "overlap": overlap}
     for (module, rid), m in sorted(members.items()):
         role, fs = m["role"], m["files"]
         rep = pick_representative(root, fs, graph)
@@ -282,6 +282,12 @@ def cmd_template(args):
     lines.append("还没有说明的角色模板 %d 份（确认点 ⑤），按同类数排，前 15：" % len(no_note))
     for r in no_note[:15]:
         lines.append("  %4d  %s::%s  %s" % (r["files"], r["module"], r["id"], r["display"]))
+    if stats["overlap"]:
+        lines.append("")
+        lines.append("点名角色与现有角色重叠（跟用户确认后，在 wiki.json 的角色上加 \"overlap\": \"preempt\""
+                     "（点名的先认，文件离开原角色）或 \"coexist\"（两份模板并存）再重跑）：")
+        for (m, rid), lst in sorted(stats["overlap"].items()):
+            lines.append("  %s::%s：%s" % (m, rid, "、".join("%s（现在归 %s）" % kv for kv in lst[:10])))
     if not args.write:
         lines.append("")
         lines.append("（未写文件；确认后加 --write。完整报告会写进 %s/README.md）" % TEMPLATE_DIR)

@@ -24,7 +24,7 @@
 **保鲜**
 
 - `/knowledge-wiki --refresh`：体检 → 重算入口索引、卡片状态与模板（零 token）→ 过期的卡和证据变了的叙事页才交 agent 重写。每个切片交付后跑一次。
-- `/knowledge-card <功能>`：给点名的功能写卡或重写（每张是一次深度探索）；不点名就先列缺卡、过期的卡让你点。还缺哪些卡见 `knowledge/cards/缺卡清单.md`（`kw.py cards --write` 生成）。
+- `/knowledge-wiki --card <功能>`：给点名的功能写卡或重写（每张是一次深度探索）；只说「补卡」不点名，就先列缺卡、过期的卡让你点。还缺哪些卡见 `knowledge/cards/缺卡清单.md`（`kw.py cards --write` 生成）。
 - `/knowledge-wiki --doctor`：只体检。
 - {{automation}}
 <!-- knowledge-wiki:end -->

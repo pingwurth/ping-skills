@@ -56,7 +56,7 @@ python3 "$KW" stack --repo .
 python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
-`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）。
+`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）。
 
 ## 阶段 2 · 扫描功能入口（确认点 ②）
 
@@ -68,10 +68,10 @@ python3 "$KW" entries --repo .             # 只看不写
 给用户看：总数、按栈与种类的分布、"落在容器函数体内"的条数、"疑似漏识别"的文件。
 
 - **容器函数**：Fastify 的路由文件、Go 的 `New()` 这类——路由注册在外层函数里，回调没有被索引。调用链按文件级算是预期行为，照实说。
-- **疑似漏识别**：像入口文件却一条都没扫出来的。打开看一眼，是真的漏了就补兜底正则或登记表；不是（比如文件名碰巧匹配）就告诉用户可以忽略。
+- **疑似漏识别**：像入口文件却一条都没扫出来的。打开看一眼，是真的漏了就补兜底正则或登记表；不是（比如文件名碰巧匹配）就告诉用户可以忽略。个别文件一时补不了登记表、或用户直接点名的，往 `wiki.json` 的 `extra_entries` 加一条：`{"file": "路径", "kind": "http_route"}`（指目录用 `glob`；要点到某个函数加 `symbol`，索引里找不到该符号就按整文件登记），重跑 `$KW entries` 与 `$KW pages`——它不再出现在「疑似漏识别」里，往下照常归功能、出索引页。
 - **前端页面**：`page_route` 是路由表里的页面，`page_file` 是没被路由引用的页面组件——后端菜单动态下发路由的后台、按目录约定路由的 uni-app 都靠它，数量大是正常的。抽看几个：不是页面的（对话框、子组件）就在登记表的 `page_file_skip_glob` 里补上目录约定，漏了的页面在 `page_file_glob` 里补，然后重跑。
 - **一条入口都没有**：栈没认全，或路由的写法登记表不支持，照输出里的提示补 `stacks/*.json`。
-- **没有被任何栈记下的候选入口**：输出里点了名（所在的模块没认出栈，或页面路由的栈不认这种写法）。多半是没登记的后端框架（NestJS 这类）的接口，或是该补 `page_file_glob` 的页面；读两三个文件确认后补 `stacks/*.json`，重跑。
+- **没有被任何栈记下的候选入口**：输出里点了名（所在的模块没认出栈，或页面路由的栈不认这种写法）。多半是没登记的后端框架（NestJS 这类）的接口，或是该补 `page_file_glob` 的页面；读两三个文件确认后补 `stacks/*.json`，重跑；用户直接点名的走 `extra_entries`（见上）。
 - **索引器没解析的源文件**：目录名正好是索引器的默认忽略名（`build`、`vendor`、`out`）时它不进去，这些文件没有调用链。输出里给了 `.gitignore` 的取反行，问用户要不要加：加完跑 `codegraph sync`，重跑 `entries`。
 
 索引不可用时 `kw.py` 会自动走兜底正则并在输出里说明；没有兜底定义的入口种类会被跳过并点名。**停下等确认**，然后：
@@ -91,7 +91,7 @@ python3 "$KW" pages --repo . --write
 
 ## 阶段 4 · 功能登记（确认点 ③）
 
-入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图）。这一阶段只切功能、落登记表；写卡按需，走 `knowledge-card` 技能。登记表怎么写、卡片的状态与保鲜见 [cards.md](cards.md)。
+入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图）。这一阶段只切功能、落登记表；写卡按需，走 SKILL.md 的「写卡」。登记表怎么写、卡片的状态与保鲜见 [cards.md](cards.md)。
 
 ```bash
 python3 "$KW" cards --repo .              # 没有登记表：打印默认提议（第一档里一个索引页一个功能）
@@ -102,7 +102,7 @@ python3 "$KW" cards --repo . --write      # 落盘 knowledge/cards.json
 
 1. **提议功能怎么切**：读各页入口清单上的现有注释，按用户能做的事拆分或合并（`commands/session.rs` 里常混着新建、模板、回收站、执行）。给用户看一张表：功能、入口数、入口名、为什么这么切。
 2. **停下等确认**，再改 `knowledge/cards.json`。`$KW cards` 报「没归功能的入口」时逐条定：立卡，或写进 `skip` 并给理由。
-3. **问这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把功能表和规模给用户看（每张是一次深度探索），用户点了哪几张，就调 `knowledge-card` 技能写（把功能 id 交给它）；一张都不写也行，以后随时 `/knowledge-card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`：缺卡的清单落在 `knowledge/cards/缺卡清单.md`。
+3. **问这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把功能表和规模给用户看（每张是一次深度探索），用户点了哪几张，就走「写卡」（`--card <功能 id>`）；一张都不写也行，以后随时 `/knowledge-wiki --card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`：缺卡的清单落在 `knowledge/cards/缺卡清单.md`。
 
 ## 阶段 5 · 代码模板（确认点 ④ ⑤）
 
@@ -139,7 +139,7 @@ git status --short
 只挑本技能产生的文件，列给用户：
 
 - 入库：`knowledge/`、`openwiki/`、`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`.openwikiignore`、`Makefile`
-- 不入库：`.codegraph/`、`graphify-out/`、`knowledge/cards/子代理回报.md`（knowledge-card 写卡时的回报草稿，填完问题清单就删；留着没删也不要提交）
+- 不入库：`.codegraph/`、`graphify-out/`、`knowledge/cards/子代理回报.md`（写卡时子 agent 回报的草稿，填完问题清单就删；留着没删也不要提交）
 
 **停下等确认**，然后按明确路径 `git add`，提交信息用 `docs(wiki): …`。仓库里有别人未提交的改动时不要顺手带上。
 
@@ -155,7 +155,7 @@ python3 "$KW" cards --repo .
 
 给用户一段"以后怎么用"：
 
-> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡；要新增一个 Controller、Service 或别的同类文件，照 `knowledge/template/` 里所属角色的模板写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-card`）。要给模板补说明，告诉我，我起草后你审。
+> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡；要新增一个 Controller、Service 或别的同类文件，照 `knowledge/template/` 里所属角色的模板写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-wiki --card X`）。要给模板补说明，告诉我，我起草后你审。
 
 ## 已有一半的仓库怎么修
 
@@ -165,7 +165,7 @@ python3 "$KW" cards --repo .
    - `openwiki` 可执行文件不在 → 阶段 0 的装法；MCP 条目在 `~/.claude.json`。
    - OpenWiki 上次是 `interrupted`、证据大量过期 → 阶段 7 用 update 模式续跑；续不上就向用户说明成本，由用户决定继续还是退役 `openwiki/`。
    - 有 GitHub Actions 的 OpenWiki 工作流而托管不在 GitHub → 它不会触发，建议删掉，保鲜改走本地 `--refresh`。
-   - 已有 `knowledge/cards.json` → 阶段 4 只剩 `$KW cards` 报出来的「没归功能的入口」，登记表不用重切；缺卡与过期的卡按需用 `knowledge-card` 技能写。
+   - 已有 `knowledge/cards.json` → 阶段 4 只剩 `$KW cards` 报出来的「没归功能的入口」，登记表不用重切；缺卡与过期的卡按需走「写卡」。
 
 ## 中断恢复（会话断了 / 上下文被压缩后续跑）
 
@@ -182,7 +182,7 @@ python3 "$KW" cards --repo .
 | 有 `wiki.json`，无 `knowledge/entries/entries.json` | 停在确认点 ② 前 |
 | 有 entries，无 `knowledge/cards.json` | 阶段 3/4 之间 |
 | `cards.json` 是脚本默认提议（一页一功能、未经手改） | 停在确认点 ③，功能还没切，重新提议并问用户 |
-| `cards.json` 已定稿 | 阶段 4 已过；卡写没写、缺几张看 `$KW cards` 与缺卡清单——缺卡不拦，按需用 `knowledge-card` 技能补 |
+| `cards.json` 已定稿 | 阶段 4 已过；卡写没写、缺几张看 `$KW cards` 与缺卡清单——缺卡不拦，按需走「写卡」补 |
 | 无 `knowledge/template/` | 阶段 5 之前（卡是否齐全与走到哪一步无关） |
 | 有 template，`AGENTS.md` 没有 knowledge-wiki 路由块 | 阶段 6 之前 |
 | 路由块在，无 `openwiki/` | 阶段 7 之前 |

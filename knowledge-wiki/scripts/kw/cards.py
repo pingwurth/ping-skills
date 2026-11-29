@@ -1,6 +1,6 @@
 """知识卡片：功能登记表与 `cards` 命令。
 
-卡片本身由 agent 按需写（走 knowledge-card 技能）。这里管两件事：
+卡片本身由 agent 按需写（SKILL.md 的「写卡」）。这里管两件事：
 哪个功能包含哪些入口（`knowledge/cards.json`）、卡片的状态表与 `--write`。
 给 agent 的起点材料在 `brief`，过没过期的判定在 `evidence`。"""
 
@@ -240,7 +240,7 @@ def missing_rows(features):
 def missing_page(rows):
     """缺卡清单 knowledge/cards/缺卡清单.md 的全文。"""
     L = ["# 知识卡片 · 缺卡清单", "",
-         "登记表 [cards.json](../cards.json) 里有、还没有卡的功能。卡片按需写，缺卡不算没做完；要写哪张：`/knowledge-card <功能 id>`。",
+         "登记表 [cards.json](../cards.json) 里有、还没有卡的功能。卡片按需写，缺卡不算没做完；要写哪张：`/knowledge-wiki --card <功能 id>`。",
          "",
          "本页由 `kw.py cards --write` 生成，勿手改；每次盖戳时重写，没有缺卡时本页不存在。", "",
          "| 功能 | 标题 | 入口数 | 入口 |", "|---|---|---|---|"]

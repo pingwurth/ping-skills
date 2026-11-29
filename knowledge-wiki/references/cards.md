@@ -2,15 +2,16 @@
 
 `KW=<技能目录>/scripts/kw.py`（本技能 SKILL.md 所在目录，按实际加载路径代入），全程 `--repo <仓库>`。
 
-一张卡 = 一个功能的详细设计，由 agent 写。卡片按需写——用户点名哪个功能，走 `knowledge-card` 技能；这里只管两样：哪个功能包含哪些入口（登记表）、卡片过没过期（证据指纹）。`kw.py` 自己不调模型。
+一张卡 = 一个功能的详细设计，由 agent 写。卡片按需写——用户点名哪个功能，走 SKILL.md 的「写卡」，细节在 [write-card.md](write-card.md)；这里管另外两样：哪个功能包含哪些入口（登记表）、卡片过没过期（证据指纹）。`kw.py` 自己不调模型。
 
-## 四样东西在哪
+## 东西都在哪
 
 | 东西 | 在哪 | 谁写 |
 |---|---|---|
 | 功能登记表 | `knowledge/cards.json` | `$KW cards --write` 出默认提议，之后手改 |
 | 卡片 | `knowledge/cards/<档>/[<模块>/]<id>.md` | agent |
 | 证据指纹 | `knowledge/cards/evidence.json` | `$KW cards --write`，勿手改 |
+| 问题清单 | `knowledge/cards/问题清单.md` | `$KW cards --write` 留「待补」位，agent 核过发现后填 |
 | 缺卡清单 | `knowledge/cards/缺卡清单.md` | `$KW cards --write`，勿手改；没有缺卡就删 |
 
 ## 功能怎么切（确认点 ③）
@@ -50,7 +51,7 @@
 
 ## 写卡
 
-登记表里的功能不必都有卡，缺卡不算没做完——但检查不删，缺的记在 `knowledge/cards/缺卡清单.md`，收尾时报给用户。写卡、补卡、重写卡、填问题清单都走 `knowledge-card` 技能（`/knowledge-card <功能 id | 入口名>`）：它把用户点的功能对到登记表上，出 brief，写卡、校验，最后 `$KW cards --write` 盖戳并在 `knowledge/cards/问题清单.md` 给这批卡留位。
+登记表里的功能不必都有卡，缺卡不算没做完——但检查不删，缺的记在 `knowledge/cards/缺卡清单.md`，收尾时报给用户。写卡、补卡、重写卡、填问题清单走 SKILL.md 的「写卡」（`/knowledge-wiki --card <功能 id | 入口名>`）：`$KW resolve` 把用户点的功能对到登记表上，`$KW cards --brief` 出起点材料，写卡、校验，最后 `$KW cards --write` 盖戳并在 `knowledge/cards/问题清单.md` 给这批卡留位。
 
 ## 缺卡清单
 
@@ -62,7 +63,7 @@
 
 | 状态 | 意思 | 下一步 |
 |---|---|---|
-| 缺卡 | 登记表里有这个功能，还没有卡 | 不拦；收尾时把缺的是哪几张报给用户，用户点名了再写（`knowledge-card`） |
+| 缺卡 | 登记表里有这个功能，还没有卡 | 不拦；收尾时把缺的是哪几张报给用户，用户点名了再写（「写卡」） |
 | 开头不对 | front matter 不对，九节缺了或标题没照模板，或卡里没有证据链接 | 改开头、补节、补证据 |
 | 待盖戳 | 新写的，或盖戳之后又被改过 | `$KW cards --write` |
 | 过期 | 被引用的行段内容变了，或已不存在 | 重写这张卡 |

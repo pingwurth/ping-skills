@@ -4,7 +4,7 @@
 |---|---|---|---|
 | 根目录的 `*.md` | 已交付功能的实现走查 | 人 | 切片交付后新写一篇 |
 | `entries/` | 入口索引：入口所属的每个类/文件一页，带调用链与证据；配了 `tiers` 时先按层（档）再按模块 | `kw.py` 生成，勿手改 | `/knowledge-wiki --refresh` |
-| `cards/` | 知识卡片：一个功能一张，详细设计（接口、表、组件、主干流程）；功能与入口的对应在 `cards.json`；写卡发现的问题在 `cards/问题清单.md`，还没写卡的功能在 `cards/缺卡清单.md` | agent 按模板写；`kw.py cards` 管名单、校验与证据指纹 | 写卡、重写：`/knowledge-card <功能>`；状态与指纹：`/knowledge-wiki --refresh` |
+| `cards/` | 知识卡片：一个功能一张，详细设计（接口、表、组件、主干流程）；功能与入口的对应在 `cards.json`；写卡发现的问题在 `cards/问题清单.md`，还没写卡的功能在 `cards/缺卡清单.md` | agent 按模板写；`kw.py cards` 管名单、校验与证据指纹 | 写卡、重写：`/knowledge-wiki --card <功能>`；状态与指纹：`/knowledge-wiki --refresh` |
 | `template/` | 代码模板：每个模块每种角色一份（`roles/<模块>/<角色>.tmpl`），文件头是同类的共识与变体 | `kw.py` 生成；说明只写 `template/NOTES.md` 的生效区 | 同上 |
 | `wiki.json` | 配置：栈、模块、忽略路径、调用链深度、角色（可选：覆盖或追加登记表的默认角色） | 首次确认后生成，可手改 | 改完重跑 |
 

@@ -169,6 +169,16 @@ def load_roles(cfg, registry):
     out = {st["id"]: [_role(r, "stacks/%s.json" % st["id"], st["id"]) for r in st.get("roles", [])] for st in registry}
     for raw in cfg.get("roles", []) or []:
         role = _role(raw, CONFIG_NAME)
+        if all(k == "glob" for k, _ in role["match"]):
+            role["user_glob"] = True      # 用户点名的纯 glob 角色：不受模块栈与扩展名限制（登记表自带的 glob 角色照旧受限）
+            if raw.get("overlap") is not None:
+                if raw["overlap"] not in ("preempt", "coexist"):
+                    raise KwError("%s 的 roles 里，角色 %s 的 overlap 要是 preempt（点名的先认）或 coexist（两份并存）" % (
+                        CONFIG_NAME, role["id"]))
+                role["overlap"] = raw["overlap"]
+        elif raw.get("overlap") is not None:
+            raise KwError("%s 的 roles 里，角色 %s 不是纯 glob 认法，不能写 overlap（它只裁决点名角色与现有角色的重叠）" % (
+                CONFIG_NAME, role["id"]))
         if role["stack"] not in out:
             raise KwError("%s 的 roles 里，角色 %s 的栈 %s 没认出来：stack 要写 stacks 里有的栈" % (
                 CONFIG_NAME, role["id"], role["stack"]))
@@ -221,16 +231,20 @@ def stack_exts(registry):
 
 
 def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
-    """文件按「模块 → 该模块的栈 → 角色顺序」归位，一个文件只归第一个认它的角色。
+    """文件按「模块 → 该模块的栈 → 角色顺序」归位，一个文件只归第一个认它的角色
+    （用户点名的角色带 overlap 时例外：coexist 两处都记，preempt 抢先认）。
 
     → ({(模块, 角色 id): {"role": 角色, "files": […]}},
        {模块: {目录: [没归角色的文件]}},
-       {模块: {扩展名: 个数}})。
+       {模块: {扩展名: 个数}},
+       {(模块, 点名角色 id): [(文件, 它现在归的角色 id)]})。
     第三个是没参与的：语言不属于这个模块认出的栈（多半是还没登记的栈），不算「没归角色」。
+    第四个是点名角色与现有角色的重叠、还没写 overlap 的——报告给用户裁决，不算认领。
     usable：没被忽略、不是生成物的文件；entry_kinds：{文件: {它有的入口种类}}；exts_of：stack_exts 的结果。"""
     mods = cfg.get("modules", [])
     stacks_of = {m.get("path", "."): m.get("stacks", []) for m in mods if isinstance(m, dict)}
-    roles_of, exts_in, members, unroled, skipped = {}, {}, {}, {}, {}
+    free = [r for rs in role_map.values() for r in rs if r.get("user_glob")]
+    roles_of, exts_in, members, unroled, skipped, overlap = {}, {}, {}, {}, {}, {}
     for f in sorted(files):
         lang = lang_of(f)
         if (f not in usable or lang is None or matches(f, TEST_GLOBS) or matches(f, TEST_CASE_GLOBS)
@@ -242,20 +256,34 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
             for s in stacks_of.get(module, []):
                 for r in role_map.get(s, []):
                     merged.setdefault(r["id"], r)       # 同名的角色留第一个栈的定义，后面的栈不覆盖它
+            for r in free:                 # 用户点名的纯 glob 角色排最后：正常角色先认
+                merged.setdefault(r["id"], r)
             roles_of[module] = list(merged.values())
             exts_in[module] = set().union(*(exts_of.get(s, set()) for s in stacks_of.get(module, []))) if stacks_of.get(module) else set()
         ext = "." + f.rsplit(".", 1)[-1].lower()
-        if ext not in exts_in[module]:
+        if ext not in exts_in[module] and not any(_fits(r, f, None, ()) for r in free):
             if roles_of[module]:
                 skipped.setdefault(module, Counter())[ext] += 1
             continue
         decl = main_decl(type_decls(file_lines(root, f))) if lang in TYPE_LANGS else None
-        role = next((r for r in roles_of[module] if _fits(r, f, decl, entry_kinds.get(f, ()))), None)
-        if role is not None:
+        # 用户点名的角色与正常角色抢同一个文件时按 overlap 裁决：preempt 点名的先认（文件离开原角色），
+        # coexist 两份并存；没写就保持现状（归正常角色），记进 overlap 报告让用户裁决
+        hit = next((r for r in free if _fits(r, f, None, ())), None)
+        role = next((r for r in roles_of[module] if not r.get("user_glob") and _fits(r, f, decl, entry_kinds.get(f, ()))), None)
+        if hit is not None and role is not None and hit.get("overlap") == "preempt":
+            members.setdefault((module, hit["id"]), {"role": hit, "files": []})["files"].append(f)
+        elif role is not None:
             members.setdefault((module, role["id"]), {"role": role, "files": []})["files"].append(f)
+            if hit is not None:
+                if hit.get("overlap") == "coexist":
+                    members.setdefault((module, hit["id"]), {"role": hit, "files": []})["files"].append(f)
+                else:
+                    overlap.setdefault((module, hit["id"]), []).append((f, role["id"]))
+        elif hit is not None:
+            members.setdefault((module, hit["id"]), {"role": hit, "files": []})["files"].append(f)
         elif roles_of[module]:
             unroled.setdefault(module, {}).setdefault(rel_dir(f, module), []).append(f)
-    return members, unroled, skipped
+    return members, unroled, skipped, overlap
 
 
 # ---------------------------------------------------------------- 选代表
