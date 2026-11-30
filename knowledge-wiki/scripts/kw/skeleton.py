@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 
 from .roles import marks_of, record_decls
@@ -85,7 +86,7 @@ def _string_end(text, i, py):
 def lex(text, lang):
     """文本 → 记号流 [(种类, 文本)]：w 空白、c 注释、s 字符串、n 数字、i 标识符、p 标点（一个字符一个）。
 
-    Python 的 # 是注释；Rust 的 'a 是生命周期、r"…" / r#"…"# 是原始串。
+    Python 的 # 是注释、// 是整除；Rust 的 'a 是生命周期、r"…" / r#"…"# 是原始串。
     """
     out, i, n = [], 0, len(text)
     py, rs = lang == "python", lang == "rust"
@@ -97,7 +98,7 @@ def lex(text, lang):
                 j += 1
             out.append(("w", text[i:j]))
             i = j
-        elif text.startswith("//", i) or (py and c == "#"):
+        elif text.startswith("//", i) and not py or (py and c == "#"):
             j = text.find("\n", i)
             j = n if j < 0 else j
             out.append(("c", text[i:j]))
@@ -190,18 +191,23 @@ def _generated(lines, n):
     return n.start == n.end and 0 < n.start <= len(lines) and "(" not in lines[n.start - 1]
 
 
+_RUST_ATTRS = re.compile(r"\s*((?:#\[[^\]]*\]\s*)*)")
+
+
 def _rust_test_modules(lines):
     """Rust 源文件里内联的测试模块（#[cfg(test)] mod tests { … }）→ [(起始行, 结束行)]（0 基、含首尾）。里面的声明不登记。"""
     out = []
     for i, raw in enumerate(lines):
-        col = raw.find("{")
-        if col < 0 or not re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[\w:]+\s*\{", raw):
+        same = _RUST_ATTRS.match(raw).group(1)            # 与 mod 写在同一行上的属性
+        rest = raw[len(same):]
+        col = rest.find("{")
+        if col < 0 or not re.match(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+[\w:]+\s*\{", rest):
             continue
-        j, cfg_test = i - 1, False
+        j, cfg_test = i - 1, bool(re.search(r"#\[cfg\((?:test\b|all\(test)", same))
         while j >= 0 and i - j <= 6 and lines[j].strip().startswith(("#[", "//")):
             cfg_test = cfg_test or lines[j].strip().startswith(("#[cfg(test)]", "#[cfg(all(test"))
             j -= 1
-        close = match_brace(lines, i, col, len(lines) - 1, "rust") if cfg_test else None
+        close = match_brace(lines, i, len(same) + col, len(lines) - 1, "rust") if cfg_test else None
         if close:
             out.append((i, close[0]))
     return out
@@ -280,9 +286,9 @@ def file_decls(root, path, graph, lang, deco=None):
         if cat == "func" and _generated(lines, n):
             generated += 1
             continue
-        if any(a <= n.start - 1 < b for a, b in tests):
+        if any(a <= n.start - 1 <= b for a, b in tests):   # 单行的测试模块首尾同行：里面的函数与它同一行
             continue
-        nested = any(m is not n and m.start <= n.start <= m.end for m in funcs)
+        nested = any(m is not n and m.start < n.start <= m.end for m in funcs)   # 同一行上开始的不是「外层」：那是单行体里的成员
         if nested and cat != "func":
             continue
         out.append((n, cat, shape_of(lines, n, lang, frozenset(marks_of(n, deco or {}))), nested))
@@ -360,8 +366,8 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                 arrows.add(o)
 
     out, depth = [], 0
-    named = skip = skip_d = args = args_d = attr = chain = 0
-    x_name = prev = -1
+    named = skip = skip_d = args = args_d = attr = chain = angle = struct = 0
+    prev = -1
     inner = cut = had_params = False
     for x, (k, s) in enumerate(toks):
         if cut:
@@ -391,16 +397,21 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
         elif k == "n":
             out.append(PH_VALUE)
         elif k == "p":
+            if named and not (depth or angle or args or attr) and s in "=:,;":
+                struct += 1                # 名字与括号之间的 = : , ；（Kotlin 的父类列表）：之后那组括号不是参数表
+            if s == "<" and named and not (depth or args or attr) and prev >= 0 and (toks[prev][0] in ("i", "q") or toks[prev][1] == ">"):
+                angle += 1                # 名字之后紧跟标识符的 < 开的是泛型：<T = string> 里的 = 与逗号都不算数
+            elif s == ">" and angle and toks[prev][1] != "=":
+                angle -= 1
             if s in "([{":
                 depth += 1
                 if chain == 2 and s == "(":
                     args, args_d = 1, depth
                 if lang == "rust" and s == "[" and out and out[-1] in ("#", "!"):
                     attr += 1
-                adjacent = x_name >= 0 and all(t[0] == "w" for t in toks[x_name + 1:x])
                 if s == "(" and named and not args and (
                         x == p_open or (mode == "var" and x in arrows)
-                        or (p_open < 0 and not had_params and depth == 1 and (mode == "func" or (params and adjacent)))):
+                        or (p_open < 0 and not had_params and depth == 1 and (mode == "func" or (params and not struct)))):
                     skip = skip_d = 1
                     inner = False
                     had_params = True         # 参数表只收一次：Go 的多值返回 (int, error) 也是名字后的一组括号
@@ -418,7 +429,7 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                     attr -= 1
             elif s == "@" and not attr:
                 chain = 1
-            elif (s == "=" and depth == 0 and named and after(x) not in ("=", ">")
+            elif (s == "=" and depth == 0 and named and not angle and after(x) not in ("=", ">")
                   and (mode in ("var", "type") or expr_body)):
                 out.append(s)
                 out.append(" " + (PH_VALUE if mode == "var" else PH_END))
@@ -448,7 +459,7 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                     out.append(PH_TYPE)
                 elif not named and depth == 0 and s == name:
                     out.append(name_ph)
-                    named, x_name = 1, x
+                    named = 1
                 elif re.fullmatch(r"[A-Z][A-Z0-9]?", s) or s in builtin or s[0].islower():
                     out.append(s)
                 else:
@@ -463,23 +474,69 @@ def _tail(line):
     return m.group(1) if m else ""
 
 
-def _mid_line(lines, n, lang):
-    """变量声明从一行的中间开始（单行的接口体 `interface X { a: string }`、同一行上的几个字段）：
-    名字之前还有顶层的 { 或 ;。注解参数里的括号不算（`@SuppressWarnings({"a"}) String name` 是从行首开始的）。"""
-    first = lines[n.start - 1]
-    m = re.search(r"\b%s\b" % re.escape(n.name), first)
-    if not m:
-        return False
-    depth = 0
-    for k, s in tokenize(first[:m.start()], lang):
-        if k == "p":
-            if depth == 0 and s in "{;":
-                return True
-            if s in "([{":
-                depth += 1
-            elif s in ")]}":
-                depth -= 1
-    return False
+def _own_span(raw, name, lang):
+    """一行里有好几段声明时，名字所在的这一段 → (起始列 或 None, 结束列, 怎么收的尾)；这一行只属于它自己、或者这一行上
+    没有这个名字（节点从注解行开始）返回 None。
+
+    分界：{ ( [ 之后直接包着名字的那一层、同层的 ; 与 ,——单行的类型体 `interface X { a: string }`、同一行上的几个字段
+    `private int x, y;`、单行类里的方法、主构造里的属性 `class Foo(val a: Int) : Base(a)`。泛型 <…> 里的逗号不算。
+    名字在行上出现几次时取最外层的那处：Go 的接收者、构造参数里的类型名都不是声明处。
+    收尾：; 是自己的，算进来；, ) ] } 是别人的，不算；这一行没收尾给空串（声明续到下一行）。
+    shortcut: 比较运算符两侧不留空格（a<b、x=<y）会被当成泛型、后面的逗号不当分界；声明头里不这么写，真遇到再按语言列关键字
+    """
+    cs = [(col, c) for _, col, c in code_chars([raw], 0, 0, lang, hash_comment=lang == "python")]
+    word = lambda ch: ch.isalnum() or ch in "_$"
+    # 紧跟在标识符、嵌套的 >、显式类型实参的 `.`（MapUtil.<String, DbType>builder()）、TS 箭头函数的 `=`（= <T,>(…)）后面的 < 开的是泛型
+    generic = lambda ch: bool(ch) and (word(ch) or ch in ".=>")
+    marks, depth, angle, found, deps = [], 0, 0, [], []    # deps：每个字符之前的括号深度
+    i = 0
+    while i < len(cs):
+        col, c = cs[i]
+        prev = cs[i - 1][1] if i else ""
+        deps.append(depth)
+        if word(c):
+            j = i
+            while j < len(cs) and word(cs[j][1]):
+                j += 1
+            if "".join(ch for _, ch in cs[i:j]) == name:
+                found.append((depth, i, list(marks)))
+            deps += [depth] * (j - i - 1)
+            i = j
+            continue
+        i += 1
+        if c in "([{":
+            marks.append((depth + 1, col + 1))
+            depth += 1
+        elif c in ")]}":
+            depth = max(depth - 1, 0)
+            while marks and marks[-1][0] > depth:
+                marks.pop()
+        elif c in ";," and not (c == "," and angle):
+            marks.append((depth, col + 1))
+        elif c == "<" and generic(prev):
+            angle += 1
+        elif c == ">" and angle and prev != "=":
+            angle -= 1
+    if not found:
+        return None
+    own, at, marks = min(found)
+    start = next((m[1] for m in reversed(marks) if m[0] == own), None)
+    angle, end, term = 0, len(raw), ""
+    last = max(i for i, (_, c) in enumerate(cs) if not c.isspace())     # 这一行最后一个代码字符（注释与空白不算）
+    for idx in range(at, len(cs)):                 # 从名字起重新数泛型，找同一层的收尾
+        col, c = cs[idx]
+        if c == "<" and generic(cs[idx - 1][1]):
+            angle += 1
+        elif c == ">" and angle and cs[idx - 1][1] != "=":
+            angle -= 1
+        elif idx > at + len(name) - 1 and deps[idx] == own and (c == ";" or (c in ",)]}" and not (c == "," and angle))):
+            if start is None and idx == last:
+                return None                      # 名字前没有分界、收尾就是这一行最后一个代码字符（后面顶多跟句注释）：没什么可截的
+            end, term = col + (c == ";"), c
+            break
+    while start is not None and start < len(raw) and raw[start] in " \t":
+        start += 1
+    return start, end, term
 
 
 def decl_text(lines, n, lang, stem):
@@ -489,7 +546,20 @@ def decl_text(lines, n, lang, stem):
     """
     if not 0 < n.start <= n.end <= len(lines):
         return None                             # 行范围伸到文件外面：索引过期
-    cat, top = category(n), decl_top(lines, n, lang)
+    cat = category(n)
+    first = lines[n.start - 1]
+    seg = _own_span(first, n.name, lang)
+    if seg and (seg[0] is not None or cat == "var"):      # 这一行上还有别的声明：只取自己这一段，其余照常
+        a, b, term = seg
+        body = first[a or 0:b]
+        glue = _tail(first) if term == "," else ";" if term == "}" and lang in ("ts", "vue") else ""
+        if body + glue != first:                          # 截了等于没截（Rust 字段行尾的逗号）就照常走
+            own = copy.copy(n)
+            own.start = own.end = 1
+            if not term:                                 # 这一行没收尾：声明续到后面的行
+                own.end = n.end - n.start + 1
+            return decl_text([body.strip() + glue] + ([] if term else lines[n.start:n.end]), own, lang, stem)
+    top = decl_top(lines, n, lang)
     nph = PH_NAME if n.name == stem else NAME_PH[cat]
     tail, whole = _tail(lines[n.end - 1]), "\n".join(lines[top:n.end])
     ed = None
@@ -520,10 +590,6 @@ def decl_text(lines, n, lang, stem):
         text = "\n".join(lines[top:hdr[0]] + [lines[hdr[0]][:hdr[1] + 1]])
     else:
         text = whole
-        if cat == "var" and _mid_line(lines, n, lang):       # 声明从一行的中间开始：这一行从名字起
-            first = lines[n.start - 1]
-            at = re.search(r"\b%s\b" % re.escape(n.name), first).start()
-            text = "\n".join(lines[top:n.start - 1] + [first[at:]] + lines[n.start:n.end])
         if cat == "type" and lang != "python" and n.kind in CLASS_KINDS:
             ed = _brace_body_edit(lines, n, lang)
             if ed and ed[0] == "block":
@@ -537,7 +603,7 @@ def decl_text(lines, n, lang, stem):
     t = placeholderize(text, lang, n.name, nph, cat, **kw)
     if t is None:
         return None
-    t = t.rstrip()
+    t = t.strip()
     if ed and ed[0] == "block" and not t.endswith("{"):
         return None                             # 声明头没取完整（括号没配平）：宁可不登记
     if ed and ed[0] == "arrow":

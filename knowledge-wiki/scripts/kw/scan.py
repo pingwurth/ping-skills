@@ -16,7 +16,7 @@ _RE_WORDS = frozenset("return typeof instanceof in of new delete void case do el
 def code_chars(lines, li, end_li, lang=None, hash_comment=False):
     """逐个产出有效字符 (行号0基, 列, 字符)，跳过注释与字符串字面量。
 
-    适用于花括号语言；hash_comment=True 时把 # 当行注释（Python）。lang 取 lang_of 的值：
+    适用于花括号语言；hash_comment=True 是 Python 的规矩：# 是行注释，// 不是（整除）。lang 取 lang_of 的值：
     ts / vue 连正则字面量一起跳过；只有 rust 把 'a 当生命周期而不是字符串——别的语言里单引号包起来的都是字符串
     （TS 的 '/ping'、Python 的 '('）。单双引号的字符串按行尾截断；反引号的只在 ts / vue / go 里可以跨行
     （JS 的模板串、Go 的原始串）——别的语言没有反引号字符串，一行里的杂散反引号不能把后面几行都吞掉。
@@ -62,7 +62,7 @@ def code_chars(lines, li, end_li, lang=None, hash_comment=False):
                 state, prev, prev2, word, in_word, j = None, quote, "", "", False, k + 1
                 continue
             two = line[j:j + 2]
-            if two == "//" or (hash_comment and c == "#"):
+            if (two == "//" and not hash_comment) or (hash_comment and c == "#"):
                 break
             if two == "/*":
                 state = "block"

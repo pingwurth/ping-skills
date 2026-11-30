@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.0"
+KW_VERSION = "0.3.1"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -194,8 +194,11 @@ def repo_files(repo):
     if top:
         out = run(["git", "-C", top, "ls-files", "-z", "--cached", "--others",
                    "--exclude-standard"])
-        if out is not None:
-            files = sorted({f for f in out.split("\0") if f})
+        if out is None:
+            # 是 git 仓库却列不出文件（git 出错、大仓库超过 120 秒）：不悄悄改按目录遍历——它的范围与 git 的不同
+            # （被忽略的产物算进来），--write 会照另一个范围重写整份索引，下一次又换回来
+            raise KwError("git ls-files 列不出 %s 的文件（git 出错，或仓库太大超过了 120 秒）：在仓库根跑一次 git ls-files 看原因" % top)
+        files = sorted({f for f in out.split("\0") if f})
         root = Path(top)
     if files is None:
         root = repo.resolve()
@@ -317,14 +320,52 @@ def tier_of(module, tiers):
     return tiers[-1].get("id", "misc")
 
 
+def _strs(items):
+    """列表，且每一项都是非空字符串。"""
+    return isinstance(items, list) and all(isinstance(x, str) and x for x in items)
+
+
 def load_config(root):
+    """wiki.json。缺了、JSON 坏了、手改坏了形状都抛 KwError（一句话说清哪个键该是什么样）——
+    下游各命令都是直接下标取、当列表用，tiers 写成 ["frontend"]、列表清成 null 的话那里会裸崩。"""
     path = Path(root) / CONFIG_NAME
     if not path.exists():
         raise ConfigMissing("缺 %s：先运行 kw.py stack --repo <仓库> --write 生成配置" % CONFIG_NAME)
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     except ValueError as e:
         raise ConfigMissing("%s 不是合法 JSON：%s" % (CONFIG_NAME, e))
+    if not isinstance(cfg, dict):
+        raise KwError("%s 要是对象，现在是 %s" % (CONFIG_NAME, json.dumps(cfg, ensure_ascii=False)[:120]))
+    shown = lambda v: json.dumps(v, ensure_ascii=False)[:120]     # noqa: E731
+
+    def bad(key, want):
+        raise KwError("%s 的 %s 要是%s，现在是 %s" % (CONFIG_NAME, key, want, shown(cfg.get(key))))
+
+    for key in ("ignore_globs", "stacks"):
+        if key in cfg and not _strs(cfg[key]):
+            bad(key, "字符串列表（如 [\"**/Modal.tsx\"]）")
+    mods = cfg.get("modules", [])
+    if not isinstance(mods, list) or not all(
+            (isinstance(m, str) and m) or (isinstance(m, dict) and isinstance(m.get("path", "."), str)
+                                           and ("stacks" not in m or _strs(m["stacks"]))) for m in mods):
+        bad("modules", "列表（每项是 {\"path\", \"stacks\"} 或路径字符串）")
+    for key in ("roles", "extra_entries"):      # 里面的每一项由用到的命令自己细查（说得出第几条错在哪）
+        if key in cfg and not isinstance(cfg[key], list):
+            bad(key, "列表")
+    if "tiers" in cfg:
+        if not isinstance(cfg["tiers"], list):
+            bad("tiers", "列表（每项是 {\"id\", \"display\", \"match\"}）")
+        for i, t in enumerate(cfg["tiers"]):
+            if not isinstance(t, dict) or not isinstance(t.get("id", "misc"), str):
+                raise KwError("%s 的 tiers 第 %d 项要是对象（如 {\"id\": \"frontend\", \"display\": \"前端\", \"match\": [\"ui\", \"ui/**\"]}），"
+                              "现在是 %s" % (CONFIG_NAME, i + 1, shown(t)))
+            if isinstance(t.get("match"), str):        # 写成单个 glob 也认：与 ignore_globs、登记表里的 glob 同一口径
+                t["match"] = [t["match"]]
+            if not _strs(t.get("match", [])):
+                raise KwError("%s 的 tiers 第 %d 项（%s）的 match 要是 glob 的列表（如 [\"ui\", \"ui/**\"]），现在是 %s"
+                              % (CONFIG_NAME, i + 1, t.get("id"), shown(t.get("match"))))
+    return cfg
 
 
 def entry_groups(root):
@@ -374,14 +415,28 @@ def cr_to_lf(text):
     return text.replace("\r", "\n") if "\r" in text and "\n" not in text else text
 
 
+def to_lf(text):
+    """行尾全部统一成 \\n（CRLF、孤立的 CR 都算）。只拿来比对内容，不拿来写回——写回按文件原本的行尾。"""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def fence_state(fence, raw):
+    """围栏状态走一步：开的围栏只能被「不短于它」的反引号串关上——四反引号块里记着 ``` 示例的，
+    按老写法每行一翻，从那里到文件尾的内容全被当成围栏里的跳过。→ (新的围栏长度, 这一行是不是开 / 关围栏)"""
+    s = raw.lstrip()
+    run = len(s) - len(s.lstrip("`")) if s.startswith("`") else 0
+    if run >= 3 and (fence == 0 or run >= fence):
+        return (0 if fence else run), True
+    return fence, False
+
+
 def bare_line(text, want):
     """`want` 独占一行、且不在 ``` 围栏里的那一行是第几行（0 基）；没有返回 -1。
-    围栏里的只是示例：CLAUDE.md 引用一段「怎么接线」的代码块时，里面的标记与指针行都不算数。"""
-    fence = False
+    围栏里的只是示例：CLAUDE.md 引用一段「怎么接线」的代码块时，里面的标记与指针行都不算数（围栏按 fence_state 认）。"""
+    fence = 0
     for i, line in enumerate(cr_to_lf(text).split("\n")):
-        if line.lstrip().startswith("```"):
-            fence = not fence
-        elif not fence and line.strip() == want:
+        fence, tog = fence_state(fence, line)
+        if not fence and not tog and line.strip() == want:
             return i
     return -1
 

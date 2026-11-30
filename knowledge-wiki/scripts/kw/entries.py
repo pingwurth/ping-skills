@@ -35,21 +35,49 @@ def _scan_extra(cfg, stack_id, key):
         extra = [extra]
     if not isinstance(extra, list):
         raise KwError("wiki.json 的 scan.%s.%s 要是列表（如 [\"**/Modal.tsx\"]），现在是 %s" % (stack_id, key, shown(extra)))
-    return [g for g in extra if isinstance(g, str)]
+    off = [g for g in extra if not isinstance(g, str) or not g]
+    if off:                                     # 悄悄滤掉的话，改了一轮还以为生效了
+        raise KwError("wiki.json 的 scan.%s.%s 里每一项都要是非空的 glob 字符串（如 \"**/Modal.tsx\"），现在是 %s"
+                      % (stack_id, key, shown(off[0])))
+    return extra
 
 
 # register 的第一个实参容一层括号：register(fp(routes), { prefix })、register(require("./x.js"), { prefix })。
 # 两个实参都跨不过没配对的「)」——不会串到下一处 register
 REGISTER_RX = re.compile(r"\bregister\s*\(\s*((?:[^()]|\([^()]*\))*?)\s*,(?:[^()]|\([^()]*\))*?\bprefix\s*:\s*['\"]([^'\"]+)['\"]", re.S)
-# 具名、默认、命名空间三种导入都认：import { routes } / import routes / import * as routes from "./x.js"
-IMPORT_RX = re.compile(r"\bimport\s+(?:\{([^}]*)\}|(?:\*\s*as\s+)?([A-Za-z_$][\w$]*))\s+from\s*['\"]([^'\"]+)['\"]")
-REQUIRE_RX = re.compile(r"^\s*require\s*\(\s*['\"]([^'\"]+)['\"]")
-NAME_RX = re.compile(r"[A-Za-z_$][\w$]*")
+# 具名、默认、命名空间三种导入都认：import { routes } / import routes / import * as routes from "./x.js"；
+# 默认导入与具名（或命名空间）导入写在一起时（import routes, { helper } from …）两个名字都收。
+# 默认导入单独出现时整名字落在第 4 组：带逗号的那组只在后面真跟着 { 或 * as 时才成立，不然 `betaRoutes` 会被切成两截
+IMPORT_RX = re.compile(r"\bimport\s+(?:(?:([A-Za-z_$][\w$]*)\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([A-Za-z_$][\w$]*))"
+                       r"|([A-Za-z_$][\w$]*))\s+from\s*['\"]([^'\"]+)['\"]")
+# register(require("./x.js")…)、register(import("./x.js")…)、await import(…)：第一个实参是现取的模块
+LOAD_RX = re.compile(r"""^\s*(?:await\s+)?(?:require|import)\s*\(\s*['"]([^'"]+)['"]""")
+# 第一个实参里的插件只可能是这两个名字之一：实参是个调用时（adminRoutes(deps)、fp(routes, {…})）取调用的名字，
+# 再看第一个内层实参自己是不是一个标识符（可以带限定：ns.plugin）——adminRoutes 是从路由文件导入的工厂，routes 是导入的插件。
+# 箭头函数、function 表达式不算：不对整个实参做单词扫描，动态 import 的路径串、内联函数里的名字撞上某个导入进来的名字时，
+# 前缀会挂到无关的文件上
+CALL_RX = re.compile(r"^\s*([A-Za-z_$][\w$]*)\s*\(")
+ARG_RX = re.compile(r"^\s*([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*\s*(?:[,)]|$)")
+NOT_A_CALL = ("async", "function", "await")
+
+
+def _plugin_names(arg):
+    """register 的第一个实参 → 可能是插件的本地名字（至多两个），按出现顺序。"""
+    code = re.sub(r"['\"][^'\"]*['\"]", " ", arg)      # 字符串字面量里的内容不是名字（import("./routes/x.js") 的路径串）
+    call = CALL_RX.match(code)
+    if call:
+        if call.group(1) in NOT_A_CALL:
+            return []
+        inner = ARG_RX.match(code[call.end():])
+        return [call.group(1)] + ([inner.group(1)] if inner else [])
+    one = ARG_RX.match(code)
+    return [one.group(1)] if one else []
 
 
 def register_prefixes(root, files):
     """在注册处挂前缀的栈（Fastify）：路由文件里写的路径不带前缀，前缀在装配处 app.register(routes, { prefix: "/v1" })。
-    → {(注册的插件解析出来的路由文件): [前缀…]}：第一个实参里 import 解析得到仓库文件的名字都算，同一个文件挂了几处就有几个前缀（按文件顺序）。
+    → {(注册的插件解析出来的路由文件): [前缀…]}：第一个实参是导入进来的插件（routes、ns.plugin、fp(routes)、adminRoutes(deps)、
+    require(…)、import(…)）时才算，见 _plugin_names；同一个文件挂了几处就有几个前缀（按文件顺序）。
     shortcut: 前缀按文件记，不分文件里的哪个插件——一个文件导出两个插件各挂各的前缀时，触发词只带第一处的（点名出来）；
     实参里括号嵌套超过一层、前缀不是字面量（prefix: 变量）的注册认不出，前缀不拼——同没标 prefix_at_register"""
     out = {}
@@ -59,10 +87,10 @@ def register_prefixes(root, files):
         text = read_text(Path(root) / f)
         names = {}
         for m in IMPORT_RX.finditer(text):
-            for n in (m.group(1) if m.group(1) is not None else m.group(2)).split(","):
+            for n in [m.group(1) or ""] + (m.group(2) if m.group(2) is not None else m.group(3) or m.group(4)).split(","):
                 nm = n.strip().split(" as ")[-1].strip()      # as 后面才是本地名字：register(…) 里写的是它
                 if nm:
-                    names[nm] = m.group(3)
+                    names[nm] = m.group(5)
 
         def target_of(spec):
             t = resolve_import(spec, f, files, root)
@@ -72,8 +100,9 @@ def register_prefixes(root, files):
             return t
 
         for m in REGISTER_RX.finditer(text):
-            req = REQUIRE_RX.match(m.group(1))                   # register(require("./x.js"), { prefix })
-            specs = [req.group(1)] if req else [names[n] for n in dict.fromkeys(NAME_RX.findall(m.group(1))) if n in names]
+            arg = m.group(1)
+            load = LOAD_RX.match(arg)                           # register(require("./x.js"), { prefix })、register(import("./x.js"), …)
+            specs = [load.group(1)] if load else [names[c] for c in dict.fromkeys(_plugin_names(arg)) if c in names]
             for spec in dict.fromkeys(specs):
                 t = target_of(spec)
                 if t and m.group(2) not in out.setdefault(t, []):

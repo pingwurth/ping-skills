@@ -17,7 +17,7 @@ from .brief import brief
 from .entries import module_slug
 from .evidence import LABEL, apply_drift, evidence_of, inspect, load_evidence, stray_cards, text_hash
 from .findings import open_section, pending_findings
-from .stacks import open_context, pad
+from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
     IndexUnavailable, KwError, entry_groups, read_exact, read_text, short_hash, stable_json, write_if_changed)
 
@@ -36,7 +36,7 @@ def load_registry(root):
     if not path.exists():
         return None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))       # 记事本存出来的 JSON 带 BOM：与 wiki.json、entries.json 一样认
     except ValueError as e:
         raise KwError("%s 不是合法 JSON：%s" % (CARDS_NAME, e))
     if not isinstance(doc, dict) or not isinstance(doc.get("features", []), list) \
@@ -107,48 +107,64 @@ def card_path(feature_id, picked, declared=None):
     return "/".join(p for p in (CARDS_DIR, tier, mslug, feature_id + ".md") if p)
 
 
+def tier_ids(root):
+    """wiki.json 里档的 id。没有配置、或配置手改坏了就当没给——档名还会按入口组实际归的档再核一遍。"""
+    return [t.get("id") for t in existing_config(root).get("tiers", [])]
+
+
 def check_registry(reg, groups, tiers=()):
     """核对登记表。→ (features, problems)。
 
-    features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）。
-    tiers：wiki.json 里档的 id，给了就核对功能声明的 tier——拼错的档名会落出一个各处都不报的孤儿目录。
+    features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）、wrong（这个功能上写错了什么）。
+    tiers：wiki.json 里档的 id。功能声明的 tier 要是档的 id——拼错的档名会落出一个各处都不报的孤儿目录；
+    没给 tiers 时按入口组实际归的档核（体检与 resolve 不读配置，走的也是这条路，不能只有 cards 命令拦）。
     problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、uncovered 没归功能的入口。
     uncovered 只是待补，其余五类是写错了——写错了就不给 --write。"""
     index = entry_index(groups)
     problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "uncovered": []}
+    known = {g.get("tier") for g in groups} | set(tiers or ())      # 档的 id：入口组实际用到的，加上调用方给的（wiki.json 的 tiers）
     features, seen, covered = [], set(), set()
 
-    def take(ref, fid):
+    def take(ref, fid, wrong):
+        if not isinstance(ref, str) or not ref:                    # 手改混进来的数字、空串：说得出是哪一条
+            problems["unknown"].append("%s → %r" % (fid, ref))
+            wrong.append("入口要写成字符串，现在是 %r" % (ref,))
+            return []
         hits = resolve_ref(ref, index)
         if not hits:
             problems["unknown"].append("%s → %s" % (fid, ref))
+            wrong.append("入口 %s 认不出" % ref)
         elif spread(hits):
             problems["ambiguous"].append("%s → %s" % (fid, ref))
+            wrong.append("入口 %s 同名散在多个文件，要写成「文件名::入口名」" % ref)
             return []
         return hits
 
     for f in reg.get("features", []):
-        fid = f.get("id", "") if isinstance(f, dict) else ""
+        fid = f.get("id") if isinstance(f, dict) else None
+        fid = fid if isinstance(fid, str) else ""
         if not ID_RE.match(fid):
             problems["bad_id"].append(fid or "（缺 id）")
         if fid in seen:
             problems["dup"].append(fid)
         seen.add(fid)
-        tier = f.get("tier") if isinstance(f, dict) else None
-        if tier and tiers and tier not in tiers:
+        tier, wrong = f.get("tier") if isinstance(f, dict) else None, []
+        if tier is not None and (not isinstance(tier, str) or (tier and tier not in known)):
             problems["bad_tier"].append("%s → %s" % (fid, tier))
+            wrong.append("声明的 tier %s 不是 wiki.json 里 tiers 的 id" % (tier,))
+            tier = None                      # 卡落回入口自己那一档，不落出一个谁都不报的孤儿目录
         picked, ids = [], set()
         refs = f.get("entries", []) if isinstance(f, dict) else []
         for ref in refs if isinstance(refs, list) else []:
-            for g, e in take(ref, fid):
+            for g, e in take(ref, fid, wrong):
                 if e["id"] not in ids:
                     ids.add(e["id"])
                     picked.append((g, e))
         covered.update(ids)
         features.append({"id": fid, "title": (f.get("title") if isinstance(f, dict) else "") or fid,
-                         "refs": refs, "picked": picked, "card": card_path(fid, picked, tier)})
+                         "refs": refs, "picked": picked, "card": card_path(fid, picked, tier), "wrong": wrong})
     for ref in reg.get("skip", {}):
-        covered.update(e["id"] for _, e in take(ref, "skip"))
+        covered.update(e["id"] for _, e in take(ref, "skip", []))
     want = set(reg.get("tiers") or [])
     for g in groups:
         if want and g.get("tier") not in want:
@@ -221,11 +237,12 @@ def propose_registry(groups, cfg):
 
 
 def cards_summary(root, groups):
-    """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 发现没记进问题清单的卡数, 缺卡的功能 id)；没启用返回 None。"""
+    """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id)；
+    没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
     reg = load_registry(root)
     if reg is None:
         return None
-    features, problems = check_registry(reg, groups)
+    features, problems = check_registry(reg, groups, tier_ids(root))
     evidence = load_evidence(root)
     counts, stamped, missing = {}, set(), []
     for f in features:
@@ -235,7 +252,7 @@ def cards_summary(root, groups):
             missing.append(f["id"])
         if f["id"] in evidence and state != "missing":      # 只算盖过戳的卡：盖戳时才在问题清单里给它留位
             stamped.add(f["id"])
-    return (len(features), counts, len(problems["uncovered"]),
+    return (len(features), counts, len(problems["uncovered"]), sum(len(problems[k]) for k, _ in WRONG),
             len(pending_findings(root, {f["id"] for f in features}, stamped)), missing)
 
 

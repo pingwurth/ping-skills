@@ -219,8 +219,9 @@ def _aliases(root, frm):
                 conf = loose_json(read_text(Path(key))) if Path(key).is_file() else {}
                 base = cur.relative_to(root).as_posix()
                 base = "" if base == "." else base + "/"
-                _ALIAS[key] = [(k, [posixpath.normpath(base + r) for r in rs])
-                               for k, rs in conf.get("compilerOptions", {}).get("paths", {}).items()]
+                _ALIAS[key] = [(k, [posixpath.normpath(base + r) for r in rs if isinstance(r, str)])
+                               for k, rs in ((conf.get("compilerOptions") or {}).get("paths") or {}).items() if isinstance(rs, list)]
+                # tsconfig 是别人维护的文件：compilerOptions、paths、某一条别名常写成 null 的空壳
             out += _ALIAS[key]
         if cur == Path(root):
             return out
@@ -271,11 +272,18 @@ def page_file(base, p, exts, files):
 
 
 def pages_json(text):
-    """uni-app、小程序的 pages.json → [页面路径]：pages[].path 与 subPackages[].root + pages[].path。"""
+    """uni-app、小程序的 pages.json → [页面路径]：pages[].path 与 subPackages[].root + pages[].path。
+    这个文件是别人手维护的：哪一项写坏了就跳过哪一项，不让一个手误把全仓库的入口扫描带崩。"""
+
+    def paths(pages):                           # 列表里每一项是带 path 字符串的对象才算一条页面
+        return [p["path"] for p in (pages if isinstance(pages, list) else []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
+
     d = loose_json(text)
-    out = [p["path"] for p in d.get("pages", []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
-    for sp in d.get("subPackages") or d.get("subpackages") or []:
+    out = paths(d.get("pages"))
+    subs = d.get("subPackages") or d.get("subpackages") or []
+    for sp in subs if isinstance(subs, list) else []:
+        if not isinstance(sp, dict):
+            continue
         pre = str(sp.get("root", "")).strip("/")
-        out += [(pre + "/" if pre else "") + p["path"].lstrip("/")
-                for p in sp.get("pages", []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
+        out += [(pre + "/" if pre else "") + p.lstrip("/") for p in paths(sp.get("pages"))]
     return out

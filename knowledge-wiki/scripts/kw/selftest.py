@@ -28,14 +28,14 @@ from .resolve import id_hint, report, resolve, shown
 from .roles import (_sig_parts, _split_params, assign_roles, load_roles, pick_representative, rel_dir, rel_path, role_facts,
     stack_exts, type_decls)
 from .scan import code_chars
-from .skeleton import TOP_N, decl_text, file_decls, role_decls
+from .skeleton import TOP_N, _rust_test_modules, decl_text, file_decls, role_decls
 from .stacks import detect_modules, detect_stacks, load_registry
 from .stale import changed_since, openwiki_stale
 from .template import SKEL_SUFFIX, build_template, template_readme, unroled_rows
 from .util import (AGENTS_END, AGENTS_START, CARDS_NAME, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME,
     FINDINGS_NAME, GROUP_SHAPE, IndexUnavailable, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, TEMPLATE_DIR, agents_pointer,
     call_depth, detect_host, eol_of, entry_groups, gitignored, matches, module_of, repo_files, run, stable_json, write_if_changed,
-    KwError,)
+    KwError, bare_line,)
 
 
 class _FakeGraph(Graph):
@@ -162,6 +162,26 @@ def _t_decl(ok):
         ("field", "enable", r"private Boolean enable", r"private Boolean enable")])
     ok(generated == 2 and "private Boolean $FIELD_NAME$ = $VALUE$;" in text and "public class $NAME$ {\n    $END$\n}" in text,
        "java: Lombok 生成的 equals / getter 没有源码，不登记、单独计数；同一行上的字段与类照样登记")
+    # 真实仓库里的两种形态：声明行尾跟着一句注释（注解行不能丢、分号不能丢）；显式类型实参的调用 MapUtil.<String, DbType>builder()
+    # 跨行（里面的逗号不是声明的分隔）；同行带 Lombok getter 的字段初始化里有括号时，字段不能被当成「嵌在函数里」丢掉
+    jc = ["@Getter", "private final Map<Long, Dept> cache = new ConcurrentHashMap<>(16); // 按部门缓存", ""]
+    ok(decl_text(jc, _fn("d/C.java", "field", "cache", jc, r"Map<Long", r"ConcurrentHashMap<>\(16\);"), "java", "C")
+       == "@Getter\nprivate final Map<Long, $TYPE$> $FIELD_NAME$ = $VALUE$;",
+       "java: 声明行尾跟一句 // 注释——上方的注解行与结尾的分号都在（注释不算「; 后面还有别的声明」）")
+    jt = ["    private static final Map<String, DbType> TYPES = MapUtil.<String, DbType>builder()",
+          "            .put(\"mysql\", DbType.MYSQL).build();"]
+    ok(decl_text(jt, _fn("d/T.java", "field", "TYPES", jt, r"Map<String, DbType> TYPES", r"\.build\(\);"), "java", "T")
+       == "private static final Map<String, $TYPE$> $FIELD_NAME$ = $VALUE$;",
+       "java: 显式类型实参的调用 MapUtil.<String, DbType>builder()——尖括号里的逗号不是声明的分隔，跨行的初值照常换 $VALUE$（%r）"
+       % decl_text(jt, _fn("d/T.java", "field", "TYPES", jt, r"Map<String, DbType> TYPES", r"\.build\(\);"), "java", "T"))
+    lg = "@Data\npublic class Demo {\n    @Getter private final Map<Long, String> cache = new ConcurrentHashMap<>(16);\n}\n"
+    text, kept, _, ds, generated, _, _ = _reg(lg, "d/Demo.java", "java", [
+        ("class", "Demo", r"public class Demo", r"^\}$"), ("field", "cache", r"@Getter private final", r"\(16\);"),
+        ("method", "getCache", r"@Getter private final", r"\(16\);")])
+    ok("getCache" not in text and "@Getter private final Map<Long, String> $FIELD_NAME$ = $VALUE$;" in text
+       and [n.name for n, _, _, _ in ds] == ["Demo", "cache", "getCache"],
+       "java: 同行有 Lombok 生成的 getter、字段自己的初始化里带括号（启发式认不出它是生成的）——字段照样登记，"
+       "不被当成「嵌在函数里」静默丢掉；getter 自己登记不出来，不进模板（%s）" % kept)
     jc = "/* 取 pong（见 bug(1234 */\npublic String pong() {\n    return BIZ_PONG;\n}\n"
     jl = jc.split("\n")
     ok(decl_text(jl, _fn("d/C.java", "method", "pong", jl, r"public String pong", r"^\}$"), "java", "C")
@@ -202,13 +222,68 @@ def _t_decl(ok):
     ok(not re.search(r"BIZ|React|domain|Thing|value|\"A\"", text),
        "ts: 限定名整段算一个类型（React.FC、domain.Thing）；属性里函数类型的参数表换 $PARAMS$；枚举体的字面量不进模板")
     ok("export type $TYPE_NAME$ = $END$;" in text and "export interface $TYPE_NAME$ { $END$ }" in text
-       and "$FIELD_NAME$: ($PARAMS$) => void;" in text and "export enum $TYPE_NAME$ { $END$ }" in text,
-       "ts: 类型别名登记到 = 为止；单行的接口体、枚举体收成一行")
+       and "$FIELD_NAME$: ($PARAMS$) => void;" in text.split("\n") and "export enum $TYPE_NAME$ { $END$ }" in text,
+       "ts: 类型别名登记到 = 为止；单行的接口体、枚举体收成一行，成员不带后面的兄弟成员")
     ok("export default function $METHOD_NAME$<T extends object>($PARAMS$) { $END$ }" in text,
        "ts: 泛型参数保留；参数表换 $PARAMS$")
     ok(decl_text(tq.split("\n"), thing, "ts", "page") == "export const $METHOD_NAME$ = useCallback(async ($PARAMS$) => { $END$ }"
        and decl_text(tq.split("\n"), wrapped, "ts", "page") == "export const $METHOD_NAME$ = useMemo(\n  () => { $END$ }",
        "ts: 包在外层调用里的箭头函数（useCallback(async (a) => {…})）参数表是 => 前那一组，外层的括号不动")
+    # ---- 一行里有好几段声明：只取自己这一段。单行的类型体、同一行上的几个字段、单行类里的方法；
+    #      同一行的成员也不再让容器类型被算成「嵌在函数里」
+    def one(L, kind, name, path="d/p.tsx"):        # 只占一行的节点：名字在哪一行，范围就是那一行
+        return _fn(path, kind, name, L, r"\b%s\b" % re.escape(name), r"\b%s\b" % re.escape(name))
+
+    ol = ["export interface Props { onChange: (value: string) => void; readonly id: string }",
+          "export interface Props2 { a: string; b: number }"]
+    got = [decl_text(ol, one(ol, "property", nm), "ts", "p") for nm in ("onChange", "id", "a", "b")]
+    ok(got == ["$FIELD_NAME$: ($PARAMS$) => void;", "readonly $FIELD_NAME$: string;", "$FIELD_NAME$: string;", "$FIELD_NAME$: number;"],
+       "单行的类型体：成员只取自己那一段，不带上后面的兄弟成员与 }（%s）" % got)
+    fl = ["interface X { foo(a: string): void; bar(): number }", "class Svc { ping(name: string) { BIZ } }"]
+    got = [decl_text(fl, one(fl, k, nm), "ts", "x") for k, nm in (
+        ("interface", "X"), ("method", "foo"), ("method", "bar"), ("class", "Svc"), ("method", "ping"))]
+    ok(got == ["interface $TYPE_NAME$ { $END$ }", "$METHOD_NAME$($PARAMS$): void;", "$METHOD_NAME$(): number;",
+               "class $TYPE_NAME$ { $END$ }", "$METHOD_NAME$($PARAMS$) { $END$ }"],
+       "ts: 单行类型体里的函数成员登记得出来（原先整条静默丢掉）；最后一个成员没写 ; 也登记（%s）" % got)
+    kl = ["class Holder {", "    interface Port { fun load(): Int }", "}"]
+    text, kept, _, ds, _, _, _ = _reg("\n".join(kl) + "\n", "d/Holder.kt", "kotlin", [
+        ("class", "Holder", r"\bHolder\b", r"^\}$"), ("class", "Port", r"\bPort\b", r"\bPort\b"), ("method", "load", r"\bload\b", r"\bload\b")])
+    ok([n.name for n, _, _, _ in ds] == ["Holder", "Port", "load"] and kept == {"type": (1, 2), "func": (1, 1)}
+       and "fun $METHOD_NAME$(): $TYPE$" in text,
+       "kotlin: 单行接口里的函数成员登记得出来；带单行成员的容器类型不再被当成「嵌在函数里」丢掉（外层类与接口是同一种写法，只留一条）（%s）" % (kept,))
+    jf = ["public class C {", "    private int x, y;", "    static final String A = \"SECRET_A\", B = \"SECRET_B\";", "}"]
+    got = [decl_text(jf, one(jf, "field", nm, "d/C.java"), "java", "C") for nm in ("x", "y", "A", "B")]
+    ok(got == ["private int $FIELD_NAME$;", "$FIELD_NAME$;", "static final String $FIELD_NAME$ = $VALUE$;", "$FIELD_NAME$ = $VALUE$;"],
+       "java: 同一行上声明几个字段时各记各的，不带上兄弟字段的名字（%s）" % got)
+    je = ["public enum Kind { A, B, C }"]
+    got = [decl_text(je, one(je, "constant", nm, "d/Kind.java"), "java", "Kind") for nm in "ABC"]
+    ok(got == ["$FIELD_NAME$"] * 3, "java: 单行枚举体里的常量各记各的（%s）" % got)
+    tj = ["const routes = { a: 1, b: 2 };"]
+    got = [decl_text(tj, one(tj, "property", nm), "ts", "tj") for nm in "ab"]
+    ok(got == ["$FIELD_NAME$: $VALUE$;", "$FIELD_NAME$: $VALUE$;"] and decl_text(tj, one(tj, "constant", "routes"), "ts", "tj")
+       == "const $FIELD_NAME$ = $VALUE$;", "ts: 对象字面量里的属性各记各的，外层的常量不受影响（%s）" % got)
+
+    # ---- 泛型：默认值里的 = 不是类型的右值；名字与参数表之间的 <…>、注解、constructor 不妨碍认出参数表
+    gd = ["export interface Props<T = string> { size?: T }", "export type Handler<T = unknown> = (req: Req) => Promise<Resp>;",
+          "interface P<T = Item> {}"]
+    got = [decl_text(gd, one(gd, k, nm), "ts", "g") for k, nm in (
+        ("interface", "Props"), ("type_alias", "Handler"), ("interface", "P"))]
+    ok(got == ["export interface $TYPE_NAME$<T = string> { $END$ }", "export type $TYPE_NAME$<T = unknown> = $END$;",
+               "interface $TYPE_NAME$<T = $TYPE$> { $END$ }"],
+       "ts: 泛型的默认值 <T = string> 里的 = 不是右值——接口照样登记、类型别名到真正的 = 为止（%s）" % got)
+    k4 = ["package demo", "", "data class Page<T>(val items: List<T>, val total: Long)",
+          "class Service @Inject constructor(val db: Database) { fun find() = BIZ }",
+          "class Derived(val a: Int) : Base(a), Iface {", "class Generic<T> : Base<T>() {"]
+    got = [decl_text(k4, one(k4, "class", nm, "d/Page.kt"), "kotlin", "Page") for nm in ("Page", "Service", "Derived", "Generic")]
+    ok(got[:2] == ["data class $NAME$<T>($PARAMS$)", "class $TYPE_NAME$ @Inject constructor($PARAMS$) { $END$ }"]
+       and got[2].startswith("class $TYPE_NAME$($PARAMS$) : $TYPE$(") and got[3] == "class $TYPE_NAME$<T> : $TYPE$<T>() {\n    $END$\n}",
+       "kotlin: 泛型类、带注解的主构造的参数表换 $PARAMS$（真实参数名不进模板）；父类的调用括号不换（%s）" % got)
+    jr = ["package demo;", "", "public record Box<T extends Comparable<T>>(T value, int size) { public int doubled() { return BIZ } }"]
+    got = [decl_text(jr, one(jr, "record", "Box", "d/Box.java"), "java", "Box"),
+           decl_text(jr, one(jr, "method", "doubled", "d/Box.java"), "java", "Box")]
+    ok(got == ["public record $NAME$<T extends Comparable<T>>($PARAMS$) {\n    $END$\n}", "public int $METHOD_NAME$() { $END$ }"],
+       "java: 泛型 record 的参数表换 $PARAMS$；单行 record 体里的方法只取自己那一段（%s）" % got)
+
     # ---- JS 的正则字面量、跨行的模板串、单引号字符串、块注释：里面的括号不是代码，声明头停在真正的函数体 {
     lex = "\n".join([
         "export function clean(s: string) {", "  const u = s.replace(/}/g, '').trim() + BIZ_REGEX;", "  const w = x / y / z + BIZ_DIV;",
@@ -317,6 +392,13 @@ def _t_decl(ok):
        "py: 单引号字符串里的括号不是代码；与 def 同一行的函数体不进模板")
     ok("class $TYPE_NAME$($TYPE$):" in text and "async def $METHOD_NAME$($PARAMS$) -> bytes | None:" in text,
        "py: 类的基类留着；省略号桩的函数体换成 $END$")
+    text, _, _, _, _, _, _ = _reg("def calc(n: int = 10 // 3) -> int:\n    return BIZ_CALC\n", "d/calc.py", "python", [
+        ("function", "calc", r"^def calc", r"BIZ_CALC")])
+    ok(re.search(r"def \$(?:NAME|METHOD_NAME)\$\(\$PARAMS\$\) -> int:", text) and "BIZ" not in text,
+       "py: 默认值里的整除 // 不是注释——这样的函数照样登记，不静默丢掉")
+    ok("}" in "".join(c for _, _, c in code_chars(["{ x = 1 // 2 }"], 0, 0, "python", hash_comment=True))
+       and "}" not in "".join(c for _, _, c in code_chars(["{ x = 1 // 2 }"], 0, 0, "ts")),
+       "code_chars: Python 模式下 // 不截断这一行，别的语言照旧")
 
     # ---- Rust
     p = "d/commands.rs"
@@ -348,6 +430,12 @@ def _t_decl(ok):
        and "pub type $TYPE_NAME$<T> = $END$;" in text, "rust: derive 的 trait 原样保留；serde 的参数换 $VALUE$；类型别名登记到 = 为止")
     ok("$FIELD_NAME$: $TYPE$<&'a str, $TYPE$>," in text and "pub const $FIELD_NAME$: usize = $VALUE$;" in text
        and "$TYPE$<Vec<$TYPE$>> where 'a: 'static { $END$ }" in text, "rust: 结构体字段算变量；生命周期不是字符串；限定名整段算一个类型")
+    rt = ["pub fn items() -> Vec<String> { BIZ_ITEMS }", "#[cfg(test)] mod tests { #[test] fn ping_works() { assert!(true) } }"]
+    ok(_rust_test_modules(rt) == [(1, 1)], "rust: 属性与 mod 写在同一行的测试模块也认出来")
+    text, kept, _, ds, _, _, _ = _reg("\n".join(rt) + "\n", "d/one.rs", "rust", [
+        ("function", "items", r"pub fn items", r"BIZ_ITEMS \}"), ("function", "ping_works", r"fn ping_works", r"fn ping_works")])
+    ok([n.name for n, _, _, _ in ds] == ["items"] and kept == {"func": (1, 1)},
+       "rust: 单行测试模块里的函数不登记，也不算进「共几个」（%s）" % (kept,))
 
     # ---- Kotlin
     kt = "\n".join([
@@ -397,6 +485,31 @@ def _t_routes(ok):
        "routes: 正则字面量里的斜杠不当成注释（%s）" % toks[-12:])
     ok(pages_json('{\n  // 注释\n  "pages": [{"path": "pages/index/index",},],\n "subPackages": [{"root": "pkg/", "pages": [{"path": "list"}]}]\n}')
        == ["pages/index/index", "pkg/list"], "routes: pages.json 认注释、尾逗号与分包")
+    def safe(fn, *a):                           # 别人维护的文件手改坏了：调用不能裸崩，崩了就把异常名交给断言
+        try:
+            return fn(*a)
+        except (AttributeError, TypeError, ValueError) as e:
+            return "!!" + type(e).__name__
+
+    got = [safe(pages_json, '{"pages": null, "subPackages": [{"root": "p"}, "typo", {"root": "q", "pages": null}, 7]}'),
+           safe(pages_json, '{"pages": [{"path": "a"}, "x"], "subPackages": {"pkg": {"pages": [{"path": "b"}]}}}')]
+    ok(got == [[], ["a"]],
+       "routes: pages.json 手改坏了（分包里混进字符串、pages 写成 null、subPackages 写成对象）不裸崩——坏掉的条目跳过，其余照读（%s）" % got)
+    from .routes import _aliases
+    from . import routes as routes_mod
+    alias_home = Path(tempfile.mkdtemp(prefix="kw-selftest-alias-"))
+    try:                                        # tsconfig 是别人维护的文件：常见到 compilerOptions、paths 写成 null 的空壳
+        (alias_home / "tsconfig.json").write_text('{"compilerOptions": null}', encoding="utf-8")
+        (alias_home / "admin").mkdir()
+        (alias_home / "admin/jsconfig.json").write_text(
+            '{"compilerOptions": {"paths": {"@/*": null, "@lib/*": ["src/lib/*", 7]}}}', encoding="utf-8")
+        routes_mod._ALIAS.clear()
+        got = safe(_aliases, alias_home, "admin/src/x.ts")
+        ok(got == [("@lib/*", ["admin/src/lib/*"])],
+           "routes: tsconfig / jsconfig 的 compilerOptions、paths、某条别名写成了 null——不裸崩，坏掉的别名跳过（%s）" % got)
+    finally:
+        routes_mod._ALIAS.clear()
+        shutil.rmtree(str(alias_home), ignore_errors=True)
     ok(_strip_json('{"t": "A,}B", "arr": ["a",], // c\n}') == '{"t": "A,}B", "arr": ["a"] \n}',
        "routes: 去尾逗号、去注释只动字符串外面的")
     ok(_strip_json("[1, 2,]") == "[1, 2]", "routes: 第一个字符串之前的尾逗号也去")
@@ -535,6 +648,25 @@ def _t_registry(ok):
     ok(by_order[0]["card"].startswith("knowledge/cards/backend/") and declared[0]["card"].startswith("knowledge/cards/frontend/"),
        "cards: 跨档功能的卡落在哪一档——不声明时跟着第一条入口（调 entries 顺序就会「放错位置」），"
        "登记表里写 tier 就写死（%s → %s）" % (by_order[0]["card"], declared[0]["card"]))
+    # 手改坏的登记表：tier 不是字符串、档名拼错、入口不是字符串——记进 problems、卡不落进孤儿目录、不裸崩；
+    # 不传 tiers 也照样查档名：体检与 resolve 走的就是这条路，只让 cards 命令拦的话它们报 ok
+    one_ref = [ref_of(entry("svc"), ti)]
+
+    def shapes(reg):                            # 修之前：tier 是列表、入口不是字符串都会裸崩
+        try:
+            return check_registry(reg, tg)
+        except (AttributeError, TypeError, ValueError) as e:
+            return "!!" + type(e).__name__, {}
+    list_tier, p1 = shapes({"features": [{"id": "x", "title": "X", "tier": ["backend"], "entries": one_ref}]})
+    typo_tier, p2 = shapes({"features": [{"id": "x", "title": "X", "tier": "backend2", "entries": one_ref}]})
+    non_str, p3 = shapes({"features": [{"id": "x", "title": "X", "entries": one_ref + [1, ""]}]})
+    ok(not isinstance(list_tier, str) and p1["bad_tier"] == ["x → ['backend']"]
+       and list_tier[0]["card"].startswith("knowledge/cards/backend/") and p2["bad_tier"] == ["x → backend2"]
+       and typo_tier[0]["card"].startswith("knowledge/cards/backend/") and p3["unknown"] == ["x → 1", "x → ''"]
+       and len(non_str[0]["picked"]) == 1 and typo_tier[0]["wrong"] and non_str[0]["wrong"] and list_tier[0]["wrong"]
+       and not by_order[0]["wrong"],
+       "cards: 登记表里 tier 不是字符串、档名拼错、入口不是字符串——都报出来，卡落回入口自己那一档，不落孤儿目录（%s | %s | %s）"
+       % (list_tier, p2.get("bad_tier"), p3.get("unknown")))
     from .render import topic_lines
     ok(topic_lines({("sql-migration", "."): 58, ("rust-tauri", "apps/desktop"): 140})
        == ["- rust-tauri · apps/desktop：140 个入口", "- sql-migration · （仓库根）：58 个入口"],
@@ -549,7 +681,9 @@ def _t_registry(ok):
     try:
         (tmp / "stacks").mkdir()
         (tmp / "stacks" / "s.json").write_text(            # 手写的栈：页面 glob 写成了单个字符串
-            '{"id": "s", "page_file_glob": "**/*.vue", "page_file_skip_glob": "**/Modal.vue"}', encoding="utf-8")
+            '{"id": "s", "page_file_glob": "**/*.vue", "page_file_skip_glob": "**/Modal.vue", "entry_file_glob": "**/*Command.kt",'
+            ' "suspect_file_glob": "**/*Mapper.kt", "route_file_glob": "**/routes/*.ts", "ignore_globs": "**/generated/**",'
+            ' "entries": [{"kind": "http_route", "file_glob": "**/*.kt", "table_glob": "**/routes.ts"}]}', encoding="utf-8")
         home, stacks_mod.KW_HOME = stacks_mod.KW_HOME, tmp
         try:
             st = load_registry()[0]
@@ -557,6 +691,22 @@ def _t_registry(ok):
             stacks_mod.KW_HOME = home
         ok(st["page_file_glob"] == ["**/*.vue"] and st["page_file_skip_glob"] == ["**/Modal.vue"],
            "stacks: 登记表里的页面 glob 写成单个字符串也认——读进来就归成列表，下游不当 TypeError 裸崩（%s）" % st)
+        ok(all(st[k] == v for k, v in (("entry_file_glob", ["**/*Command.kt"]), ("suspect_file_glob", ["**/*Mapper.kt"]),
+                                       ("route_file_glob", ["**/routes/*.ts"]), ("ignore_globs", ["**/generated/**"])))
+           and st["entries"][0]["file_glob"] == ["**/*.kt"] and st["entries"][0]["table_glob"] == ["**/routes.ts"],
+           "stacks: 登记表里别的 glob（entry_file_glob、suspect_file_glob、route_file_glob、ignore_globs、入口的 file_glob）"
+           "写成单个字符串也归成列表——不归的话字符串被逐字符当成 glob，带 * 的匹配所有文件（%s）" % st)
+        (tmp / "stacks" / "t.json").write_text('{"id": "t", "entry_file_glob": {"glob": "**/x.kt"}}', encoding="utf-8")
+        home, stacks_mod.KW_HOME = stacks_mod.KW_HOME, tmp
+        try:
+            load_registry()
+            said = ""
+        except KwError as e:
+            said = str(e)
+        finally:
+            stacks_mod.KW_HOME = home
+        ok("entry_file_glob" in said and "t.json" in said,
+           "stacks: 登记表里的 glob 写成了别的形状——给一句话，不悄悄当成没写（%s）" % said)
     finally:
         shutil.rmtree(str(tmp), ignore_errors=True)
     page = lambda i, g: {"id": i, "group": g, "group_name": g.rsplit("/", 1)[-1], "module": ".", "entries": []}   # noqa: E731
@@ -597,6 +747,12 @@ def _t_registry(ok):
        and agents_pointer("# proj\r\r@AGENTS.md\r") and not agents_pointer("```\n@AGENTS.md\n```"),
        "util: CLAUDE.md 的指针只认 `@AGENTS.md` 独占一行——只按真换行分行（夹个换页符不算），只有 CR 的也认，"
        "``` 围栏里的示例不算")
+    ok(not agents_pointer("# t\n\n````md\n<!-- knowledge-wiki:claude -->\n@AGENTS.md\n````\n")
+       and agents_pointer("# t\n\n````md\n```\n@AGENTS.md\n```\n```\n```\n````\n\n@AGENTS.md\n")
+       and bare_line("# a\n````\n```\n<!-- knowledge-wiki:claude -->\n```\n```\n```\n````\n\n<!-- knowledge-wiki:claude -->\n@AGENTS.md\n",
+                     "<!-- knowledge-wiki:claude -->") == 9,
+       "util: 四反引号围栏里记着的 ```、标记、指针都不算——只有不短于开围栏的反引号串才关得上，与体检查链接同一条规矩；"
+       "不然 render --write 每跑一次就往 CLAUDE.md 多接一节「知识库入口」")
     try:
         call_depth({"call_depth": "all"})
         cd = ""
@@ -1003,6 +1159,18 @@ def _t_repo(ok, with_index):
                 rc = main(["stack", "--repo", str(noisy)])
             ok(rc == 0 and "ts-fastify" in out.getvalue() and not err.getvalue(),
                "stack: 读比 8KB 长的源文件的开头来认栈，不往 stderr 喊截断（%s）" % err.getvalue().strip()[:80])
+            from . import util as util_mod
+            real_run = util_mod.run                 # 是 git 仓库、git ls-files 却失败了（出错、大仓库超时）：不能悄悄改按目录遍历
+            util_mod.run = lambda cmd, cwd=None, timeout=120: None if "ls-files" in cmd else real_run(cmd, cwd, timeout)
+            try:
+                repo_files(noisy)
+                said = ""
+            except KwError as e:
+                said = str(e)
+            finally:
+                util_mod.run = real_run
+            ok("ls-files" in said, "repo_files: 是 git 仓库却列不出文件就明说——按目录遍历的范围与 git 的不同，"
+               "--write 会照另一个范围重写整份索引，下一次又换回来（%s）" % said)
         finally:
             shutil.rmtree(str(noisy), ignore_errors=True)
         reg = load_registry()
@@ -1111,7 +1279,8 @@ def _t_repo(ok, with_index):
                "stack --write: 本地索引、生成器清单、gen 目录都进 ignore_globs，默认项盖住的不重复写")
             cfg2.update({"tiers": [{"id": "f", "display": "前", "match": ["ui", "ui/**"]}],
                          "roles": [{"id": "x", "display": "X", "stack": "ts-fastify", "match": [{"glob": ["**/x/**"]}]}],
-                         "extra_entries": [{"file": "pkg/src/routes.ts", "kind": "http_route"}], "call_depth": 7, "language": "en"})
+                         "extra_entries": [{"file": "pkg/src/routes.ts", "kind": "http_route"}], "call_depth": 7, "language": "en",
+                         "scan": {"ts-fastify": {"page_file_skip_glob": ["**/Modal.tsx"]}}})
             write_if_changed(s2 / CONFIG_NAME, stable_json(cfg2))
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -1119,8 +1288,9 @@ def _t_repo(ok, with_index):
             cfg3 = json.loads((s2 / CONFIG_NAME).read_text(encoding="utf-8"))
             ok(cfg3.get("tiers") == cfg2["tiers"] and cfg3.get("roles") == cfg2["roles"]
                and cfg3.get("extra_entries") == cfg2["extra_entries"] and cfg3.get("call_depth") == 7 and cfg3.get("language") == "en"
+               and cfg3.get("scan") == cfg2["scan"]
                and any(m["path"] == "ui" for m in cfg3["modules"]),
-               "stack --write --force 只重建扫出来的几样——tiers / roles / extra_entries / call_depth / language 原样保留")
+               "stack --write --force 只重建扫出来的几样——tiers / roles / extra_entries / scan / call_depth / language 原样保留")
         finally:
             shutil.rmtree(str(s2), ignore_errors=True)
         # ---- Fastify 的路由前缀 + 按仓库的页面扫描覆盖（wiki.json 的 scan）：专门的仓走一遍
@@ -1160,6 +1330,23 @@ def _t_repo(ok, with_index):
                 "web/package.json": '{"name":"w","dependencies":{"react":"^19"}}\n',
                 "web/src/views/Ok.tsx": 'import React from "react";\nexport const Ok = () => <div />;\n',
                 "web/src/views/Modal.tsx": 'import React from "react";\nexport const Modal = () => <div />;\n',
+                # 注册处的第一个实参是动态 import()、默认 + 具名写在一起的导入、命名空间成员、内联的箭头函数；
+                # 以及从路由文件导入的工厂（adminRoutes(deps)）——插件是调用的名字，实参是它的选项
+                "pkg/src/other.ts": 'import { routes } from "./routes/handlers.js";\n'
+                                   'import mixed, { helper } from "./routes/mixed.js";\n'
+                                   'import * as ns from "./routes/ns.js";\n'
+                                   'import { adminRoutes } from "./routes/admin.js";\n'
+                                   'export async function buildOther(app, deps) {\n'
+                                   '  await app.register(import("./routes/things.js"), { prefix: "/v5" });\n'
+                                   '  await app.register(mixed, { prefix: "/v6" });\n'
+                                   '  await app.register(ns.plugin, { prefix: "/v7" });\n'
+                                   '  await app.register(async (fastify) => { fastify.get(routes("/inline"), async () => ({})); }, { prefix: "/v8" });\n'
+                                   '  await app.register(adminRoutes(deps), { prefix: "/v10" });\n}\n',
+                "pkg/src/routes/admin.ts": 'export const adminRoutes = (opts) => (app) => {\n  app.get("/admin-home", async () => ({}));\n};\n',
+                "pkg/src/routes/handlers.ts": 'export const routes = (app) => {\n  app.get("/h", async () => ({}));\n};\n',
+                "pkg/src/routes/things.ts": 'export default (app) => {\n  app.get("/t", async () => ({}));\n};\n',
+                "pkg/src/routes/mixed.ts": 'export default (app) => {\n  app.get("/m", async () => ({}));\n};\nexport const helper = 1;\n',
+                "pkg/src/routes/ns.ts": 'export const plugin = (app) => {\n  app.get("/n", async () => ({}));\n};\n',
             }.items():
                 (e2 / rel).parent.mkdir(parents=True, exist_ok=True)
                 (e2 / rel).write_text(text, encoding="utf-8")
@@ -1188,6 +1375,12 @@ def _t_repo(ok, with_index):
             ok(edoc2.get("multi_prefix") == {"pkg/src/routes/vip.ts": ["/v1/vip", "/v9"]},
                "entries: 同一个路由文件挂了不止一个前缀——触发词只带第一处的，其余的点名（--json 的 multi_prefix：%s）"
                % edoc2.get("multi_prefix"))
+            ok(all(t in es for t in ("GET /v5/t", "GET /v6/m", "GET /v7/n", "GET /h", "GET /v10/admin-home"))
+               and not [t for t in es if t.endswith(("/t", "/m", "/n", "/h", "/admin-home"))
+                        and t not in ("GET /v5/t", "GET /v6/m", "GET /v7/n", "GET /h", "GET /v10/admin-home")],
+               "entries: register 的第一个实参是插件本身才算——import(\"./x.js\")、默认与具名写在一起的导入、ns.plugin、"
+               "从路由文件导入的工厂 adminRoutes(deps) 都认；动态 import 的路径串、内联箭头函数里的标识符不会被当成导入进来的名字"
+               "挂到无关文件上（%s）" % sorted(t for t in es if t.endswith(("/t", "/m", "/n", "/h", "/admin-home"))))
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 main(["entries", "--repo", str(e2)])
@@ -1202,6 +1395,13 @@ def _t_repo(ok, with_index):
                         for e in g["entries"]]
             ok(rc == 0 and "web/src/views/Modal.tsx" not in pages_of,
                "entries: wiki.json 的 scan 把 glob 写成单个字符串也认——与登记表里的 glob 同一口径（%s）" % pages_of)
+            cfg_e2["scan"] = {"ts-react": {"page_file_skip_glob": ["**/Modal.tsx", None, 42]}}     # 列表里混进了非字符串
+            write_if_changed(e2 / CONFIG_NAME, stable_json(cfg_e2))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = main(["entries", "--repo", str(e2)])
+            ok(rc == 3 and "scan.ts-react.page_file_skip_glob" in buf.getvalue() and "非空" in buf.getvalue(),
+               "entries: scan 的列表里混进非字符串的项也给一句话——悄悄滤掉的话，改了一轮还以为生效了（%s）" % buf.getvalue().strip()[-80:])
             cfg_e2["scan"] = {"ts-react": {"page_file_skip_glob": {"glob": "**/Modal.tsx"}}}     # 形状写错了
             write_if_changed(e2 / CONFIG_NAME, stable_json(cfg_e2))
             buf = io.StringIO()
@@ -1676,10 +1876,21 @@ def _t_repo(ok, with_index):
                 (d / "AGENTS.md").write_bytes(crlf)
                 with contextlib.redirect_stdout(io.StringIO()):
                     main(["render", "--repo", str(d), "--write"])
+                ok(not [r for r in doctor(d)[0] if r[1] == "AGENTS.md 路由块" and r[0] != "ok"],
+                   "doctor: CRLF 的 AGENTS.md，路由块与模板内容一致时报 ok——render --write 刚写的就是它，不能永远提醒「内容不一致」、又修不掉")
                 ok(any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0])
                    and any(r[0] == "fail" and r[1] == "仓库根" for r in doctor(d, at=d / "sub")[0])
                    and gitignored(d, ".codegraph/") and gitignored(d, "graphify-out/"),
                    "doctor: 查 CLAUDE.md 的指针；不在 git 仓库根时报失败；.gitignore 的等价写法算已忽略")
+                try:
+                    from .doctor import INSTALL
+                    from .util import KW_HOME
+                    hint = INSTALL["graphify"]
+                except (ImportError, KeyError):
+                    hint = ""
+                ok(hint.endswith("install graphifyy")
+                   and "uv tool install graphifyy" in (KW_HOME / "references" / "bootstrap.md").read_text(encoding="utf-8"),
+                   "doctor: graphify 的安装提示与 bootstrap.md 一致——包名是 graphifyy（两个 y）")
                 # ---- 体检提醒缺指针，render 就得补得上；接线文件不是 UTF-8 时两边说法一致；标记原文出现在 start 之前不算坏
                 cm_text = (d / "CLAUDE.md").read_text(encoding="utf-8")
                 (d / "CLAUDE.md").write_text(cm_text.replace("@AGENTS.md\n", ""), encoding="utf-8")     # 标记还在、指针行被手删
@@ -1698,6 +1909,18 @@ def _t_repo(ok, with_index):
                 ok(rc == 0 and "```\n<!-- knowledge-wiki:claude -->\n```" in fixed and fixed.rstrip().endswith("@AGENTS.md")
                    and fixed.count("## 知识库入口") == 1 and any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0]),
                    "render: 标记只在 ``` 围栏里当示例的，指针不往围栏里插——在文末追加一节；体检也不把围栏里的那一行当成指针")
+                # 四反引号围栏里引着一段 ``` 示例：里面的标记行、指针行都不是真的——render 不能把指针往围栏里补，补了体检还是说缺
+                (d / "CLAUDE.md").write_text("# 项目\n\n````md\n```\n<!-- knowledge-wiki:claude -->\n```\n@AGENTS.md\n````\n", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["render", "--repo", str(d), "--write"])
+                fixed4 = (d / "CLAUDE.md").read_bytes()
+                ok(rc == 0 and fixed4.startswith("# 项目\n\n````md\n```\n<!-- knowledge-wiki:claude -->\n```\n@AGENTS.md\n````\n".encode("utf-8"))
+                   and fixed4.rstrip().endswith(b"@AGENTS.md") and fixed4.count(b"@AGENTS.md") == 2
+                   and any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(d)[0]),
+                   "render: 四反引号围栏里的标记行不算「那一节还在」——在文末追加一节，指针不落进围栏")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main(["render", "--repo", str(d), "--write"])
+                ok((d / "CLAUDE.md").read_bytes() == fixed4, "render: 接好线的 CLAUDE.md 再跑一遍 render --write 一个字节不动——不一次多接一节")
                 (d / "CLAUDE.md").write_text(cm_text, encoding="utf-8")
                 ow_bytes = (d / "openwiki/INSTRUCTIONS.md").read_bytes()
                 (d / "openwiki/INSTRUCTIONS.md").write_bytes(b"# caf\xe9\n")                             # 归用户维护的文件转存成了 GBK
@@ -1784,6 +2007,25 @@ def _t_repo(ok, with_index):
                 raw = (d / "AGENTS.md").read_bytes()
                 ok(rc == 0 and raw.count(b"\r\n") == 1 and b"old" not in raw,
                    "render: 以 LF 为主、混了一行 CRLF 的文件，新块照 LF 写——不被那一行带偏")
+                # ---- 首次接线：AGENTS.md 是这次 render 才写出来的。OpenWiki 说明里的「约定与坑」要按写完之后算，
+                #      不然刚写出的说明就落后于配置，第二遍 render 还要改它
+                from .render import plan_render
+                boot = Path(tempfile.mkdtemp(prefix="kw-selftest-boot-"))
+                try:
+                    (boot / "CLAUDE.md").write_text("# 项目\n", encoding="utf-8")
+                    bcfg = {"stacks": [], "modules": [], "ignore_globs": [], "language": "zh-CN", "host": "none"}
+                    first = dict(plan_render(boot, [], bcfg))
+                    for rel, new in first.items():
+                        if new is not None:
+                            (boot / rel).parent.mkdir(parents=True, exist_ok=True)
+                            (boot / rel).write_bytes(new.encode("utf-8"))
+                    again = dict(plan_render(boot, [], bcfg))
+                    ok((boot / "AGENTS.md").exists() and "根目录 AGENTS.md 里的约定与坑" in (boot / "openwiki/INSTRUCTIONS.md").read_text(encoding="utf-8")
+                       and "CLAUDE.md" not in again and all(first[k] == v for k, v in again.items()),
+                       "render: 首次接线写出的 OpenWiki 说明就带着 AGENTS.md 这一条——第二遍 render 一个字节都不用改（%s）"
+                       % [k for k, v in again.items() if first.get(k) != v])
+                finally:
+                    shutil.rmtree(str(boot), ignore_errors=True)
 
                 # ---- stale
                 good = hashlib.sha256((d / "README.md").read_bytes()).hexdigest()
@@ -1842,6 +2084,17 @@ def _t_repo(ok, with_index):
                 src.write_bytes(b"// moved\n" + src_bytes.replace(b"public String pong() {", b"public String ping() {")
                                 .replace(b"/** \xe4\xb8\x9a\xe5\x8a\xa1\xe6\x9c\x8d\xe5\x8a\xa1\xe3\x80\x82 */", b"/** changed */"))
                 ok(_stale_with(ver)["stale"] == 1, "stale: 行段挪了位置、内容也变了——过期")
+                payload = ver.split(":", 3)[3]           # 指纹里的元数据被手改坏了（计数字段不是整数）：算过期，不裸崩
+                bad_int = []
+                for over in ({"selectedLineCount": "abc"}, {"precedingContextLineCount": "2.0"}, {"followingContextLineCount": [3]}):
+                    meta = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))
+                    meta.update(over)
+                    try:
+                        bad_int.append(_stale_with("repo-lines-v1:sha256:%s:%s" % (
+                            meta["firstSelectedLineHash"], base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii").rstrip("=")))["stale"])
+                    except (TypeError, ValueError) as e:
+                        bad_int.append("%s" % type(e).__name__)
+                ok(bad_int == [1, 1, 1], "stale: 指纹元数据里的计数字段不是整数——算过期，不给裸堆栈（%s）" % (bad_int,))
                 src.write_bytes(src_bytes)
                 src.rename(d / "svc/src/main/java/demo/api/PingService.java.bak")
                 info = _stale_with(ver)
@@ -1878,6 +2131,32 @@ def _t_repo(ok, with_index):
                 ok(not wiring and any(c.endswith("PingService.java") for c in changed_since(d, head)),
                    "stale: 接线文件（AGENTS.md、CLAUDE.md、.gitignore、Makefile）不算「改过的源文件」——引导流程里 "
                    "render --write 之后、提交之前它们必然是改过的（%s）" % wiring)
+                # .page-manifest.json 是随仓库提交的：里面的 gitHead 不加检查就传给 git，写成 --output=路径 就能写文件
+                marker = Path(tempfile.mkdtemp(prefix="kw-selftest-pwn-")) / "marker"
+                try:
+                    ok(changed_since(d, "--output=" + str(marker)) is None and not marker.exists()
+                       and changed_since(d, "HEAD") is None and changed_since(d, None) is None,
+                       "stale: gitHead 只认提交号——以 - 开头的内容不会被 git 当成选项（--output=路径 能写文件）")
+                finally:
+                    shutil.rmtree(str(marker.parent), ignore_errors=True)
+                ignored = d / "svc/src/main/java/demo/api/IgnoredHelper.java"
+                ignored.write_text("class IgnoredHelper {}\n", encoding="utf-8")
+                cfg_keep = (d / CONFIG_NAME).read_text(encoding="utf-8")
+                cfg_ign = json.loads(cfg_keep)
+                cfg_ign["ignore_globs"] = sorted(set(cfg_ign.get("ignore_globs", [])) | {"**/IgnoredHelper.java"})
+                write_if_changed(d / CONFIG_NAME, stable_json(cfg_ign))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    main(["stale", "--repo", str(d)])
+                try:
+                    leak = [c for c in changed_since(d, head, ["**/IgnoredHelper.java"]) if c.endswith("IgnoredHelper.java")]
+                except TypeError:
+                    leak = "TypeError"
+                ok("IgnoredHelper" not in buf.getvalue() and "PingService.java" in buf.getvalue() and not leak,
+                   "stale: wiki.json 忽略的文件不算「上次更新之后改过的源文件」——工具与配置的改动不是叙事页的证据源（%s）"
+                   % [l for l in buf.getvalue().split("\n") if "IgnoredHelper" in l][:1])
+                write_if_changed(d / CONFIG_NAME, cfg_keep)
+                ignored.unlink()
                 ping.write_bytes(ping_bytes)
 
                 # ---- 链接
@@ -2011,6 +2290,10 @@ def _t_repo(ok, with_index):
                    and ("缺卡 2 张" in out) and MISSING_NAME in out and "还是旧的" in out,
                    "cards: 共用的入口按去重计数说清；缺卡只在状态列点名，不再整段重列一遍；"
                    "手改过登记表、缺卡清单还没重写时如实说它是旧的（%s…）" % out.split("\n")[0])
+                (d / CARDS_NAME).write_bytes(b"\xef\xbb\xbf" + stable_json(reg).encode("utf-8"))     # Windows 记事本存出来的是带 BOM 的
+                rc, out = cards_run(["cards"])
+                ok(rc == 0 and "不是合法 JSON" not in out,
+                   "cards: 带 BOM 的 cards.json 照样读得出——wiki.json、entries.json 那边都认，最常手改的这个文件不能例外（%s）" % out.strip()[:70])
                 # 功能声明的 tier 要是 wiki.json 里档的 id：拼错了会落出一个 knowledge/cards/<拼错>/ 的孤儿目录，各处都不报
                 (d / CARDS_NAME).write_text(stable_json({"tiers": ["frontend"], "features": [
                     {"id": "items", "title": "取数", "tier": "frontned", "entries": ["get_items"]}], "skip": {}}), encoding="utf-8")
@@ -2018,6 +2301,10 @@ def _t_repo(ok, with_index):
                 rcw, outw = cards_run(["cards", "--write"])
                 ok(rcw == 3 and "items → frontned" in out and "tier" in outw and not (d / EVIDENCE_NAME).exists(),
                    "cards: 功能声明的 tier 不是 wiki.json 里档的 id → 登记表写错；--write 什么都不写，不落一个拼错的目录")
+                rc, out = cards_run(["resolve", "items"])
+                ok("登记表写错" in out and "frontned" in out and "knowledge/cards/frontned/" not in out
+                   and any(r[1] == "知识卡片" and "登记表写错" in r[2] for r in doctor(d)[0]),
+                   "doctor / resolve: tier 拼错了也报——不止 cards 命令拦；卡的位置指回入口自己那一档（%s）" % out.strip().split("\n")[-1][:100])
                 (d / CARDS_NAME).write_text(stable_json({"tiers": ["frontend"], "features": [
                     "items", {"id": "items", "title": "取数", "tier": "frontend", "entries": ["get_items"]}],
                     "skip": {}}), encoding="utf-8")
@@ -2284,6 +2571,50 @@ def _t_repo(ok, with_index):
                 ok(rc == 3 and "越出" in buf.getvalue() and (d / "AGENTS.md").read_bytes() == agents_before,
                    "pages --write: 索引页只写 knowledge/entries/ 之下——手改过的 page 指向别的文件就拒写，别的文件一个字节不动")
                 (d / ENTRIES_NAME).write_text(good_entries, encoding="utf-8")
+                # ---- wiki.json 手改坏了（tiers 写成字符串、列表清成了 null、顶层不是对象）：每个命令一句话、退出码 3，不给裸堆栈；
+                #      体检报失败项；stack --write --force 是修复的入口，不被坏配置挡在门外
+                cfg_text = (d / CONFIG_NAME).read_text(encoding="utf-8")
+                good_cfg = json.loads(cfg_text)
+                shapes = [("__top__", []), ("tiers", ["frontend"]), ("ignore_globs", None),
+                          ("modules", None), ("stacks", "ts-fastify"), ("roles", None), ("extra_entries", {})]
+                bad_cfg = {}
+                BARE = (AttributeError, TypeError, ValueError, IndexError, KeyError)
+
+                def run_cfg(argv):              # 修之前：这些命令碰到坏配置裸崩；崩了就把异常名记下来交给断言
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            return main(argv)
+                    except BARE as e:
+                        return "!!" + type(e).__name__
+
+                def doc_cfg():
+                    try:
+                        return doctor(d)[0]
+                    except BARE as e:
+                        return [("!!" + type(e).__name__, CONFIG_NAME, "")]
+                for i, (key, val) in enumerate(shapes):
+                    (d / CONFIG_NAME).write_text(json.dumps(val if key == "__top__" else dict(good_cfg, **{key: val})), encoding="utf-8")
+                    bad_cfg[i] = {cmd: run_cfg([cmd, "--repo", str(d)]) for cmd in ("entries", "pages", "template", "cards", "render", "stack")}
+                    bad_cfg[i]["doctor"] = "fail" if any(r[0] == "fail" and r[1] == CONFIG_NAME for r in doc_cfg()) else "quiet"
+                    bad_cfg[i]["force"] = run_cfg(["stack", "--repo", str(d), "--write", "--force"])
+                want_cfg = {i: {"entries": 3, "pages": 3, "template": 3, "cards": 3, "render": 3, "stack": 0, "doctor": "fail", "force": 0}
+                            for i in range(len(shapes))}
+                ok(bad_cfg == want_cfg, "wiki.json 手改坏了：entries / pages / template / cards / render 都是一句话、退出码 3（不裸崩），"
+                   "体检报失败项，stack --write --force 照常重建（%s）" % {k: v for k, v in bad_cfg.items() if v != want_cfg[k]})
+                (d / CONFIG_NAME).write_text(cfg_text, encoding="utf-8")
+                from .util import load_config
+                lenient = dict(good_cfg, tiers=[{"id": "ui", "display": "界面", "match": "ui/**"}, {"id": "rest", "match": ["*"]}])
+                (d / CONFIG_NAME).write_text(json.dumps(lenient), encoding="utf-8")
+                got_tiers = load_config(d)["tiers"]
+                (d / CONFIG_NAME).write_text(cfg_text, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = main(["stack", "--repo", str(d), "--write", "--force"])
+                kept = json.loads((d / CONFIG_NAME).read_text(encoding="utf-8"))
+                ok(got_tiers[0]["match"] == ["ui/**"] and got_tiers[1] == {"id": "rest", "match": ["*"]}
+                   and rc == 0 and kept.get("tiers") == good_cfg.get("tiers") and kept.get("roles") == good_cfg.get("roles")
+                   and kept.get("extra_entries") == good_cfg.get("extra_entries"),
+                   "wiki.json: tiers 的 match 写成单个 glob 也认（与 ignore_globs 同一口径）；stack --write --force 对没坏的配置"
+                   "照常只重建扫出来的几样——手改的键都在（%s）" % sorted(kept))
         else:
             ok(True, "integration: 本机没有 codegraph，跳过带索引的用例")
     finally:

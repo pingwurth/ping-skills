@@ -30,6 +30,19 @@ SCAFFOLD_SEGS = frozenset(["scaffold", "scaffolds", "template", "templates", "po
                            "demos", "sample", "samples", "fixture", "fixtures", "stub", "stubs", "placeholder"])
 
 
+def _norm_globs(d, where):
+    """手写的栈把 glob 写成单个字符串也认：读进来就归成列表，下游一律当列表用。
+    别的形状给一句话——悄悄当作没写的话，改了登记表还以为生效了（不归的话字符串被逐字符当成 glob，带 * 的匹配所有文件）。"""
+    for k in list(d):
+        if not (k.endswith("_glob") or k == "ignore_globs"):
+            continue
+        if isinstance(d[k], str):
+            d[k] = [d[k]]
+        elif not isinstance(d[k], list) or not all(isinstance(g, str) and g for g in d[k]):
+            raise KwError("stacks/%s.json 的 %s 要是 glob（字符串或字符串列表），现在是 %s"
+                          % (where, k, json.dumps(d[k], ensure_ascii=False)[:120]))
+
+
 def load_registry(only=None):
     out = []
     for p in sorted((KW_HOME / "stacks").glob("*.json")):
@@ -38,9 +51,10 @@ def load_registry(only=None):
         except (OSError, ValueError):
             continue
         if isinstance(d, dict) and d.get("id"):
-            for k in ("page_file_glob", "page_file_skip_glob"):     # 手写的栈把 glob 写成单个字符串也认：下游一律当列表用
-                if isinstance(d.get(k), str):
-                    d[k] = [d[k]]
+            _norm_globs(d, d["id"])
+            for ed in d.get("entries", []) if isinstance(d.get("entries"), list) else []:
+                if isinstance(ed, dict):
+                    _norm_globs(ed, "%s 的 %s" % (d["id"], ed.get("kind", "")))
             out.append(d)
     if only:
         want = set(only)
@@ -378,7 +392,7 @@ def cmd_stack(args):
         if path.exists() and not args.force:
             out.append("")
             out.append("已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
-                       "tiers / roles / extra_entries / call_depth / language 原样保留）。" % CONFIG_NAME)
+                       "tiers / roles / extra_entries / scan / call_depth / language 原样保留）。" % CONFIG_NAME)
         else:
             cfg = {
                 "kw_version": KW_VERSION,
@@ -389,7 +403,7 @@ def cmd_stack(args):
                 "ignore_globs": ignore,
                 "call_depth": old.get("call_depth", 3),
             }
-            for key in ("tiers", "roles", "extra_entries"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉
+            for key in ("tiers", "roles", "extra_entries", "scan"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉
                 if old.get(key):
                     cfg[key] = old[key]
             write_if_changed(path, stable_json(cfg))

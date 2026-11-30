@@ -30,12 +30,12 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 | 检查项 | FAIL 时 | WARN 时 |
 |---|---|---|
 | 工具（git / codegraph / graphify / openwiki / Node） | 给安装命令 | — |
-| `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write`；`entries.json` 坏了（不是合法 JSON，或被手改得缺键）：重跑 `entries --write`，它会把坏文件当没有、直接重建 | — |
+| `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write`；`entries.json` 坏了（不是合法 JSON，或被手改得缺键）：重跑 `entries --write`，它会把坏文件当没有、直接重建；`wiki.json` 手改坏了（JSON 坏了、键的形状不对，如 `tiers` 写成字符串、列表清成 `null`）：改回去，或 `stack --write --force` 重建 | — |
 | 仓库根 | `--repo` 指的不是 git 仓库根（体检是上升到 git 顶层之后做的）：在真正的仓库根重跑 | — |
 | CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete：索引在同步或上次没建完，重跑 `codegraph init` |
 | 入口索引 | — | 索引要的页数和盘上不一致：`pages --write` |
 | 代码模板 | — | manifest 里有产物不在盘上：`template --write` |
-| 知识卡片 | 登记表坏了 | 过期、有入口没归功能，或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；`skip` = 没启用 |
+| 知识卡片 | 登记表坏了 | 过期、有入口没归功能、登记表写错（认不出的入口、拼错的档……`kw.py cards` 看是哪几处），或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；`skip` = 没启用 |
 | OpenWiki | — | 上次是 `interrupted` / `failed`：用 update 模式续跑 |
 | `openwiki/` 里还没有页面 | — | `-- ` 且写着「只有说明文件」：`render` 写出了说明文件，但叙事层一页都没生成，不算已建（接着走引导流程的阶段 7） |
 | 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页。整文件与行段两种指纹都比对；另有「指纹格式不认识」的证据时也提醒——那部分没比对过，不能当成没过期 |

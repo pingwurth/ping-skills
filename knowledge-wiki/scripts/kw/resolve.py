@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-from .cards import check_registry, entry_index, load_registry, qualified_ref, resolve_ref, spread
+from .cards import check_registry, entry_index, load_registry, qualified_ref, resolve_ref, spread, tier_ids
 from .evidence import LABEL, inspect, load_evidence
 from .util import CARDS_NAME, ENTRIES_NAME, KwError, KW_HOME, entry_groups
 
@@ -108,11 +108,15 @@ def id_hint(label):
 
 
 def feature_lines(root, evidence, feat):
-    """一个功能两行：入口清单；卡的位置与状态。"""
+    """一个功能两行：入口清单；卡的位置与状态。登记表在这个功能上写错了的再带一行（认不出的入口、拼错的档）。"""
     state, _, _, note = inspect(root, feat["card"], feat["id"], evidence.get(feat["id"]))
     names = "、".join(entry_label(e) for _, e in feat["picked"])
-    return ["%s「%s」｜ 入口 %d 条：%s" % (feat["id"], feat["title"], len(feat["picked"]), names[:200] + ("…" if len(names) > 200 else "")),
-            "卡 %s：%s%s" % (feat["card"], LABEL[state], "（%s）" % note if note else "")]
+    lines = ["%s「%s」｜ 入口 %d 条：%s" % (feat["id"], feat["title"], len(feat["picked"]), names[:200] + ("…" if len(names) > 200 else "")),
+             "卡 %s：%s%s" % (feat["card"], LABEL[state], "（%s）" % note if note else "")]
+    if feat.get("wrong"):                       # 不能只有 cards 命令拦：这里照常说卡在哪，却不说登记表写错了
+        lines.append("登记表写错了：%s——python3 %s cards --repo . 看是哪几处，改 %s"
+                     % ("；".join(feat["wrong"]), KW_PY, CARDS_NAME))
+    return lines
 
 
 def _more(total):
@@ -176,7 +180,7 @@ def cmd_resolve(args):
             print("还没有 %s：先用 /knowledge-wiki 走完阶段 0–3（认识工作空间、扫入口、入口索引）" % ENTRIES_NAME)
             return 1
         groups = entry_groups(root)
-        features, _ = check_registry(reg, groups)
+        features, _ = check_registry(reg, groups, tier_ids(root))
         evidence = load_evidence(root)
     except (OSError, ValueError) as e:        # 登记表、入口索引读不了：交给 cli 打成一句话、退出码 3，不给裸堆栈
         raise KwError(str(e))

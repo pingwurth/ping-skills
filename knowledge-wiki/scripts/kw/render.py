@@ -173,7 +173,10 @@ def plan_render(root, files, cfg):
         k = (g["stack"], g["module"])
         counts[k] = counts.get(k, 0) + len(g["entries"])
     topics = topic_lines(counts)
-    pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md") if (Path(root) / name).exists()]
+    # AGENTS.md 是这次 render 一定写出来的：按「写完之后」算。按盘上有没有算的话，首次接线写出的 OpenWiki 说明
+    # 自己就落后于配置——体检提醒重跑，第二遍 render 还要改它（同样输入两遍字节不同）
+    pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md")
+           if name == "AGENTS.md" or (Path(root) / name).exists()]
     instructions = _fill(_template("openwiki-INSTRUCTIONS.md"), {
         "language": cfg.get("language", "zh-CN"),
         "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),

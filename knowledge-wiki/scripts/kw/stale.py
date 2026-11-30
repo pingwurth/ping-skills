@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .render import WIRED
-from .util import repo_root, run, stable_json
+from .stacks import existing_config
+from .util import BUILTIN_IGNORE, DEFAULT_IGNORE, matches, repo_root, run, stable_json
 
 
 RES = re.compile(r"repo://(.+?)(#L\d+(?:-L?\d+)?)?$")
@@ -38,16 +39,16 @@ def lines_fresh(target, start, end, version):
     try:
         # OpenWiki 写的 base64 不补「=」：载荷长度不是 4 的倍数时 Python 的 b64decode 会抛错——真仓库里近六成是这样
         meta = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))
+        if not isinstance(meta, dict):
+            return False
+        count = int(meta.get("selectedLineCount") or end - start + 1)       # sidecar 被手改坏了（计数字段不是整数）：算过期，不裸崩
+        first, last = str(meta.get("firstSelectedLineHash") or ""), str(meta.get("lastSelectedLineHash") or "")
+        before = int(meta.get("precedingContextLineCount") or 0)
+        after = int(meta.get("followingContextLineCount") or 0)
+        pre_hash, post_hash = str(meta.get("precedingContextHash") or ""), str(meta.get("followingContextHash") or "")
         lines = target.read_bytes().decode("utf-8", "replace").split("\n")
     except (OSError, TypeError, ValueError):       # binascii.Error 是 ValueError 的子类
         return False
-    if not isinstance(meta, dict):
-        return False
-    count = int(meta.get("selectedLineCount") or end - start + 1)
-    first, last = str(meta.get("firstSelectedLineHash") or ""), str(meta.get("lastSelectedLineHash") or "")
-    before = int(meta.get("precedingContextLineCount") or 0)
-    after = int(meta.get("followingContextLineCount") or 0)
-    pre_hash, post_hash = str(meta.get("precedingContextHash") or ""), str(meta.get("followingContextHash") or "")
 
     def line_is(i, want):
         return bool(want) and 0 <= i < len(lines) and _is_block([lines[i]], want)
@@ -137,23 +138,31 @@ def openwiki_stale(root):
             mdoc = None
         pman = mdoc.get("pages") if isinstance(mdoc, dict) else None
         if isinstance(pman, dict):
-            heads = {v.get("gitHead") for v in pman.values() if isinstance(v, dict) and v.get("gitHead")} - {None}
+            heads = {v.get("gitHead") for v in pman.values() if isinstance(v, dict) and isinstance(v.get("gitHead"), str)}
     return pages, {"exists": exists, "why": why, "claims_files": len(files), "evidence": total,
                    "stale": stale, "missing": missing, "unsupported": unsupported, "heads": sorted(heads), "last": last}
 
 
-def changed_since(root, head):
+_SHA = re.compile(r"[0-9a-f]{6,64}")
+
+
+def changed_since(root, head, ignore=()):
     """上次更新那个提交之后动过的源文件（改过的跟踪文件 + 新加的未跟踪文件）。
-    不含本技能与 OpenWiki 自己的产物（openwiki/、knowledge/、.openwikiignore，与 render 写的接线文件 WIRED）——改它们不算「源码变了」。
+    不含本技能与 OpenWiki 自己的产物（openwiki/、knowledge/、.openwikiignore，与 render 写的接线文件 WIRED），也不含 ignore
+    里的（wiki.json 的 ignore_globs 与默认忽略项）——工具与配置的改动不是叙事页的证据源。
+    head 只认提交号：它来自仓库里提交着的 .page-manifest.json，原样传给 git 的话，以 - 开头的内容会被当成选项（--output=路径 能写文件）。
     认不出提交就返回 None。
     shortcut: 接线文件整个排除，人手改了 CLAUDE.md 也不报；它们不是叙事页的证据源，真要盯它们的改动再按标记块判"""
+    if not _SHA.fullmatch(head or ""):
+        return None
     out = run(["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", head])
     if out is None:
         return None
     others = run(["git", "-C", str(root), "-c", "core.quotepath=false",
                   "ls-files", "--others", "--exclude-standard"]) or ""
     return [l for l in dict.fromkeys((out + "\n" + others).split("\n"))
-            if l and not l.startswith(("openwiki/", "knowledge/", ".openwikiignore")) and l not in WIRED]
+            if l and not l.startswith(("openwiki/", "knowledge/", ".openwikiignore")) and l not in WIRED
+            and not matches(l, list(ignore) + DEFAULT_IGNORE + BUILTIN_IGNORE)]
 
 
 def cmd_stale(args):
@@ -173,9 +182,9 @@ def cmd_stale(args):
     if info["unsupported"]:
         out.append("另有 %d 条证据的指纹格式不认识，没比对——不能据此说它们所在的页面没过期。" % info["unsupported"])
     if len(info.get("heads", [])) == 1:          # 各页写定在同一个提交上：点名之后改过什么——写页的人才知道对着什么核
-        changed = changed_since(root, info["heads"][0])
+        changed = changed_since(root, info["heads"][0], existing_config(root).get("ignore_globs", []))
         if changed:
-            out.append("上次更新之后改过 %d 个源文件（不含 openwiki/、knowledge/ 与接线文件）：%s%s——重写这些页时对着现状核"
+            out.append("上次更新之后改过 %d 个源文件（不含 openwiki/、knowledge/、接线文件与 wiki.json 忽略的文件）：%s%s——重写这些页时对着现状核"
                        % (len(changed), "、".join(changed[:10]), " …" if len(changed) > 10 else ""))
     out.append("")
     if info["stale"]:

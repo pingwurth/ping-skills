@@ -16,11 +16,14 @@ from .stale import openwiki_stale
 from .render import OWNED, agents_block, plan_render
 from .stacks import _width, pad
 from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, IndexUnavailable,
-    TEMPLATE_DIR, KwError, agents_pointer, cr_to_lf, detect_host, entry_groups, gitignored, load_config, read_exact, read_text,
-    repo_files, repo_root, run, stable_json,)
+    TEMPLATE_DIR, KwError, agents_pointer, detect_host, entry_groups, fence_state, gitignored, load_config, read_exact, read_text,
+    repo_files, repo_root, run, stable_json, to_lf,)
 
 
 LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+# 没装时的安装提示。graphify 的包名是 graphifyy（两个 y），与 references/bootstrap.md 一致
+INSTALL = {"graphify": "未安装：uv tool install graphifyy"}
 
 
 def _slug(text):
@@ -31,20 +34,10 @@ def _loose(text):
     return re.sub(r"[\s\-_]", "", text.lower())
 
 
-def _fence_state(fence, raw):
-    """围栏状态走一步：开的围栏只能被「不短于它」的反引号串关上——四反引号块里记着 ``` 示例的，
-    按老写法每行一翻，从那里到文件尾的链接全被当成围栏里的跳过。→ 新的 (fence_len, 已切换?)"""
-    s = raw.lstrip()
-    run = len(s) - len(s.lstrip("`")) if s.startswith("`") else 0
-    if run >= 3 and (fence == 0 or run >= fence):
-        return (0 if fence else run), True
-    return fence, False
-
-
 def md_headings(path):
     out, fence = [], 0
     for raw in read_text(path).split("\n"):
-        fence, tog = _fence_state(fence, raw)
+        fence, tog = fence_state(fence, raw)
         if tog:
             continue
         if fence:
@@ -69,7 +62,7 @@ def check_links(root, rel_dirs):
     for f in sorted(set(files)):
         fence = 0
         for no, raw in enumerate(read_text(f).split("\n"), 1):
-            fence, tog = _fence_state(fence, raw)
+            fence, tog = fence_state(fence, raw)
             if tog:
                 continue
             if fence:
@@ -129,7 +122,7 @@ def doctor(root, preflight=False, at=None):
 
     need(has_tool("git"), "git", "未安装 git")
     need(has_tool("codegraph"), "codegraph", "未安装：curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh")
-    need(has_tool("graphify"), "graphify", "未安装：uv tool install graphify")
+    need(has_tool("graphify"), "graphify", INSTALL["graphify"])
     ow = has_tool("openwiki")
     need(ow, "openwiki", "未安装：npm i -g openwiki（需 Node >= 22.22）")
     if ow:
@@ -143,6 +136,11 @@ def doctor(root, preflight=False, at=None):
 
     cfg = Path(root) / CONFIG_NAME
     need(cfg.exists(), CONFIG_NAME, "缺配置：kw.py stack --write")
+    if cfg.exists():
+        try:
+            load_config(root)
+        except KwError as e:                      # 手改坏的配置（JSON 坏了、键的形状不对）：别的命令都因此退出，体检不能只说 ok
+            add("fail", CONFIG_NAME, "%s：改回去，或 kw.py stack --write --force 重建" % e)
     entries = Path(root) / ENTRIES_NAME
     need(entries.exists(), ENTRIES_NAME, "缺入口索引：kw.py entries --write")
     try:
@@ -217,10 +215,12 @@ def doctor(root, preflight=False, at=None):
         if cards is None:
             add("skip", "知识卡片", "还没登记功能：kw.py cards 看默认提议；功能怎么切要用户点了头（引导流程的确认点 ③）再 --write 落盘")
         else:
-            total, counts, uncovered, unfilled, missing = cards
+            total, counts, uncovered, wrong, unfilled, missing = cards
             todo = ["%s %d" % (LABEL[k], counts[k]) for k in LABEL if k not in ("fresh", "missing") and counts.get(k)]
             if uncovered:
                 todo.append("%d 条入口没归功能" % uncovered)
+            if wrong and not broken:              # 入口索引坏了时每条入口都「认不出」，那是索引的事，不记在登记表头上
+                todo.append("登记表写错 %d 处" % wrong)
             if unfilled:
                 todo.append("%d 张卡的发现没记进问题清单" % unfilled)
             if todo:
@@ -270,9 +270,10 @@ def doctor(root, preflight=False, at=None):
         else:
             # 光有标记不够：合并过 knowledge-card 的旧仓库块里还路由到已删除的技能，标记齐全也照样 ok 就骗人了
             end = ag.find(AGENTS_END, pos)
-            cur = cr_to_lf(ag[pos:end + len(AGENTS_END)])
+            # 行尾先统一再比：CRLF 的 AGENTS.md 里块是 render 按 CRLF 写的，模板读出来是 LF——不统一的话永远「不一致」，render --write 又修不掉
+            cur = to_lf(ag[pos:end + len(AGENTS_END)])
             try:
-                want = cr_to_lf(agents_block(root, load_config(root) if cfg.exists() else {}))
+                want = to_lf(agents_block(root, load_config(root) if cfg.exists() else {}))
             except KwError:
                 want = None                      # 模板/配置读不了：这条留给别的检查项报，这里不说瞎话
             add("ok" if want is None or cur.strip() == want.strip() else "warn", "AGENTS.md 路由块",
