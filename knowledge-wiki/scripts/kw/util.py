@@ -9,12 +9,16 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import quote
 from functools import lru_cache
 
 
-KW_VERSION = "0.1.0"
+# 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
+# doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
+# 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
+KW_VERSION = "0.2.0"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -185,14 +189,14 @@ def repo_root(repo):
 def repo_files(repo):
     """代码全集：(相对路径列表, 仓库根)。git 仓库取已跟踪 + 未跟踪未忽略；否则走目录。"""
     repo = Path(repo)
-    top = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"])
+    top = (run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"]) or "").strip()   # 带着结尾换行去 -C，git 必败
     files = None
     if top:
-        out = run(["git", "-C", str(top), "ls-files", "-z", "--cached", "--others",
+        out = run(["git", "-C", top, "ls-files", "-z", "--cached", "--others",
                    "--exclude-standard"])
         if out is not None:
             files = sorted({f for f in out.split("\0") if f})
-        root = Path(top.strip())
+        root = Path(top)
     if files is None:
         root = repo.resolve()
         files = []
@@ -206,12 +210,30 @@ def repo_files(repo):
     return files, root
 
 
-def read_text(path, cap=4 * 1024 * 1024):
+READ_CAP = 4 * 1024 * 1024      # read_text 的默认上限
+
+
+def _size(n):
+    """字节数写给人看：整除就用大单位（4MB、8KB），不然写多少字节。"""
+    for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if n >= scale and n % scale == 0:
+            return "%d%s" % (n // scale, unit)
+    return "%dB" % n
+
+
+def read_text(path, cap=READ_CAP):
     try:
         with open(str(path), "rb") as fh:
-            data = fh.read(cap)
+            data = fh.read(cap + 1)
     except OSError:
         return ""
+    if len(data) > cap:
+        # 静默截断更糟：行号、行段指纹对 4MB 之后的内容全是错的。只在默认上限上提醒——
+        # 显式给了小上限的调用方本来就只要开头（认生成标记、认栈、看卡片抬头），文件比上限长是常态，不是事
+        if cap == READ_CAP:
+            sys.stderr.write("kw: %s 超过 %s，只按前 %s 算——后面的行号与行段指纹不准\n"
+                             % (path, _size(READ_CAP), _size(READ_CAP)))
+        data = data[:cap]
     return data.decode("utf-8", "replace")
 
 
@@ -256,15 +278,32 @@ def short_hash(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
 
 
-def detect_host(root):
-    url = run(["git", "-C", str(root), "remote", "get-url", "origin"])
-    if not url:
+HOSTS = ("gitee", "github", "gitlab", "codeberg", "bitbucket")
+
+
+def host_key(url):
+    """远端地址 → 托管方（HOSTS 之一）；地址为空是 none，认不出是 other。
+    只看主机名——路径里带的字样不算（git@github.com:acme/gitee-mirror.git 是 github）。
+    主机名按「.」拆开后，有一段等于 key（git@gitee.com、git@ssh.github.com），或是 key 带一串数字的镜像域名（gitee199.com），就算。"""
+    u = (url or "").strip().lower()
+    if not u:
         return "none"
-    u = url.strip().lower()
-    for key in ("gitee", "github", "gitlab", "codeberg", "bitbucket"):
-        if key in u:
+    m = re.search(r"://([^/?#]+)", u)
+    if m:                                     # 带协议：// 之后、第一个 / ? # 之前是「用户信息@主机:端口」——路径里的 @ 不在其中
+        a = m.group(1).rsplit("@", 1)[-1]
+        host = a[1:a.index("]")] if a.startswith("[") else a.split(":", 1)[0]
+    else:                                     # scp 写法：「用户@主机:路径」；本地路径取不到主机
+        m = re.match(r"(?:[^/:@]+@)?(\[[^\]]+\]|[^/:]+):", u)
+        host = m.group(1) if m else ""
+    labels = host.strip("[]").split(".")
+    for key in HOSTS:
+        if any(label == key or re.fullmatch(key + r"\d+", label) for label in labels):
             return key
     return "other"
+
+
+def detect_host(root):
+    return host_key(run(["git", "-C", str(root), "remote", "get-url", "origin"]))
 
 
 def tier_of(module, tiers):
@@ -283,7 +322,7 @@ def load_config(root):
     if not path.exists():
         raise ConfigMissing("缺 %s：先运行 kw.py stack --repo <仓库> --write 生成配置" % CONFIG_NAME)
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except ValueError as e:
         raise ConfigMissing("%s 不是合法 JSON：%s" % (CONFIG_NAME, e))
 
@@ -291,7 +330,7 @@ def load_config(root):
 def entry_groups(root):
     """knowledge/entries/entries.json 里的入口组；文件坏了（不是 JSON、形状不对）抛 KwError。"""
     try:
-        doc = json.loads((Path(root) / ENTRIES_NAME).read_text(encoding="utf-8"))
+        doc = json.loads((Path(root) / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         raise KwError("%s 读不了，先运行 kw.py entries --write 重生成：%s" % (ENTRIES_NAME, e))
     groups = doc.get("groups", []) if isinstance(doc, dict) else None
@@ -373,9 +412,10 @@ LINE_CACHE = {}
 
 
 def file_lines(root, path):
-    if path not in LINE_CACHE:
-        LINE_CACHE[path] = read_text(Path(root) / path).split("\n")
-    return LINE_CACHE[path]
+    key = (str(Path(root)), path)    # 带上仓库根：自检/库模式下一个进程里先后算多个仓库，不能串
+    if key not in LINE_CACHE:
+        LINE_CACHE[key] = read_text(Path(root) / path).split("\n")
+    return LINE_CACHE[key]
 
 
 SKELETON_LANG = {

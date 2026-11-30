@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-This repo is a collection of nine **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of ten **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
 
 ## Project Structure & Module Organization
 
@@ -15,6 +15,7 @@ This repo is a collection of nine **agent skills** (for Claude Code, Qwen, Qoder
 | `code-review-p/` | Protocol-driven code review (diff/PR/path/whole repo): targeted brief → 12-angle sweep → adversarial verify → ranked findings; single-entry engine `scripts/crp.py` (NEXT_STEP protocol) owns scope/ledger/dedup/accounting/report |
 | `pwiki/` | Unified repo-wiki engine (supersedes `wiki-plan-gen`/`qwiki`/`repowiki`, kept for reference): single CLI `scripts/pwiki.py` — theme-pack/layered/seed planners, per-style citation gates (concise/deep), parallel-safe job claiming, snapshot increments, BM25 search, Qoder-IDE plan emit/lint |
 | `design-doc-writer/` | Interview-driven requirement analysis → detailed design docs (功能概述/UI/核心逻辑/接口/DB/缓存/非功能/TDD 用例, mermaid-gated): question ledger + frontier rounds via single CLI `scripts/dd.py`, Draft/Confirmed confirm gate, ADR triple gate, KB-aware fact-finding, resumable |
+| `knowledge-wiki/` | Bootstrap & refresh a repo code-knowledge wiki (merged the former knowledge-card skill): five knowledge layers + AGENTS.md routing via single CLI `scripts/kw.py` — entry index, per-module×role skeletons, on-demand feature cards with evidence fingerprints, OpenWiki freshness; built-in `python3 scripts/kw.py selftest` instead of pytest |
 
 > `pwiki` 取代 `wiki-plan-gen`/`qwiki`/`repowiki` 三个 skill(主体功能覆盖;
 > 少数旧闸门按决策降级为警告, 口径见 `pwiki/references/validation.md`)。

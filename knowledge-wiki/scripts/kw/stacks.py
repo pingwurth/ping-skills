@@ -12,9 +12,22 @@ from pathlib import Path
 from .codegraph import open_graph
 from .roles import assign_roles, load_roles, stack_exts
 from .routes import loose_json
-from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_HOME, KW_VERSION,
+from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_HOME, KW_VERSION, KwError,
     MANIFEST_NAMES, detect_host, glob_regex, lang_of, load_config, matches, module_of, read_text, repo_files,
     stable_json, write_if_changed,)
+
+
+# 本地索引目录：不入库，但 OpenWiki 生成期间它们一直在变（codegraph 的文件监听写库），
+# 不忽略的话 finish 之后元数据永远停在 interrupted
+LOCAL_INDEX_DIRS = (".codegraph", "graphify-out", ".claude")
+
+# 已有的知识源（目录 → 是什么）：逐个问用户纳入 / 忽略 / 移出版本库
+KNOWLEDGE_SOURCES = (("openwiki", "叙事层（OpenWiki）"), (".qoder/repowiki", "Qoder 导出的 wiki"),
+                     ("knowledge", "本技能的 knowledge/"), (".wiki", ".wiki/"), (".ua", ".ua/"))
+
+# 模块路径里有这么一段的，多半不是真实代码：脚手架、示例、PoC。只提示，不自动忽略
+SCAFFOLD_SEGS = frozenset(["scaffold", "scaffolds", "template", "templates", "poc", "pocs", "example", "examples", "demo",
+                           "demos", "sample", "samples", "fixture", "fixtures", "stub", "stubs", "placeholder"])
 
 
 def load_registry(only=None):
@@ -49,7 +62,47 @@ def detect_generated_dirs(files, root):
         sample = [f for f in cands[d] if lang_of(f)][:3]
         if sample and all(GEN_MARK.search(read_text(Path(root) / f, cap=8192)) for f in sample):
             out.append(d + "/**")
-    return out
+    # 默认忽略项已经盖住的（**/generated/**、**/dist/** 之下的）不再单列：写进 wiki.json 和 .openwikiignore 只是噪声
+    return [g for g in out if not matches(g[:-3] + "x", DEFAULT_IGNORE)]
+
+
+def detect_generator_output(files, root):
+    """代码生成器的产物清单：openapi-generator 把生成的文件列在 <包>/.openapi-generator/FILES（一行一个，相对包根）。
+    这些产物的目录不叫 gen / generated、文件头也未必带生成标记，detect_generated_dirs 认不出来。
+    → 忽略 glob：一个目录下的文件全在清单里就写 目录/**，不然逐个写文件路径。
+    只认仓库里有的；手写的（lib.rs 之类）不在清单里，不受影响。"""
+    known, by_dir = set(files), {}
+    for f in files:
+        by_dir.setdefault(f.rsplit("/", 1)[0], []).append(f)
+    out = []
+    for manifest in sorted(f for f in files if f.endswith("/.openapi-generator/FILES")):
+        base = manifest[:-len("/.openapi-generator/FILES")]
+        try:
+            listed = {base + "/" + l.strip() for l in (Path(root) / manifest).read_text(encoding="utf-8").split("\n")
+                      if l.strip() and not l.startswith("#")} & known
+        except (OSError, ValueError):
+            continue
+        for d in sorted(by_dir):
+            if not d.startswith(base + "/"):
+                continue
+            mine = [f for f in by_dir[d] if f in listed]
+            if mine:
+                (out.append(d + "/**") if len(mine) == len(by_dir[d]) else out.extend(mine))
+    return sorted(set(out))
+
+
+def existing_config(root):
+    """已有的 wiki.json。坏了、读不了就当没有：stack 是修复的入口，不能被坏配置挡在门外。"""
+    try:
+        cfg = load_config(root)
+    except KwError:
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def looks_like_scaffold(path):
+    """模块路径里有一段是 scaffold / template / poc / example 之类的，或那一段以 poc- 开头。"""
+    return any(seg in SCAFFOLD_SEGS or seg.startswith("poc-") for seg in path.split("/"))
 
 
 def detect_stacks(files, root, registry):
@@ -171,6 +224,8 @@ def unknown_modules(files, mods):
 def top_languages(files, k=3):
     c = {}
     for f in files:
+        if f.endswith(".gradle.kts"):        # Gradle 的 Kotlin DSL 是构建脚本，不是 Kotlin 源码：算进去的话 Java 服务个个都「java,kotlin」
+            continue
         lang = EXT_LANG.get("." + f.rsplit(".", 1)[-1].lower()) if "." in f.rsplit("/", 1)[-1] else None
         if lang:
             c[lang] = c.get(lang, 0) + 1
@@ -182,8 +237,12 @@ def cmd_stack(args):
     files, _ = repo_files(root)
     registry = load_registry()
     generated = detect_generated_dirs(files, root)
+    gen_out = detect_generator_output(files, root)
     gradle = {f.rsplit("/", 1)[0] if "/" in f else "." for f in files if f.rsplit("/", 1)[-1] in GRADLE_FILES}
-    ignore = sorted(set(DEFAULT_IGNORE) | set(generated)
+    local = [d + "/**" for d in LOCAL_INDEX_DIRS if (root / d).is_dir()]
+    old = existing_config(root)                 # 已有 wiki.json：按它确认过的忽略项过滤，这里的数字才和之后各步看到的一致
+    user = [g for g in old.get("ignore_globs", []) if isinstance(g, str)]
+    ignore = sorted(set(DEFAULT_IGNORE) | set(generated) | set(gen_out) | set(local) | set(user)
                     | {("build/**" if d == "." else d + "/build/**") for d in gradle})   # 只有 Gradle 模块的 build/ 是产物
     files = [f for f in files if not matches(f, ignore)]
     found = detect_stacks(files, root, registry)
@@ -199,7 +258,7 @@ def cmd_stack(args):
     host = detect_host(root)
     # 角色：代码模板按「模块 × 角色」各出一份。这里是登记表默认角色在各模块的命中数；
     # 靠入口种类认的角色（路由文件、页面）要等有了入口索引才看得出，不在这里
-    rcfg = {"modules": mods}
+    rcfg = {"modules": mods, "roles": old.get("roles", [])}    # 仓库自己在 wiki.json 里加的角色也算进命中数
     role_map = load_roles(rcfg, registry)
     members, unroled, _, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
     hits = [{"module": m, "role": v["role"]["id"], "files": len(v["files"])} for (m, _), v in sorted(members.items())]
@@ -212,6 +271,7 @@ def cmd_stack(args):
         "role_hits": hits,
         "unroled": {m: {d: len(fs) for d, fs in sorted(ds.items())} for m, ds in sorted(unroled.items())},
         "generated_dirs": generated,
+        "generator_output": gen_out,
         "ignore_globs": ignore,
         "unknown_modules": {"ts_js": ts_js, "no_code": no_code, "rest": rest},
     }
@@ -230,8 +290,19 @@ def cmd_stack(args):
     if not found:
         out.append("  （登记表里没有匹配的栈：需要 AI 看代码后补一份 stacks/*.json）")
     out.append("")
-    if generated:
-        out.append("识别出的入库生成物目录（已计入忽略）：%s" % "、".join(generated))
+    if generated or gen_out:
+        if generated:
+            out.append("识别出的入库生成物目录（已计入忽略）：%s" % "、".join(generated))
+        if gen_out:
+            out.append("代码生成器的产物（按 .openapi-generator/FILES 清单，已计入忽略）：%s" % "、".join(gen_out))
+        out.append("")
+    if local:
+        out.append("本地索引目录（已计入忽略——OpenWiki 生成期间它们一直在变，不忽略就永远停在 interrupted）：%s"
+                   % "、".join(g[:-3] for g in local))
+        out.append("")
+    if user:
+        out.append("已有 %s：按它确认过的 %d 条忽略项过滤——下面的文件数、模块表、角色命中数才是之后各步看到的。"
+                   % (CONFIG_NAME, len(user)))
         out.append("")
     if by_stack:
         out.append("按栈的约定忽略（第三方插件目录、构建产物）：%s" % "、".join(by_stack))
@@ -243,6 +314,10 @@ def cmd_stack(args):
         sub = files if m["path"] == "." else [f for f in files if f.startswith(m["path"].rstrip("/") + "/")]
         out.append("  %s %s %6d  %s" % (pad(m["path"], 44), pad(",".join(m["stacks"]) or "(未识别)", 34),
                                        m["files"], ",".join(top_languages(sub))))
+    fake = [m["path"] for m in mods if looks_like_scaffold(m["path"])]
+    if fake:
+        out.append("  疑似脚手架、示例或 PoC 的模块 %d 个（%s）：多半不是真实代码，不该扫入口、出模板——"
+                   "确认后在 %s 的 ignore_globs 里加 <路径>/**，重跑" % (len(fake), "、".join(fake[:6]), CONFIG_NAME))
     if ts_js or no_code or rest:
         out.append("")
         out.append("未识别的模块 %d 个：" % (len(ts_js) + len(no_code) + len(rest)))
@@ -269,26 +344,51 @@ def cmd_stack(args):
     if unc:
         out.append("  没归角色的文件 %d 个：%s——要出模板的，在 %s 的 roles 里加角色；"
                    "不想要的不用管。" % (sum(unc.values()), "、".join("%s %d" % kv for kv in sorted(unc.items())), CONFIG_NAME))
+        dirs = sorted(((m, d, len(fs)) for m, ds in unroled.items() for d, fs in ds.items()),
+                      key=lambda t: (-t[2], t[0], t[1]))      # 只报模块的总数的话，确认点 ① 上看不出该给哪一层加角色
+        out.append("    最多的几处：%s（完整列表看 kw.py template 的空跑报告）"
+                   % "、".join("%s %s %d" % (m.rsplit("/", 1)[-1], "/".join(d.split("/")[-2:]) or ".", n)
+                               for m, d, n in dirs[:8]))
     out.append("")
     out.append("待确认：")
     out.append("  1. 技术栈与模块对不对？没识别到的栈要补登记表。")
     out.append("  2. 角色要不要增删改名？仓库自己的叫法写进 %s 的 roles。" % CONFIG_NAME)
     out.append("  3. 输出语言（默认 zh-CN）。")
+    n = 4
+    client = {st["id"] for st in registry if st.get("side") == "client"}
+    ui = sorted(s["id"] for s in found if s["id"] in client)
+    server = sorted(s["id"] for s in found if s["id"] not in client)
+    if ui and server and not old.get("tiers"):      # 跨界面端与服务端的仓库 tiers 必配：入口索引按层分目录，不分的话两层混在一个平级目录里
+        front = [m["path"] for m in mods if m["stacks"] and not (set(m["stacks"]) - client)]
+        out.append("  %d. 分档（tiers，必配）：仓库同时有界面端（%s）与服务端（%s）的栈，入口索引要按层分目录。提议写进 %s："
+                   % (n, "、".join(ui), "、".join(server), CONFIG_NAME))
+        out.append('     [{"id": "frontend", "display": "前端", "match": [%s]}, {"id": "backend", "display": "后端", "match": ["**"]}]'
+                   % ", ".join('"%s", "%s/**"' % (p, p) for p in front))
+        n += 1
+    known = [(d, what) for d, what in KNOWLEDGE_SOURCES if (root / d).is_dir()]
+    if known:
+        out.append("  %d. 已有知识源（%s）：逐个问用户纳入 / 忽略 / 移出版本库；过期又没有指纹机制的（如 Qoder 导出）建议移出，"
+                   "至少把路径加进 ignore_globs。" % (n, "、".join("%s（%s）" % kv for kv in known)))
+        n += 1
     if args.write:
         path = root / CONFIG_NAME
         if path.exists() and not args.force:
             out.append("")
-            out.append("已存在 %s，未覆盖（要重建加 --force）。" % CONFIG_NAME)
+            out.append("已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
+                       "tiers / roles / extra_entries / call_depth / language 原样保留）。" % CONFIG_NAME)
         else:
             cfg = {
                 "kw_version": KW_VERSION,
                 "host": host,
-                "language": "zh-CN",
+                "language": old.get("language") or "zh-CN",
                 "stacks": sorted(s["id"] for s in found),
                 "modules": [{"path": m["path"], "stacks": m["stacks"]} for m in mods],
                 "ignore_globs": ignore,
-                "call_depth": 3,
+                "call_depth": old.get("call_depth", 3),
             }
+            for key in ("tiers", "roles", "extra_entries"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉
+                if old.get(key):
+                    cfg[key] = old[key]
             write_if_changed(path, stable_json(cfg))
             out.append("")
             out.append("已写入 %s。" % CONFIG_NAME)

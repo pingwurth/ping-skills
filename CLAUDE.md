@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Repo Is
 
-A collection of nine **agent skills** (Claude Code / qwen / qoder / opencode) installed into *other* projects. There is no application here — each top-level directory with a `SKILL.md` is a self-contained skill: prompt/workflow docs (`SKILL.md`, `references/`, `protocol/`), Python driver scripts (`scripts/`), and pytest suites (`tests/`). Docs and comments are largely in Chinese.
+A collection of ten **agent skills** (Claude Code / qwen / qoder / opencode) installed into *other* projects. There is no application here — each top-level directory with a `SKILL.md` is a self-contained skill: prompt/workflow docs (`SKILL.md`, `references/`, `protocol/`), Python driver scripts (`scripts/`), and pytest suites (`tests/`). Docs and comments are largely in Chinese.
 
 | Skill | Purpose |
 |---|---|
@@ -17,6 +17,7 @@ A collection of nine **agent skills** (Claude Code / qwen / qoder / opencode) in
 | `code-review-p` | Review any diff (working tree / branch / PR / path / whole repo) for real bugs: targeted brief → 12-angle sweep → adversarial verify → gap sweep → ranked findings. Protocol-driven (NEXT_STEP) since v2.0: single entry `scripts/crp.py` owns scope/ledger/dedup/verify-aggregation/accounting/report; quick/standard/deep modes; parallel fan-out (Workflow script journal ingest + agents + inline) |
 | `pwiki` | Unified repo-wiki engine (supersedes wiki-plan-gen/qwiki/repowiki): plan→digest→generate→publish lifecycle with theme/layer/seed planners, per-style citation gates (concise/deep), parallel-safe job claiming, snapshot increments, BM25 search, Qoder-IDE plan emit/lint |
 | `design-doc-writer` | Interview-driven requirement analysis → detailed design docs (功能概述/UI 交互/核心逻辑/接口/DB/缓存/非功能/TDD 用例, mermaid-gated, 不堆代码): question ledger + frontier 轮次提问 (grilling-style, 每题带推荐答案), Draft/Confirmed 状态机, ADR 三重门, KB-aware 事实调研 (codegraph/repowise/pwiki/openwiki, 无则降级读码), 命名/码值规范 (coding-standards 基线 + kb-scan 规范文档探测/`--standards` 登记), 断点续跑 via `scripts/dd.py` |
+| `knowledge-wiki` | Bootstrap & refresh a repo's code-knowledge wiki (merged the former knowledge-card skill): five knowledge layers + AGENTS.md routing via single CLI `scripts/kw.py` — deterministic entry index (`knowledge/entries/`), per-module×role code templates (skeletons, TODO-only bodies), on-demand LLM feature cards (`knowledge/cards/`, evidence fingerprints + drift repair), OpenWiki narrative layer freshness. Tests are a built-in `python3 scripts/kw.py selftest`, not pytest |
 
 ## Commands
 

@@ -12,7 +12,7 @@ python3 "$KW" entries --repo . --write   # 2. 入口与上次做差
 python3 "$KW" pages --repo . --write     # 3. 只重写内容变了的入口索引页
 python3 "$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；卡有问题（过期、开头不对、待盖戳、放错位置）、入口没归功能或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
 python3 "$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 的「没归角色的文件」「还没有说明的角色模板」
-python3 "$KW" render --repo . --write    # 6. 走查索引、路由块
+python3 "$KW" render --repo . --write    # 6. 走查索引、路由块、OpenWiki 说明与 .openwikiignore（都按当前配置重生成）
 python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 1
 ```
 
@@ -37,7 +37,9 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 | 代码模板 | — | manifest 里有产物不在盘上：`template --write` |
 | 知识卡片 | 登记表坏了 | 过期、有入口没归功能，或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；`skip` = 没启用 |
 | OpenWiki | — | 上次是 `interrupted` / `failed`：用 update 模式续跑 |
-| 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页 |
+| `openwiki/` 里还没有页面 | — | `-- ` 且写着「只有说明文件」：`render` 写出了说明文件，但叙事层一页都没生成，不算已建（接着走引导流程的阶段 7） |
+| 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页。整文件与行段两种指纹都比对；另有「指纹格式不认识」的证据时也提醒——那部分没比对过，不能当成没过期 |
+| `.openwikiignore`、`openwiki/INSTRUCTIONS.md` | — | 落后于当前配置（改了 `wiki.json` 或入口之后没重跑）：`render --write`。第一行抬头被改过的文件归用户维护，不提醒也不覆盖 |
 | 地图 | — | `-- ` 表示没建：`graphify extract --code-only` |
 | `.gitignore` | — | 缺 `.codegraph/` 或 `graphify-out/`：`render --write` |
 | AGENTS.md 路由块 | 有 start 却没有 end 标记（被手改坏了，`render` 会拒绝写入）：先手工补上 end 标记 | 缺：`render --write` |

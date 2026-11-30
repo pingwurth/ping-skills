@@ -1,5 +1,6 @@
 {
   "id": "rust-tauri",
+  "side": "client",
   "display": "Rust · Tauri",
   "detect_any_file": [
     "**/src-tauri/tauri.conf.json"

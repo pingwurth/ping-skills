@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -12,10 +13,63 @@ from urllib.parse import unquote
 from .util import repo_root, stable_json
 
 
+RES = re.compile(r"repo://(.+?)(#L\d+(?:-L?\d+)?)?$")
+FILE_VER = re.compile(r"repo-file-v1:sha256:([0-9a-f]{64})$")
+LINES_VER = re.compile(r"repo-lines-v1:sha256:[0-9a-f]{64}:(.+)$", re.S)
+
+
+def _is_block(lines, want):
+    """这几行拼起来的哈希是不是 want。OpenWiki 的算法：每行接一个换行、依次拼接后取 sha256（单行也是这样算）。
+    CRLF 文件的行尾 \\r 算不算在内没有实测，两种都认。"""
+    text = "".join(x + "\n" for x in lines).encode("utf-8")
+    if hashlib.sha256(text).hexdigest() == want:
+        return True
+    return b"\r\n" in text and hashlib.sha256(text.replace(b"\r\n", b"\n")).hexdigest() == want
+
+
+def lines_fresh(target, start, end, version):
+    """repo-lines-v1 的一条行段证据还作数吗。
+
+    指纹里只有首行、末行与前后各几行上下文的哈希（没有整段、也没有整文件的）。原地首尾行对得上就是新鲜；
+    对不上就在文件里找原文搬到了哪——首尾行与上下文都对得上才算找到（行号漂移不算过期）；找不到就是过期。
+    行段中间的行改了而首尾没动，这里看不出来：指纹里没有存，OpenWiki 自己也只存这些。"""
+    payload = LINES_VER.match(version).group(1)
+    try:
+        # OpenWiki 写的 base64 不补「=」：载荷长度不是 4 的倍数时 Python 的 b64decode 会抛错——真仓库里近六成是这样
+        meta = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))
+        lines = target.read_bytes().decode("utf-8", "replace").split("\n")
+    except (OSError, TypeError, ValueError):       # binascii.Error 是 ValueError 的子类
+        return False
+    if not isinstance(meta, dict):
+        return False
+    count = int(meta.get("selectedLineCount") or end - start + 1)
+    first, last = str(meta.get("firstSelectedLineHash") or ""), str(meta.get("lastSelectedLineHash") or "")
+    before = int(meta.get("precedingContextLineCount") or 0)
+    after = int(meta.get("followingContextLineCount") or 0)
+    pre_hash, post_hash = str(meta.get("precedingContextHash") or ""), str(meta.get("followingContextHash") or "")
+
+    def line_is(i, want):
+        return bool(want) and 0 <= i < len(lines) and _is_block([lines[i]], want)
+
+    def at(i, context):                            # 以 0 基第 i 行为起点的行段对不对得上；上下文不够长也算对不上
+        if i < 0 or i + count > len(lines) or not line_is(i, first) or not line_is(i + count - 1, last):
+            return False
+        if not context:                            # 原地：首尾行还在就行——行段外面的上下文行改了不算过期
+            return True
+        return ((not before or _is_block(lines[max(i - before, 0):i], pre_hash))
+                and (not after or _is_block(lines[i + count:i + count + after], post_hash)))
+
+    if at(start - 1, context=False):
+        return True
+    # shortcut: 逐行重算哈希、不缓存——同一份大文件上过期证据很多时会多算几遍；慢了再按文件缓存逐行哈希
+    return any(line_is(i, first) and at(i, True) for i in range(len(lines)))
+
+
 def openwiki_stale(root):
-    """OpenWiki 证据指纹比对。指纹 = 被引用文件的整文件 sha256。→ (页列表, 汇总)。"""
+    """OpenWiki 证据指纹比对。整文件证据（repo-file-v1）比文件内容的 sha256；行段证据（repo-lines-v1）看被引用的那几行
+    （lines_fresh）。版本格式不认识的证据不计入、单独报（unsupported）——没比对过，不能当成没过期。→ (页列表, 汇总)。"""
     base = Path(root) / "openwiki"
-    pages, total, stale, missing = [], 0, 0, 0
+    pages, total, stale, missing, unsupported = [], 0, 0, 0, 0
     claims_dir = base / ".claims"
     files = sorted(claims_dir.rglob("*.json")) if claims_dir.is_dir() else []
     for cf in files:
@@ -27,17 +81,34 @@ def openwiki_stale(root):
         n = s = miss = 0
         for claim in doc.get("claims", []) if isinstance(doc, dict) else []:
             for ev in claim.get("evidence", []) if isinstance(claim, dict) else []:
-                m = re.match(r"repo://(.+?)(?:#L\d+(?:-L?\d+)?)?$", str(ev.get("resource", "")))
-                want = re.match(r"repo-file-v1:sha256:([0-9a-f]+)", str(ev.get("version", "")))
-                if not m or not want:
-                    continue
+                resource, version = str(ev.get("resource", "")), str(ev.get("version", ""))
+                m = RES.match(resource)
+                if not m:
+                    continue                   # 不是仓库资源的证据（外链之类）本来就不归这里比
                 target = Path(root) / unquote(m.group(1))
-                n += 1
-                if not target.is_file():
-                    s += 1
-                    miss += 1
-                elif hashlib.sha256(target.read_bytes()).hexdigest() != want.group(1):
-                    s += 1
+                whole, span = FILE_VER.match(version), m.group(2)
+                if whole:
+                    n += 1
+                    if not target.is_file():
+                        s += 1
+                        miss += 1
+                    else:
+                        try:
+                            same = hashlib.sha256(target.read_bytes()).hexdigest() == whole.group(1)
+                        except OSError:      # 读不了（权限、正在恢复的存档）：过期说不准，但绝不能让体检自己先崩
+                            same = False
+                        if not same:
+                            s += 1
+                elif span and LINES_VER.match(version):
+                    n += 1
+                    lo, _, hi = span[1:].partition("-")           # #L5-L7 / #L5-L7 / #L5
+                    if not target.is_file():
+                        s += 1
+                        miss += 1
+                    elif not lines_fresh(target, int(lo.lstrip("L")), int((hi or lo).lstrip("L")), version):
+                        s += 1
+                else:
+                    unsupported += 1
         pages.append({"page": page, "evidence": n, "stale": s, "missing": miss})
         total += n
         stale += s
@@ -47,11 +118,17 @@ def openwiki_stale(root):
     lp = base / ".last-update.json"
     if lp.exists():
         try:
-            last = json.loads(lp.read_text(encoding="utf-8"))
+            doc = json.loads(lp.read_text(encoding="utf-8"))
         except ValueError:
-            last = {}
-    return pages, {"exists": base.is_dir(), "claims_files": len(files), "evidence": total,
-                   "stale": stale, "missing": missing, "last": last}
+            doc = None
+        last = doc if isinstance(doc, dict) else {}
+    # 叙事层建没建看有没有页面：render 一跑就写出 openwiki/INSTRUCTIONS.md，光看目录在不在会把「一页都没有」当成已建，
+    # 体检与 stale 跟着说「没有过期页」。Claims 与上次更新的元数据也算——页面文件丢了、它们还在时同样要报过期。
+    has_page = base.is_dir() and any(p.name != "INSTRUCTIONS.md" for p in base.rglob("*.md"))
+    exists = has_page or bool(files) or lp.exists()
+    why = ("openwiki/ 不存在" if not base.is_dir() else "" if exists else "openwiki/ 里还没有页面（只有说明文件）")
+    return pages, {"exists": exists, "why": why, "claims_files": len(files), "evidence": total,
+                   "stale": stale, "missing": missing, "unsupported": unsupported, "last": last}
 
 
 def cmd_stale(args):
@@ -62,12 +139,15 @@ def cmd_stale(args):
         sys.stdout.write(stable_json({"pages": pages, "info": info}))
         return 1 if info["stale"] else 0
     if not info["exists"]:
-        print("openwiki/ 不存在：叙事层还没建。")
+        print(info["why"] + "：叙事层还没建。")
         return 0
     last = info["last"]
     out = ["OpenWiki：上次更新 %s，命令 %s，状态 %s" % (last.get("updatedAt", "未知"), last.get("command", "未知"),
                                                      last.get("status", "未知")),
-           "证据 %d 条，已变 %d 条（其中文件已不存在 %d 条）" % (info["evidence"], info["stale"], info["missing"]), ""]
+           "证据 %d 条，已变 %d 条（其中文件已不存在 %d 条）" % (info["evidence"], info["stale"], info["missing"])]
+    if info["unsupported"]:
+        out.append("另有 %d 条证据的指纹格式不认识，没比对——不能据此说它们所在的页面没过期。" % info["unsupported"])
+    out.append("")
     if info["stale"]:
         out.append("  过期  证据  页面")
         for p in pages:

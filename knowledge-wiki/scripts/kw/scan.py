@@ -175,13 +175,21 @@ def indent_unit(lines):
     return cands[0][1] if cands else "    "
 
 
+def _bracket_line(t, lang):
+    """数括号平衡用的一行：注释不算（javadoc 正文里的 '(' 会把声明块顶到注释上面，说明就丢了）。"""
+    if t.startswith("*") or t.startswith("/*") or t.startswith("//"):
+        return ""
+    return t.split("#", 1)[0] if lang == "python" else t.split("//", 1)[0]
+
+
 def decl_top(lines, n, lang):
     """声明块的顶行（0 基）：从节点首行向上跳过注解 / 属性 / 装饰器（含折行）。"""
     i, excess, guard = min(n.start, len(lines)) - 2, 0, 0     # 索引过期时节点可能伸到文件外面
     while i >= 0 and guard < 60:
         guard += 1
         t = lines[i].strip()
-        excess += t.count("(") + t.count("[") - t.count(")") - t.count("]")
+        code = _bracket_line(t, lang)
+        excess += code.count("(") + code.count("[") - code.count(")") - code.count("]")
         starts = t.startswith("#[") or t.startswith("#![") if lang == "rust" else (
             t.startswith("@") and not t.startswith("@interface"))
         if excess > 0 or starts:

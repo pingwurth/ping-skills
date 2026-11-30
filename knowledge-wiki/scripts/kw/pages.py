@@ -8,6 +8,7 @@ import re
 import sys
 from functools import lru_cache
 
+from .entries import usable
 from .scan import node_doc
 from .stacks import open_context
 from .util import (ENTRIES_DIR, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, TEST_GLOBS,
@@ -92,7 +93,7 @@ def openapi_index(root, files):
             if cur_path is None or ind <= path_indent:
                 m = re.match(r"(/[^:]*):\s*$", s)
                 if m:
-                    cur_path, path_indent = m.group(1), ind
+                    cur_path, path_indent, cur_method = m.group(1), ind, None   # 新路径开始：上一个路径的方法不能串过来
                 else:
                     cur_path = None
                 continue
@@ -124,8 +125,8 @@ def proto_rpc_index(root, files):
                 if m:
                     # rpc 在 proto 里多是大驼峰，实现方法是小驼峰：按小写对齐
                     idx.setdefault((svc, m.group(1).lower()), []).append((f, i + 1))
-                elif s == "}":
-                    svc = None
+                elif s == "}" and not raw[:1].isspace():
+                    svc = None      # 只认顶格的 }：块式 rpc（带 option）自己的收尾是缩进的，不能把 service 关掉
     return idx
 
 
@@ -155,7 +156,7 @@ def build_page(root, group, graph, cfg, ctx):
     if group.get("tier"):
         L.append("tier: %s" % group["tier"])
     L += ["generated_by: kw %s" % KW_VERSION, "---", ""]
-    L += ["# %s" % group.get("title") or group["group_name"], "",
+    L += ["# %s" % (group.get("title") or group["group_name"]), "",
           "> 自动生成（`kw.py pages`），勿手改；每条事实都带 `文件:行范围`。", ""]
     titled = any(e.get("title") for e in es)       # 路由自带的标题（meta.title）或路由名
     L += ["## 入口清单", "", "| 触发 | 标题 | 处理方法 | 位置 |" if titled else "| 触发 | 处理方法 | 位置 |",
@@ -287,7 +288,11 @@ def build_page(root, group, graph, cfg, ctx):
         for c in callees[:30]:
             L.append("- 被它调用：%s" % _link(page, c["page"], c["group_name"]))
         for c in siblings[:12]:
-            L.append("- 同模块：%s" % _link(page, c["page"], c["title"].rsplit(".", 1)[0] if "/" in c["title"] else c["title"]))
+            t = c["title"]
+            if "/" in t:            # 只从最后一段里去扩展名：目录名里的点（v2.0/orders）不是扩展名
+                head, _, last = t.rpartition("/")
+                t = head + "/" + last.rsplit(".", 1)[0] if "." in last else t
+            L.append("- 同模块：%s" % _link(page, c["page"], t))
         if len(siblings) > 12:
             L.append("- … 同模块另有 %d 页" % (len(siblings) - 12))
     L.append("")
@@ -302,7 +307,8 @@ def cmd_pages(args):
     groups = entry_groups(root)
     if graph is None:
         raise IndexUnavailable("没有可用的 CodeGraph 索引：索引页要靠它算调用链。先运行 codegraph init -y")
-    ctx = {"openapi": openapi_index(root, files), "proto": proto_rpc_index(root, files), "pages": {}, "by_handler": {},
+    cfiles = [f for f in files if usable(f, cfg, graph)]   # 契约索引过可用性闸：被忽略或生成的 spec 不再产重复的契约行
+    ctx = {"openapi": openapi_index(root, cfiles), "proto": proto_rpc_index(root, cfiles), "pages": {}, "by_handler": {},
            "files": set(files)}
     for g in groups:
         ctx["pages"][g["id"]] = g

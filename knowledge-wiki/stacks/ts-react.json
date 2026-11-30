@@ -1,5 +1,6 @@
 {
   "id": "ts-react",
+  "side": "client",
   "display": "TS/JS · React",
   "detect": [
     {

@@ -44,17 +44,19 @@ def load_evidence(root):
     if not path.exists():
         return {}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
     except ValueError:
         return {}
-    return doc if isinstance(doc, dict) else {}
+    if not isinstance(doc, dict):
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, dict)}   # 值不是对象的（merge 留下的 null、字符串）当作没有：重新盖戳
 
 
 def _refs(text, base, root=None):
     """文本里每处证据 → [(match, 证据)]，按出现位置排。证据 = (仓库相对路径, 起, 止, 原文, 是不是链接)。
 
     链接的相对路径按卡片所在目录还原；引擎给索引页的链接是转义过的（括号、空格、中文），卡片照抄它，所以解回来——
-    手写的链接文件名里本来就带 %20 这种字样时，原样找得到的文件就不解码（给了 root 才做这一步）。
+    解码写法找得到文件就解码（两种拼法都在时解码的赢，且一直赢：不然文件一出现一消失，记在 evidence.json 里的键会来回翻）。
     反引号里直接写仓库相对路径；一格反引号里夹着散文塞了两处引用的（`a.rs:L10 and b.rs:L20`）不是证据。"""
     out = []
     for m in LINK_REF.finditer(text):
@@ -63,7 +65,7 @@ def _refs(text, base, root=None):
         start = int(m.group(2))
         path = posixpath.normpath(posixpath.join(base, m.group(1)))
         decoded = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
-        if decoded != path and not (root is not None and (Path(root) / path).is_file()):
+        if decoded != path and (root is None or (Path(root) / decoded).is_file()):
             path = decoded
         out.append((m, (path, start, int(m.group(3) or start), m.group(0)[2:-1], True)))
     for m in CODE_REF.finditer(text):
@@ -187,6 +189,8 @@ def apply_drift(text, drift, base, root=None):
         start = move.get((r[0], r[1], r[2]))
         if start is None:
             continue
+        if m.start() < last:              # 反引号里包着链接：整段已按外层引用改过，里层那处不再重复拼（空切片会拼出乱码）
+            continue
         nums = "L%d" % start if r[1] == r[2] else "L%d-L%d" % (start, start + r[2] - r[1])
         out.append(text[last:m.start()])
         out.append("](%s#%s)" % (m.group(1), nums) if r[4] else "`%s:%s`" % (m.group(1), nums))
@@ -198,7 +202,8 @@ def apply_drift(text, drift, base, root=None):
 def stray_cards(root, wanted, ids):
     """卡片目录里不该在那里的卡 → (孤儿, 其余)。只认开头写着 kind: feature_card 的文件。
 
-    孤儿 = 登记表里已经没有这个功能，--write 时删；其余（功能还在但位置不对、没写 card:）只报不删。"""
+    孤儿 = 登记表里已经没有这个功能（只报不删：重命名过功能 id 的，卡是手写的，删了就没了）；
+    其余（功能还在但位置不对、没写 card:）也只报不删。"""
     base = Path(root) / CARDS_DIR
     orphans, others = [], []
     if not base.is_dir():

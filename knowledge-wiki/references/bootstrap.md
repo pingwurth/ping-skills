@@ -118,7 +118,7 @@ python3 "$KW" template --repo .             # 只看不写：模块 × 角色的
 python3 "$KW" render --repo .              # 逐文件出 diff
 ```
 
-会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 AGENTS.md 时加一行）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个建过一次就不再覆盖前两个；README 每次重生成）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标。
+会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 AGENTS.md 时加一行）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个每次都按当前配置重生成；想自己维护前两个，把文件第一行的抬头改掉，`render` 就不再碰它）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标（`KW` 写成 `$(HOME)/…`，不写本机绝对路径）。
 
 把 diff 给用户看，**停下等确认**，然后加 `--write`。
 

@@ -41,8 +41,8 @@ knowledge/
 ├── entries/                    entries.json + [tier/]<模块>/<组名>.md（生成；wiki.json 配了 tiers 才有 tier 一层）
 ├── cards/                     [tier/][模块/]<功能 id>.md（agent 写）+ evidence.json（指纹，脚本写）+ 问题清单.md（每批写卡发现的问题：脚本留位、agent 填）
 └── template/                  NOTES.md（人写）+ README.md、manifest.json、roles/<模块>/<角色>.tmpl（生成）
-openwiki/                      叙事层（OpenWiki 管理）+ INSTRUCTIONS.md（本技能给的定稿）
-.openwikiignore                本技能生成的忽略清单（建过一次归用户）
+openwiki/                      叙事层（OpenWiki 管理）+ INSTRUCTIONS.md（本技能给的定稿，跟着配置重生成）
+.openwikiignore                本技能生成的忽略清单（跟着 wiki.json 重生成；改了第一行的抬头就归用户，不再覆盖）
 .codegraph/  graphify-out/     本地索引，不入库
 ```
 

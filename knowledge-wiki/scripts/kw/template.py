@@ -134,8 +134,10 @@ def build_template(root, files, cfg, graph, groups, registry):
 
 
 def unroled_rows(unroled):
-    """没归角色的文件 → [(模块, 目录, [文件])]，文件多的目录在前。"""
-    return [(m, d, fs) for m in sorted(unroled) for d, fs in sorted(unroled[m].items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+    """没归角色的文件 → [(模块, 目录, [文件])]，文件多的目录在前——跨模块比。
+    控制台只列前 25 条、README 列前 150 条：先按模块名排的话，模块名靠后的大目录会被截掉，确认点 ④ 就看不见它们。"""
+    return sorted(((m, d, fs) for m, ds in unroled.items() for d, fs in ds.items()),
+                  key=lambda row: (-len(row[2]), row[0], row[1]))
 
 
 def _by_stack(roles):
@@ -296,7 +298,8 @@ def cmd_template(args):
     base = root / TEMPLATE_DIR
     mf = base / "manifest.json"
     try:                                   # 旧清单要在写新清单之前读：写在后面，读到的就是新的，过期产物永远删不掉
-        old = json.loads(mf.read_text(encoding="utf-8")).get("files", []) if mf.exists() else []
+        doc = json.loads(mf.read_text(encoding="utf-8")) if mf.exists() else {}
+        old = doc.get("files", []) if isinstance(doc, dict) else []
     except ValueError:
         old = []
     written = same = 0

@@ -18,8 +18,8 @@ from .entries import module_slug
 from .evidence import LABEL, apply_drift, evidence_of, inspect, load_evidence, stray_cards, text_hash
 from .findings import open_section, pending_findings
 from .stacks import open_context, pad
-from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, MISSING_NAME, IndexUnavailable,
-    KwError, entry_groups, read_exact, short_hash, stable_json, write_if_changed)
+from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
+    IndexUnavailable, KwError, entry_groups, read_exact, short_hash, stable_json, write_if_changed)
 
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
@@ -344,7 +344,8 @@ def cmd_cards(args):
             len(problems["uncovered"]), "、".join(problems["uncovered"][:20]),
             " …" if len(problems["uncovered"]) > 20 else ""))
     if orphans:
-        out.append("  孤儿卡 %d 张（登记表里已没有这个功能）：%s" % (len(orphans), "、".join(orphans[:10])))
+        out.append("  孤儿卡 %d 张（登记表里已没有这个功能，不自动删——重命名过功能 id 的把卡挪到新 id 下再改开头，"
+                   "确认无用的手工删）：%s" % (len(orphans), "、".join(orphans[:10])))
     if others:
         out.append("  位置不对或没写 card: 的卡 %d 张（只报不删，手工挪或补开头）：%s" % (len(others), "、".join(others[:10])))
     if unfilled:
@@ -378,6 +379,7 @@ def cmd_cards(args):
             text = apply_drift(text, drift, posixpath.dirname(f["card"]), root)
             write_if_changed(path, text)
             repaired += len(drift)
+            LINE_CACHE.clear()      # 同一轮里后面的卡可能引用这张刚改过的卡：不能拿旧行算指纹
         if state == "unstamped" or drift:
             evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
             stamped += state == "unstamped"
@@ -388,14 +390,8 @@ def cmd_cards(args):
         write_if_changed(root / EVIDENCE_NAME, stable_json(evidence))
     if fresh:
         open_section(root, fresh)
-    removed = []
-    for rel in orphans if not problems["uncovered"] else []:
-        # 登记表还有入口没归功能时不删：怕的是登记表被清空，卡被当成孤儿全删了
-        (root / rel).unlink()
-        removed.append(rel)
-    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处，删孤儿卡 %d 张%s%s。" % (
-        stamped, repaired, len(removed), "（孤儿卡先留着：登记表还有入口没归功能）" if orphans and not removed else "",
-        "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
+    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s。" % (
+        stamped, repaired, "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
     had = (root / MISSING_NAME).exists()
     write_missing(root, missing_rows(missing))
     out.append("缺卡清单：%s。" % ("%d 张，记在 %s" % (len(missing), MISSING_NAME) if missing

@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 from .stacks import load_registry
-from .util import (AGENTS_END, AGENTS_START, ENTRIES_NAME, KW_HOME, KwError, agents_pointer, bare_line, cr_to_lf, detect_host,
-    entry_groups, eol_of, gitignored, load_config, read_exact, read_text, repo_files, write_if_changed,)
+from .util import (AGENTS_END, AGENTS_START, DEFAULT_IGNORE, ENTRIES_NAME, KW_HOME, KwError, agents_pointer, bare_line,
+    cr_to_lf, detect_host, entry_groups, eol_of, gitignored, lang_of, load_config, matches, module_of, read_exact, read_text,
+    repo_files, write_if_changed,)
 
 
 MAKE_BLOCK_START = "# knowledge-wiki:start"
@@ -17,9 +18,19 @@ MAKE_BLOCK_START = "# knowledge-wiki:start"
 MAKE_BLOCK_END = "# knowledge-wiki:end"
 
 
+def _kw_make_ref():
+    """Makefile 里 kw.py 的写法。Makefile 是要提交的文件：技能装在家目录下就写 $(HOME)/…，别的机器、别的用户名也能用；
+    装在家目录之外只能写绝对路径。"""
+    kw = KW_HOME / "scripts" / "kw.py"
+    try:
+        return "$(HOME)/" + kw.relative_to(Path.home()).as_posix()
+    except (RuntimeError, ValueError):          # 认不出家目录，或技能不在家目录下
+        return kw.as_posix()
+
+
 MAKE_BLOCK = "\n".join([
     MAKE_BLOCK_START,
-    f"KW ?= {KW_HOME / 'scripts' / 'kw.py'}",
+    "KW ?= %s" % _kw_make_ref(),
     ".PHONY: wiki-doctor wiki-entries wiki-pages wiki-cards wiki-template wiki-stale",
     "wiki-doctor:",
     "\tpython3 $(KW) doctor --repo .",
@@ -65,6 +76,32 @@ def _replace_block(text, start, end, block):
     return text[:i] + block.rstrip("\n").replace("\n", eol) + text[j + len(end):]
 
 
+IGNORE_HEAD = "# knowledge-wiki 生成：这些路径不读、不写进 wiki"
+
+# kw 生成的两个文件。它们的抬头还在，就仍然归 kw：跟着 wiki.json 与入口索引重生成——
+# 否则改了忽略项之后新忽略项永远传不到 OpenWiki（.openwikiignore 是它唯一的忽略清单）。
+OWNED = (".openwikiignore", "openwiki/INSTRUCTIONS.md")
+
+
+def kw_owned(path, head):
+    """生成物还在不在 kw 手里：存在，且第一行仍是 kw 写下的抬头。用户改了抬头就归用户，不再覆盖。
+    只读第一行、宽松解码：存成了别的编码、读不出抬头（或读不了），也当作用户的——这类文件 render 不去动，更不该被它拦住。"""
+    try:
+        with open(str(path), "rb") as fh:
+            first = fh.readline(4096)
+    except OSError:
+        return False
+    return first.decode("utf-8", "replace").strip() == head
+
+
+def agents_block(root, cfg):
+    """当前版本的 AGENTS.md 路由块全文（带标记）：render 写的是它，体检比对的也是它。"""
+    host = cfg.get("host") or detect_host(root)
+    auto = ("托管在 GitHub：可以接 OpenWiki 官方的 GitHub Actions 工作流自动更新；本地仍以 `--refresh` 为准。"
+            if host == "github" else "托管不在 GitHub（%s）：没有官方 CI 可接，保鲜只在本地跑。" % host)
+    return _fill(_template("agents-block.md"), {"automation": auto})
+
+
 def plan_render(root, files, cfg):
     """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。"""
     host = cfg.get("host") or detect_host(root)
@@ -77,14 +114,13 @@ def plan_render(root, files, cfg):
     def put(rel, new):
         plan.append((rel, new))
 
-    def create_only(rel, new):       # 建过一次就归用户维护，不再覆盖
-        put(rel, None if (Path(root) / rel).exists() else new)
+    def own_or_create(rel, head, new):    # 抬头还是 kw 写的就重生成；用户改了抬头（None）就不动
+        p = Path(root) / rel
+        put(rel, None if (p.exists() and not kw_owned(p, head)) else new)
 
-    auto = ("托管在 GitHub：可以接 OpenWiki 官方的 GitHub Actions 工作流自动更新；本地仍以 `--refresh` 为准。"
-            if host == "github" else "托管不在 GitHub（%s）：没有官方 CI 可接，保鲜只在本地跑。" % host)
     agents = Path(root) / "AGENTS.md"
     old = read_exact(agents) if agents.exists() else ""
-    put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, _fill(_template("agents-block.md"), {"automation": auto})))
+    put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, agents_block(root, cfg)))
     cm = Path(root) / "CLAUDE.md"
     if cm.exists():
         text = read_exact(cm)
@@ -112,17 +148,17 @@ def plan_render(root, files, cfg):
     topics = ["- %s · %s：%d 个入口" % (st, m, n)
               for (st, m), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md") if (Path(root) / name).exists()]
-    create_only("openwiki/INSTRUCTIONS.md", _fill(_template("openwiki-INSTRUCTIONS.md"), {
+    instructions = _fill(_template("openwiki-INSTRUCTIONS.md"), {
         "language": cfg.get("language", "zh-CN"),
         "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),
         "modules": "、".join(m["path"] for m in mods if m.get("path") not in (".", "")) or "（单模块仓库）",
         "ignored": "、".join("`%s`" % g for g in cfg.get("ignore_globs", [])) or "（无）",
         "pitfalls": "、".join(pit) or "（暂无，写第一篇走查时补）",
         "topics": "\n".join(topics) or "（先跑 kw.py entries --write）",
-    }))
+    })
+    own_or_create("openwiki/INSTRUCTIONS.md", instructions.split("\n", 1)[0], instructions)
     if cfg.get("ignore_globs"):
-        create_only(".openwikiignore", "# knowledge-wiki 生成：这些路径不读、不写进 wiki\n"
-                    + "\n".join(cfg["ignore_globs"]) + "\n")
+        own_or_create(".openwikiignore", IGNORE_HEAD, IGNORE_HEAD + "\n" + "\n".join(cfg["ignore_globs"]) + "\n")
     walk = []
     kdir = Path(root) / "knowledge"
     for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
@@ -149,11 +185,16 @@ def cmd_render(args):
             raise KwError("没有 Makefile，无处加目标")
         old = read_exact(mk)
         plan.append(("Makefile", _replace_block(old, MAKE_BLOCK_START, MAKE_BLOCK_END, MAKE_BLOCK)))
-    out, n_new, n_chg, n_same = [], 0, 0, 0
+    out, n_new, n_chg, n_same, n_user = [], 0, 0, 0, 0
     for rel, new in plan:
         p = Path(root) / rel
-        old = read_exact(p) if p.exists() and new is not None else ""     # 不归我们动的文件（new 为 None）不去读：它是什么编码都不该拦住接线
-        if new is None or new == old:
+        if new is None:                      # 归用户维护的文件：不去读（它是什么编码都不该拦住接线），如实说没动
+            n_user += 1
+            continue
+        # kw 的生成物按字节比、宽松解码：它们的抬头还在 kw 手里，读不出编码也该被重生成
+        old = ((p.read_bytes().decode("utf-8", "replace") if p.exists() else "") if rel in OWNED
+               else (read_exact(p) if p.exists() else ""))
+        if new == old:
             n_same += 1
             continue
         created = not p.exists()
@@ -167,12 +208,13 @@ def cmd_render(args):
                 out.append("    " + line.replace("\t", "    <TAB>"))
             if len(diff) > 202:
                 out.append("    … 另 %d 行" % (len(diff) - 202))
+    untouched = "归用户维护、没动 %d 个。" % n_user if n_user else ""
     if args.write:
         for rel, new in plan:
             if new is not None:
                 write_if_changed(Path(root) / rel, new)
-        out.append("已写入：新增 %d，修改 %d，未变 %d。" % (n_new, n_chg, n_same))
+        out.append("已写入：新增 %d，修改 %d，未变 %d。%s" % (n_new, n_chg, n_same, untouched))
     else:
-        out.append("（未写文件；确认后加 --write。要加 Makefile 目标再加 --makefile。未变 %d 个。）" % n_same)
+        out.append("（未写文件；确认后加 --write。要加 Makefile 目标再加 --makefile。未变 %d 个。）%s" % (n_same, untouched))
     sys.stdout.write("\n".join(out) + "\n")
     return 0

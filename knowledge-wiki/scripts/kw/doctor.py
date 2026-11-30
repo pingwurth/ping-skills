@@ -13,9 +13,11 @@ from .codegraph import open_graph
 from .cards import cards_summary
 from .evidence import LABEL
 from .stale import openwiki_stale
-from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, IndexUnavailable,
-    TEMPLATE_DIR, KwError, agents_pointer, entry_groups, gitignored, read_exact, read_text, repo_files, repo_root, run,
-    stable_json,)
+from .render import OWNED, agents_block, plan_render
+from .stacks import _width, pad
+from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, IndexUnavailable,
+    TEMPLATE_DIR, KwError, agents_pointer, cr_to_lf, detect_host, entry_groups, gitignored, load_config, read_exact, read_text,
+    repo_files, repo_root, run, stable_json,)
 
 
 LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -29,11 +31,21 @@ def _loose(text):
     return re.sub(r"[\s\-_]", "", text.lower())
 
 
+def _fence_state(fence, raw):
+    """围栏状态走一步：开的围栏只能被「不短于它」的反引号串关上——四反引号块里记着 ``` 示例的，
+    按老写法每行一翻，从那里到文件尾的链接全被当成围栏里的跳过。→ 新的 (fence_len, 已切换?)"""
+    s = raw.lstrip()
+    run = len(s) - len(s.lstrip("`")) if s.startswith("`") else 0
+    if run >= 3 and (fence == 0 or run >= fence):
+        return (0 if fence else run), True
+    return fence, False
+
+
 def md_headings(path):
-    out, fence = [], False
+    out, fence = [], 0
     for raw in read_text(path).split("\n"):
-        if raw.lstrip().startswith("```"):
-            fence = not fence
+        fence, tog = _fence_state(fence, raw)
+        if tog:
             continue
         if fence:
             continue
@@ -55,10 +67,10 @@ def check_links(root, rel_dirs):
         elif p.is_dir():
             files += sorted(x for x in p.rglob("*.md") if "/.claims/" not in x.as_posix())
     for f in sorted(set(files)):
-        fence = False
+        fence = 0
         for no, raw in enumerate(read_text(f).split("\n"), 1):
-            if raw.lstrip().startswith("```"):
-                fence = not fence
+            fence, tog = _fence_state(fence, raw)
+            if tog:
                 continue
             if fence:
                 continue
@@ -117,7 +129,7 @@ def doctor(root, preflight=False, at=None):
 
     need(has_tool("git"), "git", "未安装 git")
     need(has_tool("codegraph"), "codegraph", "未安装：curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh")
-    need(has_tool("graphify"), "graphify", "未安装：uv tool install graphifyy")
+    need(has_tool("graphify"), "graphify", "未安装：uv tool install graphify")
     ow = has_tool("openwiki")
     need(ow, "openwiki", "未安装：npm i -g openwiki（需 Node >= 22.22）")
     if ow:
@@ -160,28 +172,48 @@ def doctor(root, preflight=False, at=None):
     if (groups or pages) and not broken:      # 读坏了只留「再生成」一张药方：pages --write 对坏索引自己也进不去
         add("ok" if want == have else "warn", "入口索引",
            "%d 张" % len(pages) if want == have else "索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want), len(have)))
+    if cfg.exists() and not broken:         # kw 的两个生成物（抬头还在 kw 手里）跟着 wiki.json 与入口索引走：改了没重跑 render 就是漂移
+        try:                                 # 手改坏的配置这里不替 render 报错（它自己会报）：体检只管自己这几行
+            plan = dict(plan_render(root, [], load_config(root)))
+        except (KwError, AttributeError, IndexError, KeyError, TypeError, ValueError):
+            plan = {}
+        for rel in OWNED:
+            p, new = Path(root) / rel, plan.get(rel)
+            if new is not None and p.is_file() and p.read_bytes() != new.encode("utf-8"):
+                add("warn", rel, "落后于当前配置（改了 wiki.json 或入口之后没重跑 render）：kw.py render --write")
     tpl = Path(root) / TEMPLATE_DIR
     mf = tpl / "manifest.json"
     if mf.exists():
         try:
-            listed = json.loads(mf.read_text(encoding="utf-8")).get("files", [])
+            doc = json.loads(mf.read_text(encoding="utf-8"))
+            listed = doc.get("files", []) if isinstance(doc, dict) else None
         except ValueError:
             listed = None
         if listed is None:
-            add("fail", "代码模板 manifest", "不是合法 JSON")
+            add("fail", "代码模板 manifest", "不是合法 JSON（或不是对象）")
         else:
             lost = [r for r in listed if not (Path(root) / r).is_file()]
             add("ok" if not lost else "warn", "代码模板",
                "%d 个产物" % len(listed) if not lost else "有 %d 个产物不在盘上：kw.py template --write" % len(lost))
     else:
         add("skip", "代码模板", "未生成：kw.py template --write")
+    stale_gen = []                             # 生成物是旧版引擎写的（版本号对不上）：各层的规则可能变了，重生成一遍才对得上当前引擎
+    for label, path, fix in (("入口索引", entries, "kw.py entries --write、pages --write"),
+                             ("代码模板", mf, "kw.py template --write")):
+        if not path.is_file():
+            continue
+        m = re.search(r'"kw_version":\s*"([^"]+)"', read_text(path))
+        if m and m.group(1) != KW_VERSION:
+            stale_gen.append("%s是 kw %s 写的：%s" % (label, m.group(1), fix))
+    if stale_gen:
+        add("warn", "引擎版本", "当前引擎是 kw %s；%s" % (KW_VERSION, "；".join(stale_gen)))
     try:
         cards = cards_summary(root, groups)
     except KwError as e:
         add("fail", "知识卡片", str(e))
     else:
         if cards is None:
-            add("skip", "知识卡片", "未启用：kw.py cards --repo . --write 生成默认登记表")
+            add("skip", "知识卡片", "还没登记功能：kw.py cards 看默认提议；功能怎么切要用户点了头（引导流程的确认点 ③）再 --write 落盘")
         else:
             total, counts, uncovered, unfilled, missing = cards
             todo = ["%s %d" % (LABEL[k], counts[k]) for k in LABEL if k not in ("fresh", "missing") and counts.get(k)]
@@ -206,11 +238,12 @@ def doctor(root, preflight=False, at=None):
         status = info["last"].get("status", "")
         add("ok" if status not in ("interrupted", "failed") else "warn", "OpenWiki",
            "上次状态 %s" % (status or "未知") if status not in ("interrupted", "failed") else "上次运行是 %s：需要重跑更新" % status)
-        add("ok" if not info["stale"] else "warn", "叙事层证据",
-           "没有过期页" if not info["stale"] else "%d / %d 条证据已变：%d 页要重写"
-           % (info["stale"], info["evidence"], sum(1 for p in pages if p["stale"])))
+        state = [] if not info["stale"] else ["%d / %d 条证据已变：%d 页要重写" % (info["stale"], info["evidence"], sum(1 for p in pages if p["stale"]))]
+        if info.get("unsupported"):
+            state.append("%d 条证据的指纹格式不认识（没比对）" % info["unsupported"])
+        add("ok" if not state else "warn", "叙事层证据", "没有过期页" if not state else "、".join(state))
     else:
-        add("skip", "OpenWiki", "openwiki/ 不存在：叙事层还没建")
+        add("skip", "OpenWiki", info["why"] + "：叙事层还没建")
     add("ok" if (Path(root) / "graphify-out" / "graph.json").exists() else "skip", "地图",
        "" if (Path(root) / "graphify-out" / "graph.json").exists() else "未建：graphify extract --code-only")
     texts, unreadable = {}, {}
@@ -225,13 +258,35 @@ def doctor(root, preflight=False, at=None):
         gi = [gitignored(root, e) for e in (".codegraph/", "graphify-out/")]
         add("ok" if all(gi) else "warn", ".gitignore", "" if all(gi) else "缺 .codegraph/ 或 graphify-out/：kw.py render --write")
     ag = texts.get("AGENTS.md", "")
+    pos = -1
     if not (Path(root) / "AGENTS.md").exists() or "AGENTS.md" in texts:
         pos = ag.find(AGENTS_START)
         if pos >= 0 and ag.find(AGENTS_END, pos + len(AGENTS_START)) < 0:    # 与 render 同一条判定：有 start、后面没 end，render 会拒绝写入
             add("fail", "AGENTS.md 路由块", "有 start 却没有 end 标记（被手改坏了）：render 会拒绝写入，先手工补上 end 标记")
+        elif pos < 0:
+            add("warn", "AGENTS.md 路由块", "缺 knowledge-wiki 路由块：kw.py render --write")
         else:
-            add("ok" if pos >= 0 else "warn", "AGENTS.md 路由块",
-               "" if pos >= 0 else "缺 knowledge-wiki 路由块：kw.py render --write")
+            # 光有标记不够：合并过 knowledge-card 的旧仓库块里还路由到已删除的技能，标记齐全也照样 ok 就骗人了
+            end = ag.find(AGENTS_END, pos)
+            cur = cr_to_lf(ag[pos:end + len(AGENTS_END)])
+            try:
+                want = cr_to_lf(agents_block(root, load_config(root) if cfg.exists() else {}))
+            except KwError:
+                want = None                      # 模板/配置读不了：这条留给别的检查项报，这里不说瞎话
+            add("ok" if want is None or cur.strip() == want.strip() else "warn", "AGENTS.md 路由块",
+               "" if want is None or cur.strip() == want.strip()
+               else "路由块内容与当前版本的模板不一致（技能升级过或手改过，可能还路由到旧入口）：kw.py render --write")
+    # 接线悬空：路由块自己没毛病，它指向的层却不在（删过 knowledge/ 或 openwiki/ 的半成品仓库）——
+    # 新会话照着 AGENTS.md 走会被指到空处，别的检查项只说得出「缺入口索引」，说不出这件事
+    gone = ((["knowledge/entries/"] if pos >= 0 and not entries.exists() else [])
+            + (["openwiki/"] if "<!-- OPENWIKI:START -->" in ag and not info["exists"] else []))
+    if gone:
+        add("warn", "AGENTS.md 指向不存在的层",
+            "AGENTS.md 里有路由块，%s 却不在：新会话会被指到空处——接着走完引导流程，或先把对应的块删掉" % "、".join(gone))
+    wf = Path(root) / ".github/workflows/openwiki-update.yml"
+    if wf.is_file() and detect_host(root) != "github":     # OpenWiki 一 init 就写这份定时工作流，不管仓库托管在哪
+        add("warn", "OpenWiki 定时工作流",
+           "托管不在 GitHub，.github/workflows/openwiki-update.yml 不会触发：删掉它，保鲜走本地 /knowledge-wiki --refresh")
     cm = texts.get("CLAUDE.md")
     if cm is not None:                        # 指针没接上，新会话不会被路由到 AGENTS.md：别的检查项都发现不了
         add("ok" if agents_pointer(cm) else "warn", "CLAUDE.md 指针",
@@ -240,7 +295,8 @@ def doctor(root, preflight=False, at=None):
     wired = False
     if mcp.exists():
         try:
-            wired = "codegraph" in json.loads(mcp.read_text(encoding="utf-8")).get("mcpServers", {})
+            doc = json.loads(mcp.read_text(encoding="utf-8"))
+            wired = isinstance(doc, dict) and "codegraph" in doc.get("mcpServers", {})
         except ValueError:
             pass
     add("ok" if wired else "skip", "项目 MCP（codegraph）", "" if wired else ".mcp.json 里没有 codegraph：新会话里若看不到 codegraph_explore 再加")
@@ -259,9 +315,10 @@ def cmd_doctor(args):
     if args.json:
         sys.stdout.write(stable_json({"rows": rows, "links": findings}))
         return 1 if any(r[0] == "fail" for r in rows) else 0
-    out = []
+    # 名称列按显示宽度对齐（中日韩字符算 2——按字符数补位的话带中文的行会短一截），列宽跟最长的一行走，长名称不再顶破
+    out, width = [], max([22] + [_width(name) for _, name, _ in rows])
     for st, name, detail in rows:
-        out.append("  [%s] %-22s %s" % ({"ok": " ok ", "warn": "warn", "fail": "FAIL", "skip": " -- "}[st], name, detail))
+        out.append("  [%s] %s %s" % ({"ok": " ok ", "warn": "warn", "fail": "FAIL", "skip": " -- "}[st], pad(name, width), detail))
     for f in findings[:40]:
         out.append("    %s:%d  %s  （%s）" % (f["file"], f["line"], f["url"], f["hint"]))
     if len(findings) > 40:

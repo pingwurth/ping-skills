@@ -1,5 +1,6 @@
 {
   "id": "ts-vue",
+  "side": "client",
   "display": "TS/JS · Vue",
   "detect": [
     {

@@ -11,7 +11,7 @@ description: >-
   "初始化 wiki", "给这个仓库做 onboarding", "生成入口索引", "生成代码模板/脚手架", "更新 wiki",
   "保鲜", "wiki 体检", "未归类文件", "补注", "生成知识卡片", "写知识卡片", "给 X 写张卡",
   "重写 X 的卡片", "补卡", "这张卡过期了".
-argument-hint: "[path] [help] [--refresh|--doctor|--map] [--card <功能…>] [--entry <路径…>] [--template <路径…>]"
+argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <功能…>] [--entry <路径…>] [--template <路径…>]"
 ---
 
 # /knowledge-wiki
@@ -36,6 +36,7 @@ argument-hint: "[path] [help] [--refresh|--doctor|--map] [--card <功能…>] [-
 | 用户说 | 做什么 |
 |---|---|
 | 新仓库、搭知识库、初始化（无参数） | 走「引导流程」，八个确认点逐个停 |
+| 裸参数一个词（不是已存在的目录） | 当作功能 id：`$KW resolve <词>` 认得出就走「写卡」（与 `--card` 同一条路）；是已存在的目录才按 `[path]` 走引导/体检 |
 | `--refresh`、更新 wiki、保鲜 | 走 [references/refresh.md](references/refresh.md) |
 | `--doctor`、体检 | 跑 `$KW doctor`，按表逐项说明并提议修法，不动手 |
 | `--map`、地图 | 重建 Graphify 地图并对照叙事页，见 refresh.md |

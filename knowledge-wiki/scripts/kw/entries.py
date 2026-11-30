@@ -558,10 +558,10 @@ def _assign_pages(groups):
     for g in groups:
         mod = g["module"].rstrip("/")
         base = g["_base"]
+        if base == g["file"] and "." in base.rsplit("/", 1)[-1]:
+            base = base.rsplit(".", 1)[0]     # 去扩展名要趁 base 还是仓库相对的全路径：切完模块前缀就再也对不上 g["file"] 了
         if mod and mod != "." and base.startswith(mod + "/"):
             base = base[len(mod) + 1:]
-        if base == g["file"] and "." in base.rsplit("/", 1)[-1]:
-            base = base.rsplit(".", 1)[0]
         g.pop("_base", None)
         used.setdefault((module_slug(g["module"]), safe_name(base.replace("/", "."), 90) or "unnamed"), []).append(g)
     for (mslug, name), lst in used.items():

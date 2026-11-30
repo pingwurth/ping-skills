@@ -1,5 +1,6 @@
 {
   "id": "vue-uniapp",
+  "side": "client",
   "display": "Vue · uni-app",
   "detect": [
     {

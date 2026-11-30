@@ -150,7 +150,8 @@ def _method_body(chars, i, emit):
 
 
 def _callback_edits(lines, s, e, lang, unit, skip=frozenset(), obj_methods=False):
-    """回调与匿名函数的函数体：TS 的 `=> {` / `function (`，Java 的 `-> {`，Go 的 `func(`。
+    """回调与匿名函数的函数体：TS 的 `=> {` / `function (`，Java 的 `-> {`，Go 的 `func(`，
+    Kotlin 的尾随 / 实参 lambda（`route("/x") { … }`），Rust 的块体闭包（`|x| {`、`|| {`）。
 
     obj_methods（单文件组件用）：再管选项对象里的方法 `deptName(val) {…}`、`data: () => ({…})`——
     索引不给它们建节点，watch、computed 里的逻辑会原样留下。
@@ -159,8 +160,8 @@ def _callback_edits(lines, s, e, lang, unit, skip=frozenset(), obj_methods=False
     skip 里是已建节点函数自己的函数体括号位置，留给节点处理（容器函数要保留装配结构）。
     返回 [(起始行, 结束行, 新行)]，可能嵌套，由调用方去重。
     """
-    marks = {"ts": ("=>", "function"), "java": ("->",), "go": ("func(",)}.get(lang, ())
-    if not marks:
+    marks = {"ts": ("=>", "function"), "java": ("->",), "go": ("func(",), "kotlin": ("->",)}.get(lang, ())
+    if not marks and lang != "rust":
         return []
     chars = [(li, col, c) for li, col, c in code_chars(lines, s, e, lang) if not c.isspace()]
     edits = []
@@ -169,7 +170,7 @@ def _callback_edits(lines, s, e, lang, unit, skip=frozenset(), obj_methods=False
         if (li, col) in skip:
             return
         close = match_brace(lines, li, col, e, lang)
-        if close and close[0] > li:
+        if close and close[0] >= li:      # 单行的回调体也一样去（apply(plugin) { BIZ }），不只是跨行的
             edits.append((li, close[0] + 1,
                           _block_replacement(lines, (li, col, close[0], close[1]), lang, unit)))
 
@@ -198,7 +199,28 @@ def _callback_edits(lines, s, e, lang, unit, skip=frozenset(), obj_methods=False
                 i = _scan_params(chars, i + 1, emit)
         elif "func(" in marks and sig.endswith("func("):
             i = _scan_params(chars, i, emit)
+        elif lang == "kotlin" and c == "{" and i >= 2:
+            # 尾随 lambda 与实参 lambda：{ 直接跟在 ( 或 , 后、或跟在一次调用的 ) 后（route("/x") { … }）；
+            # if/for/while/when/catch 的 ) { 不是 lambda
+            j = i - 2
+            if chars[j][2] in "(,=" or (chars[j][2] == ")" and _after_call(chars, j)):
+                emit(chars[i - 1][0], chars[i - 1][1])
+        elif lang == "rust" and c == "|" and i < n and chars[i][2] == "{":
+            # 闭包的参数表收在 |…|：紧跟 { 的那根竖线是参数表的右边界（|x| {、|| {、move |x| { 都算）
+            emit(chars[i][0], chars[i][1])
     return edits
+
+
+def _after_call(chars, j):
+    """chars[j] 是 ')'：它的参数表前是一次调用（词），不是 if/for/while/when/catch 的条件括号。"""
+    depth, k = 1, j - 1
+    while k >= 0 and depth:
+        depth += (chars[k][2] == ")") - (chars[k][2] == "(")
+        k -= 1
+    w = k
+    while w >= 0 and re.match(r"[\w$]", chars[w][2]):
+        w -= 1
+    return "".join(x[2] for x in chars[w + 1:k + 1]) not in ("if", "for", "while", "when", "catch")
 
 
 def _in_args(chars, k):
@@ -421,8 +443,8 @@ def _vue_edits(lines, blocks, nodes):
             edits.append((a + 1, b, [indent_of(lines[a + 1]) + stub]))
     lost = set()
     for tag, a, b in blocks:
-        if tag == "script" and b > a:
-            more, gone = _vue_drops(lines, a + 1, b, {n.start - 1 for n in nodes if n.kind in FUNC_KINDS})
+        if tag == "script" and b > a + 1:      # b 是 </script> 那一行本身：不进语句扫描，否则闭合标签被当语句丢掉
+            more, gone = _vue_drops(lines, a + 1, b - 1, {n.start - 1 for n in nodes if n.kind in FUNC_KINDS})
             edits += more
             lost |= gone
     return edits, lost
@@ -479,7 +501,7 @@ def skeletonize(root, path, graph, lang, ctx, container_ids=frozenset()):
             replaced += 1
         edits.append((a, b, new))
         covered = n.end - 1
-    if lang in ("ts", "java", "go", "vue"):
+    if lang in ("ts", "java", "go", "vue", "kotlin", "rust"):
         # 建了节点的函数，自己的函数体括号不能被回调扫描再碰一次（容器函数要保留装配结构）
         openers = set()
         for n in graph.by_file.get(path, ()):

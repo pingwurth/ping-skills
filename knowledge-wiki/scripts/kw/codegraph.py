@@ -81,6 +81,12 @@ class Graph(object):
         for s, t, k in cur.execute(q):
             if t not in self.nodes:
                 continue
+            if k == "references":                      # route→方法 的边：源是路由节点，可能没进 nodes
+                if s in self.nodes:
+                    self.route_ref[s] = t
+                continue
+            if s not in self.nodes:
+                continue    # 源被过滤（import / 空路径）的边留在这里，消费者按图索骥就是裸 KeyError
             if k == "calls":
                 self.calls.setdefault(s, set()).add(t)
                 self.callers.setdefault(t, set()).add(s)
@@ -88,8 +94,6 @@ class Graph(object):
                 self.instantiates.setdefault(t, set()).add(s)
             elif k in ("extends", "implements"):
                 self.extends.setdefault(s, []).append(t)
-            elif s in self.nodes:
-                self.route_ref[s] = t
         for path, lang, gen in cur.execute("select path, language, generated from files"):
             self.files[path] = (lang or "", bool(gen))
         for k, v in cur.execute("select key, value from project_metadata"):
