@@ -81,6 +81,15 @@
       ]
     },
     {
+      "id": "convert",
+      "display": "对象转换（Convert）",
+      "match": [
+        {
+          "suffix": ".*Convert$"
+        }
+      ]
+    },
+    {
       "id": "mapper",
       "display": "Mapper / Repository",
       "match": [
@@ -176,6 +185,14 @@
   "entries": [
     {
       "kind": "http_route",
+      "source": "feign",
+      "node_kinds": [
+        "method"
+      ],
+      "group_by": "class"
+    },
+    {
+      "kind": "http_route",
       "source": "route",
       "group_by": "class",
       "fallback": {
@@ -236,6 +253,20 @@
         "pattern": "@SpringBootApplication\\b",
         "trigger": "@SpringBootApplication"
       }
+    },
+    {
+      "kind": "event_listener",
+      "source": "override",
+      "file_glob": [
+        "**/*Listener.java",
+        "**/*Job.java",
+        "**/*Resource.java",
+        "**/*Scheduler.java"
+      ],
+      "node_kinds": [
+        "method"
+      ],
+      "group_by": "class"
     },
     {
       "kind": "grpc_method",

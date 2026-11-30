@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.1"
+KW_VERSION = "0.3.3"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -357,7 +357,8 @@ def load_config(root):
         if not isinstance(cfg["tiers"], list):
             bad("tiers", "列表（每项是 {\"id\", \"display\", \"match\"}）")
         for i, t in enumerate(cfg["tiers"]):
-            if not isinstance(t, dict) or not isinstance(t.get("id", "misc"), str):
+            if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t.get("id"):
+                # id 是必写的键：漏了它 tier_of 会归进兜底的 "misc"、tier_ids 却算出 None，两边的目录对不上
                 raise KwError("%s 的 tiers 第 %d 项要是对象（如 {\"id\": \"frontend\", \"display\": \"前端\", \"match\": [\"ui\", \"ui/**\"]}），"
                               "现在是 %s" % (CONFIG_NAME, i + 1, shown(t)))
             if isinstance(t.get("match"), str):        # 写成单个 glob 也认：与 ignore_globs、登记表里的 glob 同一口径
@@ -374,7 +375,7 @@ def entry_groups(root):
         doc = json.loads((Path(root) / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         raise KwError("%s 读不了，先运行 kw.py entries --write 重生成：%s" % (ENTRIES_NAME, e))
-    groups = doc.get("groups", []) if isinstance(doc, dict) else None
+    groups = doc.get("groups") if isinstance(doc, dict) else None      # 缺 groups 键与 groups 不是列表是同一类手改坏：都走下面的重生成报错，不静默当空表
     if groups is None or not isinstance(groups, list):
         raise KwError("%s 里 groups 要是列表，先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
     if any(not _shaped(g, GROUP_SHAPE) or not isinstance(g.get("tier"), (str, type(None))) or not g["entries"]

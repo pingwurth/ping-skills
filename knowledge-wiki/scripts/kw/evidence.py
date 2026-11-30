@@ -20,6 +20,10 @@ LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d+)(?:-L?(\d+))?\)")
 
 CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
 
+# 紧挨在链接前面、文字里带着行号的方括号：[文件:L起-L止、[文件:L起 或 [L起-L止（卡片模板把行号写了两遍）。
+# 链接的匹配从 ] 开始，所以这里给的文本止于 ] 之前——不带右括号。第 1 组是带冒号的「文件名:」，只有行号时没有
+LABEL_NUMS = re.compile(r"\[((?:[^\[\]\n]*?):)?L(\d+)(?:-L?(\d+))?$")
+
 # 行数 × 行段超过这个数就不逐窗口找漂移了（见 find_window）
 WINDOW_CAP = 4 * 10 ** 6
 
@@ -186,7 +190,7 @@ def inspect(root, rel, fid, record):
 
 def apply_drift(text, drift, base, root=None):
     """把漂移的行号改到原文现在所在的位置。按出现的位置逐处改：同一行段的链接与反引号两种写法都改到，
-    两条证据前后互换时也不会把刚改好的那一处再改回去。root 要与 inspect 用的同一个：路径怎么还原得两边一致。"""
+    链接文字里重复了一遍的行号也改到；两条证据前后互换时也不会把刚改好的那一处再改回去。root 要与 inspect 用的同一个：路径怎么还原得两边一致。"""
     move = {(r[0], r[1], r[2]): start for r, start in drift}
     out, last = [], 0
     for m, r in _refs(text, base, root):
@@ -195,12 +199,47 @@ def apply_drift(text, drift, base, root=None):
             continue
         if m.start() < last:              # 反引号里包着链接：整段已按外层引用改过，里层那处不再重复拼（空切片会拼出乱码）
             continue
-        nums = "L%d" % start if r[1] == r[2] else "L%d-L%d" % (start, start + r[2] - r[1])
-        out.append(text[last:m.start()])
+        nums = _nums(start, start + r[2] - r[1])
+        head = text[last:m.start()]
+        lm = LABEL_NUMS.search(head) if r[4] else None
+        if lm and int(lm.group(2)) == r[1] and int(lm.group(3) or r[1]) == r[2]:
+            # 卡片模板的写法把行号写了两遍：[文件:L起-L止](路径#L起-L止)。只改锚点的话卡面上留着旧行号，
+            # 状态却是「新鲜」。文字里的行号就是这条证据的旧行号才改——引的是别处行号的不动。
+            # lm.end() 之后的文本要接回去：$ 锚在行尾换行之前，标签与链接之间折了行的，不接就丢了那个换行
+            head = head[:lm.start()] + "[" + (lm.group(1) or "") + nums + head[lm.end():]      # 右括号在后面的替换串里
+        out.append(head)
         out.append("](%s#%s)" % (m.group(1), nums) if r[4] else "`%s:%s`" % (m.group(1), nums))
         last = m.end()
     out.append(text[last:])
     return "".join(out)
+
+
+def heal_labels(text, base, root=None):
+    """旧引擎修行号漂移时只改了锚点、没改链接文字：卡面上写着旧行号，状态却是「新鲜」。
+    把链接文字里与锚点对不上的行号改成锚点里的（锚点是以现在为准的）。→ (新文本, 改了几处)
+
+    只认模板写法的标签：纯行号 [L2-L3]，或文件名与锚点文件对得上的 [a.rs:L2-L3]。前缀是别的文字的
+    （[历史位置:L9]）是有意的交叉引用——apply_drift 对同一种写法也是不动的（「引的是别处行号的不动」），
+    这里不能把它当成旧引擎的漏改。"""
+    out, last, n = [], 0, 0
+    for m, r in _refs(text, base, root):
+        if not r[4] or m.start() < last:
+            continue
+        head = text[last:m.start()]
+        lm = LABEL_NUMS.search(head)
+        pre = (lm.group(1) or "") if lm else ""
+        template_shape = not pre or pre.endswith(posixpath.basename(r[0]) + ":")
+        if lm and template_shape and lm.group(0) != "[" + pre + _nums(r[1], r[2]):
+            head, n = head[:lm.start()] + "[" + pre + _nums(r[1], r[2]) + head[lm.end():], n + 1
+        out.append(head)
+        out.append(text[m.start():m.end()])
+        last = m.end()
+    out.append(text[last:])
+    return "".join(out), n
+
+
+def _nums(start, end):
+    return "L%d" % start if start == end else "L%d-L%d" % (start, end)
 
 
 def stray_cards(root, wanted, ids):

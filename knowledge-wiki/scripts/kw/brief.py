@@ -14,47 +14,82 @@ from .scan import node_doc
 from .util import (FUNC_KINDS, KW_HOME, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
 
 
-def upstream(root, files, cfg, graph, names, own, cap=8):
-    """上游调用点：入口名在别的文件里出现在哪，所在函数又被谁调用（沿索引的 calls 边往上 call_depth - 1 层）。
+UI_LANGS = ("vue", "tsx", "jsx", "ts", "js")       # 路由串只到前端的源文件里搜
+CALLER_CAP = 3      # brief 里每一处上游调用点最多带几个调用方（原来带 12 个，大仓库里一行上千个字符）
+TEST_CAP = 5        # 「测试里另有 N 处」最多列几个测试文件（原来全列，大仓库里一行列几百个）
 
-    → ({入口名: [(文件, 行, 所在函数, [(调用方文件, 调用方符号)], 调用方总数)]}, {入口名: {测试文件: 处数}})
-    入口名是跨进程边界的线索（`invoke("命令名")`、路由路径字面量），只是起点，不是结论。"""
+
+def upstream(root, files, cfg, graph, names, own, cap=8, scope=None, routes=(), seeds=None):
+    """上游调用点：入口名在别的文件里出现在哪，所在函数又被谁调用（沿可信的调用边往上 call_depth - 1 层）。
+
+    → ({入口名或路由串: [(文件, 行, 所在函数, [(调用方文件, 调用方符号)], 调用方总数)]}, {入口名: {测试文件: 处数}})
+    入口名是跨进程边界的线索（`invoke("命令名")`、路由路径字面量），只是起点，不是结论。
+    scope：入口所在的工程（顶层目录）——名字只在它里面的文件里找。多模块的仓库里同名方法成百上千
+    （createUser、execute、convertList），不限范围的话一节的命中全是别的模块的同名方法，真正的调用方淹没在里面。
+    routes：HTTP 入口的路径串，到前端源文件里搜——前端调用方跟后端不在一个工程，按名字搜不到。
+    seeds：{入口名: [处理函数的节点 id]}——沿调用边真正调到入口的文件，不管在哪个工程都算（跨服务的 Feign 调用方）。"""
     names = sorted({n for n in names if n})
-    if not names:
+    routes = sorted({r for r in routes if r})
+    seeds = seeds or {}
+    if not names and not routes and not seeds:
         return {}, {}
-    rx = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(n) for n in names))
+    rx = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(n) for n in names)) if names else None
+    rrx = re.compile("|".join(re.escape(r) for r in routes)) if routes else None
     depth = max(0, call_depth(cfg) - 1)
     hits, tests = {}, {}
+
+    def callers_of(node):
+        """node 沿可信的调用边往上 depth 层的调用方 → [(文件, 行, 符号)]。"""
+        callers, frontier, seen = [], ([node.id] if node is not None else []), set()
+        if node is not None:
+            seen.add(node.id)
+        for _ in range(depth):
+            nxt = []
+            for nid in frontier:
+                for src in sorted(graph.callers.get(nid, ())):
+                    if src in seen or src not in graph.nodes or matches(graph.nodes[src].path, TEST_GLOBS):
+                        continue
+                    seen.add(src)
+                    nxt.append(src)
+                    callers.append((graph.nodes[src].path, graph.nodes[src].start, graph.nodes[src].name))
+            frontier = nxt
+        return callers
+
     for f in files:
         test_file = matches(f, TEST_GLOBS)    # 测试文件不走 usable（它把测试排除在外）：入口名在测试里的出处另算一类线索
         if f in own or lang_of(f) is None or not (test_file or usable(f, cfg, graph)):
             continue
+        near = not scope or f.split("/", 1)[0] in scope
+        by_name = rx is not None and near                # 名字只在这个功能所在的工程里找；别的工程里的同名方法、测试都是噪声
+        by_route = rrx is not None and not test_file and lang_of(f) in UI_LANGS
+        if not by_name and not by_route:
+            continue
         for i, line in enumerate(file_lines(root, f)):
-            for name in set(rx.findall(line)):
-                if test_file:
-                    tests.setdefault(name, {}).setdefault(f, set()).add(i + 1)
-                else:
-                    hits.setdefault(name, []).append((f, i + 1))
+            if by_name:
+                for name in set(rx.findall(line)):
+                    if test_file:
+                        tests.setdefault(name, {}).setdefault(f, set()).add(i + 1)
+                    else:
+                        hits.setdefault(name, []).append((f, i + 1))
+            if by_route:
+                for r in set(rrx.findall(line)):
+                    hits.setdefault(r, []).append((f, i + 1))
+    for name, ids in seeds.items():                 # 沿可信的调用边真正调到入口的：不限工程
+        for nid in ids:
+            for src in sorted(graph.callers.get(nid, ())):
+                n = graph.nodes.get(src)
+                if n is None or n.path in own or matches(n.path, TEST_GLOBS):
+                    continue
+                if all(f != n.path or ln != n.start for f, ln in hits.get(name, [])):
+                    hits.setdefault(name, []).append((n.path, n.start))
     out = {}
-    for name in names:
+    for key in names + [r for r in routes if r not in names]:
         rows = []
-        for f, ln in sorted(hits.get(name, []))[:cap]:
+        for f, ln in sorted(hits.get(key, []))[:cap]:
             node = graph.enclosing(f, ln, FUNC_KINDS) if graph is not None else None
-            callers, frontier, seen = [], ([node.id] if node is not None else []), set()
-            if node is not None:
-                seen.add(node.id)
-            for _ in range(depth):
-                nxt = []
-                for nid in frontier:
-                    for src in sorted(graph.callers.get(nid, ())):
-                        if src in seen or src not in graph.nodes or matches(graph.nodes[src].path, TEST_GLOBS):
-                            continue
-                        seen.add(src)
-                        nxt.append(src)
-                        callers.append((graph.nodes[src].path, graph.nodes[src].name))
-                frontier = nxt
-            rows.append((f, ln, node.name if node is not None else "", callers[:12], len(callers)))
-        out[name] = rows
+            callers = callers_of(node)
+            rows.append((f, ln, node.name if node is not None else "", callers[:CALLER_CAP], len(callers)))
+        out[key] = rows
     return out, {n: {f: len(v) for f, v in by.items()} for n, by in tests.items()}
 
 
@@ -99,10 +134,20 @@ def brief(root, files, cfg, graph, features, feat, problems):
                                                  doc.replace("|", "\\|") or "—", e["file"], e["line"]))
     own = {e["file"] for _, e in feat["picked"]}
     names = [e["handler"].rsplit("::", 1)[-1] for _, e in feat["picked"]]
-    up, tests = upstream(root, files, cfg, graph, names, own)
+    where = {graph.nodes[e["handler_id"]].path for _, e in feat["picked"] if e["handler_id"] in graph.nodes} | own
+    scope = {p.split("/", 1)[0] for p in where if "/" in p} or None          # 入口所在的工程：名字只在它里面找
+    # 只搜带前缀的路径（至少两段）：应用端路由的触发词只有方法路径（GET /select），太短，前端里到处都是
+    routes = [m.group(1) for _, e in feat["picked"] for m in [re.search(r"\S+ (/[^ ]+)$", e["trigger"])]
+              if m and m.group(1).count("/") >= 2]
+    seeds = {}
+    for _, e in feat["picked"]:
+        if e["handler_id"] in graph.nodes:
+            seeds.setdefault(e["handler"].rsplit("::", 1)[-1], []).append(e["handler_id"])
+    up, tests = upstream(root, files, cfg, graph, names, own, scope=scope, routes=routes, seeds=seeds)
     if up:
         L += ["", "## 上游调用点", "",
-              "入口名在别的文件里出现在哪。括号里是所在函数，箭头后面是沿调用边往上能到的调用方。",
+              "入口名在这个功能所在的工程里的出处，括号里是所在函数；箭头后面是沿可信的调用边往上能到的调用方。",
+              "HTTP 入口的路径串另到前端文件里搜，沿调用边真正调到入口的文件不限工程（跨服务的调用方）。",
               "只是线索，以读到的代码为准。", ""]
         for name in sorted(up):
             L += ["### `%s`" % name, ""]
@@ -112,14 +157,20 @@ def brief(root, files, cfg, graph, features, feat, problems):
                 row = "- `%s:L%d`" % (f, ln)
                 if sym:
                     row += "（`%s`）" % sym
-                if callers:
-                    row += " ← " + "、".join("`%s`：`%s`" % (p, n) for p, n in callers)
+                if callers:      # 调用方写「文件名:行：符号」：同一行里三四个全路径的话一行就上千个字符
+                    same = [n for p, _, n in callers if p == f]
+                    row += " ← " + "、".join(
+                        (["同文件：" + "、".join("`%s`" % n for n in same)] if same else [])
+                        + ["`%s:L%d`：`%s`" % (p.rsplit("/", 1)[-1], at, n) for p, at, n in callers if p != f])
                 if total > len(callers):
                     row += "（另 %d 处）" % (total - len(callers))
                 L.append(row)
             by = tests.get(name, {})
             if by:
-                L.append("- 测试里另有 %d 处：%s" % (sum(by.values()), "、".join("`%s`" % p for p in sorted(by))))
+                shown = sorted(by)[:TEST_CAP]
+                L.append("- 测试里另有 %d 处：%s%s" % (
+                    sum(by.values()), "、".join("`%s`" % p for p in shown),
+                    " 等 %d 个文件" % len(by) if len(by) > len(shown) else ""))
             L.append("")
     L += ["## 入口索引页", "", "逐入口的调用链、边界点、测试、契约都在那里，写卡时指向它们，不重复抄：", ""]
     L += ["- `%s`" % p for p in sorted({g["page"] for g, _ in feat["picked"]})]

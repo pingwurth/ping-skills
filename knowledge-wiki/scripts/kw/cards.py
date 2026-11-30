@@ -15,7 +15,8 @@ from pathlib import Path
 
 from .brief import brief
 from .entries import module_slug
-from .evidence import LABEL, apply_drift, evidence_of, inspect, load_evidence, stray_cards, text_hash
+from .scan import tag_of
+from .evidence import LABEL, apply_drift, evidence_of, heal_labels, inspect, load_evidence, stray_cards, text_hash
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
@@ -42,6 +43,10 @@ def load_registry(root):
     if not isinstance(doc, dict) or not isinstance(doc.get("features", []), list) \
             or not isinstance(doc.get("skip", {}), dict):
         raise KwError("%s 里 features 要是列表、skip 要是对象" % CARDS_NAME)
+    tiers = doc.get("tiers", [])
+    if not isinstance(tiers, list) or not all(isinstance(t, str) and t for t in tiers):
+        # 写成字符串会被 set() 逐字符拆开：档一个都对不上、uncovered 静默归零，汇总表还印出一串字母
+        raise KwError("%s 里 tiers 要是档 id 的字符串列表（如 [\"frontend\"]）" % CARDS_NAME)
     return doc
 
 
@@ -155,13 +160,18 @@ def check_registry(reg, groups, tiers=()):
             tier = None                      # 卡落回入口自己那一档，不落出一个谁都不报的孤儿目录
         picked, ids = [], set()
         refs = f.get("entries", []) if isinstance(f, dict) else []
-        for ref in refs if isinstance(refs, list) else []:
+        if not isinstance(refs, list):                # entries 整个写成标量：与「入口要写成字符串」同一类手改错误，点名并归空
+            problems["unknown"].append("%s → %r" % (fid, refs))
+            wrong.append("entries 要是列表（如 [\"create_plan\"]），现在是 %r" % (refs,))
+            refs = []
+        for ref in refs:
             for g, e in take(ref, fid, wrong):
                 if e["id"] not in ids:
                     ids.add(e["id"])
                     picked.append((g, e))
         covered.update(ids)
-        features.append({"id": fid, "title": (f.get("title") if isinstance(f, dict) else "") or fid,
+        title = f.get("title") if isinstance(f, dict) else None
+        features.append({"id": fid, "title": title if isinstance(title, str) and title else fid,
                          "refs": refs, "picked": picked, "card": card_path(fid, picked, tier), "wrong": wrong})
     for ref in reg.get("skip", {}):
         covered.update(e["id"] for _, e in take(ref, "skip", []))
@@ -261,15 +271,28 @@ def missing_rows(features):
     return [(f["id"], f["title"], len(f["picked"]), "、".join(f["refs"])) for f in features]
 
 
+# 清单类的行最多列这么多：够人扫一眼，多出来的报个数、指到完整清单（大仓库里一列几百行没人读得了）
+LIST_CAP = 12
+PAGE_NAMES = 5      # 缺卡清单「入口」一列每个功能最多列几个入口名
+
+
 def missing_page(rows):
-    """缺卡清单 knowledge/cards/缺卡清单.md 的全文。"""
+    """缺卡清单 knowledge/cards/缺卡清单.md 的全文。「入口」一列只列前 5 个名字、其余写「共 N 条」：
+    三百多个功能、每个几十个入口时，这一列能把文件撑到上百 KB，没法读也没法看全。"""
     L = ["# 知识卡片 · 缺卡清单", "",
          "登记表 [cards.json](../cards.json) 里有、还没有卡的功能。卡片按需写，缺卡不算没做完；要写哪张：`/knowledge-wiki --card <功能 id>`。",
          "",
          "本页由 `kw.py cards --write` 生成，勿手改；每次盖戳时重写，没有缺卡时本页不存在。", "",
          "| 功能 | 标题 | 入口数 | 入口 |", "|---|---|---|---|"]
-    L += ["| `%s` | %s | %d | %s |" % (fid, title.replace("|", "\\|"), n, names) for fid, title, n, names in rows]
+    L += ["| `%s` | %s | %d | %s |" % (fid, title.replace("|", "\\|"), n, head_names(names, PAGE_NAMES))
+          for fid, title, n, names in rows]
     return "\n".join(L) + "\n"
+
+
+def head_names(names, cap=LIST_CAP):
+    """入口名列表（顿号隔开的字符串）只留前 cap 个，其余写「共 N 条」。"""
+    parts = names.split("、")
+    return "、".join(parts[:cap]) + (" …共 %d 条" % len(parts) if len(parts) > cap else "")
 
 
 def write_missing(root, rows):
@@ -282,8 +305,104 @@ def write_missing(root, rows):
     write_if_changed(path, missing_page(rows))
 
 
-def _cmd_propose(args, root, groups, cfg):
-    doc = propose_registry(groups, cfg)
+PROPOSE_ROWS = 40    # 默认提议的功能行最多列这么多，其余报个数、指到 --json
+
+
+def propose_rows(doc, picked_of, controllers=False):
+    """默认提议的功能行（一行一个功能）→ [行…]，最多 PROPOSE_ROWS 行，多了末尾加一行「另 N 个」。"""
+    out = []
+    for f in doc["features"][:PROPOSE_ROWS]:
+        names = "、".join(f["entries"])
+        extra = "  ← %s" % "、".join(f["entry_controllers"][:3]) if controllers and f.get("entry_controllers") else ""
+        out.append("  %s %3d 条入口  %s%s" % (pad(f["id"], 24), picked_of(f), names[:120] + (" …" if len(names) > 120 else ""),
+                                            extra))
+    if len(doc["features"]) > PROPOSE_ROWS:
+        out.append("  … 另 %d 个功能没列（共 %d 个）——完整清单加 --json 看；这么多功能的仓库不要照抄默认提议，"
+                   "按 references/cards.md 做聚合提案" % (len(doc["features"]) - PROPOSE_ROWS, len(doc["features"])))
+    return out
+
+
+def _kebab(s):
+    """PingController、user_index → ping-controller、user-index。"""
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", s)
+    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "-", s).replace("_", "-").lower()
+
+
+def _ascii_id(s):
+    """功能 id 只许小写字母、数字、连字符：中文路径折成连字符。"""
+    return re.sub(r"[^0-9a-z]+", "-", s.lower()).strip("-")[:60] or "feature"
+
+
+def _short(module, bases):
+    """模块短名：去掉全体模块共有的前缀（yudao-module-）、以及「同名兄弟只有它带」的 -server / -api 后缀。"""
+    if module in ("", "."):
+        return "root"
+    base = module.rsplit("/", 1)[-1]
+    common = os.path.commonprefix(sorted(bases)) if bases else ""
+    if len(common) >= 4 and common.endswith("-") and base.startswith(common):
+        base = base[len(common):]
+        bases = {b[len(common):] for b in bases if b.startswith(common)}
+    for suf in ("-server", "-api", "-core", "-gateway"):
+        stem = base[:-len(suf)]
+        if base.endswith(suf) and any(b != base and b.startswith(stem + "-") for b in bases):
+            return stem                                    # 有同名的兄弟模块（svc-server / svc-api）才说明这是「这一半」的后缀
+    return base
+
+
+def propose_by(groups, cfg, graph, root, mode="package"):
+    """按规则分派的功能草案（替代手写一次性脚本）：后端按「模块 × 域」，前端按 views 的两级目录
+    （mode=route 时按路由路径的前两段）。一个功能里带它装了哪些控制器类，切错了能看出来。"""
+    index = entry_index(groups)
+    # 短名的公共前缀只按后端模块算：前端模块（yudao-ui-admin-vue2 这类）与后端不在一个命名体系里，混进来会把前缀打散
+    bases = {g["module"].rsplit("/", 1)[-1] for g in groups
+             if g["module"] not in ("", ".") and g.get("tier") != "frontend"}
+    buckets = {}
+    for g in groups:
+        short = _short(g["module"], bases)
+        for e in g["entries"]:
+            fid = None
+            if g.get("tier") == "frontend":
+                if mode == "route":
+                    m = re.match(r"(?:[A-Z]+ )?/([^/]+)/([^/]+)", e["trigger"])
+                    fid = "fe-%s-%s" % (m.group(1), m.group(2)) if m else "fe-shell"
+                else:
+                    m = re.search(r"/src/views/([^/]+)(?:/([^/]+))?", e["handler"] or e["file"])
+                    segs = [_kebab(re.sub(r"\.\w+$", "", s)) for s in (m.groups() if m else ()) if s]
+                    fid = "fe-" + "-".join(segs) if segs else "fe-shell"
+            else:
+                m = re.search(r"\.controller\.(?:admin|app)\.([a-z][\w]*)(?:\.|::)", g["group"])
+                fid = "%s-%s" % (short, m.group(1)) if m else short
+            if fid:
+                buckets.setdefault(_ascii_id(fid), []).append((g, e))
+    features = []
+    for fid, picked in sorted(buckets.items()):
+        refs = []
+        for g, e in picked:
+            r = ref_of(e, index)
+            if r not in refs:
+                refs.append(r)
+        by_group = {}
+        for g, _ in picked:
+            by_group[g["id"]] = by_group.get(g["id"], 0) + len(g["entries"])
+        top = max(by_group, key=lambda k: by_group[k]) if by_group else None
+        title = ""
+        if top and graph is not None:
+            g0 = next(g for g in groups if g["id"] == top)
+            node = next((graph.nodes[e["handler_id"]] for e in g0["entries"] if e["handler_id"] in graph.nodes), None)
+            title = tag_of(root, graph.enclosing_class(node)) if node is not None else ""
+        features.append({"id": fid[:60], "title": title or fid, "entries": refs,
+                         "entry_controllers": sorted({g["group"].rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+                                                      for g in (gg for gg, _ in picked)
+                                                      if g.get("tier") != "frontend"})})
+    tiers = [t.get("id") for t in cfg.get("tiers", [])][:1]
+    return {"kw_version": KW_VERSION, "tiers": tiers, "features": features, "skip": {}}
+
+
+def _cmd_propose(args, root, groups, cfg, graph=None):
+    if args.by:
+        doc = propose_by(groups, cfg, graph, root, args.by)
+    else:
+        doc = propose_registry(groups, cfg)
     if args.json:
         sys.stdout.write(stable_json(doc))
         return 0
@@ -292,19 +411,21 @@ def _cmd_propose(args, root, groups, cfg):
     def picked_of(f):            # 名字解析成入口的条数：同名入口散在几处就算几条——落盘后再看 cards，两边的口径要一致
         return sum(len(resolve_ref(r, index)) for r in dict.fromkeys(f["entries"]))
 
-    out = ["还没有 %s：下面是默认提议——%s里一个入口组一个功能。" % (
-              CARDS_NAME, "第 %s 档" % "、".join(doc["tiers"]) if doc["tiers"] else "全部入口"),
-           "让 agent 读入口注释后提议拆分或合并，用户确认后再写卡。", ""]
-    if doc["tiers"]:
+    if args.by:
+        out = ["还没有 %s：下面是按「%s」规则分派的草案（%d 个功能）。入口多的功能和控制器类列出来，切错了能看见；"
+               "与用户过一遍再改。" % (CARDS_NAME, "模块 × 域" if args.by == "package" else "路由路径", len(doc["features"])), ""]
+    else:
+        out = ["还没有 %s：下面是默认提议——%s里一个入口组一个功能。" % (
+                  CARDS_NAME, "第 %s 档" % "、".join(doc["tiers"]) if doc["tiers"] else "全部入口"),
+               "让 agent 读入口注释后提议拆分或合并，用户确认后再写卡。", ""]
+    if doc["tiers"] and not args.by:
         rest = sum(len(g["entries"]) for g in groups if g.get("tier") != doc["tiers"][0])
         if groups and not any(g.get("tier") for g in groups):    # 一条入口都没分档：entries.json 是 wiki.json 配档之前扫的，提议是空的
             out += ["注意：wiki.json 配了档（%s），入口索引里还没有档——先重跑 kw.py entries --write 再提议。" % "、".join(doc["tiers"]), ""]
         else:
             out += ["注意：默认提议只盖第一档（%s）；其余 %d 条入口在别的档，功能怎么切要靠聚合提案"
                     "（references/cards.md），确认点 ③ 别漏了它们。" % ("、".join(doc["tiers"]), rest), ""]
-    for f in doc["features"]:
-        names = "、".join(f["entries"])
-        out.append("  %s %3d 条入口  %s" % (pad(f["id"], 24), picked_of(f), names[:160] + (" …" if len(names) > 160 else "")))
+    out += propose_rows(doc, picked_of, controllers=True)
     if args.write:
         res = write_if_changed(root / CARDS_NAME, stable_json(doc))
         write_missing(root, [(f["id"], f["title"], picked_of(f), "、".join(f["entries"])) for f in doc["features"]])
@@ -326,7 +447,7 @@ def cmd_cards(args):
         raise IndexUnavailable("没有可用的 CodeGraph 索引：登记表按入口名认入口，先运行 codegraph init -y")
     reg = load_registry(root)
     if reg is None:
-        return _cmd_propose(args, root, groups, cfg)
+        return _cmd_propose(args, root, groups, cfg, graph)
     features, problems = check_registry(reg, groups, [t.get("id") for t in cfg.get("tiers", [])])
     if args.brief:
         feat = next((f for f in features if f["id"] == args.brief), None)
@@ -370,7 +491,10 @@ def cmd_cards(args):
               "、".join(reg.get("tiers") or []) or "全部", "有" if evidence else "还没有"), ""]
     if rows:
         out.append("  %s %s %s %s" % (pad("功能", 30), pad("状态", 10), pad("入口", 4), "说明（空白 = 没事）"))
+        listed = {f["id"] for f in missing} if len(missing) <= LIST_CAP else set()   # 缺卡的行不多就照列；多了只报数、指到缺卡清单——不然三百多个功能是三百多行
         for r, f in zip(rows, features):
+            if r["state"] == "missing" and r["id"] not in listed:
+                continue
             note = r["note"] or ("行号漂移 %d 处，--write 自动改" % r["drift"] if r["drift"] else "")
             out.append("  %s %s %4d  %s" % (pad(r["id"], 30), pad(LABEL[r["state"]], 10), len(f["picked"]), note))
         out += ["", "  合计：" + "、".join("%s %d" % (LABEL[k], counts[k]) for k in LABEL if counts.get(k))]
@@ -379,10 +503,11 @@ def cmd_cards(args):
             if have == missing_page(missing_rows(missing)):
                 where = "在 %s" % MISSING_NAME
             elif have:
-                where = "%s 还是旧的（--write 时重写），以状态列为准" % MISSING_NAME
+                where = "%s 还是旧的（--write 时重写）%s" % (MISSING_NAME, "，以状态列为准" if listed else "")
             else:
                 where = "要跑一次 --write 才落盘（%s）" % MISSING_NAME
-            out.append("  缺卡 %d 张——不拦，按需写；哪些看上面状态列，含标题与入口的完整清单%s" % (len(missing), where))
+            out.append("  缺卡 %d 张——不拦，按需写；哪些%s%s" % (
+                len(missing), "看上面状态列，含标题与入口的完整清单" if listed else "看缺卡清单，逐个点名的清单", where))
     for key, text in WRONG:
         if problems[key]:
             out.append("  登记表写错——%s：%s" % (text, "、".join(problems[key][:12])))
@@ -417,7 +542,7 @@ def cmd_cards(args):
         raise KwError("卡片路径越出 %s（wiki.json 里 tiers 的 id 不能带路径分隔符）：%s" % (CARDS_DIR, "、".join(outside[:5])))
     if (root / FINDINGS_NAME).exists():
         read_exact(root / FINDINGS_NAME)        # 问题清单读不了（不是 UTF-8）就什么都先别写：它是人维护的流水
-    stamped = repaired = 0
+    stamped = repaired = healed = 0
     fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
     for f, (state, cur, drift, _) in zip(features, states):
         if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：证据链接指空（说明里点了名），不盖
@@ -431,6 +556,14 @@ def cmd_cards(args):
         if state == "unstamped" or drift:
             evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
             stamped += state == "unstamped"
+        if state == "fresh":
+            # 旧引擎修漂移时只改了锚点：卡面上写着旧行号、状态却是新鲜。按锚点把文字改齐——文字变了指纹要重记，但不算新卡
+            text, n = heal_labels(text, posixpath.dirname(f["card"]), root)
+            if n:
+                write_if_changed(path, text)
+                LINE_CACHE.clear()      # 与上面漂移分支同一个理由：后面的卡可能引用这张刚改过的卡
+                evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
+                healed += n
         if state == "unstamped":
             fresh.append(f["id"])
     evidence = {k: v for k, v in evidence.items() if k in ids}
@@ -438,8 +571,9 @@ def cmd_cards(args):
         write_if_changed(root / EVIDENCE_NAME, stable_json(evidence))
     if fresh:
         open_section(root, fresh)
-    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s。" % (
-        stamped, repaired, "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
+    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s%s。" % (
+        stamped, repaired, "；链接文字里的行号按锚点改齐 %d 处" % healed if healed else "",
+        "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
     had = (root / MISSING_NAME).exists()
     write_missing(root, missing_rows(missing))
     out.append("缺卡清单：%s。" % ("%d 张，记在 %s" % (len(missing), MISSING_NAME) if missing

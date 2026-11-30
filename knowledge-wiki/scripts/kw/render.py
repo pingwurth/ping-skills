@@ -85,6 +85,12 @@ OWNED = (".openwikiignore", "openwiki/INSTRUCTIONS.md")
 # render 会写的仓库根接线文件。stale 把它们当自己的产物排除：引导流程里 render --write 之后、提交之前，它们必然是「改过的」
 WIRED = ("AGENTS.md", "CLAUDE.md", ".gitignore", "Makefile")
 
+# kw 的确定性生成物与配置：不是叙事页的证据源，OpenWiki 不读，默认写进 .openwikiignore。不写的话 OpenWiki 每次更新都把
+# 上千页生成物当成「上次更新之后改过的路径」，进 planning、把所有页挂进更新窗口——wiki 产物没提交的仓库里永远不返回 noop。
+# 卡片与问题清单不在这里：那是 agent 写的知识，叙事页要指向它们
+OPENWIKI_IGNORE = ("knowledge/entries/**", "knowledge/template/**", "knowledge/README.md", "knowledge/wiki.json",
+                   "knowledge/cards.json", "knowledge/cards/evidence.json", "knowledge/cards/缺卡清单.md")
+
 
 def kw_owned(path, head):
     """生成物还在不在 kw 手里：存在，且第一行仍是 kw 写下的抬头。用户改了抬头就归用户，不再覆盖。
@@ -106,8 +112,9 @@ def agents_block(root, cfg):
 
 
 def topic_lines(counts):
-    """OpenWiki 说明里的候选主题行：入口多的在前；根模块显示成「（仓库根）」而不是一个孤零零的点。"""
-    return ["- %s · %s：%d 个入口" % (st, "（仓库根）" if m == "." else m, n)
+    """OpenWiki 说明里的候选主题行：入口多的在前；根模块显示成「（仓库根）」而不是一个孤零零的点；
+    manual 不是栈，是用户点名的入口合成的，写成「手工登记的入口」。"""
+    return ["- %s · %s：%d 个入口" % ("手工登记的入口" if st == "manual" else st, "（仓库根）" if m == "." else m, n)
             for (st, m), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
@@ -129,7 +136,31 @@ def code_areas(files, cfg):
     return out
 
 
-def plan_render(root, files, cfg):
+
+def _modules_line(files, cfg):
+    """模块一行：按一级目录归并（几十个 starter 各占一项的话这一行几百个字符）+ 共几个。
+    code_areas 只看有代码文件的模块：栈快照里那些空壳、生成物不进来。"""
+    areas = [p for p in code_areas(files, cfg) if p not in (".", "")]
+    if not areas:
+        return "（单模块仓库）"
+    tops = {}
+    for a in areas:
+        top = a.split("/", 1)[0]
+        tops.setdefault(top, 0)
+        tops[top] += 1
+    shown = "、".join("%s（%d 个模块）" % (k, n) if n > 1 else k for k, n in sorted(tops.items()))
+    return "%s；共 %d 个模块" % (shown, len(areas))
+
+
+def _stack_ignores(cfg):
+    """仓库自己加的忽略项（栈自带的、用户手加的）：默认忽略项（`**/*.pb.go` 这些）与本仓库无关，
+    逐条写进说明只是噪声。本地索引目录照写——OpenWiki 不看 .gitignore，只认这一份清单。"""
+    from .stacks import LOCAL_INDEX_DIRS
+    return sorted(g for g in cfg.get("ignore_globs", [])
+                  if isinstance(g, str) and g not in DEFAULT_IGNORE
+                  and not any(g.startswith(d + "/") for d in LOCAL_INDEX_DIRS))
+
+def plan_render(root, files, cfg, claude_md=False):
     """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。"""
     host = cfg.get("host") or detect_host(root)
     files = files or repo_files(root)[0]        # doctor 只传配置进来：模块清单要看仓库里真实的代码
@@ -160,6 +191,8 @@ def plan_render(root, files, cfg):
                 put("CLAUDE.md", "\n".join(ls))
             else:                            # 没有标记，或标记只在围栏里当示例：在文末追加一节，指针不能落进围栏
                 put("CLAUDE.md", text.rstrip("\r\n") + eol * 2 + eol.join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
+    elif claude_md:                          # 冷启动的仓库没有 CLAUDE.md：Claude Code 不会加载 AGENTS.md 的路由块
+        put("CLAUDE.md", "\n".join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
     miss = [e for e in (".codegraph/", "graphify-out/") if not gitignored(root, e)]
     if miss:
         gi = Path(root) / ".gitignore"
@@ -180,14 +213,14 @@ def plan_render(root, files, cfg):
     instructions = _fill(_template("openwiki-INSTRUCTIONS.md"), {
         "language": cfg.get("language", "zh-CN"),
         "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),
-        "modules": "、".join(p for p in code_areas(files, cfg) if p not in (".", "")) or "（单模块仓库）",
-        "ignored": "、".join("`%s`" % g for g in cfg.get("ignore_globs", [])) or "（无）",
+        "modules": _modules_line(files, cfg),
+        "ignored": "、".join("`%s`" % g for g in _stack_ignores(cfg)) or "（无）",
         "pitfalls": "、".join(pit) or "（暂无，写第一篇走查时补）",
         "topics": "\n".join(topics) or "（先跑 kw.py entries --write）",
     })
     own_or_create("openwiki/INSTRUCTIONS.md", instructions.split("\n", 1)[0], instructions)
-    if cfg.get("ignore_globs"):
-        own_or_create(".openwikiignore", IGNORE_HEAD, IGNORE_HEAD + "\n" + "\n".join(cfg["ignore_globs"]) + "\n")
+    own_or_create(".openwikiignore", IGNORE_HEAD, IGNORE_HEAD + "\n"
+                  + "\n".join(sorted(set(cfg.get("ignore_globs", [])) | set(OPENWIKI_IGNORE))) + "\n")
     walk = []
     kdir = Path(root) / "knowledge"
     for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
@@ -207,7 +240,7 @@ def cmd_render(args):
     root = Path(args.repo).resolve()
     files, root = repo_files(root)
     cfg = load_config(root)
-    plan = plan_render(root, files, cfg)
+    plan = plan_render(root, files, cfg, claude_md=args.claude_md)
     if args.makefile:
         mk = Path(root) / "Makefile"
         if not mk.exists():

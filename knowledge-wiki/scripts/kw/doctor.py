@@ -152,9 +152,13 @@ def doctor(root, preflight=False, at=None):
         state = graph.meta.get("index_state", "")
         add("ok" if state == "complete" else "warn", "CodeGraph 索引",
            "状态 %s，索引器版本 %s" % (state or "未知", graph.meta.get("indexed_with_version", "?")))
-        gone = {n.path for n in graph.nodes.values()} - set(repo_files(root)[0])
-        add("warn" if gone else "ok", "索引与文件对得上", "" if not gone else
-            "索引里有 %d 个文件已经不在代码全集里（索引过期：索引页会漏调用链、模板会跳过这些节点）：codegraph sync" % len(gone))
+        try:
+            gone = {n.path for n in graph.nodes.values()} - set(repo_files(root)[0])
+        except KwError as e:                  # 代码全集列不出（git 出错、大仓库超时）：这一项跳过，别的项照查——体检不能自己先崩
+            add("warn", "索引与文件对得上", "列不出代码全集，这项没查：%s" % e)
+        else:
+            add("warn" if gone else "ok", "索引与文件对得上", "" if not gone else
+                "索引里有 %d 个文件已经不在代码全集里（索引过期：索引页会漏调用链、模板会跳过这些节点）：codegraph sync" % len(gone))
     groups, broken = [], False
     if entries.exists():
         try:
@@ -219,7 +223,7 @@ def doctor(root, preflight=False, at=None):
             todo = ["%s %d" % (LABEL[k], counts[k]) for k in LABEL if k not in ("fresh", "missing") and counts.get(k)]
             if uncovered:
                 todo.append("%d 条入口没归功能" % uncovered)
-            if wrong and not broken:              # 入口索引坏了时每条入口都「认不出」，那是索引的事，不记在登记表头上
+            if wrong and not broken and groups:   # 入口索引坏了或缺失、为空时每条入口都「认不出」，那是索引的事，不记在登记表头上
                 todo.append("登记表写错 %d 处" % wrong)
             if unfilled:
                 todo.append("%d 张卡的发现没记进问题清单" % unfilled)
@@ -256,7 +260,7 @@ def doctor(root, preflight=False, at=None):
             except KwError as e:
                 unreadable[p.name] = str(e)
                 add("fail", "%s 读不了" % p.name, "%s；render 也会因此停下，先修好它再 kw.py render --write" % e)
-    if ".gitignore" not in unreadable:
+    if ".gitignore" not in unreadable and cfg.exists():      # 没配置时 render 根本跑不了（它会报缺配置）：别开一张走不通的药方
         gi = [gitignored(root, e) for e in (".codegraph/", "graphify-out/")]
         add("ok" if all(gi) else "warn", ".gitignore", "" if all(gi) else "缺 .codegraph/ 或 graphify-out/：kw.py render --write")
     ag = texts.get("AGENTS.md", "")
@@ -266,7 +270,8 @@ def doctor(root, preflight=False, at=None):
         if pos >= 0 and ag.find(AGENTS_END, pos + len(AGENTS_START)) < 0:    # 与 render 同一条判定：有 start、后面没 end，render 会拒绝写入
             add("fail", "AGENTS.md 路由块", "有 start 却没有 end 标记（被手改坏了）：render 会拒绝写入，先手工补上 end 标记")
         elif pos < 0:
-            add("warn", "AGENTS.md 路由块", "缺 knowledge-wiki 路由块：kw.py render --write")
+            add("warn" if cfg.exists() else "skip", "AGENTS.md 路由块",
+                "缺 knowledge-wiki 路由块：kw.py render --write" if cfg.exists() else "还没配置（先 kw.py stack --write），接线以后再查")
         else:
             # 光有标记不够：合并过 knowledge-card 的旧仓库块里还路由到已删除的技能，标记齐全也照样 ok 就骗人了
             end = ag.find(AGENTS_END, pos)
@@ -294,6 +299,8 @@ def doctor(root, preflight=False, at=None):
     if cm is not None:                        # 指针没接上，新会话不会被路由到 AGENTS.md：别的检查项都发现不了
         add("ok" if agents_pointer(cm) else "warn", "CLAUDE.md 指针",
            "" if agents_pointer(cm) else "缺 @AGENTS.md 指针：kw.py render --write")
+    elif pos >= 0 and "CLAUDE.md" not in unreadable:      # 有路由块却没有 CLAUDE.md：Claude Code 根本不会读 AGENTS.md
+        add("warn", "CLAUDE.md 指针", "没有 CLAUDE.md：Claude Code 不会加载 AGENTS.md 的路由块——kw.py render --write --claude-md 建一个")
     mcp = Path(root) / ".mcp.json"
     wired = False
     if mcp.exists():

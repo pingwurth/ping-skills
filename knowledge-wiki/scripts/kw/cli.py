@@ -42,6 +42,7 @@ def main(argv=None):
     p.add_argument("--write", action="store_true",
                    help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移")
     p.add_argument("--brief", metavar="ID", help="打印这个功能的 brief")
+    p.add_argument("--by", choices=("package", "route"), help="没有登记表时按规则分派一份草案：package = 模块 × 域，route = 路由的前两段")
     p.set_defaults(fn="cmd_cards")
     p = sub.add_parser("resolve", help="把用户点的功能对到登记表上：功能 id、入口名或标题里的词 → 功能、入口与卡片状态")
     p.add_argument("--repo", default=".")
@@ -64,6 +65,7 @@ def main(argv=None):
     p.add_argument("--repo", default=".")
     p.add_argument("--write", action="store_true")
     p.add_argument("--makefile", action="store_true", help="顺带加 wiki-* 目标")
+    p.add_argument("--claude-md", action="store_true", help="没有 CLAUDE.md 时建一个只有 @AGENTS.md 指针的（冷启动仓库）")
     p.set_defaults(fn="cmd_render")
     p = sub.add_parser("selftest", help="自检：临时目录里搭夹具仓，把全部子命令跑一遍")
     p.set_defaults(fn="cmd_selftest")

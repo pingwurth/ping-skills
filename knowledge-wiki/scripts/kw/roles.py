@@ -25,6 +25,12 @@ NOISE = frozenset(["Override", "property", "classmethod", "staticmethod"])
 # TS、Go、Python、Rust 的角色靠路径和入口种类认
 TYPE_LANGS = ("java", "kotlin")
 
+JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue")
+
+# 函数签名里算「写法」的词：修饰词与可见性。返回类型不算——它每个方法都不同，带上它同类文件就两两不同
+MODS = frozenset(("public", "protected", "private", "static", "final", "abstract", "synchronized", "native", "default",
+                  "open", "override", "suspend", "inline", "internal"))
+
 _SKIP_FILES = frozenset(["package-info.java", "module-info.java"])
 
 
@@ -107,9 +113,28 @@ def type_decls(lines):
         if not m:
             continue
         anns, at = [a.rsplit(".", 1)[-1] for a in _ANN_NAME.findall(m.group(1))], {}
-        j, depth = i - 1, 0                        # depth：从下往上数的括号净深度，负数说明还在某个注解的参数里
-        while j >= 0:
+        j, depth, in_block = i - 1, 0, False       # depth：从下往上数的括号净深度，负数说明还在某个注解的参数里
+        while j >= 0:                              # in_block：向上撞进了块注释内部（这一行有落单的 */）
             t = lines[j].strip()
+            if in_block:
+                k = t.find("/*")
+                if k < 0:
+                    j -= 1             # 块注释中间：注释文字里的括号不参与深度——不然一个「(」就把扫描顶断、上面的注解全丢
+                    continue
+                t = t[:k].strip()      # 注释从这一行开始：/* 之前的部分仍是代码，照常走下面的判定
+                in_block = False
+                if not t:
+                    j -= 1
+                    continue
+            else:
+                k = t.find("*/")
+                if k >= 0 and "/*" not in t[:k]:
+                    in_block = True    # 块注释的收尾：开头在更上面，整行跳过
+                    j -= 1
+                    continue
+            if depth < 0 and t.startswith(("//", "/*", "*")):
+                j -= 1                 # 还在某个注解的参数里：参数块中间夹的注释行（被注释掉的值、说明）不算结束，括号也不数
+                continue
             d = _paren_delta(t)
             if _DECL.match(lines[j]) or t.startswith(("//", "/*", "*")) or (depth + d >= 0 and not t.startswith("@")):
                 break
@@ -209,6 +234,11 @@ def load_roles(cfg, registry):
                     raise KwError("%s 的 roles 里，角色 %s 的 overlap 要是 preempt（点名的先认）或 coexist（两份并存）" % (
                         CONFIG_NAME, role["id"]))
                 role["overlap"] = raw["overlap"]
+            if raw.get("kind") is not None:            # layer：仓库自己的分层角色，按顺序认，撞上现有角色不报重叠
+                if raw["kind"] != "layer":
+                    raise KwError("%s 的 roles 里，角色 %s 的 kind 只认 layer（分层角色：按顺序认，与现有角色重叠时不报）"
+                                  % (CONFIG_NAME, role["id"]))
+                role["layer"] = True
         elif raw.get("overlap") is not None:
             raise KwError("%s 的 roles 里，角色 %s 不是纯 glob 认法，不能写 overlap（它只裁决点名角色与现有角色的重叠）" % (
                 CONFIG_NAME, role["id"]))
@@ -312,7 +342,7 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
             if hit is not None:
                 if hit.get("overlap") == "coexist":
                     members.setdefault((module, hit["id"]), {"role": hit, "files": []})["files"].append(f)
-                else:
+                elif not hit.get("layer"):          # 分层角色撞上现有角色是路径本来就会盖住的，不必每次跑都问一遍
                     overlap.setdefault((module, hit["id"]), []).append((f, role["id"]))
         elif hit is not None:
             members.setdefault((module, hit["id"]), {"role": hit, "files": []})["files"].append(f)
@@ -324,14 +354,23 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
 # ---------------------------------------------------------------- 选代表
 
 def pick_representative(root, files, graph):
-    """代表文件：有注释的符号最多 → 函数数最接近中位数 → 路径字典序。"""
-    info = {}
+    """代表文件：写法最能代表同类 → 有注释的符号多 → 函数数最接近中位数 → 路径字典序。
+    「写法」= 类声明的形式与类注解 + 每个函数上的注解组合，同一形状的同类文件越多分越高。只看有注释的符号最多的话，
+    一个少数派的、恰好写着注释的文件会当选（芋道的 35 个 Mapper 里 3 个带注释的 Redis DAO 之一），模板登记的写法就不是同类的主流写法。"""
+    info, shapes = {}, {}
     for f in files:
         funcs = [n for n in graph.by_file.get(f, ()) if n.kind in FUNC_KINDS]
         info[f] = (sum(1 for n in funcs if node_doc(root, n).strip()), len(funcs))
+        cls = main_decl(type_decls(file_lines(root, f))) if lang_of(f) in TYPE_LANGS else None
+        shape = [(cls["kind"],) + tuple(sorted(cls["anns"]))] if cls else []
+        # 函数：注解 + 修饰词（去重）。返回类型不进：每个方法的返回类型各不相同，带上的话同类文件几乎两两不同，等于没算
+        shape += [tuple(a for a in sorted(set(n.deco)) if a) + (tuple(m for m in sorted(set(n.sig.split("(", 1)[0].split()))
+                                                                         if m in MODS and m != n.name),) for n in funcs]
+        shapes[f] = tuple(shape)
+    score = Counter(shapes.values())
     sizes = sorted(v[1] for v in info.values())
     med = sizes[len(sizes) // 2]
-    return sorted(files, key=lambda f: (-info[f][0], abs(info[f][1] - med), f))[0]
+    return sorted(files, key=lambda f: (-score[shapes[f]], -info[f][0], abs(info[f][1] - med), f))[0]
 
 
 # ---------------------------------------------------------------- 共识与变体
@@ -519,5 +558,22 @@ def role_facts(root, module, files, rep, graph, deco, triggers=()):
     for (label, a), (f, line) in sorted(where.items(), key=lambda kv: (-tables[kv[0][0]][kv[0][1]], kv[0])):
         if (label, a) not in have:
             missing.append("%s%s %d 处（%s:L%d）" % (where_on[label], a, tables[label][a], rel_path(f, module), line))
+    # 前端（JS / TS / Vue）的共识事实：注解、注入、返回类型都没有，光靠登记的声明头等于没信息
+    js_imports, js_exports, js_calls = Counter(), Counter(), Counter()
+    for f in sorted(files):
+        if not f.lower().endswith(JS_EXTS):
+            continue
+        text = "\n".join(file_lines(root, f))
+        for m in re.finditer(r"""\bfrom\s+['"]([^'"]+)['"]""", text):
+            spec = m.group(1)
+            js_imports["（相对路径）" if spec.startswith(".") else spec] += 1
+        for m in re.finditer(r"^\s*export\s+(default\s+)?(?:async\s+)?(function|const|class|interface|type)", text, re.M):
+            js_exports["export default" if m.group(1) else "export " + m.group(2)] += 1
+        for api in ("request(", "emit(", "dispatch(", "axios"):
+            if api in text:
+                js_calls[api.rstrip("(")] += 1
+    facts.append(("导入来源", _counts(js_imports, cap=4)))
+    facts.append(("导出形式", _counts(js_exports, cap=4)))
+    facts.append(("调用的封装", _counts(js_calls, cap=4)))
     facts.append(("代表里没有的写法", missing[:6] + (["等 %d 种" % (len(missing) - 6)] if len(missing) > 6 else [])))
     return facts

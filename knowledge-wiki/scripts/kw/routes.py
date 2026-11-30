@@ -219,9 +219,12 @@ def _aliases(root, frm):
                 conf = loose_json(read_text(Path(key))) if Path(key).is_file() else {}
                 base = cur.relative_to(root).as_posix()
                 base = "" if base == "." else base + "/"
+                co = conf.get("compilerOptions")
+                paths = co.get("paths") if isinstance(co, dict) else None
                 _ALIAS[key] = [(k, [posixpath.normpath(base + r) for r in rs if isinstance(r, str)])
-                               for k, rs in ((conf.get("compilerOptions") or {}).get("paths") or {}).items() if isinstance(rs, list)]
-                # tsconfig 是别人维护的文件：compilerOptions、paths、某一条别名常写成 null 的空壳
+                               for k, rs in (paths if isinstance(paths, dict) else {}).items() if isinstance(rs, list)]
+                # tsconfig 是别人维护的文件：compilerOptions、paths、某一条别名常写成 null 的空壳，
+                # 也会手滑写成字符串——形状不对就当没配，别在 entries 扫描半路 AttributeError 裸崩
             out += _ALIAS[key]
         if cur == Path(root):
             return out

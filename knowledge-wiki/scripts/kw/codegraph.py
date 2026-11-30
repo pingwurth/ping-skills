@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import json
+import posixpath
+import re
 import sqlite3
 from pathlib import Path
 
-from .util import CLASS_KINDS, FUNC_KINDS, IndexUnavailable
+from .util import CLASS_KINDS, FUNC_KINDS, IndexUnavailable, KwError, file_lines
 
 
 REQUIRED_COLUMNS = {
@@ -20,6 +22,13 @@ REQUIRED_COLUMNS = {
     "unresolved_refs": {"from_node_id", "reference_name", "reference_kind"},
     "project_metadata": {"key", "value"},
 }
+
+# CodeGraph 给每条 calls 边的置信度（edges.metadata 里的 confidence）：到了这个数才算可信。
+# 没到的是按名字猜的——多模块的仓库里同名方法成百上千（get、create、convertList），猜到别的模块的同名方法上是常态
+STRONG = 0.9
+# 只有 Java / Kotlin 的源文件会去核「被调方所在的类在本文件里提没提到」：它们用别的类必须导入或写全限定名，
+# 别的语言有全局、隐式导入与各种动态写法，核不了
+IMPORT_LANGS = ("java", "kotlin")
 
 
 class N(object):
@@ -47,17 +56,31 @@ class N(object):
 
 
 class Graph(object):
-    def __init__(self, conn):
+    # 不连索引的子类（自检的手写节点）没有这几样：给个空的兜底，连库的实例在 __init__ 里各建各的
+    calls_weak = callers_weak = dispatch = {}
+    root = None
+
+    def __init__(self, conn, root=None):
         self.conn = conn
+        self.root = root
         self.nodes = {}
         self.by_file = {}
-        self.calls = {}
+        self.calls = {}           # 可信的 calls 边：进调用链
         self.callers = {}
+        self.calls_weak = {}      # 按名字推断的：置信度不到 STRONG，或被调方所在的类在调用方文件里没出现过又隔着工程。不进调用链
+        self.callers_weak = {}
+        self.dispatch = {}        # 索引器合成的「接口方法 → 实现方法」（provenance = heuristic）：可信，调用链靠它从接口走到实现
         self.extends = {}
         self.route_ref = {}
         self.instantiates = {}
         self.files = {}
         self.meta = {}
+        self._type_names = {}     # 文件 → 里面的类型名
+        self._mentioned = {}      # (文件, 名字) → 这个文件里有没有出现这个名字
+        self._used = {}           # 文件 → 它用得到的类型名（含祖先）
+        self._anc = {}            # 类型 id → 祖先类型的名字
+        self._by_name = self._pk = None   # 类型名 → 类型节点；包 → 包里的类型节点（第一次用到时建）
+        self._proj = {}           # 顶层目录 → 这个工程里的类型及其祖先的名字
         self._load()
 
     def _load(self):
@@ -76,9 +99,13 @@ class Graph(object):
             self.by_file.setdefault(path, []).append(n)
         for lst in self.by_file.values():
             lst.sort(key=lambda n: (n.start, n.end, n.id))
-        q = ("select source, target, kind from edges where kind in ('calls','extends','implements','instantiates') "
+        have = {c[1] for c in cur.execute('pragma table_info("edges")')}
+        extra = "".join(", " + c for c in ("metadata", "provenance") if c in have)   # 老版本的索引没有这两列
+        q = ("select source, target, kind" + extra + " from edges where kind in ('calls','extends','implements','instantiates') "
              "or (kind = 'references' and source like 'route:%')")
-        for s, t, k in cur.execute(q):
+        pending = []       # calls 边先攒着：判可信要看继承关系（导入的类型的祖先），得等 extends / implements 边都读完
+        for row in cur.execute(q):
+            s, t, k = row[0], row[1], row[2]
             if t not in self.nodes:
                 continue
             if k == "references":                      # route→方法 的边：源是路由节点，可能没进 nodes
@@ -88,16 +115,149 @@ class Graph(object):
             if s not in self.nodes:
                 continue    # 源被过滤（import / 空路径）的边留在这里，消费者按图索骥就是裸 KeyError
             if k == "calls":
-                self.calls.setdefault(s, set()).add(t)
-                self.callers.setdefault(t, set()).add(s)
+                pending.append((s, t, row[3] if len(row) > 3 else None, row[4] if len(row) > 4 else None))
             elif k == "instantiates":
                 self.instantiates.setdefault(t, set()).add(s)
             elif k in ("extends", "implements"):
                 self.extends.setdefault(s, []).append(t)
+        for s, t, meta, prov in pending:
+            if self._trusted(self.nodes[s], self.nodes[t], meta, prov):
+                self.calls.setdefault(s, set()).add(t)
+                self.callers.setdefault(t, set()).add(s)
+            else:
+                self.calls_weak.setdefault(s, set()).add(t)
+                self.callers_weak.setdefault(t, set()).add(s)
         for path, lang, gen in cur.execute("select path, language, generated from files"):
             self.files[path] = (lang or "", bool(gen))
         for k, v in cur.execute("select key, value from project_metadata"):
             self.meta[k] = v
+
+    def _trusted(self, s, t, meta, prov):
+        """这条 calls 边（s、t 是两头的节点）进不进调用链。"""
+        if prov == "heuristic":
+            self.dispatch.setdefault(s.id, set()).add(t.id)
+            return True                     # 索引器沿 extends / implements 合成的，不是按名字猜的；实现在别的文件里是常态
+        try:
+            m = json.loads(meta) if meta else {}
+        except ValueError:
+            m = {}
+        conf = m.get("confidence") if isinstance(m, dict) else None
+        return not (isinstance(conf, (int, float)) and conf < STRONG) and self._plausible(s, t)
+
+    def _plausible(self, s, t):
+        """被调方所在的类，在调用方的文件里讲不讲得通：同一个文件、同一个工程（顶层目录）里都讲得通；
+        隔着工程就得在调用方的文件里提得到——导入的、同包的、自己声明的类型，连同它们各自的祖先（继承来的成员算）。
+        读不了文件时一律当讲得通。"""
+        if self.root is None or s.lang not in IMPORT_LANGS or s.path == t.path:
+            return True
+        if s.path.split("/", 1)[0] == t.path.split("/", 1)[0]:
+            return True
+        try:
+            # 索引里没有类型节点时：Java 的类名就是文件名；Kotlin 的顶层函数导入的是函数名（import a.b.foo）
+            cls = self.enclosing_class(t)
+            names = self._names_of(t.path) or {posixpath.basename(t.path).rsplit(".", 1)[0]}
+            if cls is None and t.lang == "kotlin":
+                names = names | {t.name}
+            if self._mentions(s.path, names):
+                return True
+            # 继承来的成员：被调方所在的类得是这个文件用得到的类型（导入的、同包的）的祖先，
+            # 或者是同一个工程里任何一个类型的祖先——接收方的类型常常是从泛型里推出来的（mapper.selectList(...) 的元素），文件里没写过它的名字
+            return cls is not None and (cls.name in self._uses(s.path)
+                                       or cls.name in self._project_types(s.path.split("/", 1)[0]))
+        except KwError:
+            return True
+
+    def _names_of(self, path):
+        names = self._type_names.get(path)
+        if names is None:
+            names = self._type_names[path] = frozenset(n.name for n in self.by_file.get(path, ()) if n.kind in CLASS_KINDS)
+        return names
+
+    def _mentions(self, path, names):
+        text, hit = None, self._mentioned
+        for name in names:
+            key = (path, name)
+            if key not in hit:
+                if text is None:
+                    text = "\n".join(file_lines(self.root, path))
+                hit[key] = re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(name), text) is not None
+            if hit[key]:
+                return True
+        return False
+
+    @staticmethod
+    def _pkg_of(path):
+        """Java / Kotlin 源文件的包（按目录算）：src/{main,test}/java/<包路径>/X.java。"""
+        m = re.search(r"/(?:java|kotlin)/(.+)/[^/]+\.\w+$", path)
+        return m.group(1) if m else ""
+
+    def _ancestors(self, cls):
+        """cls 的全部祖先类型（extends / implements，一路到顶）的名字。"""
+        got = self._anc.get(cls.id)
+        if got is None:
+            names, stack, seen = set(), list(self.extends.get(cls.id, ())), {cls.id}
+            while stack:
+                p = self.nodes.get(stack.pop())
+                if p is None or p.id in seen:
+                    continue
+                seen.add(p.id)
+                names.add(p.name)
+                stack.extend(self.extends.get(p.id, ()))
+            got = self._anc[cls.id] = frozenset(names)
+        return got
+
+    def _class_index(self):
+        """(类型名 → 类型节点, 包 → 包里的类型节点)。第一次用到时把索引里的类型节点扫一遍建起来。"""
+        if self._by_name is None:
+            by, pk = {}, {}
+            for n in self.nodes.values():
+                if n.kind in CLASS_KINDS:
+                    by.setdefault(n.name, []).append(n)
+                    pk.setdefault(self._pkg_of(n.path), []).append(n)
+            self._by_name, self._pk = by, pk
+        return self._by_name, self._pk
+
+    def _uses(self, path):
+        """path 这个文件用得到的类型名：导入的（普通、静态、通配）、同一个包里的、文件里声明的，连同它们各自的祖先。"""
+        got = self._used.get(path)
+        if got is None:
+            by, pk = self._class_index()
+            nodes = [n for n in self.by_file.get(path, ()) if n.kind in CLASS_KINDS]
+            for m in re.finditer(r"^import\s+(static\s+)?([\w.]+)\s*;", "\n".join(file_lines(self.root, path)), re.M):
+                parts = m.group(2).split(".")
+                if parts[-1] == "*":                      # a.b.* 是包 a.b 里的类；static a.b.C.* 是类 C 的成员
+                    nodes += pk.get("/".join(parts[:-1]), []) + (by.get(parts[-2], []) if len(parts) > 1 else [])
+                elif m.group(1):                          # static a.b.C.member：导入的是 C 的成员
+                    nodes += by.get(parts[-2], []) if len(parts) > 1 else []
+                else:
+                    nodes += by.get(parts[-1], []) + (by.get(parts[-2], []) if len(parts) > 1 else [])   # a.b.C 或嵌套类型 a.b.Outer.Inner
+            mine = self._pkg_of(path)
+            nodes += pk.get(mine, []) if mine else []     # 同一个包里的类型不用导入
+            names = set()
+            for n in nodes:
+                names.add(n.name)
+                names |= self._ancestors(n)
+            got = self._used[path] = frozenset(names)
+        return got
+
+    def _project_types(self, top):
+        """顶层目录 top 这个工程里的全部类型，连同它们各自的祖先的名字。"""
+        got = self._proj.get(top)
+        if got is None:
+            by, _ = self._class_index()
+            names = set()
+            for lst in by.values():
+                for n in lst:
+                    if n.path.split("/", 1)[0] == top:
+                        names.add(n.name)
+                        names |= self._ancestors(n)
+            got = self._proj[top] = frozenset(names)
+        return got
+
+    def callees(self, nid):
+        """nid 指向的全部调用边，可信的与按名字推断的都在：找路由的处理函数这类宁多勿漏的地方用。"""
+        sure = self.calls.get(nid, ())
+        return list(sure) + [t for t in self.calls_weak.get(nid, ()) if t not in sure]
 
     def is_generated(self, path):
         return self.files.get(path, ("", False))[1]
@@ -179,7 +339,7 @@ def open_graph(root):
             if not cols <= have:
                 raise IndexUnavailable("CodeGraph 索引表 %s 缺列 %s（版本不兼容，需兜底正则）"
                                        % (t, sorted(cols - have)))
-        return Graph(conn)              # _load 的查询也在守护之内：codegraph sync 正写库时这里会是 database is locked
+        return Graph(conn, root)        # _load 的查询也在守护之内：codegraph sync 正写库时这里会是 database is locked
     except sqlite3.Error as e:
         conn.close()
         raise IndexUnavailable("读 CodeGraph 索引失败：%s" % e)

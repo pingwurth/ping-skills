@@ -130,7 +130,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 $KW stack [--write]        认识工作空间：栈、模块、角色；--write 生成 knowledge/wiki.json
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
-$KW cards [--write]        知识卡片：功能登记表、状态与证据指纹；过期、开头不对、待盖戳、入口没归功能、卡放错位置或问题清单没填退出码 1；缺卡不拦，但点名列出，--write 时记进 knowledge/cards/缺卡清单.md
+$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹；过期、开头不对、待盖戳、入口没归功能、卡放错位置或问题清单没填退出码 1；缺卡不拦，但点名列出，--write 时记进 knowledge/cards/缺卡清单.md
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
 $KW resolve <词>…          把用户点的功能对到登记表上：功能 id、入口名、HTTP 路由，或标题 / 入口名里的词（写卡第 1 步）
 $KW template [--write]     生成代码模板（模块 × 角色各一份，每种声明最多登记 3 条、占位符写法）+ README（占位符表、没归角色的文件、还没有说明的模板）
@@ -140,7 +140,7 @@ $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitig
 $KW selftest               自检（临时目录里搭夹具仓）
 ```
 
-所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、忽略路径、调用链深度、`roles`（可选：覆盖或追加登记表的默认角色）、`extra_entries`（可选：用户点名的入口，`file`/`glob` 二选一加 `kind`，可带 `symbol`/`trigger`，重跑 `entries --write` 生效）、`scan`（可选：按仓库给某个栈补页面扫描的 glob——`{"ts-react": {"page_file_skip_glob": ["**/Modal.tsx"]}}`，弹窗、子组件不算页面，不用改全局登记表，重跑 `entries --write` 生效），另有 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。跨前后端的仓库 `tiers` 是必配项，引导阶段 1 就要提议。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口，可带 `"tier": "<档 id>"` 显式声明跨档功能的卡落在哪一档——不声明时跟着第一条入口，调整 entries 顺序卡片就会「放错位置」）、`skip`（不立卡的入口与理由）。
+所有命令默认只看不写，`--write` 才落盘。`wiki.json` 是所有生成器的输入：栈、模块、忽略路径、调用链深度、`roles`（可选：覆盖或追加登记表的默认角色）、`extra_entries`（可选：用户点名的入口，`file`/`glob` 二选一加 `kind`，可带 `symbol`/`trigger`，重跑 `entries --write` 生效）、`scan`（可选：按仓库给某个栈补页面扫描的 glob——`{"ts-react": {"page_file_skip_glob": ["**/Modal.tsx"]}}`，弹窗、子组件不算页面，不用改全局登记表，重跑 `entries --write` 生效），另有 `suspect_ignore`（可选：核实过、认得下不用管的「疑似漏识别」文件，glob 列表，重跑就不再报），另有 `tiers`（按模块路径把入口索引分档，如前端/后端，目录变成 `knowledge/entries/<档>/<模块>/`；按序匹配、末档兜底；裸模块名要单独列出，如 `"app"` 与 `"app/**"` 都写）。跨前后端的仓库 `tiers` 是必配项，引导阶段 1 就要提议。`knowledge/cards.json` 是功能登记表：`tiers`（给哪几档的入口立卡）、`features`（功能 → 入口，可带 `"tier": "<档 id>"` 显式声明跨档功能的卡落在哪一档——不声明时跟着第一条入口，调整 entries 顺序卡片就会「放错位置」）、`skip`（不立卡的入口与理由）。
 
 退出码：0 = 没事；1 = 有要人裁决或要修的（`cards` 的过期/待盖戳/没归功能、`stale` 的过期页、`resolve` 的对上好几个、`doctor` 的 FAIL 项）；2 = 没给要处理的输入（裸跑、`resolve` 没带词、参数不认识）；3 = 脚本自己出问题（缺配置、文件读不了、登记表写错）——一句话说明下一步，不裸崩。
 

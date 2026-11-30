@@ -117,6 +117,16 @@ def existing_config(root):
     return cfg if isinstance(cfg, dict) else {}
 
 
+def existing_raw(root):
+    """wiki.json 的原始解析（不做形状校验）：形状坏了但 JSON 合法时，--force 重建靠它把手维护的键带出来——
+    existing_config 对坏形状给 {}，照着它保留会把 tiers / roles / extra_entries / scan 静默丢掉。读不了给 {}。"""
+    try:
+        doc = json.loads((Path(root) / CONFIG_NAME).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
 def looks_like_scaffold(path):
     """模块路径里有一段是 scaffold / template / poc / example 之类的，或那一段以 poc- 开头。"""
     return any(seg in SCAFFOLD_SEGS or seg.startswith("poc-") for seg in path.split("/"))
@@ -197,7 +207,8 @@ def detect_modules(files, found, root=None):
         parent = next((p for p in sorted(mods, key=lambda p: -len(p["path"])) if p["stacks"] and p["path"] != "."
                        and m["path"].startswith(p["path"] + "/")), None)
         mans = [f for f in files if f.rsplit("/", 1)[-1] in MANIFEST_NAMES and f.rsplit("/", 1)[0] == m["path"]]
-        if parent and mans and not any(declares_deps(Path(root) / f) for f in mans):
+        # 自己的清单里没有框架标记（Maven 的纯 API 子模块只依赖内部包：yudao-module-mp-api 就是这样）：跟着声明依赖的那一层走
+        if parent and mans:
             m["stacks"] = list(parent["stacks"])
     own = {}
     for f in files:                      # 各算各的：子模块的文件不再算进父模块
@@ -258,7 +269,9 @@ def cmd_stack(args):
     gradle = {f.rsplit("/", 1)[0] if "/" in f else "." for f in files if f.rsplit("/", 1)[-1] in GRADLE_FILES}
     local = [d + "/**" for d in LOCAL_INDEX_DIRS if (root / d).is_dir()]
     old = existing_config(root)                 # 已有 wiki.json：按它确认过的忽略项过滤，这里的数字才和之后各步看到的一致
-    user = [g for g in old.get("ignore_globs", []) if isinstance(g, str)]
+    old_raw = old or existing_raw(root)         # 形状坏了也要把手维护的裁决带出重建：--force 只重算「扫出来的那几样」
+    ig = old_raw.get("ignore_globs")
+    user = [g for g in ig if isinstance(g, str)] if isinstance(ig, list) else []
     ignore = sorted(set(DEFAULT_IGNORE) | set(generated) | set(gen_out) | set(local) | set(user)
                     | {("build/**" if d == "." else d + "/build/**") for d in gradle})   # 只有 Gradle 模块的 build/ 是产物
     files = [f for f in files if not matches(f, ignore)]
@@ -360,7 +373,7 @@ def cmd_stack(args):
     unc = {m: sum(len(v) for v in d.values()) for m, d in unroled.items()}
     if unc:
         out.append("  没归角色的文件 %d 个：%s——要出模板的，在 %s 的 roles 里加角色；"
-                   "不想要的不用管。" % (sum(unc.values()), "、".join("%s %d" % kv for kv in sorted(unc.items())), CONFIG_NAME))
+                   "不想要的不用管。" % (sum(unc.values()), top_join(unc), CONFIG_NAME))
         dirs = sorted(((m, d, len(fs)) for m, ds in unroled.items() for d, fs in ds.items()),
                       key=lambda t: (-t[2], t[0], t[1]))      # 只报模块的总数的话，确认点 ① 上看不出该给哪一层加角色
         out.append("    最多的几处：%s（完整列表看 kw.py template 的空跑报告）"
@@ -375,45 +388,59 @@ def cmd_stack(args):
     client = {st["id"] for st in registry if st.get("side") == "client"}
     ui = sorted(s["id"] for s in found if s["id"] in client)
     server = sorted(s["id"] for s in found if s["id"] not in client)
-    if ui and server and not old.get("tiers"):      # 跨界面端与服务端的仓库 tiers 必配：入口索引按层分目录，不分的话两层混在一个平级目录里
+    if ui and server and not old_raw.get("tiers"):      # 跨界面端与服务端的仓库 tiers 必配：入口索引按层分目录，不分的话两层混在一个平级目录里
         front = [m["path"] for m in mods if m["stacks"] and not (set(m["stacks"]) - client)]
+        front = [p for p in front if not any(p != q and p.startswith(q.rstrip("/") + "/") for q in front)]   # 嵌在别的条目下的不再单列
         out.append("  %d. 分档（tiers，必配）：仓库同时有界面端（%s）与服务端（%s）的栈，入口索引要按层分目录。提议写进 %s："
                    % (n, "、".join(ui), "、".join(server), CONFIG_NAME))
         out.append('     [{"id": "frontend", "display": "前端", "match": [%s]}, {"id": "backend", "display": "后端", "match": ["**"]}]'
                    % ", ".join('"%s", "%s/**"' % (p, p) for p in front))
         n += 1
-    known = [(d, what) for d, what in KNOWLEDGE_SOURCES if (root / d).is_dir()]
+    # knowledge/ 里有 wiki.json 就是本技能自己的产物（--write 之后重跑 stack 很常见），不算「已有知识源」
+    known = [(d, what) for d, what in KNOWLEDGE_SOURCES
+             if (root / d).is_dir() and not (d == "knowledge" and (root / CONFIG_NAME).exists())]
     if known:
         out.append("  %d. 已有知识源（%s）：逐个问用户纳入 / 忽略 / 移出版本库；过期又没有指纹机制的（如 Qoder 导出）建议移出，"
                    "至少把路径加进 ignore_globs。" % (n, "、".join("%s（%s）" % kv for kv in known)))
         n += 1
+    result = []                       # --write 只报结果：报告是空跑时给用户确认用的，确认之后不用再印一遍
     if args.write:
         path = root / CONFIG_NAME
         if path.exists() and not args.force:
-            out.append("")
-            out.append("已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
-                       "tiers / roles / extra_entries / scan / call_depth / language 原样保留）。" % CONFIG_NAME)
+            result.append("已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
+                          "tiers / roles / extra_entries / scan / call_depth / language 原样保留）。" % CONFIG_NAME)
         else:
+            lang, cdepth = old_raw.get("language"), old_raw.get("call_depth")
             cfg = {
                 "kw_version": KW_VERSION,
                 "host": host,
-                "language": old.get("language") or "zh-CN",
+                "language": lang if isinstance(lang, str) and lang else "zh-CN",
                 "stacks": sorted(s["id"] for s in found),
                 "modules": [{"path": m["path"], "stacks": m["stacks"]} for m in mods],
                 "ignore_globs": ignore,
-                "call_depth": old.get("call_depth", 3),
+                "call_depth": cdepth if isinstance(cdepth, int) and not isinstance(cdepth, bool) else 3,
             }
-            for key in ("tiers", "roles", "extra_entries", "scan"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉
-                if old.get(key):
-                    cfg[key] = old[key]
+            for key in ("tiers", "roles", "extra_entries", "scan"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉。
+                if old_raw.get(key):                                   # 形状坏了的键也照留：丢裁决比留下一句能点名的报错更糟
+                    cfg[key] = old_raw[key]
             write_if_changed(path, stable_json(cfg))
-            out.append("")
-            out.append("已写入 %s。" % CONFIG_NAME)
+            result.append("已写入 %s。" % CONFIG_NAME)
+        out = [out[0], ""] + result
     else:
         out.append("")
         out.append("确认后运行：kw.py stack --repo . --write  → 生成 %s" % CONFIG_NAME)
     sys.stdout.write("\n".join(out) + "\n")
     return 0
+
+
+def top_join(counts, cap=8):
+    """「模块 数量」的清单：只列数量最多的 cap 个，其余并成「另 M 个模块共 K 个」。
+    几十个模块各占一项的话，一行两三千个字符，确认点上没法读。"""
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    head = "、".join("%s %d" % kv for kv in items[:cap])
+    if len(items) <= cap:
+        return head
+    return "%s、另 %d 个模块共 %d 个" % (head, len(items) - cap, sum(v for _, v in items[cap:]))
 
 
 def _width(s):

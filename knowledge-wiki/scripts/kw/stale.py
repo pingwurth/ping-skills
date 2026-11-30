@@ -42,6 +42,8 @@ def lines_fresh(target, start, end, version):
         if not isinstance(meta, dict):
             return False
         count = int(meta.get("selectedLineCount") or end - start + 1)       # sidecar 被手改坏了（计数字段不是整数）：算过期，不裸崩
+        if count <= 0:
+            return False             # 负数行数会让 line_is 负下标从文件尾取行、首尾哈希「对得上」——已损坏的证据不能判成新鲜
         first, last = str(meta.get("firstSelectedLineHash") or ""), str(meta.get("lastSelectedLineHash") or "")
         before = int(meta.get("precedingContextLineCount") or 0)
         after = int(meta.get("followingContextLineCount") or 0)
@@ -138,7 +140,8 @@ def openwiki_stale(root):
             mdoc = None
         pman = mdoc.get("pages") if isinstance(mdoc, dict) else None
         if isinstance(pman, dict):
-            heads = {v.get("gitHead") for v in pman.values() if isinstance(v, dict) and isinstance(v.get("gitHead"), str)}
+            heads = {v["gitHead"] for v in pman.values()
+                     if isinstance(v, dict) and isinstance(v.get("gitHead"), str) and v["gitHead"]}
     return pages, {"exists": exists, "why": why, "claims_files": len(files), "evidence": total,
                    "stale": stale, "missing": missing, "unsupported": unsupported, "heads": sorted(heads), "last": last}
 
@@ -147,9 +150,9 @@ _SHA = re.compile(r"[0-9a-f]{6,64}")
 
 
 def changed_since(root, head, ignore=()):
-    """上次更新那个提交之后动过的源文件（改过的跟踪文件 + 新加的未跟踪文件）。
-    不含本技能与 OpenWiki 自己的产物（openwiki/、knowledge/、.openwikiignore，与 render 写的接线文件 WIRED），也不含 ignore
-    里的（wiki.json 的 ignore_globs 与默认忽略项）——工具与配置的改动不是叙事页的证据源。
+    """上次更新那个提交之后动过的文件（改过的跟踪文件在前、未跟踪的在后；要分开看用 untracked_files）。
+    不含本技能与 OpenWiki 自己的产物（openwiki/、knowledge/、.openwikiignore、OpenWiki 写的定时工作流，与 render 写的接线文件
+    WIRED），也不含 ignore 里的（wiki.json 的 ignore_globs 与默认忽略项）——工具与配置的改动不是叙事页的证据源。
     head 只认提交号：它来自仓库里提交着的 .page-manifest.json，原样传给 git 的话，以 - 开头的内容会被当成选项（--output=路径 能写文件）。
     认不出提交就返回 None。
     shortcut: 接线文件整个排除，人手改了 CLAUDE.md 也不报；它们不是叙事页的证据源，真要盯它们的改动再按标记块判"""
@@ -158,11 +161,22 @@ def changed_since(root, head, ignore=()):
     out = run(["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", head])
     if out is None:
         return None
+
+    def counts(l):
+        return (l and not l.startswith(("openwiki/", "knowledge/", ".openwikiignore", OPENWIKI_WORKFLOW)) and l not in WIRED
+                and not matches(l, list(ignore) + DEFAULT_IGNORE + BUILTIN_IGNORE))
+    return [l for l in dict.fromkeys(out.split("\n")) if counts(l)] + [l for l in sorted(untracked_files(root)) if counts(l)]
+
+
+# OpenWiki 一 init 就写的定时工作流（非 GitHub 托管要删）：它的产物，不算源码变了
+OPENWIKI_WORKFLOW = ".github/workflows/openwiki-update.yml"
+
+
+def untracked_files(root):
+    """工作区里未跟踪（没提交、也没被忽略）的文件。叙事页是对着工作区写的，它们不算「上次更新之后改过」。"""
     others = run(["git", "-C", str(root), "-c", "core.quotepath=false",
                   "ls-files", "--others", "--exclude-standard"]) or ""
-    return [l for l in dict.fromkeys((out + "\n" + others).split("\n"))
-            if l and not l.startswith(("openwiki/", "knowledge/", ".openwikiignore")) and l not in WIRED
-            and not matches(l, list(ignore) + DEFAULT_IGNORE + BUILTIN_IGNORE)]
+    return {l for l in others.split("\n") if l}
 
 
 def cmd_stale(args):
@@ -184,8 +198,19 @@ def cmd_stale(args):
     if len(info.get("heads", [])) == 1:          # 各页写定在同一个提交上：点名之后改过什么——写页的人才知道对着什么核
         changed = changed_since(root, info["heads"][0], existing_config(root).get("ignore_globs", []))
         if changed:
-            out.append("上次更新之后改过 %d 个源文件（不含 openwiki/、knowledge/、接线文件与 wiki.json 忽略的文件）：%s%s——重写这些页时对着现状核"
-                       % (len(changed), "、".join(changed[:10]), " …" if len(changed) > 10 else ""))
+            # 未提交的文件单独数：工作区里有一大片没提交的目录时（几千个前端文件），全列出来既没法「对着现状核」，也把真改过的那几个淹了
+            fresh = untracked_files(root)
+            edited = [c for c in changed if c not in fresh]
+            if edited:
+                out.append("上次更新之后改过 %d 个源文件（不含 openwiki/、knowledge/、接线文件与 wiki.json 忽略的文件）：%s%s——重写这些页时对着现状核"
+                           % (len(edited), "、".join(edited[:10]), " …" if len(edited) > 10 else ""))
+            if len(changed) > len(edited):
+                out.append("工作区另有 %d 个未提交的文件（未跟踪）：叙事页是对着工作区写的，不算「上次更新之后改过」；提交之后再更新叙事层。"
+                           % (len(changed) - len(edited)))
+        elif not _SHA.fullmatch(info["heads"][0]):
+            # 防选项注入的门槛只认提交号：gitHead 是分支名 / "HEAD" 时 changed_since 给 None——不点名的话与「没改过」分不开
+            out.append("上次更新记录的 gitHead（%s）不是提交号：算不出「之后改过哪些源文件」，重写叙事页时逐页对着现状核。"
+                       % info["heads"][0])
     out.append("")
     if info["stale"]:
         out.append("  过期  证据  页面")

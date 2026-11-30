@@ -9,7 +9,7 @@ import sys
 from functools import lru_cache
 
 from .entries import usable
-from .scan import node_doc
+from .scan import node_doc, tag_of
 from .stacks import open_context
 from .util import (ENTRIES_DIR, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, TEST_GLOBS,
     call_depth, entry_groups, file_lines, matches, md_path, write_if_changed,)
@@ -20,7 +20,7 @@ BOUNDARIES = [
      r"(?i)/(persistence|db|storage|migrations?|repositories)/"),
     ("HTTP 客户端", r"(?i)(client|fetch|resttemplate|webclient|httpclient)", r"(?i)/(clients?|remote)/"),
     ("消息/事件", r"(?i)(outbox|publish|emit|enqueue|dispatch|notif)", r"(?i)/(outbox|messaging|kafka|pubsub)/"),
-    ("IPC/契约", r"(?i)(grpc|stub|ipc)", r"(?i)/(ipc|grpc|proto|contracts?)/"),
+    ("IPC/契约", r"(?i)(grpc|stub|ipc)", r"(?i)/(ipc|grpc|proto)/"),      # contracts 是业务词（CRM 合同），不是 IPC 契约
     ("缓存", r"(?i)(redis|cache)", None),
     ("文件/系统", r"(?i)(^fs$|std::fs|readFile|writeFile|read_to_string)", None),
     ("日志", r"(?i)(^log|logger|logging|tracing|println|eprintln|console)", None),
@@ -156,8 +156,13 @@ def build_page(root, group, graph, cfg, ctx):
     if group.get("tier"):
         L.append("tier: %s" % group["tier"])
     L += ["generated_by: kw %s" % KW_VERSION, "---", ""]
-    L += ["# %s" % (group.get("title") or group["group_name"]), "",
-          "> 自动生成（`kw.py pages`），勿手改；每条事实都带 `文件:行范围`。", ""]
+    cls = next((graph.enclosing_class(graph.nodes[e["handler_id"]]) for e in es
+                if e["handler_id"] and e["handler_id"] in graph.nodes), None) if graph is not None else None
+    tag = tag_of(root, cls) if cls is not None else ""
+    L += ["# %s" % (group.get("title") or group["group_name"]), ""]
+    if tag:          # 类上的 @Tag：芋道写「管理后台 - 用户」这类接口分组
+        L += ["> 接口分组：%s" % tag, ""]
+    L += ["> 自动生成（`kw.py pages`），勿手改；每条事实都带 `文件:行范围`。", ""]
     titled = any(e.get("title") for e in es)       # 路由自带的标题（meta.title）或路由名
     L += ["## 入口清单", "", "| 触发 | 标题 | 处理方法 | 位置 |" if titled else "| 触发 | 处理方法 | 位置 |",
           "|---|---|---|---|" if titled else "|---|---|---|"]
@@ -169,7 +174,7 @@ def build_page(root, group, graph, cfg, ctx):
         elif e["handler"] and e["signature"]:
             sig = "%s（%s）" % (code(e["handler"]), code(e["signature"]))     # 名字在前、签名在括号里：光给签名的话 Go 页整列都是 (w http.ResponseWriter, …)
         else:
-            sig = code(e["handler"]) or code(e["signature"]) or "（%s）" % e["kind"]
+            sig = (code(e["handler"]) if e["handler"] else "") or (code(e["signature"]) if e["signature"] else "") or "—"
         L.append("| %s | %s |" % (" | ".join([code(e["trigger"])] + ([code(e["title"]) if e["title"] else ""] if titled else [])
                                           + [sig]), loc))
     docs = [e for e in es if e["has_doc"]]
@@ -204,6 +209,7 @@ def build_page(root, group, graph, cfg, ctx):
             L.append("入口落在容器函数 %s 体内（回调没有被索引）：调用链按文件级计算，是本文件全部入口的并集。"
                      % code(es[[e["container"] for e in es].index(True)]["handler"]))
             L.append("")
+        weak_shown = set()          # 「待核」里已经列出的文件：篇末的「另有 N 个」只该数没列出来的
         for e in es:
             if e["container"] or not e["handler_id"]:
                 continue
@@ -215,6 +221,13 @@ def build_page(root, group, graph, cfg, ctx):
             for p, cnt, names, more in rows:
                 tag = "同文件" if p in own_files else _link(page, p, p.rsplit("/", 1)[-1])
                 L.append("- %s：%s%s" % (tag, "、".join(names), "（另 %d 个）" % more if more > 0 else ""))
+            guessed = _by_file(graph, live(list(graph.calls_weak.get(e["handler_id"], ()))), 4)[:4]
+            if guessed:      # 索引按名字连过来的同名方法：不混进上面的清单，单独点出来让人核
+                weak_shown |= {p for p, _, _, _ in guessed}
+                L.append("- 按名字推断、待核（置信度低，或被调方所在的类在本文件里没有出现）：")
+                for p, cnt, names, more in guessed:
+                    tag = "同文件" if p in own_files else _link(page, p, p.rsplit("/", 1)[-1])
+                    L.append("  - %s：%s%s" % (tag, "、".join(names), "（另 %d 个）" % more if more > 0 else ""))
             L.append("")
         if any(e["container"] for e in es):
             rows = _by_file(graph, (nid for nid, d in reach.items() if d == 1), 6)[:10]
@@ -233,6 +246,10 @@ def build_page(root, group, graph, cfg, ctx):
                                                  "…" if more else ""))
         if len(rows) > 60:
             L.append("- … 另 %d 个文件" % (len(rows) - 60))
+        loose_n = len({t for nid in list(reach) + seeds for t in graph.calls_weak.get(nid, ())
+                       if t in graph.nodes and graph.nodes[t].path not in weak_shown})
+        if loose_n:
+            L.append("- 另有 %d 个按名字推断的符号没有列进来（入口直连的在各入口下面的「待核」，更深层符号上的没有展开）" % loose_n)
     else:
         L += ["", "## 调用链", ""]
         L.append("（%s 是文件/契约型入口，没有处理函数。）" % code(es[0]["kind"]) if not loose
@@ -247,8 +264,12 @@ def build_page(root, group, graph, cfg, ctx):
             L.append("- … 另 %d 处" % (len(pts) - 40))
 
     tests = {}
-    for nid in list(reach) + seeds:
-        for src in graph.callers.get(nid, ()):
+    top = sorted(own_files)[0].split("/", 1)[0] if own_files else ""
+    near = [nid for nid in list(reach) + seeds if nid in graph.nodes and graph.nodes[nid].path in own_files]
+    near += [t for nid in seeds for t in graph.calls.get(nid, ())      # 同一个工程里的直接被调方：只调了它的测试也算（service 的测试）
+             if t in graph.nodes and graph.nodes[t].path.split("/", 1)[0] == top and graph.nodes[t].path not in own_files]
+    for nid in near:                 # 只算调到本文件代码（或同工程的直接被调方）的测试：公共符号（success、convertList）谁都用，
+        for src in graph.callers.get(nid, ()):   # 按它们连过来的测试跟这一页无关
             sp = graph.nodes[src].path if src in graph.nodes else ""
             if sp and sp not in own_files and is_test(sp) and (not ctx.get("files") or sp in ctx["files"]):
                 tests.setdefault(sp, set()).add(nid)
@@ -295,8 +316,7 @@ def build_page(root, group, graph, cfg, ctx):
                 head, _, last = t.rpartition("/")
                 t = head + "/" + last.rsplit(".", 1)[0] if "." in last else t
             L.append("- 同模块：%s" % _link(page, c["page"], t))
-        if len(siblings) > 12:
-            L.append("- … 同模块另有 %d 页" % (len(siblings) - 12))
+        # 不写「另有 N 页」：那个数随模块里页的增删而变，多一页整个模块的页都要跟着改写（大仓库里一次 300 多页）
     L.append("")
     return "\n".join(L)
 

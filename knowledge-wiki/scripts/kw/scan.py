@@ -192,13 +192,91 @@ def _is_divider(body):
     return len(re.findall(r"[-─━=═_]", body)) >= 3 and len(re.sub(r"[-─━=═_\s]", "", body)) <= 24
 
 
+# Java / Kotlin 的接口说明注解：芋道这类仓库不在源码里写 Javadoc，说明全写在这里（@Operation 的 summary、
+# 旧版 springfox 的 @ApiOperation 的 value；第一个位置参数也算）
+ANNOTATION_DOC = (re.compile(r'@\s*(?:[\w.]+\.)?Operation\s*\(\s*(?:summary\s*=\s*)?"((?:[^"\\]|\\.)*)"'),
+                  re.compile(r'@\s*(?:[\w.]+\.)?ApiOperation\s*\(\s*(?:value\s*=\s*)?"((?:[^"\\]|\\.)*)"'))
+CLASS_TAG = re.compile(r'@\s*(?:[\w.]+\.)?Tag\s*\(\s*(?:name\s*=\s*)?"((?:[^"\\]|\\.)*)"')
+
+
+def _annot_block(lines, n, lang):
+    """声明块里的注解行（含折行的续行），每行去掉行尾注释。
+    索引常把方法上方的注解算进方法节点（节点首行就是第一个注解行），所以先从节点首行起跳过注解行，找到声明那一行；
+    再从声明往上收到第一个「边界」——空行、注释行、以 ; } { 结尾的行（成员声明、成员体的收尾）。
+    不用 decl_top：它只认「以 @ 开头」和「括号没配平」，折行注解的最后一行往往恰好把括号配平，会被当成边界。"""
+    if not lines or n.start < 1:
+        return []
+    first = min(n.start - 1, len(lines) - 1)
+    end, depth = first, 0
+    for i in range(first, min(max(n.end, n.start), len(lines))):
+        t = lines[i].strip()
+        if depth > 0 or t.startswith("@"):
+            depth += t.count("(") - t.count(")")
+            end = i + 1
+        else:
+            break
+    cut = end
+    for i in range(end - 1, max(end - 1 - 60, -1), -1):
+        t = lines[i].strip()
+        if not t or t.startswith(("/*", "*/", "//", "*")) or t.endswith((";", "}", "{")):
+            break
+        cut = i
+    out = []
+    for raw in lines[cut:end]:
+        t = raw.strip()
+        if "//" in t and t.count('"') % 2 == 0:       # 行尾注释（引号都配平了才有 //）
+            t = t.split("//", 1)[0].rstrip()
+        out.append(t)
+    return out
+
+
+def annotation_doc(lines, n, lang):
+    """方法上的接口说明注解 → 说明文本，没有返回空串。"""
+    if lang not in ("java", "kotlin"):
+        return ""
+    block = " ".join(_annot_block(lines, n, lang))
+    for rx in ANNOTATION_DOC:
+        m = rx.search(block)
+        if m:
+            return m.group(1).replace('\\"', '"').strip()
+    return ""
+
+
+def tag_of(root, cls):
+    """类上的 @Tag(name = "…")：芋道写「管理后台 - 用户」这类接口分组。没有返回空串。"""
+    if cls is None:
+        return ""
+    block = " ".join(_annot_block(file_lines(root, cls.path), cls, lang_of(cls.path) or ""))
+    m = CLASS_TAG.search(block)
+    return m.group(1).strip() if m else ""
+
+
+def annot_text(root, n, name):
+    """节点声明块里名字叫 name 的那个注解的原文（不带 @，带参数）：@Scheduled(fixedDelay = 1000) → Scheduled(fixedDelay = 1000)。
+    参数可以折行；块里找不到（索引只给了注解名）就返回名字本身。"""
+    text, depth, on = [], 0, False
+    for t in _annot_block(file_lines(root, n.path), n, lang_of(n.path) or ""):
+        if not on:
+            if re.match(r"@?(?:[\w.]+\.)?%s\b" % re.escape(name), t):
+                on = True
+            else:
+                continue
+        text.append(t.lstrip("@"))
+        depth += t.count("(") - t.count(")")
+        if depth <= 0:
+            break
+    return " ".join(text) if text else name
+
+
 def node_doc(root, n):
-    """节点上的说明：索引的 docstring；索引没收（Rust 带属性的函数、行注释）或收的是分隔线，就取声明块上方的注释。"""
+    """节点上的说明：索引的 docstring；索引没收（Rust 带属性的函数、行注释）或收的是分隔线，就取声明块上方的注释；
+    都没有（芋道这类仓库不写 Javadoc）就取方法上的接口说明注解。"""
     if n.has_doc() and not _is_divider(n.doc.strip()):
         return n.doc
     lang = lang_of(n.path) or ""
     lines = file_lines(root, n.path)
-    return source_doc(lines, decl_top(lines, n, lang), lang)[1]
+    got, text = source_doc(lines, decl_top(lines, n, lang), lang)
+    return text if got else annotation_doc(lines, n, lang)
 
 
 def source_doc(lines, top, lang):

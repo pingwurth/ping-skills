@@ -266,12 +266,24 @@ def shape_of(lines, n, lang, marks):
     return (cat, n.kind if cat == "type" else "", marks, mods, exported, paren)
 
 
+def _same_line_nested(lines, n, m, lang):
+    """同一行上开始的函数 m：n 的名字在这一行的首次出现落在 m 的函数体花括号里 → n 是函数体内的局部声明。
+    单行类体里的成员与单行函数体里的局部变量，行号上与它们的容器分不开（都同一行开始），只能看列。
+    取首次出现：record 组件 `record R(int a) { static R of(int a) {…} }` 的 a 在参数表里先出现、
+    不在 of 的体括号里，不算嵌在 of 里。"""
+    pair = last_closed_pair(lines, m.start, m.end, lang)
+    if not pair or pair[0] != n.start - 1 or pair[2] != pair[0]:
+        return False
+    mt = re.search(r"\b%s\b" % re.escape(n.name), lines[n.start - 1])
+    return bool(mt and pair[1] < mt.start() < pair[3])
+
+
 def file_decls(root, path, graph, lang, deco=None):
     """一个文件里能登记的声明 → ([(节点, 类别, 写法键, 是否嵌在函数里)], 注解处理器生成的成员数)。按源码顺序。
 
     不登记：行范围伸到文件外面的（索引过期）、名字不是普通标识符的（匿名类）、嵌在函数里的变量和类型
-    （函数嵌在函数里的只是排后面）、Rust 内联测试模块里的。deco 是 decorates_of 的结果：
-    没有索引连接（自检的手写节点）时注解集合是空的。
+    （函数嵌在函数里的只是排后面；与函数同行开始的按列判，见 _same_line_nested）、Rust 内联测试模块里的。
+    deco 是 decorates_of 的结果：没有索引连接（自检的手写节点）时注解集合是空的。
     """
     lines = file_lines(root, path)
     nodes = [n for n in graph.by_file.get(path, ()) if 0 < n.start <= n.end <= len(lines)]
@@ -288,7 +300,8 @@ def file_decls(root, path, graph, lang, deco=None):
             continue
         if any(a <= n.start - 1 <= b for a, b in tests):   # 单行的测试模块首尾同行：里面的函数与它同一行
             continue
-        nested = any(m is not n and m.start < n.start <= m.end for m in funcs)   # 同一行上开始的不是「外层」：那是单行体里的成员
+        nested = any(m is not n and (m.start < n.start <= m.end
+                                     or (m.start == n.start and _same_line_nested(lines, n, m, lang))) for m in funcs)
         if nested and cat != "func":
             continue
         out.append((n, cat, shape_of(lines, n, lang, frozenset(marks_of(n, deco or {}))), nested))
@@ -511,6 +524,8 @@ def _own_span(raw, name, lang):
             depth = max(depth - 1, 0)
             while marks and marks[-1][0] > depth:
                 marks.pop()
+            if c == "}":
+                marks.append((depth, col + 1))     # 闭合到这一层的 } 也是分界：单行类体里下一个成员的段从它之后开始
         elif c in ";," and not (c == "," and angle):
             marks.append((depth, col + 1))
         elif c == "<" and generic(prev):
@@ -525,14 +540,16 @@ def _own_span(raw, name, lang):
     last = max(i for i, (_, c) in enumerate(cs) if not c.isspace())     # 这一行最后一个代码字符（注释与空白不算）
     for idx in range(at, len(cs)):                 # 从名字起重新数泛型，找同一层的收尾
         col, c = cs[idx]
+        own_body = c == "}" and deps[idx] == own + 1     # 成员自己函数体的收括号（单行类里几个方法）：这一段的结尾
         if c == "<" and generic(cs[idx - 1][1]):
             angle += 1
         elif c == ">" and angle and cs[idx - 1][1] != "=":
             angle -= 1
-        elif idx > at + len(name) - 1 and deps[idx] == own and (c == ";" or (c in ",)]}" and not (c == "," and angle))):
+        elif idx > at + len(name) - 1 and (own_body
+                                           or (deps[idx] == own and (c == ";" or (c in ",)]}" and not (c == "," and angle))))):
             if start is None and idx == last:
                 return None                      # 名字前没有分界、收尾就是这一行最后一个代码字符（后面顶多跟句注释）：没什么可截的
-            end, term = col + (c == ";"), c
+            end, term = col + (c == ";" or own_body), c      # ; 与自己函数体的 } 是自己的，算进来
             break
     while start is not None and start < len(raw) and raw[start] in " \t":
         start += 1
@@ -549,16 +566,16 @@ def decl_text(lines, n, lang, stem):
     cat = category(n)
     first = lines[n.start - 1]
     seg = _own_span(first, n.name, lang)
-    if seg and (seg[0] is not None or cat == "var"):      # 这一行上还有别的声明：只取自己这一段，其余照常
+    if seg:                                               # 这一行上还有别的声明：只取自己这一段，其余照常（行首的声明起始列是 None，从 0 截）
         a, b, term = seg
         body = first[a or 0:b]
         glue = _tail(first) if term == "," else ";" if term == "}" and lang in ("ts", "vue") else ""
         if body + glue != first:                          # 截了等于没截（Rust 字段行尾的逗号）就照常走
+            head = [l.strip() for l in lines[decl_top(lines, n, lang):n.start - 1]]   # 声明上方的注解/属性行：截段也要带上，不能丢
             own = copy.copy(n)
-            own.start = own.end = 1
-            if not term:                                 # 这一行没收尾：声明续到后面的行
-                own.end = n.end - n.start + 1
-            return decl_text([body.strip() + glue] + ([] if term else lines[n.start:n.end]), own, lang, stem)
+            own.start = len(head) + 1
+            own.end = own.start if term else own.start + n.end - n.start     # 没收尾的：声明续到后面的行，一起带上
+            return decl_text(head + [body.strip() + glue] + ([] if term else lines[n.start:n.end]), own, lang, stem)
     top = decl_top(lines, n, lang)
     nph = PH_NAME if n.name == stem else NAME_PH[cat]
     tail, whole = _tail(lines[n.end - 1]), "\n".join(lines[top:n.end])

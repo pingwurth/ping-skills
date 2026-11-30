@@ -19,6 +19,8 @@ from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, K
 
 SKEL_SUFFIX = ".tmpl"
 
+SIB_CAP = 30      # 模板里「同类其它文件」最多列几个
+
 _WIDTH = 108
 
 
@@ -65,7 +67,9 @@ def role_template(lang, module, role, files, rep, body, facts, note, other_notes
     tail, sibs = [], [f for f in files if f != rep]
     if sibs:
         tail += ["", _c(lang, "─── 同类其它 %d 个文件 ───" % len(sibs))]
-        tail += _wrap(lang, "", [rel_path(f, module) for f in sibs])
+        tail += _wrap(lang, "", [rel_path(f, module) for f in sibs[:SIB_CAP]])
+        if len(sibs) > SIB_CAP:      # 清单只是「还有哪些同类」的索引：整套列出来时模板被文件名撑到上千行
+            tail.append(_c(lang, "… 另 %d 个，完整清单看同目录的 README" % (len(sibs) - SIB_CAP)))
     if other_notes:
         tail += ["", _c(lang, "─── 没登记进模板的声明上的补注 ───")]
         for k in sorted(other_notes):

@@ -19,8 +19,8 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 1. 体检有 FAIL：先修（回到 bootstrap.md 对应阶段），修不了就告诉用户卡在哪，不要继续。
 2. 把 `entries` 的差给用户看：新增、移除、内容变化、仅行号变化。
 3. `template` 之后如果「没归角色的文件」里多了一大类，照 template.md 的闭环问用户裁决（加角色还是不用管）；「还没有说明的角色模板」要不要起草补注，也问用户。用户点名要模板的文件/目录，照 template.md 加纯 `glob` 角色重跑。
-4. `cards` 报了过期的卡：把清单给用户看，问这次重写哪几张，点中的走 SKILL.md 的「写卡」（重写、盖戳、填问题清单都在那里）。缺卡的清单（`knowledge/cards/缺卡清单.md`）原样列给用户——哪几个功能还没有卡，要写哪张说一声——不要主动补，也不要只报个数；有入口没归功能：问用户立卡还是写进 `skip`，照 [cards.md](cards.md) 改登记表。没启用知识卡片（体检那一项是 `skip`）就跳过。盖戳之后报「问题清单待填」：把这次重写的卡的发现填进 `knowledge/cards/问题清单.md`（重写的卡先翻它以前的行，逐条复核记 `仍在` 或 `已修`），填完再往下。
-5. `stale` 报了过期页：调 `openwiki` skill 用 update 模式；没报就不碰叙事层。
+4. `cards` 报了过期的卡：把清单给用户看，问这次重写哪几张，点中的走 SKILL.md 的「写卡」（重写、盖戳、填问题清单都在那里）。缺卡的清单（`knowledge/cards/缺卡清单.md`）原样列给用户——哪几个功能还没有卡，要写哪张说一声——不要主动补，也不要只报个数；有入口没归功能：问用户立卡还是写进 `skip`，照 [cards.md](cards.md) 改登记表；报了「认不出的入口」是入口没了（代码里删掉了），把那个名字从登记表里删掉再 `--write`。没启用知识卡片（体检那一项是 `skip`）就跳过。盖戳之后报「问题清单待填」：把这次重写的卡的发现填进 `knowledge/cards/问题清单.md`（重写的卡先翻它以前的行，逐条复核记 `仍在` 或 `已修`），填完再往下。
+5. `stale` 报了过期页：调 `openwiki` skill 用 update 模式；没报就不碰叙事层。`stale` 另外报「工作区另有 N 个未提交的文件」时，先告诉用户：叙事层 update 要等 wiki 产物提交之后跑才返回 noop，否则 OpenWiki 会把它们当成改过的路径进 planning。
 6. 最后 `doctor`：它提醒的缺卡原样列给用户。把改动按明确路径提交（提交前让用户过一眼清单；有缺卡时 `knowledge/cards/缺卡清单.md` 一起入库）。
 
 没有过期页、入口没变、卡片都新鲜时，整个流程不花一个 token。
@@ -56,10 +56,13 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 ## `--map`：地图
 
 ```bash
-graphify extract --code-only          # 产物在 graphify-out/，不入库
+graphify extract <仓库> --code-only    # 只写 graph.json，产物在 graphify-out/，不入库
+graphify cluster-only <仓库>           # 社区划分与 GRAPH_REPORT.md（要调模型；没有模型环境加 --no-label 留占位）
 graphify god-nodes                    # 枢纽
-graphify query "<问题>"               # BFS 遍历；关键词是子串匹配，先用图里的词汇扩词
+graphify query "<问题>" --budget 4000  # BFS 遍历；默认 2,000 token 在大仓库里只够看几个节点
 ```
+
+`graphify query` 的名字有歧义时退出码 3，按输出里的提示写成 `路径::符号`。
 
 拿到社区划分和 god nodes 后，对照 `openwiki/` 的架构页：
 
