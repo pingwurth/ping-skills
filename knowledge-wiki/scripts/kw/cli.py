@@ -40,7 +40,7 @@ def main(argv=None):
     p.add_argument("--repo", default=".")
     p.add_argument("--json", action="store_true")
     p.add_argument("--write", action="store_true",
-                   help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移、删孤儿卡")
+                   help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移")
     p.add_argument("--brief", metavar="ID", help="打印这个功能的 brief")
     p.set_defaults(fn="cmd_cards")
     p = sub.add_parser("resolve", help="把用户点的功能对到登记表上：功能 id、入口名或标题里的词 → 功能、入口与卡片状态")

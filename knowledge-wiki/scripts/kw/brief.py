@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
+from pathlib import Path
 
 from .entries import usable
 from .pages import code, first_para
 from .scan import node_doc
-from .util import FUNC_KINDS, KW_HOME, TEST_GLOBS, call_depth, file_lines, lang_of, matches
+from .util import (FUNC_KINDS, KW_HOME, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
 
 
 def upstream(root, files, cfg, graph, names, own, cap=8):
@@ -56,10 +58,27 @@ def upstream(root, files, cfg, graph, names, own, cap=8):
     return out, {n: {f: len(v) for f, v in by.items()} for n, by in tests.items()}
 
 
+def head_note(root, rel):
+    """文件型入口（迁移、proto）文件头第一行注释 → brief 的「现有说明」列。只读开头：一行注释不值得整读一个大文件。"""
+    for l in read_text(Path(root) / rel, cap=8192).split("\n")[:10]:
+        s = l.strip()
+        if s.startswith("#!") or not (s[:2] in ("--", "//", "/*") or s.startswith("#")):
+            continue                                    # shebang 不是说明
+        s = s.lstrip("-#/*= ").strip()
+        if s.endswith("*/"):
+            s = s[:-2].rstrip()
+        if s:
+            return s[:120]
+    return ""
+
+
 def brief(root, files, cfg, graph, features, feat, problems):
     """一个功能的 brief（Markdown，打到标准输出）。"""
+    ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
     L = ["# 功能卡 brief：%s —— %s" % (feat["id"], feat["title"]), "",
          "- 卡片落盘：`%s`" % feat["card"],
+         "- 证据链接的相对前缀：卡片在 knowledge/cards/ 下，从卡片到仓库根是 `%s`、到 knowledge/ 根是 `%s`"
+         % ("../" * (ups - 1) + "..", "../" * (ups - 2) + ".."),
          "- 卡片模板：%s（九节骨架与写卡规矩，先读）" % (KW_HOME / "templates" / "card.md"),
          "- 开头的 front matter 原样照抄：", "",
          "  ```",
@@ -71,6 +90,8 @@ def brief(root, files, cfg, graph, features, feat, problems):
          "| 入口 | 签名 | 现有说明 | 位置 |", "|---|---|---|---|"]
     for _, e in feat["picked"]:
         doc = ""
+        if not e["handler"]:        # 文件型入口（迁移、proto）：按文件名归功能容易猜错，写卡的人得看见它是什么
+            doc = head_note(root, e["file"])
         if graph is not None and e.get("handler_id") in graph.nodes:
             doc = first_para(node_doc(root, graph.nodes[e["handler_id"]]))
         L.append("| %s | %s | %s | `%s:L%d` |" % (code(e["handler"] or e["trigger"]),
@@ -112,7 +133,7 @@ def brief(root, files, cfg, graph, features, feat, problems):
         L += ["", "## 与别的功能共用的入口", "", "本卡只讲这个功能里的用法，别的用法点到为止：", ""]
         L += ["- `%s`：%s" % (n, "、".join(t)) for n, t in both]
     mark = feat["id"] + " → "
-    wrong = [p for p in problems["unknown"] + problems["ambiguous"] if p.startswith(mark)]
+    wrong = [p for p in problems["unknown"] + problems["ambiguous"] + problems["bad_tier"] if p.startswith(mark)]
     if wrong:
         L += ["", "## 登记表里这个功能的错", ""] + ["- %s" % p for p in wrong]
     L += ["", "## 接下来", "",

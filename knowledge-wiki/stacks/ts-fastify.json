@@ -1,6 +1,7 @@
 {
   "id": "ts-fastify",
   "display": "TypeScript · Fastify",
+  "prefix_at_register": true,
   "detect": [
     {
       "file": "**/package.json",

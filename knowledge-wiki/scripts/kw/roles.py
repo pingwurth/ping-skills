@@ -8,8 +8,8 @@ import json
 import re
 from collections import Counter
 
-from .codegraph import decorates_of
-from .scan import node_doc
+from .codegraph import N, decorates_of
+from .scan import code_chars, node_doc
 from .util import CONFIG_NAME, FUNC_KINDS, KwError, TEST_CASE_GLOBS, TEST_GLOBS, file_lines, lang_of, matches, module_of
 
 
@@ -129,6 +129,39 @@ def type_decls(lines):
 def main_decl(decls):
     """文件的主类型：public 的优先，其次第一个。"""
     return next((d for d in decls if d["public"]), decls[0] if decls else None)
+
+
+_DECL_NESTED = re.compile("[ \\t]*" + _DECL.pattern[1:])      # 允许缩进：嵌在类里的也算
+
+
+def record_decls(lines, have):
+    """Java / Kotlin 里索引不建节点的类型声明（record、object），含嵌在类里的 → [N]。节点范围到声明头收尾的 { 或 ; 那一行。
+
+    have：这个文件里已经有节点的类型名，重名的不重复算。只认 record 与 object：类、接口、枚举索引里有，
+    Kotlin 的 `enum class` 会被正则读成「叫 class 的 enum」。"""
+    out = []
+    for i, raw in enumerate(lines):
+        m = _DECL_NESTED.match(raw)
+        if not m or m.group(2) not in ("record", "object") or m.group(3) in have:
+            continue
+        n = N()
+        n.id, n.kind, n.name = "record:%d" % i, m.group(2), m.group(3)
+        n.qn, n.path, n.lang, n.sig, n.doc, n.deco = n.name, "", "", "", "", []
+        n.start = i + 1
+        depth, end = 0, None                   # 声明头到名字之后第一个顶层的 { 或 ; 所在的那一行
+        for li, col, c in code_chars(lines, i, min(i + 40, len(lines) - 1), "java"):
+            if depth <= 0 and c in "{;":
+                end = li
+                break
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+        if end is None:
+            continue
+        n.end = end + 1
+        out.append(n)
+    return out
 
 
 # ---------------------------------------------------------------- 读角色
@@ -262,7 +295,9 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
             exts_in[module] = set().union(*(exts_of.get(s, set()) for s in stacks_of.get(module, []))) if stacks_of.get(module) else set()
         ext = "." + f.rsplit(".", 1)[-1].lower()
         if ext not in exts_in[module] and not any(_fits(r, f, None, ()) for r in free):
-            if roles_of[module]:
+            # 「没参与」说的是语言不属于所在模块认出的栈。模块一个栈都没认出来时，角色表里只有
+            # 用户点名的纯 glob 角色——不算它没参与，否则加了任何一个 glob 角色，所有没认栈的模块都报一遍
+            if any(not r.get("user_glob") for r in roles_of[module]):
                 skipped.setdefault(module, Counter())[ext] += 1
             continue
         decl = main_decl(type_decls(file_lines(root, f))) if lang in TYPE_LANGS else None
@@ -388,7 +423,7 @@ def _counts(counter, cap=6):
     return items[:cap] + (["等 %d 种" % (len(items) - cap)] if len(items) > cap else [])
 
 
-def _marks(node, deco):
+def marks_of(node, deco):
     """节点上挂的注解 / 属性，带各自语言的写法：索引的 decorates 引用是 `@X`，Rust 的属性是 `#[x]`。"""
     out = {"@" + a for a in deco.get(node.id, ()) if a not in NOISE}
     out |= {"#[" + x + "]" for x in node.deco if x.rsplit("::", 1)[-1] not in NOISE}
@@ -430,7 +465,7 @@ def role_facts(root, module, files, rep, graph, deco, triggers=()):
     for f in sorted(files):
         lang = lang_of(f)
         for n in graph.by_file.get(f, ()):
-            marks = _marks(n, deco)
+            marks = marks_of(n, deco)
             if n.kind in FUNC_KINDS:
                 for a in sorted(marks):
                     fn[a] += 1
@@ -475,9 +510,9 @@ def role_facts(root, module, files, rep, graph, deco, triggers=()):
     have = {("类注解", "@" + a) for a in decls.get(rep, {}).get("anns", ())}
     for n in graph.by_file.get(rep, ()):
         if n.kind in FUNC_KINDS:
-            have |= {("函数注解", a) for a in _marks(n, deco)}
+            have |= {("函数注解", a) for a in marks_of(n, deco)}
         elif n.kind == "field":
-            have |= {("字段注解", a) for a in _marks(n, deco)}
+            have |= {("字段注解", a) for a in marks_of(n, deco)}
     tables = {"类注解": cls, "函数注解": fn, "字段注解": field}
     where_on = {"类注解": "类上 ", "函数注解": "方法上 ", "字段注解": "字段上 "}
     missing = []

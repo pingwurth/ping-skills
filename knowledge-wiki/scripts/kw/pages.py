@@ -166,8 +166,10 @@ def build_page(root, group, graph, cfg, ctx):
         loc = _link(page, e["file"], "%s:L%d" % (name, e["line"]), e["line"])
         if e["container"]:
             sig = "%s（容器函数）" % code(e["handler"])
+        elif e["handler"] and e["signature"]:
+            sig = "%s（%s）" % (code(e["handler"]), code(e["signature"]))     # 名字在前、签名在括号里：光给签名的话 Go 页整列都是 (w http.ResponseWriter, …)
         else:
-            sig = code(e["signature"] or e["handler"]) if (e["signature"] or e["handler"]) else "（%s）" % e["kind"]
+            sig = code(e["handler"]) or code(e["signature"]) or "（%s）" % e["kind"]
         L.append("| %s | %s |" % (" | ".join([code(e["trigger"])] + ([code(e["title"]) if e["title"] else ""] if titled else [])
                                           + [sig]), loc))
     docs = [e for e in es if e["has_doc"]]

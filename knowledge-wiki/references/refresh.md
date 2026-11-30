@@ -39,6 +39,9 @@ python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 
 | OpenWiki | — | 上次是 `interrupted` / `failed`：用 update 模式续跑 |
 | `openwiki/` 里还没有页面 | — | `-- ` 且写着「只有说明文件」：`render` 写出了说明文件，但叙事层一页都没生成，不算已建（接着走引导流程的阶段 7） |
 | 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页。整文件与行段两种指纹都比对；另有「指纹格式不认识」的证据时也提醒——那部分没比对过，不能当成没过期 |
+| 引擎版本 | — | 入口索引 / 代码模板是旧版 kw 写的（`kw_version` 对不上）：各层的规则可能变了，`entries --write`、`pages --write`、`template --write` 重生成一遍 |
+| AGENTS.md 指向不存在的层 | — | 路由块在，它指向的 `knowledge/entries/`、`openwiki/` 却不在（删过一半的仓库）：新会话会被指到空处——接着走完引导流程，或先把对应的块删掉 |
+| OpenWiki 定时工作流 | — | 仓库里有 `.github/workflows/openwiki-update.yml` 而托管不在 GitHub：它永远不会触发，删掉，保鲜走本地 `--refresh` |
 | `.openwikiignore`、`openwiki/INSTRUCTIONS.md` | — | 落后于当前配置（改了 `wiki.json` 或入口之后没重跑）：`render --write`。第一行抬头被改过的文件归用户维护，不提醒也不覆盖 |
 | 地图 | — | `-- ` 表示没建：`graphify extract --code-only` |
 | `.gitignore` | — | 缺 `.codegraph/` 或 `graphify-out/`：`render --write` |

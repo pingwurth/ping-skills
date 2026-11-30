@@ -34,7 +34,7 @@ scripts/
     ├── cards      功能登记表（knowledge/cards.json）、状态表、cmd_cards                                  ← brief、entries、evidence、findings、stacks、util
     ├── resolve    定目标：把用户点的功能对到登记表上，cmd_resolve                                        ← cards、evidence、util
     ├── findings   问题清单（knowledge/cards/问题清单.md）：盖戳时留「待补」位、报出没填的卡                  ← util
-    ├── skeleton   去函数体（含单文件组件）、注释拼装、补注解析                          ← routes、scan、util
+    ├── skeleton   声明登记：挑 top 3、换成占位符、补注解析                              ← roles、scan、util
     ├── roles      角色：读角色、顶层类型扫描、圈同类、选代表、统计共识与变体              ← codegraph、scan、util
     ├── template   模板组装（模块 × 角色）、README、cmd_template                  ← roles、skeleton、stacks、util
     ├── stale      OpenWiki 证据指纹比对、cmd_stale                              ← util
@@ -57,11 +57,11 @@ scripts/
 - **改 `codegraph.py`**：CodeGraph 升级后表结构若变了，自检会先红；只改这一处的 `REQUIRED_COLUMNS` 与查询，不要在别处迁就。`Graph(conn)` 的加载也在 `sqlite3.Error → IndexUnavailable` 的守护之内：`codegraph sync` 正写库时读方会撞上 database is locked，逃出去就是裸堆栈，兜底正则接不上。
 - **改 `scan.py` 的 `code_chars`**：语言相关的词法规则（正则字面量、生命周期）只在对应语言生效，调用方必须传 `lang`，自检里各有一条用例。块注释不改变正则判定——注释前后的记号说了算（`return /* c */ /}/.test(x)` 是正则，`foo /* c */ / 2` 是除号）；别在遇到注释时把上一个记号清掉，那会把前一种弄错。
 - **读要写回去的文件**（接线文件、卡片、问题清单）：用 `util.read_exact`，不要用 `util.read_text`。问题清单连只读的路径（`pending_findings`）也用 `read_exact`：宽容解码会把「（待补）」变成替换符，没填的行就被当成已填。人写的只读输入（`NOTES.md`）同理：不是 UTF-8 就给一句话。
-- **`wiki.json` 里手改的字段解析不了要抛 `KwError`**：`call_depth` 走 `util.call_depth`，别在各处直接 `int(…)`——裸 `ValueError` 会让 pages / template / brief 一起堆栈退出。
+- **`wiki.json` 里手改的字段解析不了要抛 `KwError`**：`call_depth` 走 `util.call_depth`，别在各处直接 `int(…)`——裸 `ValueError` 会让 pages / brief 一起堆栈退出。
 
 ## 4. 几个不直观的设计
 
-**词法按语言走。** `code_chars` 的调用方都传 `lang`（`lang_of` 的取值）：ts / vue 连正则字面量一起跳过（`/}/`、`/\//`；判定与 `routes.tokens()` 一致——`(,=:[!&|?{;` 或 `return` 这类关键字后面的 `/` 开的是正则，看的是上一个非空白记号——字符，或一个完整的标识符：空白与换行都截断标识符，所以 `foo` 不带分号换行后接 `return /}/`，关键字仍是 `return`；`=>` 后面的也算（`>` 不在集合里，回头看再前一个记号是不是 `=`）。`return /}/`、`= /}/g` 都算；同一行里闭合才算）；只有 rust 把 `'a` 当生命周期，别的语言单引号包起来的是字符串（TS 的 `'/ping'`、Python 的 `'('`）；反引号字符串只在 ts / vue / go 里跨行（JS 的模板串、Go 的原始串），其余情况到行尾截断。不传 `lang` 是旧规矩（不认正则、生命周期规则对所有语言生效），新代码不要依赖。函数体落在正则或字符串里的括号上，骨架就会留下半截业务代码。（`scan.py`、`skeleton.py`）
+**词法按语言走。** `code_chars` 的调用方都传 `lang`（`lang_of` 的取值）：ts / vue 连正则字面量一起跳过（`/}/`、`/\//`；判定与 `routes.tokens()` 一致——`(,=:[!&|?{;` 或 `return` 这类关键字后面的 `/` 开的是正则，看的是上一个非空白记号——字符，或一个完整的标识符：空白与换行都截断标识符，所以 `foo` 不带分号换行后接 `return /}/`，关键字仍是 `return`；`=>` 后面的也算（`>` 不在集合里，回头看再前一个记号是不是 `=`）。`return /}/`、`= /}/g` 都算；同一行里闭合才算）；只有 rust 把 `'a` 当生命周期，别的语言单引号包起来的是字符串（TS 的 `'/ping'`、Python 的 `'('`）；反引号字符串只在 ts / vue / go 里跨行（JS 的模板串、Go 的原始串），其余情况到行尾截断。不传 `lang` 是旧规矩（不认正则、生命周期规则对所有语言生效），新代码不要依赖。函数体落在正则或字符串里的括号上，声明头就会取错位置——函数体进了模板。（`scan.py`、`skeleton.py`）
 
 **接线文件原样读、只动标记块。** `AGENTS.md` 这些文件是别人的，写回去时行尾要原样：CRLF 的文件接线之后还是 CRLF（新加的块跟着用它的行尾；`util.eol_of` 按多数行算，LF 为主混了一行 CRLF 的算 LF，CRLF 为主、末行被 LF 工具追加过的算 CRLF）。`AGENTS.md` 里有 start 标记却找不到它后面的 end 标记（被手改坏了）时报错、退出码 3，不追加第二份——那样页面上会有两张路由表，而且每次刷新都留着第一份的陈旧内容；start 之前出现过 end 标记的原文（文档里引用了它）不算。doctor 对路由块用同一条判定：有 start 没 end 记失败项，不报 ok 再开一张兑现不了的药方。`CLAUDE.md` 的指针只认 `@AGENTS.md` 独占一行、且不在 ``` 围栏里（`util.agents_pointer`；只按真换行分行，只有 CR 的也认），render 与 doctor 用同一个判定：体检提醒了缺指针，`render --write` 就补得上——标记独占一行、在围栏外的那一节还在、只是指针行被手删的，只把这一行补回标记后面（`util.bare_line`），不再追加一节；标记只在围栏里当示例的，指针落到文末新追加的一节，不往围栏里插。接线文件（`AGENTS.md`、`CLAUDE.md`、`.gitignore`）读不了时 render 停下，doctor 报「读不了」失败项、照 `read_exact` 的原话写明是「不是 UTF-8」还是「没有读权限」；`.openwikiignore`、`openwiki/INSTRUCTIONS.md` 第一行的抬头被用户改过时同样归用户：render 不去读，它们是什么编码都不该拦住接线。（`render.py`、`doctor.py`、`util.read_exact`）
 
@@ -71,13 +71,11 @@ scripts/
 
 **入口 id 重了就编号。** 同一条触发在同一文件里出现不止一次（同路径的两条路由、重载的方法），第二条起加 `#2`，按排好的顺序编（行号小的在前），不看索引里的插入顺序——索引重建后裸 id 与 `#2` 不对调。编号跨组统一：入口 id 里没有栈与组，两个栈认下同一条入口时 id 也会重，`diff_entries` 与登记表的 `covered` 都是按 id 折叠的，重了就静默吞掉一条。id 里不放行号：放了行号，行一漂移就成了「新增 + 移除」，`diff_entries` 的 moved 没法算。（`entries.py`）
 
-**函数体 = 范围内最后闭合的一对花括号。** 函数体总是节点范围里最后闭合的，所以不用管签名长什么样。闭括号不在节点末行、也没有 `=>` 的，当作无函数体的声明；Go 的接口方法既没有函数体也没有分号（`type Store interface { Get(…) (T, error) }`），同样算声明，不进「未能去除」。（`skeleton.py`）
+**函数体 = 范围内最后闭合的一对花括号。** 函数体总是节点范围里最后闭合的，所以不用管签名长什么样。闭括号不在节点末行、也没有 `=>` 的，当作无函数体的声明；Go 的接口方法既没有函数体也没有分号（`type Store interface { Get(…) (T, error) }`），同样算声明，原样登记。有花括号却定位不到函数体的宁可不登记：模板里只会有声明头，函数体一个字符都不进来。（`skeleton.py`）
 
-**注解处理器生成的成员没有源码。** Lombok 的 `@Data` 让索引给 `equals`、`hashCode`、getter、setter 建了节点，可每个节点只占一行，那一行是字段或类的声明，连参数表都没有。没有函数体可去，也不该催人补注释：这类节点单列成 `generated`，不进「未能去除」和「缺注释」。同理，节点的行范围伸到文件外面是索引过期，单列成 `stale` 并提示 `codegraph sync`，不崩。（`skeleton.py`）
+**注解处理器生成的成员没有源码。** Lombok 的 `@Data` 让索引给 `equals`、`hashCode`、getter、setter 建了节点，可每个节点只占一行，那一行是字段或类的声明，连参数表都没有。它们不是声明：不登记，只单列成 `generated` 计数。这个判定只对函数节点做——单行的字段长得一样，字段却要登记。同理，节点的行范围伸到文件外面是索引过期，单列成 `stale` 并提示 `codegraph sync`，不崩。（`skeleton.py`）
 
-**容器函数。** 路由所在的外层函数（Fastify 路由插件、Go 的 `New()`）不按节点去函数体，否则路由注册表会一起没了；它里面的回调用 `_callback_edits` 去体。判定：路由行晚于外层函数的函数体起始行。已建节点的函数，自己的函数体括号在 `skip` 集合里，回调扫描不再碰。（`entries.py`、`skeleton.py`）
-
-**行号。** 替换与插入的行号都按原文算，合成一次自底向上的应用；同一位置先替换、后插入。嵌套的替换只留最外层。（`skeleton.py`）
+**容器函数。** 路由所在的外层函数（Fastify 路由插件、Go 的 `New()`）自己不是处理函数：回调没有被索引，入口索引页把它标成「容器函数」，调用链按文件级算。判定：路由行晚于外层函数的函数体起始行。（`entries.py`、`pages.py`）
 
 **入口扫描先索引、后正则补。** 索引会漏个别路由（某些 Python 装饰器写法），所以同文件 ±3 行内没有索引结果的，用兜底正则补一条，来源标 `regex`。（`entries.py`）
 
@@ -107,9 +105,17 @@ scripts/
 
 **未识别的模块按形态分。** 只有 TS/JS 的多半是内部库、构建或 lint 配置，没有入口可扫，确认一句就好；带页面文件或别的语言的才要读代码。（`stacks.py`）
 
-**单文件组件的骨架。** `.vue` 的「函数体」是三样东西：`<template>`、`<style>` 各折成一行 TODO；`<script setup>` 的顶层语句只留导入、类型声明、`defineProps` 这类组件声明和函数（函数另由节点去体），其余整段丢掉，只在中断处留一行 TODO——语句的边界按 JS 记号流数括号，字符串、注释、正则里的不算；选项式组件（`export default {…}`）保留整个选项对象，靠去方法体与回调体，索引不建节点的 `watch` 处理器、对象里的方法也去。节点范围连带外层对象收尾（`},`）的，函数体之后只剩收括号也算认得出。（`skeleton.py`）
+**只打印声明头。** 角色模板里每条声明只取声明头：注解行 + 签名，到函数体的 `{` 为止（Python 到参数表收尾的冒号），后面是 `$END$`。「不含业务代码」是结构保证，不靠扫描函数体：整份骨架时代的回调体、`<template>` / `<style>`、`<script setup>` 顶层语句、表达式体回调那几套去体逻辑都删了。有花括号却定位不到函数体（`_brace_body_edit` 给 None、又没有 `=>`）的宁可不登记；声明头没取完整（括号没配平，结果不以 `{` 结尾）的同样不登记。（`skeleton.py`）
 
-**当实参传入的表达式体回调也去体。** `(c) => c.text(…)`、`req -> service.handle(…)` 就是处理函数本身，留着等于留业务代码；以前按「装配」保留。只认实参位置的（参数表前面是 `(` 或 `,`），顶层语句、对象属性、类型声明里的箭头（`() => void`、`() => import('…')`）是装配或类型，不动。（`skeleton.py`）
+**占位符怎么换。** `placeholderize` 按记号流走一遍：声明的名字换成 `$NAME$`（与文件同名）/ `$TYPE_NAME$` / `$FIELD_NAME$` / `$METHOD_NAME$`，找不到名字就不登记；字符串、数字换 `$VALUE$`；限定名（`a.b`、`a::b`，`tokenize` 先并成一个记号）整段换 `$TYPE$`；别的大写开头的标识符换 `$TYPE$`。保留：小写开头的（关键字、修饰词）、一两个字母的泛型参数（`T`、`K`、`E`）、按语言给的内置类型（`BUILTIN`）、注解 / 装饰器的名字（`@` 之后到 `(` 或换行为止）、Rust `#[…]` 里的名字；注解的参数里只留「`名 =`」的成员名与 true / false，其余换 `$VALUE$`（`RequestMethod.GET` 这种限定名整段只记一个）。参数表整段换 `$PARAMS$`，只收一次——Go 的多值返回 `(int, error)` 也是名字后的一组括号。两个坑：数括号时 `{` 既在 `([{` 里又是「类型体到此为止」的终止符，先判终止符再数深度；参数表跳过之后要把深度减回去，否则后面的 `=`（Kotlin 表达式体）与 `{` 都认不出来。（`skeleton.py`）
+
+**内置类型表按语言分开。** 同一个名字在这种语言里是内置、在那种语言里就是仓库自己的类型：Go 的大写 `Error` 是 `domain.Error`（内置的是小写的 `error`），Java 的 `Result` 多半是自己的枚举，Rust 的 `Result` 才是内置。只有一张合用的表时，Go 模板里会留下 `func … *Error`。（`skeleton.BUILTIN`）
+
+**箭头函数的参数表是 `=>` 前那一组括号。** `export const x = useCallback(async (a) => {`：名字后的第一组括号是 `useCallback(`，按「名字后第一组」收会把后面整段吞掉。所以声明头以 `) => {` 结尾时，参数表取 `=>` 前紧挨着的那一组；别的函数才取名字后第一组。变量里函数类型的参数表（`onChange: (value: string) => void`）同理，按「右括号后面紧跟 `=>`」认。（`skeleton.py`）
+
+**top 3 怎么排。** 写法键 =（类别，类型的种类，注解集合，修饰词，是否公有 / 导出，名字前有无括号组），代表文件与同类文件用同一个 `shape_of` 算，否则对不上号。分数是同类文件里出现过这个键的文件数（`template.shape_files`，一次构建里每个文件的声明只算一遍）。排序：与文件同名的主声明最前 → 分数多的在前 → 公有 / 导出的在前 → 源码顺序，嵌在函数里的函数排在后面；写法相同的只留第一条，每类最多 `TOP_N` 条。修饰词必须进键：不带的话，私有静态辅助方法（注解集合也是空）会和构造函数同分，靠源码顺序挤进前三，`@ExceptionHandler` 反而落选。（`skeleton.py`、`template.py`）
+
+**变量声明可能从一行的中间开始。** 单行的接口体 `interface X { a: string }`：属性节点的范围就是这一行，名字在 `{` 后面。`_mid_line` 判名字之前有没有顶层的 `{` 或 `;`（注解参数里的不算），有就这一行从名字起。（`skeleton.py`）
 
 **索引页慢在「这个文件是不是测试」。** 每页几千条调用边都要问一遍，`is_test` 按路径缓存，各页共用。（`pages.py`）
 
@@ -129,7 +135,7 @@ scripts/
 
 **`.tmpl` 后缀。** 模板文件保持代表文件的扩展名（`controller.java.tmpl`），再加后缀，构建与 lint 都不会把它当源码，不必为它改每个仓库的工具配置。
 
-**模板的单位是「模块 × 角色」。** 一个模块里同一种角色的文件风格统一，合成一份模板：挑一个代表文件抽骨架，文件头写同类全部文件的共识与变体（类注解几个里几个、注入什么、函数注解与返回类型的分布、代表里没有的写法带出处）。不合成占位符骨架（不同文件的写法拼不到一起，也不保证能编译），也不由 LLM 手写。只看顶层类型：嵌在类里的 record（写在 Service 里的 Command、Result）跟着外层走。（`roles.py`、`template.py`）
+**模板的单位是「模块 × 角色」。** 一个模块里同一种角色的文件风格统一，合成一份模板：挑一个代表文件，把它每种声明（类型 / 变量 / 函数）最多登记 3 条、名字换成占位符，文件头写同类全部文件的共识与变体（类注解几个里几个、注入什么、函数注解与返回类型的分布、代表里没有的写法带出处）。登记的每一条都来自代表文件里的一条真实声明，只是把名字换掉；不从几个文件的写法里拼，也不由 LLM 手写。认角色时只看顶层类型：嵌在类里的 record（写在 Service 里的 Command、Result）跟着外层走；登记声明时它们也扫出来（`roles.record_decls`，只认索引不建节点的 record 与 object——Kotlin 的 `enum class` 会被正则读成「叫 class 的 enum」，别的种类不扫）。（`roles.py`、`template.py`、`skeleton.py`）
 
 **认角色靠一次很轻的源码扫描，只做 Java / Kotlin。** CodeGraph 不给 Java 的 record 建类型节点（一个 36 个 record 的包，索引里一个都没有），靠索引认不了声明形式与类型名后缀。所以 `type_decls` 只认顶格的类型声明，注解取声明行开头的和上方紧挨着的注解行：参数折行时续行在声明的正上方，向上数括号要先把这一行的净深度算进去；一行里既有注解又有上一个类型声明的（Kotlin 的 `@Service class Foo`）不是注解行。TS、Go、Python、Rust 的角色靠路径和入口种类认。语言不属于所在模块认出的栈的文件不参与，只按模块记个数（多半是还没登记的栈）。测试、生成物、被忽略的路径不参与。（`roles.py`）
 
@@ -137,7 +143,7 @@ scripts/
 
 **角色 id 相同就覆盖，否则追加。** 登记表给默认角色；`wiki.json` 的 `roles` 里 `id` 相同的顶替默认角色（原地），其余排在该栈默认角色后面，所以默认角色优先认。一个模块认出了几个栈、它们都定义了某个角色（Vue 与 uni-app 的 `page`）时，排在前面的栈说了算。栈没认出来、认法不认识、正则写错，都在读角色时报一句话，不静默忽略（`tiers` 的 `match` 写成别的名字会静默全归兜底档，是前车之鉴）。（`roles.py`）
 
-**入口种类记在处理函数所在的文件上。** 角色的一种认法是「这个文件有哪种入口」（`entry_kind`）。页面路由声明在路由表里、处理函数是页面组件：记到路由表上，路由表文件就成了「页面」，页面组件反倒没有任何入口种类——路由挂上的 `.vue` / `.tsx` 页面全部落进「没归角色」。所以 `build_template` 把每条入口的种类与触发词记到 `handler_id` 所在的文件上，没有处理函数的才记在入口文件上；代表文件里的容器函数同理按入口自己的文件找。（`template.py`）
+**入口种类记在处理函数所在的文件上。** 角色的一种认法是「这个文件有哪种入口」（`entry_kind`）。页面路由声明在路由表里、处理函数是页面组件：记到路由表上，路由表文件就成了「页面」，页面组件反倒没有任何入口种类——路由挂上的 `.vue` / `.tsx` 页面全部落进「没归角色」。所以 `build_template` 把每条入口的种类与触发词记到 `handler_id` 所在的文件上，没有处理函数的才记在入口文件上。（`template.py`）
 
 **同名角色留第一个栈的定义；`.nvue` 也是 vue。** 一个模块认出几个栈、它们都定义了 `page` 时，合并要用 `setdefault`——字典推导式会留第一个栈的槽位、却拿最后一个栈的定义覆盖，和「排在前面的栈说了算」正相反。`SKELETON_LANG` 里要有 `.nvue`：栈登记表承诺了它，`lang_of` 不认的话 `assign_roles` 在 `lang is None` 处把文件整个丢掉——不进角色、不进没归角色、也不计数，模板覆盖率虚高。（`roles.py`、`util.py`）
 
@@ -145,7 +151,7 @@ scripts/
 
 **旧清单要在写新清单之前读。** `template --write` 靠上一份 `manifest.json` 找出不再产出的文件；写在读之前，读到的就是新清单，过期产物永远删不掉（原来就是这样，自检没盖到）。删除只限 `knowledge/template/` 之内、且不是 `NOTES.md` 的文件。（`template.py`）
 
-**补注有两种键。** `### 模块::角色` 渲染在模板文件头；`### 路径::符号` 只对代表文件里的符号生效。同类其它文件上的符号补注不丢，附在模板末尾；这两种之外的才报「对不上符号」。（`template.py`、`skeleton.parse_notes`）
+**补注有两种键。** `### 模块::角色` 渲染在模板文件头；`### 路径::符号` 只对代表文件里**登记进了模板**的声明生效，渲染在该声明上方并标明键（写类名则对该类里的声明生效）。没登记的——代表文件里的、同类其它文件上的——附在模板末尾，一条不丢；这两种之外的才报「对不上符号」。（`template.py`、`skeleton.parse_notes`）
 
 **证据指纹盯行段，不盯整文件。** 卡片里的每个证据链接（`相对路径#L起-L止`，或反引号里的 `路径:L起-L止`）指向一段行，指纹是这段行的内容哈希。整文件哈希在几页叙事上够用，但一张卡会引用几十个文件，共享的大文件每次切片都变，按整文件算就会每次全部过期。行段之外的变化不会触发，所以模板要求证据取最小行段。（`evidence.py`）
 
@@ -172,6 +178,26 @@ scripts/
 **托管方只看主机名，但镜像域名也要认。** `util.host_key` 按两种写法取主机名：带协议的取 `//` 之后、第一个 `/ ? #` 之前的授权段（去掉用户信息与端口，所以路径里的 `@` 不在其中）；scp 写法取「用户@」之后、`:` 之前，不带用户名的 `github.com:o/r.git` 也取得到，本地路径取不到。主机名按 `.` 拆开后，有一段等于 key（`git@ssh.github.com`），或是 key 带一串数字的镜像域名（`gitee199.com`），就算该托管方。只在整条地址里找字样不行——`git@github.com:acme/gitee-mirror.git` 会被当成 gitee；只认「等于 key 的那一段」也不行——`gitee199.com` 会掉成 other，用户真实的远端就是它。（`util.py`）
 
 **读文件有上限，只在默认上限上提醒。** `util.read_text` 默认最多读 4MB（`READ_CAP`）。按行号取内容的调用方（索引页、模板、卡片的行段指纹）在超过 4MB 的文件上，后半截的行号会全错，所以读到了默认上限就往 stderr 提醒一次，单位由 `_size` 写（4MB、8KB）——不能按整除取 MB，上限不到 1MB 时会写成「超过 0MB」。显式给了 `cap` 的调用方本来就只要开头（认生成标记、认栈、看卡片抬头各读前 8KB / 4KB），不提醒：源文件比 8KB 长是常态，见文件就喊的话，真实仓库 `stack` 空跑一次要刷 299 行。（`util.py`）
+
+**KW_VERSION 记在产物里，doctor 拿它比对。** `entries.json`、`manifest.json`、入口索引页的 `generated_by` 都带 `kw_version`；生成物的格式或规则变了就升 `KW_VERSION`——`doctor` 报「引擎版本」，点名重生成。0.2.0 之前的几轮改版（入口索引分层、角色模板、登记表）都没升过号，旧产物认不出新旧，0.2.0 起才算数。0.3.0：角色模板改成「每种声明登记 top 3 + 占位符」。`doctor` 取版本号只看文件尾 4KB：`kw_version` 是这两个文件按字母序的最后一个顶层键，整读的话入口索引一旦超过 4MB 就被 `read_text` 截掉，比对悄悄失效。（`util.py`、`doctor.py`）
+
+**体检的三张新药方。** 路由块在而它指向的层（`knowledge/entries/`、`openwiki/`）不在 → 「AGENTS.md 指向不存在的层」：删过一半的仓库里，新会话照着 AGENTS.md 走会被指到空处。仓库里有 OpenWiki 的定时工作流而托管不在 GitHub → 提醒删掉：`openwiki_begin` 一 init 就写它，不管仓库托管在哪。名称列按显示宽度对齐（复用 `stacks.pad`）、列宽跟最长的一行走。（`doctor.py`）
+
+**stack 读已有的 wiki.json。** 再跑 `stack` 时按它确认过的 `ignore_globs` 过滤——报出来的文件数、模块表、角色命中数才是之后各步看到的；`roles` 也计入命中数。`--force` 只重建「扫出来的那几样」（栈、模块、忽略项、host），`tiers` / `roles` / `extra_entries` / `call_depth` / `language` 原样保留——用户的裁决不该被重建冲掉。本地索引目录（`.codegraph` 等）存在就默认进忽略；`detect_generator_output` 按 `<包>/.openapi-generator/FILES` 清单认代码生成器的产物（目录名不叫 generated、文件头未必带标记，`detect_generated_dirs` 认不出）；已被默认项盖住的生成物目录不再单列；`*.gradle.kts` 是构建脚本不算 Kotlin 源码。「待确认」按需追加：界面端栈（登记表 `side: "client"`）与服务端栈同仓 → 提议 `tiers`（前端 = 只有界面端栈的模块）；已有知识源（`.qoder/repowiki` 等）逐个提示处置；疑似脚手架 / PoC 的模块点名；没归角色的文件列最多的几处目录。（`stacks.py`）
+
+**INSTRUCTIONS 的模块清单按忽略项过滤。** `render.code_areas`：`wiki.json` 的 `modules` 是 `stack --write` 那一刻的快照，照抄会把已忽略的脚手架、没代码的配置包列进 OpenWiki 的目标——只留按 `ignore_globs` 过滤后还有代码文件的模块。代码文件 = 模板层认的语言（`lang_of`），或扩展名在仓库所用栈的 `entry_exts` 里——只有迁移、proto 的模块也有入口、也进候选主题行，不能光从这一行掉出去；`modules` 写成字符串也认（与 `util.module_of` 同一口径）。候选主题行 `topic_lines`：入口多的在前，根模块显示成「（仓库根）」。（`render.py`）
+
+**登记表可以给功能声明档。** `card_path(feature_id, picked, declared)`：跨档的功能不声明 `tier` 时落在哪一档取决于第一条入口——调整 `entries` 顺序卡片就会「放错位置」。提议与登记表两边的入口数都按「名字解析成入口」算（同名入口散在几处算几条），落盘前后口径一致；入口名单截断带省略号。表头的入口数按去重算、共用的注明重复计了多少；缺卡只在状态列点名一次，含标题的完整清单在 `缺卡清单.md`——它与 `--write` 会写的内容逐字比过才说是最新的，手改过登记表之后报「还是旧的」，没跑过 `--write` 报「还没落盘」，都让人以状态表为准。声明的 `tier` 核对 `wiki.json` 里 `tiers` 的 id（`check_registry` 的第三个参数）：拼错了归「登记表写错」，不然会落出一个各处都不报的孤儿目录；`features` 里混进非对象只记「缺 id」，不裸崩。（`cards.py`）
+
+**brief 给相对前缀与文件型入口的注释。** 卡片在 `knowledge/cards/` 下，写卡最常错的就是把到仓库根的相对路径写少一级——brief 直接给出前缀。前缀按卡片目录的路径段数出来（到仓库根 N 层、到 `knowledge/` 根 N−1 层）：`relpath` 会按启动目录和仓库所在的绝对路径算，层数跟着变。迁移、proto 这类没有处理函数的入口，把文件头第一行注释带进现有说明列（按文件名归功能容易猜错，写卡的人得看见它是什么）：只读前 8KB，去掉收尾的 `*/`，跳过 shebang。（`brief.py`）
+
+**stale 点名「上次更新之后改过什么」。** `.page-manifest.json` 里各页的 `gitHead` 全部一致时，`changed_since` 用 `git diff --name-only` 加未跟踪文件算出之后动过的源文件（不含 `openwiki/`、`knowledge/`、`.openwikiignore`，与 `render` 写的接线文件 `WIRED`——引导流程里 `render --write` 之后、提交之前它们必然是改过的）——证据指纹没变的页，语义也可能过期，写页的人要知道对着什么核。没盖戳的卡链接指空时状态是「待盖戳」、毛病写进说明，不说「过期」——它没有可过的指纹；这时证据表给空，`cards --write` 靠它知道不给这张盖戳：盖了，假指纹进了 `evidence.json`，下一遍就成了「过期」，还在问题清单里留一行待补。（`stale.py`、`render.py`、`evidence.py`、`cards.py`）
+
+**索引页的处理方法列名字在前。** `名字（签名）`：光给签名的话 Go 页整列都是 `(w http.ResponseWriter, …)`，认不出是哪个函数。（`pages.py`）
+
+**注册处的前缀与按仓库的扫描覆盖。** 登记表标了 `prefix_at_register` 的栈（ts-fastify）：路由文件里写的路径不带前缀，`register_prefixes` 从装配处的 `app.register(x, { prefix })` 加 import 解析找出每个路由文件的前缀（TS 的 `from "./x.js"` 指 `x.ts`），拼进触发词。第一个实参里 import 解析得到仓库文件的名字都算：具名、默认、命名空间三种导入都认（`as` 后面才是本地名字），`register(require("./x.js"), …)` 也认，实参容一层括号（`fp(routes)`）。同一个文件挂了几处就有几个前缀：触发词只带第一处，其余的点名（`--json` 的 `multi_prefix`）。前缀去掉尾斜杠再拼（Fastify 把 `/v2/` + `/things` 注册成 `/v2/things`），`/v2beta` 不算已经带了 `/v2`。`wiki.json` 的 `scan` 按栈补 `page_file_glob` / `page_file_skip_glob`——弹窗不是页面，全局登记表不为一家仓库改；写成单个字符串也认，别的形状报一句话（悄悄当作没补的话，改了一轮还以为生效了）。登记表里的页面 glob 同样在 `load_registry` 里归成列表。（`entries.py`、`stacks.py`）
+
+**点名角色与现有角色的重叠一行最多列 10 个文件**，更多就数个数；「没参与」只在模块真有栈认出的角色时报——模块一个栈都没认出来时角色表里只有点名的 glob 角色，报了也是噪声。（`template.py`、`roles.py`）
 
 ## 5. 新增一个技术栈
 
@@ -202,7 +228,7 @@ scripts/
 - `ignore_globs`：栈自带的忽略约定（第三方插件目录、构建产物），`stack` 并入提议。
 - `group_by`：`class` / `file` / `dir`。
 - `fallback`：索引不可用或漏扫时的正则，`file_glob` 可以写成一个数组；`trigger` 里 `{m1}`…`{m4}` 是捕获组，`{u1}` 是大写，`{line}`、`{file}` 是行内容与文件名。
-- `roles`：这个栈的默认角色（代码模板按「模块 × 角色」各出一份）。六种认法：`annotations` / `extends` / `suffix` / `decl`（靠顶层类型扫描，只做 Java / Kotlin）、`glob`、`entry_kind`；一个角色的 `match` 里任一条成立就算，列表顺序就是优先级。仓库自己的叫法写在 `wiki.json` 的 `roles` 里（带 `stack`，`id` 相同的覆盖默认角色，其余追加），不用回来改登记表。不出骨架的语言（proto、sql）不配。
+- `roles`：这个栈的默认角色（代码模板按「模块 × 角色」各出一份）。六种认法：`annotations` / `extends` / `suffix` / `decl`（靠顶层类型扫描，只做 Java / Kotlin）、`glob`、`entry_kind`；一个角色的 `match` 里任一条成立就算，列表顺序就是优先级。仓库自己的叫法写在 `wiki.json` 的 `roles` 里（带 `stack`，`id` 相同的覆盖默认角色，其余追加），不用回来改登记表。出不了声明登记的语言（proto、sql）不配。
 
 加完跑 `python3 scripts/kw.py selftest`，并在 `fixtures.py` 的夹具仓里补一个最小样例、在 `selftest.py` 里补断言。
 
@@ -212,7 +238,7 @@ scripts/
 python3 scripts/kw.py selftest
 ```
 
-- 去函数体用例（`selftest.py` 的 `_t_skeleton`）：五种语言加两种单文件组件（`<script setup>`、选项式），用手写的节点范围，不依赖 CodeGraph；正则字面量、跨行模板串、单引号字符串、自闭合块各有一条。
+- 声明登记用例（`selftest.py` 的 `_t_decl`）：Java、Kotlin、Go、TS、Python、Rust 加两种单文件组件（`<script setup>`、选项式），用手写的节点范围，不依赖 CodeGraph。每条规则各有一条——箭头函数的参数表（含包在 `useCallback(…)` 里的）、注解参数、限定名、泛型参数、Rust 属性与生命周期、Kotlin 表达式体、按语言分开的内置类型表；top 3 的排序与去重、补注的落点、索引过期 / 匿名类 / Lombok 成员 / 嵌在函数里的变量各有几条；正则字面量、跨行模板串、单引号字符串里的括号各有一条。
 - 路由表用例（`_t_routes`）：记号流、对象字面量路由表、pages.json，不依赖索引。
 - 角色用例（`_t_roles`）：顶层类型扫描（多行注解、限定名、record、Kotlin 的冒号）、读角色与六种报错、圈同类、选代表、统计共识与变体（各语言的签名写法），用手写的文件与节点，不依赖索引。
 - 证据、登记表与定目标用例（`_t_evidence`、`_t_registry`、`_t_resolve`）：纯函数，不读仓库——转义过的链接、行号漂移的两种写法与前后互换、BOM / CRLF 的开头、同名文件的全路径写法、功能 id、入口 id、索引器取反行；定目标的每条分支（功能 id、入口、HTTP 路由、标题里的词）与新登记的起手。

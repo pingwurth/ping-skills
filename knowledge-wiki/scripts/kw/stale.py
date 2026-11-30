@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import repo_root, stable_json
+from .render import WIRED
+from .util import repo_root, run, stable_json
 
 
 RES = re.compile(r"repo://(.+?)(#L\d+(?:-L?\d+)?)?$")
@@ -127,8 +128,32 @@ def openwiki_stale(root):
     has_page = base.is_dir() and any(p.name != "INSTRUCTIONS.md" for p in base.rglob("*.md"))
     exists = has_page or bool(files) or lp.exists()
     why = ("openwiki/ 不存在" if not base.is_dir() else "" if exists else "openwiki/ 里还没有页面（只有说明文件）")
+    heads = set()
+    mp = base / ".page-manifest.json"           # 各页最后写定时的 gitHead：全部一致时能说出「上次更新之后源码改了什么」
+    if mp.exists():
+        try:
+            mdoc = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            mdoc = None
+        pman = mdoc.get("pages") if isinstance(mdoc, dict) else None
+        if isinstance(pman, dict):
+            heads = {v.get("gitHead") for v in pman.values() if isinstance(v, dict) and v.get("gitHead")} - {None}
     return pages, {"exists": exists, "why": why, "claims_files": len(files), "evidence": total,
-                   "stale": stale, "missing": missing, "unsupported": unsupported, "last": last}
+                   "stale": stale, "missing": missing, "unsupported": unsupported, "heads": sorted(heads), "last": last}
+
+
+def changed_since(root, head):
+    """上次更新那个提交之后动过的源文件（改过的跟踪文件 + 新加的未跟踪文件）。
+    不含本技能与 OpenWiki 自己的产物（openwiki/、knowledge/、.openwikiignore，与 render 写的接线文件 WIRED）——改它们不算「源码变了」。
+    认不出提交就返回 None。
+    shortcut: 接线文件整个排除，人手改了 CLAUDE.md 也不报；它们不是叙事页的证据源，真要盯它们的改动再按标记块判"""
+    out = run(["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", head])
+    if out is None:
+        return None
+    others = run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                  "ls-files", "--others", "--exclude-standard"]) or ""
+    return [l for l in dict.fromkeys((out + "\n" + others).split("\n"))
+            if l and not l.startswith(("openwiki/", "knowledge/", ".openwikiignore")) and l not in WIRED]
 
 
 def cmd_stale(args):
@@ -147,6 +172,11 @@ def cmd_stale(args):
            "证据 %d 条，已变 %d 条（其中文件已不存在 %d 条）" % (info["evidence"], info["stale"], info["missing"])]
     if info["unsupported"]:
         out.append("另有 %d 条证据的指纹格式不认识，没比对——不能据此说它们所在的页面没过期。" % info["unsupported"])
+    if len(info.get("heads", [])) == 1:          # 各页写定在同一个提交上：点名之后改过什么——写页的人才知道对着什么核
+        changed = changed_since(root, info["heads"][0])
+        if changed:
+            out.append("上次更新之后改过 %d 个源文件（不含 openwiki/、knowledge/ 与接线文件）：%s%s——重写这些页时对着现状核"
+                       % (len(changed), "、".join(changed[:10]), " …" if len(changed) > 10 else ""))
     out.append("")
     if info["stale"]:
         out.append("  过期  证据  页面")

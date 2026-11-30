@@ -1,5 +1,5 @@
-"""代码模板的组装：模块 × 角色各一份——挑代表文件，调 skeleton 出骨架，拼上同类的共识与变体，写 README 的几份报告。
-补注只读 NOTES.md 的生效区。"""
+"""代码模板的组装：模块 × 角色各一份——挑代表文件，调 skeleton 把每种声明最多登记 TOP_N 条（占位符写法），
+拼上同类的共识与变体，写 README 的几份报告。补注只读 NOTES.md 的生效区。"""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from collections import Counter
 from .codegraph import decorates_of
 from .roles import (assign_roles, display_width, load_roles, pick_representative, rel_path,
     role_facts, stack_exts,)
-from .skeleton import comment_prefix, parse_notes, skeletonize
+from .skeleton import CATEGORIES, LEGEND, TOP_N, comment_prefix, file_decls, parse_notes, role_decls
 from .stacks import open_context
 from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, NOTES_NAME, TEMPLATE_DIR,
-    call_depth, entry_groups, lang_of, matches, md_path, read_exact, stable_json, write_if_changed,)
+    entry_groups, file_lines, lang_of, matches, md_path, read_exact, stable_json, write_if_changed,)
 
 
 SKEL_SUFFIX = ".tmpl"
@@ -45,8 +45,9 @@ def _c(lang, text):
     return comment_prefix(lang) + text if text else comment_prefix(lang).rstrip()
 
 
-def role_template(lang, module, role, files, rep, text, facts, note, sib_notes):
-    """一份角色模板：文件头（角色、同类的共识与变体、说明）→ 代表文件的骨架 → 同类其它文件 → 那些文件上的补注。"""
+def role_template(lang, module, role, files, rep, body, facts, note, other_notes):
+    """一份角色模板：文件头（角色、同类的共识与变体、说明、占位符图例）→ 代表文件里登记的声明 → 同类其它文件 →
+    没登记进模板的声明上的补注。"""
     key = "%s::%s" % (module, role["id"])
     L = [_c(lang, "============ 知识库·代码模板（自动生成，勿手改） ============"),
          _c(lang, "角色：%s ｜ 模块：%s ｜ 同类 %d 个" % (role["display"], module, len(files))),
@@ -59,21 +60,36 @@ def role_template(lang, module, role, files, rep, text, facts, note, sib_notes):
         L += [_c(lang, t) for t in note]
     else:
         L.append(_c(lang, "说明（什么时候用 / 如何用 / 遵循什么规范）：写 %s 的「### %s」再重跑。" % (NOTES_NAME, key)))
-    L += [_c(lang, "只保留声明、签名、注解与注释；函数体一律是 TODO，不含任何业务实现。"),
-          _c(lang, "文件名带 %s 后缀是为了不让构建与 lint 把它当源码；复制使用时去掉后缀。" % SKEL_SUFFIX)]
-    body = text.split("\n")
-    while body and not body[-1].strip():
-        body.pop()
+    L += [_c(lang, t) for t in LEGEND]
+    L.append(_c(lang, "文件名带 %s 后缀是为了不让构建与 lint 把它当源码；复制使用时去掉后缀。" % SKEL_SUFFIX))
     tail, sibs = [], [f for f in files if f != rep]
     if sibs:
         tail += ["", _c(lang, "─── 同类其它 %d 个文件 ───" % len(sibs))]
         tail += _wrap(lang, "", [rel_path(f, module) for f in sibs])
-    if sib_notes:
-        tail += ["", _c(lang, "─── 同类其它文件上的补注 ───")]
-        for k in sorted(sib_notes):
+    if other_notes:
+        tail += ["", _c(lang, "─── 没登记进模板的声明上的补注 ───")]
+        for k in sorted(other_notes):
             tail.append(_c(lang, k))
-            tail += [_c(lang, t) for t in sib_notes[k]]
-    return "\n".join(L + [""] + body + tail + [""])
+            tail += [_c(lang, t) for t in other_notes[k]]
+    return "\n".join(L + body + tail + [""])
+
+
+def decls_of(root, path, graph, deco, cache):
+    """一个文件里能登记的声明 ([(节点, 类别, 写法键, 是否嵌在函数里)], 注解处理器生成的成员数)。
+    一次构建里每个文件只算一遍：同一个文件可以属于几个角色，共识计数与登记用的是同一份。"""
+    if path not in cache:
+        lang = lang_of(path)
+        cache[path] = file_decls(root, path, graph, lang, deco) if lang else ([], 0)
+    return cache[path]
+
+
+def shape_files(root, files, graph, deco, cache):
+    """同类文件里每种写法出现在多少个文件：{写法键: 文件数}。"""
+    out = Counter()
+    for f in files:
+        for key in {key for _, _, key, _ in decls_of(root, f, graph, deco, cache)[0]}:
+            out[key] += 1
+    return out
 
 
 def build_template(root, files, cfg, graph, groups, registry):
@@ -82,13 +98,6 @@ def build_template(root, files, cfg, graph, groups, registry):
     usable = {f for f in files if not matches(f, ignore) and not graph.is_generated(f)}
     notes_path = root / NOTES_NAME
     notes, draft = parse_notes(read_exact(notes_path) if notes_path.exists() else "")     # 人写的输入：不是 UTF-8 就给一句话
-
-    depth = call_depth(cfg)
-    reach = {}                         # 符号 id → 触达它的入口组名：骨架符号上方的「被入口触达」
-    for g in groups:
-        seeds = sorted({e["handler_id"] for e in g["entries"] if e["handler_id"]})
-        for nid in graph.closure(seeds, depth):
-            reach.setdefault(nid, set()).add(g["group_name"])
 
     kinds, triggers = {}, []           # 文件 → 它有的入口种类（角色的一种认法）；(文件, 触发词) 给入口方法的统计
     for g in groups:
@@ -102,35 +111,45 @@ def build_template(root, files, cfg, graph, groups, registry):
                                                       usable, kinds)
     deco = decorates_of(graph)
 
-    ctx = {"notes": notes, "draft": draft, "reach": reach, "usable": usable}
-    out, stats = {}, {"roles": [], "files": 0, "replaced": 0, "decl": 0, "gaps": [], "unresolved": [], "stale": [],
-                      "generated": 0, "test_mods": 0, "unroled": unroled, "skipped": skipped, "overlap": overlap}
+    cache, seen = {}, set()            # decls_of 的缓存；对得上号的补注键（其余的才报「对不上符号」）
+    out, stats = {}, {"roles": [], "files": 0, "kept": {}, "stale": [], "generated": 0,
+                      "unroled": unroled, "skipped": skipped, "overlap": overlap}
     for (module, rid), m in sorted(members.items()):
         role, fs = m["role"], m["files"]
         rep = pick_representative(root, fs, graph)
-        lang = lang_of(rep)
-        containers = {e["handler_id"] for g in groups for e in g["entries"] if e["container"] and e["file"] == rep}
-        text, st = skeletonize(root, rep, graph, lang, ctx, containers)
+        lang, lines = lang_of(rep), file_lines(root, rep)
         key, fset = "%s::%s" % (module, rid), set(fs)
-        sib_notes = {k: v for k, v in notes.items() if k.split("::", 1)[0] in fset - {rep}}
-        ctx.setdefault("seen", set()).add(key)        # 角色级的补注与同类其它文件上的补注都对得上号，不算孤儿
-        ctx["seen"].update(sib_notes)
+        decls, generated = decls_of(root, rep, graph, deco, cache)
+        body, used, kept = role_decls(lines, decls, lang, graph, notes, shape_files(root, fs, graph, deco, cache),
+                                      rep.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+        # 没登记进模板的符号级补注（代表文件里的、同类其它文件上的）附在末尾：一条不丢，也不算对不上符号
+        other = {k: v for k, v in notes.items() if k.split("::", 1)[0] in fset and k not in used and k != key}
+        seen.add(key)
+        seen.update(used)
+        seen.update(other)
         facts = role_facts(root, module, fs, rep, graph, deco, [t for t in triggers if t[0] in fset])
         rel = "%s/roles/%s/%s.%s%s" % (TEMPLATE_DIR, module if module != "." else "_root", rid,
                                        rep.rsplit(".", 1)[-1].lower(), SKEL_SUFFIX)
-        out[rel] = role_template(lang, module, role, fs, rep, text, facts, notes.get(key) or [], sib_notes)
+        out[rel] = role_template(lang, module, role, fs, rep, body, facts, notes.get(key) or [], other)
         stats["roles"].append({"module": module, "id": rid, "display": role["display"], "stack": role["stack"],
                                "files": len(fs), "output": rel, "rep": rep, "note": bool(notes.get(key))})
         stats["files"] += len(fs)
-        for k in ("replaced", "decl", "generated", "test_mods"):
-            stats[k] += st[k]
-        stats["gaps"] += st["gaps"]
-        stats["unresolved"] += ["%s (%s)" % (u, rep) for u in st["unresolved"]]
-        stats["stale"] += ["%s (%s)" % (u, rep) for u in st["stale"]]
+        stats["generated"] += generated
+        stats["stale"] += ["%s (%s)" % (n.key, rep) for n in graph.by_file.get(rep, ())
+                           if not 0 < n.start <= n.end <= len(lines)]
+        for cat, (picked, total) in kept.items():
+            was = stats["kept"].get(cat, (0, 0))
+            stats["kept"][cat] = (was[0] + picked, was[1] + total)
     rkeys = {("%s::%s" % (r["module"], r["id"])) for r in stats["roles"]}
     stats["notes"] = {"role": sum(1 for k in rkeys if k in notes), "sym": sum(1 for k in notes if k not in rkeys),
-                      "draft": len(draft), "orphan": sorted(k for k in notes if k not in ctx.get("seen", set()))}
+                      "draft": len(draft), "orphan": sorted(k for k in notes if k not in seen)}
     return out, stats
+
+
+def overlap_line(module, rid, lst):
+    """点名角色与现有角色重叠的一行：最多列 10 个文件，更多就数个数——一行几十个路径没人读得完。"""
+    names = "、".join("%s（现在归 %s）" % kv for kv in lst[:10])
+    return "  %s::%s：%s%s" % (module, rid, names, " … 另 %d 个" % (len(lst) - 10) if len(lst) > 10 else "")
 
 
 def unroled_rows(unroled):
@@ -144,12 +163,17 @@ def _by_stack(roles):
     return "、".join("%s %d" % kv for kv in sorted(Counter(r["stack"] for r in roles).items()))
 
 
+def _kept_line(kept):
+    """「登记声明 N 条：类型 a、变量 b、函数 c」的四个数：总数与三类各自登记了几条。"""
+    return tuple([sum(p for p, _ in kept.values())] + [kept.get(c, (0, 0))[0] for c, _ in CATEGORIES])
+
+
 NOTES_DEFAULT = """# 补注（NOTES）
 
 代码模板里「什么时候用 / 如何用 / 遵循什么规范」的说明来自这里，是模板中唯一的人写内容。
 
 - 模板按「模块 × 角色」各一份。给整份模板写说明：键写成 `### 模块路径::角色`（例 `### services/billing-service::controller`）。
-- 给代表文件里的某个符号写说明：键写成 `### 仓库相对路径::符号名`（写类名也可以，对全类生效）。
+- 给代表文件里的某个符号写说明：键写成 `### 仓库相对路径::符号名`（写类名也可以，对全类生效）。只对登记进了模板的声明生效；其余的附在模板末尾。
 - 生成器只读 **生效区**；同一份代码 + 同一份补注，必得同一份模板。
 - LLM 只能往 **草稿区** 写；审过的条目才挪进生效区（原样剪贴即可）。
 
@@ -167,12 +191,13 @@ def template_readme(stats):
     no_note = sorted((r for r in roles if not r["note"]), key=lambda r: (-r["files"], r["module"], r["id"]))
     L = ["# 代码模板（自动生成）", "",
          "> 由 `kw.py template` 生成，勿手改。",
-         "> 每个模块的每种角色一份模板：代表文件的骨架（函数体只有 TODO），加从同类全部文件统计出的共识与变体。",
+         "> 每个模块的每种角色一份模板：代表文件里每种声明（类型 / 变量 / 函数）最多登记 %d 条，名字换成占位符，"
+         "文件头是从同类全部文件统计出的共识与变体。" % TOP_N,
          "> 说明写在 [NOTES.md](NOTES.md) 的生效区（`### 模块::角色`，或 `### 路径::符号`），重跑后并入；LLM 只能写草稿区。",
          "> 模板文件带 `%s` 后缀，防止被构建与 lint 当成源码；复制使用时去掉后缀。" % SKEL_SUFFIX, ""]
     L.append("- 角色模板：%d 份，覆盖 %d 个文件（%s）。" % (len(roles), stats["files"], _by_stack(roles) or "无"))
-    L.append("- 去掉函数体 %d 处；本就没有函数体的声明 %d 处；没能去掉的 %d 处。" % (
-        stats["replaced"], stats["decl"], len(stats["unresolved"])))
+    kept = stats["kept"]
+    L.append("- 登记声明 %d 条：类型 %d、变量 %d、函数 %d。" % _kept_line(kept))
     L.append("- 补注：角色级 %d 条，符号级 %d 条，草稿区 %d 条待审，对不上符号的 %d 条。" % (
         nt["role"], nt["sym"], nt["draft"], len(nt["orphan"])))
     L.append("- 没归角色的文件：%d 个；还没有说明的角色模板：%d 份。" % (un, len(no_note)))
@@ -181,8 +206,20 @@ def template_readme(stats):
     if stats["stale"]:
         L.append("- 索引与文件对不上的节点：%d 个（索引过期，先跑 `codegraph sync`）。" % len(stats["stale"]))
 
-    L += ["", "## 角色模板", "",
-          "新增同类文件时照着所属角色的模板写：文件头是同类的共识与变体（注解几个里几个、注入什么、返回什么），下面是代表文件的骨架。",
+    L += ["", "## 占位符", "",
+          "登记的声明只留声明头（注解、签名），函数体不进模板；名字、类型、字面量换成占位符，写法同 JetBrains 的 Live Template。", "",
+          "| 占位符 | 含义 |", "|---|---|",
+          "| `$NAME$` | 与文件同名的主声明（类、文件同名的导出）的名字，对应 JetBrains 文件模板的 `${NAME}` |",
+          "| `$TYPE_NAME$` / `$FIELD_NAME$` / `$METHOD_NAME$` | 登记的类型 / 变量 / 函数自己的名字 |",
+          "| `$TYPE$` | 一个类型（语言自带的 `String`、`Map`、`error`、`Promise` 等原样保留） |",
+          "| `$PARAMS$` | 整个参数表（空表保留 `()`） |",
+          "| `$VALUE$` | 字符串、数字字面量；变量的初值 |",
+          "| `$END$` | 函数体；类型的成员 |", "",
+          "每种声明最多登记 %d 条：与文件同名的主声明排最前，其余按这种写法在同类文件里出现的多少排；"
+          "写法相同（注解、修饰词、可见性相同）的只留一条。" % TOP_N, ""]
+
+    L += ["## 角色模板", "",
+          "新增同类文件时照着所属角色的模板写：文件头是同类的共识与变体（注解几个里几个、注入什么、返回什么），下面是代表文件里登记的声明。",
           "角色怎么认、要不要增删改名，改 [wiki.json](../wiki.json) 的 `roles`；各栈的默认角色在技能的 `stacks/` 登记表里。", "",
           "| 模块 | 角色 | 同类 | 模板 | 代表文件 | 说明 |", "|---|---|---|---|---|---|"]
     for r in roles:
@@ -192,7 +229,7 @@ def template_readme(stats):
             r["rep"].rsplit("/", 1)[-1], md_path("../../" + r["rep"]), "有" if r["note"] else "TODO(文档)"))
 
     L += ["", "## 没归角色的文件（确认点 ④）", "",
-          "出得了骨架、却没有任何角色认领的文件。要出模板就在 [wiki.json](../wiki.json) 的 `roles` 里加角色；"
+          "能出模板、却没有任何角色认领的文件。要出模板就在 [wiki.json](../wiki.json) 的 `roles` 里加角色；"
           "不想要的不用管。", ""]
     if rows:
         L += ["| 模块 | 目录 | 文件数 | 示例 |", "|---|---|---|---|"]
@@ -219,12 +256,6 @@ def template_readme(stats):
     else:
         L.append("（空。）")
 
-    gaps = sorted(stats["gaps"], key=lambda g: (-g["callers"], g["symbol"]))
-    L += ["", "## 代表文件里还没有说明的符号", "",
-          "既没有现有注释、也没有补注的函数（`### 路径::符号`）；调用方越多越值得先补。共 %d 个，列前 %d 个。" % (
-              len(gaps), min(len(gaps), 200)), "", "| 调用方数 | 符号 |", "|---|---|"]
-    for g in gaps[:200]:
-        L.append("| %d | `%s` |" % (g["callers"], g["symbol"].replace("|", "\\|")))
     if nt["orphan"]:
         L += ["", "### 对不上符号的补注", "",
               "键写错了，或那个文件既不是哪个角色的代表、也不在哪个角色的同类里：改键还是删条目由你定。", ""]
@@ -234,10 +265,6 @@ def template_readme(stats):
         L += ["", "## 索引与文件对不上的节点", "",
               "索引给的行范围伸到了文件外面（文件改了、索引没跟上）：先跑 `codegraph sync` 再重跑本命令：", ""]
         for k in stats["stale"][:100]:
-            L.append("- `%s`" % k.replace("|", "\\|"))
-    if stats["unresolved"]:
-        L += ["", "## 未能去除函数体的节点", "", "需要人工看一眼，确认里面没有业务实现：", ""]
-        for k in stats["unresolved"][:100]:
             L.append("- `%s`" % k.replace("|", "\\|"))
     L.append("")
     return "\n".join(L)
@@ -249,7 +276,7 @@ def cmd_template(args):
     if not prev.exists():
         raise KwError("缺 %s：先运行 kw.py entries --write" % ENTRIES_NAME)
     if graph is None:
-        raise IndexUnavailable("没有可用的 CodeGraph 索引：骨架靠它定位函数体。先运行 codegraph init -y")
+        raise IndexUnavailable("没有可用的 CodeGraph 索引：登记声明靠它找符号。先运行 codegraph init -y")
     groups = entry_groups(root)
     out, stats = build_template(root, files, cfg, graph, groups, registry)
     out[TEMPLATE_DIR + "/README.md"] = template_readme(stats)
@@ -266,8 +293,7 @@ def cmd_template(args):
         lines += _fold("  %s  " % m, " " * (len("  %s  " % m)), [
             "%s %d" % (r["display"], r["files"]) for r in sorted(by_mod[m], key=lambda r: (-r["files"], r["id"]))],
             width=100)
-    lines.append("去掉函数体 %d 处，没能去掉 %d 处；折叠内联测试模块 %d 个。" % (
-        stats["replaced"], len(stats["unresolved"]), stats["test_mods"]))
+    lines.append("登记声明 %d 条：类型 %d、变量 %d、函数 %d。" % _kept_line(stats["kept"]))
     lines.append("补注：角色级 %d 条，符号级 %d 条，草稿区待审 %d 条，对不上符号 %d 条。" % (
         nt["role"], nt["sym"], nt["draft"], len(nt["orphan"])))
     if stats["stale"]:
@@ -289,7 +315,7 @@ def cmd_template(args):
         lines.append("点名角色与现有角色重叠（跟用户确认后，在 wiki.json 的角色上加 \"overlap\": \"preempt\""
                      "（点名的先认，文件离开原角色）或 \"coexist\"（两份模板并存）再重跑）：")
         for (m, rid), lst in sorted(stats["overlap"].items()):
-            lines.append("  %s::%s：%s" % (m, rid, "、".join("%s（现在归 %s）" % kv for kv in lst[:10])))
+            lines.append(overlap_line(m, rid, lst))
     if not args.write:
         lines.append("")
         lines.append("（未写文件；确认后加 --write。完整报告会写进 %s/README.md）" % TEMPLATE_DIR)

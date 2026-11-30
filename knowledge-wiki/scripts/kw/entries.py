@@ -12,6 +12,99 @@ from pathlib import Path
 from .codegraph import N, annotated_nodes
 from .routes import page_file, pages_json, resolve_import, route_table
 from .scan import node_doc, resolve_route_handler
+
+
+def _scan_extra(cfg, stack_id, key):
+    """wiki.json 的 scan 里这个仓库给这个栈补的 glob 列表。
+    弹窗、子组件不是页面——全局登记表不该为一家仓库改，仓库自己在 scan 里说哪些不算、哪些漏了。
+    写成单个字符串也认（与登记表里的 glob 同一口径）；别的形状是写错了，给一句话——悄悄当作没补的话，改了一轮还以为生效了。"""
+    scan = cfg.get("scan") or {}
+    shown = lambda x: json.dumps(x, ensure_ascii=False)[:120]     # noqa: E731
+    if not isinstance(scan, dict):
+        raise KwError("wiki.json 的 scan 要是对象（栈 id → {page_file_glob / page_file_skip_glob: [glob…]}），现在是 %s" % shown(scan))
+    node = scan.get(stack_id)
+    if node is None:
+        return []
+    if not isinstance(node, dict):
+        raise KwError("wiki.json 的 scan.%s 要是对象（{page_file_glob / page_file_skip_glob: [glob…]}），现在是 %s"
+                      % (stack_id, shown(node)))
+    extra = node.get(key)
+    if extra is None:
+        return []
+    if isinstance(extra, str):
+        extra = [extra]
+    if not isinstance(extra, list):
+        raise KwError("wiki.json 的 scan.%s.%s 要是列表（如 [\"**/Modal.tsx\"]），现在是 %s" % (stack_id, key, shown(extra)))
+    return [g for g in extra if isinstance(g, str)]
+
+
+# register 的第一个实参容一层括号：register(fp(routes), { prefix })、register(require("./x.js"), { prefix })。
+# 两个实参都跨不过没配对的「)」——不会串到下一处 register
+REGISTER_RX = re.compile(r"\bregister\s*\(\s*((?:[^()]|\([^()]*\))*?)\s*,(?:[^()]|\([^()]*\))*?\bprefix\s*:\s*['\"]([^'\"]+)['\"]", re.S)
+# 具名、默认、命名空间三种导入都认：import { routes } / import routes / import * as routes from "./x.js"
+IMPORT_RX = re.compile(r"\bimport\s+(?:\{([^}]*)\}|(?:\*\s*as\s+)?([A-Za-z_$][\w$]*))\s+from\s*['\"]([^'\"]+)['\"]")
+REQUIRE_RX = re.compile(r"^\s*require\s*\(\s*['\"]([^'\"]+)['\"]")
+NAME_RX = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def register_prefixes(root, files):
+    """在注册处挂前缀的栈（Fastify）：路由文件里写的路径不带前缀，前缀在装配处 app.register(routes, { prefix: "/v1" })。
+    → {(注册的插件解析出来的路由文件): [前缀…]}：第一个实参里 import 解析得到仓库文件的名字都算，同一个文件挂了几处就有几个前缀（按文件顺序）。
+    shortcut: 前缀按文件记，不分文件里的哪个插件——一个文件导出两个插件各挂各的前缀时，触发词只带第一处的（点名出来）；
+    实参里括号嵌套超过一层、前缀不是字面量（prefix: 变量）的注册认不出，前缀不拼——同没标 prefix_at_register"""
+    out = {}
+    for f in files:
+        if not f.endswith((".ts", ".js", ".mts", ".cts")):
+            continue
+        text = read_text(Path(root) / f)
+        names = {}
+        for m in IMPORT_RX.finditer(text):
+            for n in (m.group(1) if m.group(1) is not None else m.group(2)).split(","):
+                nm = n.strip().split(" as ")[-1].strip()      # as 后面才是本地名字：register(…) 里写的是它
+                if nm:
+                    names[nm] = m.group(3)
+
+        def target_of(spec):
+            t = resolve_import(spec, f, files, root)
+            if t is None and re.search(r"\.(js|mjs|cjs)$", spec):    # TS 的 ESM 写法：from "./x.js" 指的是 x.ts
+                t = (resolve_import(re.sub(r"\.(js|mjs|cjs)$", ".ts", spec), f, files, root)
+                     or resolve_import(re.sub(r"\.(js|mjs|cjs)$", ".tsx", spec), f, files, root))
+            return t
+
+        for m in REGISTER_RX.finditer(text):
+            req = REQUIRE_RX.match(m.group(1))                   # register(require("./x.js"), { prefix })
+            specs = [req.group(1)] if req else [names[n] for n in dict.fromkeys(NAME_RX.findall(m.group(1))) if n in names]
+            for spec in dict.fromkeys(specs):
+                t = target_of(spec)
+                if t and m.group(2) not in out.setdefault(t, []):
+                    out[t].append(m.group(2))
+    return out
+
+
+def apply_register_prefixes(root, files, registry, groups):
+    """登记表标了 prefix_at_register 的栈：把注册处的前缀拼进触发词——索引页好读，resolve 按 HTTP 路由认功能也对得上。
+    → (groups, {挂了不止一个前缀的路由文件: [前缀…]})：触发词只带第一处的前缀，其余几处拼不进一条触发词，点名出来。"""
+    flagged = {st["id"] for st in registry if st.get("prefix_at_register")}
+    if not flagged or not any(g["stack"] in flagged for g in groups):
+        return groups, {}
+    prefixes = register_prefixes(root, files)
+    for g in groups:
+        pre = (prefixes.get(g["file"]) or [""])[0] if g["stack"] in flagged else ""
+        pre = pre.rstrip("/")        # Fastify 把「/v2/」+「/things」注册成 /v2/things：触发词照它实际服务的路径写
+        if not pre:
+            continue
+
+        def has_pre(p):             # 已经带着这个前缀才算：/v2beta 不是 /v2 底下的
+            return p == pre or p.startswith(pre + "/")
+
+        for e in g["entries"]:
+            t = e["trigger"]
+            head, _, path = t.partition(" ")
+            if path.startswith("/") and not has_pre(path):
+                e["trigger"] = head + " " + pre + path
+            elif t.startswith("/") and not has_pre(t):
+                e["trigger"] = pre + t
+    return groups, {t: ps for t, ps in prefixes.items() if len(ps) > 1}
 from .stacks import open_context, pad
 from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
     TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches, module_of, read_text, safe_name, short_hash,
@@ -490,8 +583,9 @@ def scan_entries(root, files, cfg, registry, graph):
     routed |= {graph.nodes[e["handler_id"]].path for g in groups.values() for e in g["entries"] if e["handler_id"]}
     for st in sorted(registry, key=lambda s: len(s.get("page_file_glob", []))):
         for f in files:
-            if (not matches(f, st.get("page_file_glob", [])) or f in routed
-                    or matches(f, st.get("page_file_skip_glob", [])) or not usable(f, cfg, graph)):
+            if (not matches(f, st.get("page_file_glob", []) + _scan_extra(cfg, st["id"], "page_file_glob")) or f in routed
+                    or matches(f, st.get("page_file_skip_glob", []) + _scan_extra(cfg, st["id"], "page_file_skip_glob"))
+                    or not usable(f, cfg, graph)):
                 continue
             routed.add(f)
             node = _page_node(graph, f)
@@ -612,6 +706,7 @@ def diff_entries(old, new):
 def cmd_entries(args):
     root, files, cfg, registry, graph = open_context(args)
     groups, suspects, skipped = scan_entries(root, files, cfg, registry, graph)
+    groups, multi = apply_register_prefixes(root, files, registry, groups)
     doc = {"kw_version": KW_VERSION, "index": "codegraph" if graph is not None else "regex-fallback",
            "groups": groups}
     old = {}
@@ -625,7 +720,7 @@ def cmd_entries(args):
     unparsed, negations = indexer_skipped(files, cfg, graph)
     if args.json:
         sys.stdout.write(stable_json({"groups": groups, "suspects": suspects, "skipped": skipped, "diff": d,
-                                      "indexer_skipped": {"files": unparsed, "gitignore": negations}}))
+                                      "multi_prefix": multi, "indexer_skipped": {"files": unparsed, "gitignore": negations}}))
         return 0
     total = sum(len(g["entries"]) for g in groups)
     by = {}
@@ -658,6 +753,10 @@ def cmd_entries(args):
     out.append("")
     out.append("  其中：入口落在容器函数体内 %d 条（调用链按文件级算）；没有处理函数 %d 条（迁移、proto 这类文件型入口，"
                "或索引没解析出来）" % (cont, noh))
+    if multi:
+        out.append("")
+        out.append("  同一个路由文件挂了不止一个前缀——触发词只带第一处的前缀（按文件顺序），其余几处的路径自己拼：")
+        out += ["    %s：%s" % (t, "、".join(ps)) for t, ps in sorted(multi.items())[:10]]
     if unparsed:
         out.append("  索引器没解析 %d 个源文件：目录名正好是它默认忽略的（%s），这些文件没有调用链。"
                    "要调用链，在仓库根的 .gitignore 末尾加取反，再跑 codegraph sync："

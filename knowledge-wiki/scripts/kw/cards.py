@@ -19,14 +19,15 @@ from .evidence import LABEL, apply_drift, evidence_of, inspect, load_evidence, s
 from .findings import open_section, pending_findings
 from .stacks import open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
-    IndexUnavailable, KwError, entry_groups, read_exact, short_hash, stable_json, write_if_changed)
+    IndexUnavailable, KwError, entry_groups, read_exact, read_text, short_hash, stable_json, write_if_changed)
 
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
 
-# 登记表写错的四类（写错了就不给 --write）；uncovered 只是待补
+# 登记表写错的五类（写错了就不给 --write）；uncovered 只是待补
 WRONG = (("bad_id", "功能 id 不合规（只能小写字母、数字、连字符）"), ("dup", "功能 id 重复"),
-         ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」；不同目录下还有同名文件时写全路径「文件路径::入口名」，仓库根下的文件写「./文件名::入口名」"))
+         ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」；不同目录下还有同名文件时写全路径「文件路径::入口名」，仓库根下的文件写「./文件名::入口名」"),
+         ("bad_tier", "功能声明的 tier 不是 wiki.json 里 tiers 的 id"))
 
 
 def load_registry(root):
@@ -96,22 +97,25 @@ def resolve_ref(ref, index):
     return by_name.get(ref) or by_file.get(ref) or []
 
 
-def card_path(feature_id, picked):
-    """knowledge/cards/[档/][模块/]<id>.md；入口跨了模块就没有模块这一层。"""
-    tier = picked[0][0].get("tier") if picked else None
+def card_path(feature_id, picked, declared=None):
+    """knowledge/cards/[档/][模块/]<id>.md；入口跨了模块就没有模块这一层。
+    declared：登记表里这个功能显式声明的档。跨档的功能不声明的话，落在哪一档取决于
+    登记表里哪条入口排在前面——调整 entries 顺序卡片就会「放错位置」，所以可以显式写死。"""
+    tier = declared or (picked[0][0].get("tier") if picked else None)
     mods = {g["module"] for g, _ in picked}
     mslug = module_slug(sorted(mods)[0]) if len(mods) == 1 else ""
     return "/".join(p for p in (CARDS_DIR, tier, mslug, feature_id + ".md") if p)
 
 
-def check_registry(reg, groups):
+def check_registry(reg, groups, tiers=()):
     """核对登记表。→ (features, problems)。
 
     features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）。
-    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、uncovered 没归功能的入口。
-    uncovered 只是待补，其余四类是写错了——写错了就不给 --write。"""
+    tiers：wiki.json 里档的 id，给了就核对功能声明的 tier——拼错的档名会落出一个各处都不报的孤儿目录。
+    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、uncovered 没归功能的入口。
+    uncovered 只是待补，其余五类是写错了——写错了就不给 --write。"""
     index = entry_index(groups)
-    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "uncovered": []}
+    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "uncovered": []}
     features, seen, covered = [], set(), set()
 
     def take(ref, fid):
@@ -130,6 +134,9 @@ def check_registry(reg, groups):
         if fid in seen:
             problems["dup"].append(fid)
         seen.add(fid)
+        tier = f.get("tier") if isinstance(f, dict) else None
+        if tier and tiers and tier not in tiers:
+            problems["bad_tier"].append("%s → %s" % (fid, tier))
         picked, ids = [], set()
         refs = f.get("entries", []) if isinstance(f, dict) else []
         for ref in refs if isinstance(refs, list) else []:
@@ -139,7 +146,7 @@ def check_registry(reg, groups):
                     picked.append((g, e))
         covered.update(ids)
         features.append({"id": fid, "title": (f.get("title") if isinstance(f, dict) else "") or fid,
-                         "refs": refs, "picked": picked, "card": card_path(fid, picked)})
+                         "refs": refs, "picked": picked, "card": card_path(fid, picked, tier)})
     for ref in reg.get("skip", {}):
         covered.update(e["id"] for _, e in take(ref, "skip"))
     want = set(reg.get("tiers") or [])
@@ -263,14 +270,27 @@ def _cmd_propose(args, root, groups, cfg):
     if args.json:
         sys.stdout.write(stable_json(doc))
         return 0
+    index = entry_index(groups)
+
+    def picked_of(f):            # 名字解析成入口的条数：同名入口散在几处就算几条——落盘后再看 cards，两边的口径要一致
+        return sum(len(resolve_ref(r, index)) for r in dict.fromkeys(f["entries"]))
+
     out = ["还没有 %s：下面是默认提议——%s里一个入口组一个功能。" % (
               CARDS_NAME, "第 %s 档" % "、".join(doc["tiers"]) if doc["tiers"] else "全部入口"),
            "让 agent 读入口注释后提议拆分或合并，用户确认后再写卡。", ""]
+    if doc["tiers"]:
+        rest = sum(len(g["entries"]) for g in groups if g.get("tier") != doc["tiers"][0])
+        if groups and not any(g.get("tier") for g in groups):    # 一条入口都没分档：entries.json 是 wiki.json 配档之前扫的，提议是空的
+            out += ["注意：wiki.json 配了档（%s），入口索引里还没有档——先重跑 kw.py entries --write 再提议。" % "、".join(doc["tiers"]), ""]
+        else:
+            out += ["注意：默认提议只盖第一档（%s）；其余 %d 条入口在别的档，功能怎么切要靠聚合提案"
+                    "（references/cards.md），确认点 ③ 别漏了它们。" % ("、".join(doc["tiers"]), rest), ""]
     for f in doc["features"]:
-        out.append("  %s %3d 条入口  %s" % (pad(f["id"], 24), len(f["entries"]), "、".join(f["entries"])[:160]))
+        names = "、".join(f["entries"])
+        out.append("  %s %3d 条入口  %s" % (pad(f["id"], 24), picked_of(f), names[:160] + (" …" if len(names) > 160 else "")))
     if args.write:
         res = write_if_changed(root / CARDS_NAME, stable_json(doc))
-        write_missing(root, [(f["id"], f["title"], len(f["entries"]), "、".join(f["entries"])) for f in doc["features"]])
+        write_missing(root, [(f["id"], f["title"], picked_of(f), "、".join(f["entries"])) for f in doc["features"]])
         out += ["", "%s：%s" % (CARDS_NAME, "已写入" if res == "written" else "无变化"),
                 "缺卡清单也写了（这时每个功能都缺卡）：%s" % MISSING_NAME]
     else:
@@ -290,7 +310,7 @@ def cmd_cards(args):
     reg = load_registry(root)
     if reg is None:
         return _cmd_propose(args, root, groups, cfg)
-    features, problems = check_registry(reg, groups)
+    features, problems = check_registry(reg, groups, [t.get("id") for t in cfg.get("tiers", [])])
     if args.brief:
         feat = next((f for f in features if f["id"] == args.brief), None)
         if feat is None:
@@ -313,6 +333,7 @@ def cmd_cards(args):
     # 缺卡不算没做完：卡片按需写，登记了功能还没人点它写卡是常态
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
+    bad = sum(1 for state, cur, _, _ in states if state == "unstamped" and not cur)      # 其中证据链接指空、盖不了戳的
     # 拦住的三道闸：卡没写好、盖了戳但问题清单没填、卡写了但还没盖戳（没盖戳就不会在清单里留位）；
     # 放错位置或没写 card: 的卡也一样——它们既盖不了戳，也进不了清单
     blocked = todo or problems["uncovered"] or unfilled or unstamp or others
@@ -324,8 +345,11 @@ def cmd_cards(args):
     counts = {}
     for r in rows:
         counts[r["state"]] = counts.get(r["state"], 0) + 1
-    out = ["知识卡片：%d 个功能、%d 条入口（档：%s）；证据指纹：%s" % (
-              len(features), sum(len(f["picked"]) for f in features),
+    total = sum(len(f["picked"]) for f in features)
+    uniq = len({e["id"] for f in features for _, e in f["picked"]})
+    out = ["知识卡片：%d 个功能、%d 条入口%s（档：%s）；证据指纹：%s" % (
+              len(features), uniq,
+              "（几份功能共用，重复计是 %d 条）" % total if total != uniq else "",
               "、".join(reg.get("tiers") or []) or "全部", "有" if evidence else "还没有"), ""]
     if rows:
         out.append("  %s %s %s %s" % (pad("功能", 30), pad("状态", 10), pad("入口", 4), "说明（空白 = 没事）"))
@@ -334,8 +358,14 @@ def cmd_cards(args):
             out.append("  %s %s %4d  %s" % (pad(r["id"], 30), pad(LABEL[r["state"]], 10), len(f["picked"]), note))
         out += ["", "  合计：" + "、".join("%s %d" % (LABEL[k], counts[k]) for k in LABEL if counts.get(k))]
         if missing:
-            out.append("  缺卡 %d 张——不拦，卡片按需写；收尾时把这份清单告诉用户：" % len(missing))
-            out += ["    %s「%s」" % (f["id"], f["title"]) for f in missing]
+            have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容逐字相同才是最新的：手改过登记表它就旧了
+            if have == missing_page(missing_rows(missing)):
+                where = "在 %s" % MISSING_NAME
+            elif have:
+                where = "%s 还是旧的（--write 时重写），以状态列为准" % MISSING_NAME
+            else:
+                where = "要跑一次 --write 才落盘（%s）" % MISSING_NAME
+            out.append("  缺卡 %d 张——不拦，按需写；哪些看上面状态列，含标题与入口的完整清单%s" % (len(missing), where))
     for key, text in WRONG:
         if problems[key]:
             out.append("  登记表写错——%s：%s" % (text, "、".join(problems[key][:12])))
@@ -352,7 +382,8 @@ def cmd_cards(args):
         out.append("  问题清单待填——%d 张卡的发现还没记进 %s：%s" % (
             len(unfilled), FINDINGS_NAME, "、".join(unfilled[:12]) + (" …" if len(unfilled) > 12 else "")))
     if unstamp:
-        out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位" % unstamp)
+        out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位%s" % (unstamp,
+                   "；其中 %d 张证据链接指空（见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
     out.append("")
 
     if not args.write:
@@ -371,8 +402,8 @@ def cmd_cards(args):
         read_exact(root / FINDINGS_NAME)        # 问题清单读不了（不是 UTF-8）就什么都先别写：它是人维护的流水
     stamped = repaired = 0
     fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
-    for f, (state, _, drift, _) in zip(features, states):
-        if state not in ("unstamped", "fresh"):
+    for f, (state, cur, drift, _) in zip(features, states):
+        if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：证据链接指空（说明里点了名），不盖
             continue
         path, text = root / f["card"], read_exact(root / f["card"])     # 要写回去：严格解码，坏了就停，不按替换后的内容盖戳
         if drift:

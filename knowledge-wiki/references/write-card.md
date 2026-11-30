@@ -51,7 +51,7 @@ python3 "$KW" resolve --repo . <功能 id | 入口名 | 标题里的词> […]
 
 ## 验图
 
-自己写的、子 agent 写的卡一样验。本机有 `mmdc` 就用它；没有就把卡里每个 mermaid 代码块原样放进一个 HTML（每张一个 `<pre>`，`<` 与 `&` 转义），在该目录起 `python3 -m http.server <端口> --bind 127.0.0.1`，用 playwright 打开后 `const m = await import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs')`，对每张 `await (m.default ?? m).parse(text)`——`parse` 挂在默认导出上，写成 `m.parse` 会报 not a function。playwright 拦 `file:`，必须走本地 HTTP；用完关掉服务。
+自己写的、子 agent 写的卡一样验。本机有 `mmdc` 就用它；没有就把卡里每个 mermaid 代码块原样放进一个 HTML（每张一个 `<pre>`，`<` 与 `&` 转义），在该目录起 `python3 -m http.server <端口> --bind 127.0.0.1`，用 playwright 打开后 `const m = await import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs')`，对每张 `await (m.default ?? m).parse(text)`——`parse` 挂在默认导出上，写成 `m.parse` 会报 not a function。playwright 拦 `file:`，必须走本地 HTTP；用完关掉服务、关掉浏览器——playwright 会在会话所在目录落一个 `.playwright-mcp/`（快照与控制台日志），离开前删掉，别混进要提交的东西。
 
 ## 派子 agent 写卡
 
@@ -80,7 +80,7 @@ python3 "$KW" resolve --repo . <功能 id | 入口名 | 标题里的词> […]
 
 `knowledge/cards/缺卡清单.md`：登记表里有、还没有卡的功能，一行一个（功能、标题、入口数、入口名）。`$KW cards --write` 每次重写，没有缺卡就删，勿手改。
 
-缺卡不拦，也不算没做完，但每次收尾都要把缺的是哪几张告诉用户：`$KW cards` 在状态表下面点名列出，`$KW doctor` 提醒是哪几张。照原样转述，不要只报个数；这次写了哪张、哪张没写，都以清单为准。
+缺卡不拦，也不算没做完，但每次收尾都要把缺的是哪几张告诉用户：`$KW cards` 的状态表里逐个点名，带标题与入口的完整清单在 `knowledge/cards/缺卡清单.md`（`--write` 时重写；输出说它还是旧的、或还没落盘时，以状态表为准），`$KW doctor` 提醒是哪几张。照原样转述，不要只报个数；这次写了哪张、哪张没写，都以清单为准。
 
 ## 问题清单
 
@@ -113,4 +113,5 @@ python3 "$KW" resolve --repo . <功能 id | 入口名 | 标题里的词> […]
 | brief 的上游调用点很吵 | 入口名是个常见词（`ping`、`get`）时会命中很多无关处。它是线索不是结论，以读到的代码为准 |
 | 报「位置不对」 | 落盘路径由档、模块、id 决定。按 `$KW cards` 打印的路径挪回去 |
 | 说明列点名「证据范围过大」 | 有超过 80 行的引用，收窄后重新自检 |
+| 说明列写「证据链接先要能解析」 | 有链接指向的行段不存在：多半是相对前缀少写或多写了层级（照 brief 给的前缀），或行号超出了文件。改对再 `$KW cards --write`——这样的卡它不盖戳 |
 | 这张写好了，`$KW cards` 还是退出码 1 | 看它报的是不是别的卡（过期的、没归功能的入口、别人的发现没填）。不是这一张的，照实告诉用户，不归这次管 |

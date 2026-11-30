@@ -38,6 +38,9 @@ def load_registry(only=None):
         except (OSError, ValueError):
             continue
         if isinstance(d, dict) and d.get("id"):
+            for k in ("page_file_glob", "page_file_skip_glob"):     # 手写的栈把 glob 写成单个字符串也认：下游一律当列表用
+                if isinstance(d.get(k), str):
+                    d[k] = [d[k]]
             out.append(d)
     if only:
         want = set(only)
@@ -63,7 +66,7 @@ def detect_generated_dirs(files, root):
         if sample and all(GEN_MARK.search(read_text(Path(root) / f, cap=8192)) for f in sample):
             out.append(d + "/**")
     # 默认忽略项已经盖住的（**/generated/**、**/dist/** 之下的）不再单列：写进 wiki.json 和 .openwikiignore 只是噪声
-    return [g for g in out if not matches(g[:-3] + "x", DEFAULT_IGNORE)]
+    return [g for g in out if not matches(g[:-3] + "/x", DEFAULT_IGNORE)]
 
 
 def detect_generator_output(files, root):

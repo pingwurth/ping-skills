@@ -161,20 +161,6 @@ def indent_of(raw):
     return re.match(r"[ \t]*", raw).group(0)
 
 
-def indent_unit(lines):
-    """缩进单位：出现 3 次以上的最短缩进（注释续行、2 空格以下的不算）。"""
-    counts = {}
-    for raw in lines:
-        st = raw.strip()
-        if not st or st.startswith("*"):
-            continue
-        ind = indent_of(raw)
-        if ind and (ind[0] == "\t" or len(ind) >= 2):
-            counts[ind] = counts.get(ind, 0) + 1
-    cands = sorted((len(k), k) for k, v in counts.items() if v >= 3 and k.strip() == "")
-    return cands[0][1] if cands else "    "
-
-
 def _bracket_line(t, lang):
     """数括号平衡用的一行：注释不算（javadoc 正文里的 '(' 会把声明块顶到注释上面，说明就丢了）。"""
     if t.startswith("*") or t.startswith("/*") or t.startswith("//"):

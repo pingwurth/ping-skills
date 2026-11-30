@@ -148,15 +148,19 @@ def inspect(root, rel, fid, record):
     lost = lost_sections(text)
     if lost:
         return "invalid", {}, [], "九节要齐全、标题照模板：%s 不对" % "、".join(lost)
-    for r in refs:
-        target = Path(root) / r[0]
-        if (r[0].startswith(("../", "/")) or posixpath.isabs(r[0]) or not target.is_file()
-                or not 1 <= r[1] <= r[2] <= len(file_lines(root, r[0]))):
-            return "stale", {}, [], "%s 指向的行段已不存在" % ref_key(r)
+    bad = [r for r in refs if (r[0].startswith(("../", "/")) or posixpath.isabs(r[0]) or not (Path(root) / r[0]).is_file()
+            or not 1 <= r[1] <= r[2] <= len(file_lines(root, r[0])))]
     current = evidence_of(root, text, rel)
     if record is None or record.get("card") != text_hash(text):
+        # 没盖过戳的卡说「过期」会让人看不懂（它没有可「过」的指纹）：还是「待盖戳」，链接的毛病写进说明
         wide = wide_refs(refs)
-        return "unstamped", current, [], ("证据范围过大 %d 处：%s" % (len(wide), "、".join(wide[:4]))) if wide else ""
+        note = ("证据范围过大 %d 处：%s" % (len(wide), "、".join(wide[:4]))) if wide else ""
+        if bad:                 # 证据表给空的：--write 靠它知道这张不盖——盖了，假指纹进了 evidence.json，下一遍就成了「过期」
+            note = "；".join(x for x in (note, "证据链接先要能解析：%s 指向的行段已不存在" % ref_key(bad[0])) if x)
+            current = {}
+        return "unstamped", current, [], note
+    if bad:
+        return "stale", {}, [], "%s 指向的行段已不存在" % ref_key(bad[0])
     want = record.get("evidence") or {}
     moved, drift = {}, []
     for r in refs:

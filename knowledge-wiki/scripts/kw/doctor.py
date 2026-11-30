@@ -202,7 +202,9 @@ def doctor(root, preflight=False, at=None):
                              ("代码模板", mf, "kw.py template --write")):
         if not path.is_file():
             continue
-        m = re.search(r'"kw_version":\s*"([^"]+)"', read_text(path))
+        # kw_version 是这两个文件按字母序的最后一个顶层键：只看文件尾——不为取版本号整读（入口索引动辄几 MB，
+        # 按默认上限读还会把它截掉：版本比对悄悄失效）
+        m = re.search(r'"kw_version":\s*"([^"]+)"', path.read_bytes()[-4096:].decode("utf-8", "replace"))
         if m and m.group(1) != KW_VERSION:
             stale_gen.append("%s是 kw %s 写的：%s" % (label, m.group(1), fix))
     if stale_gen:
@@ -278,7 +280,7 @@ def doctor(root, preflight=False, at=None):
                else "路由块内容与当前版本的模板不一致（技能升级过或手改过，可能还路由到旧入口）：kw.py render --write")
     # 接线悬空：路由块自己没毛病，它指向的层却不在（删过 knowledge/ 或 openwiki/ 的半成品仓库）——
     # 新会话照着 AGENTS.md 走会被指到空处，别的检查项只说得出「缺入口索引」，说不出这件事
-    gone = ((["knowledge/entries/"] if pos >= 0 and not entries.exists() else [])
+    gone = ((["入口索引 %s" % ENTRIES_NAME] if pos >= 0 and not entries.exists() else [])
             + (["openwiki/"] if "<!-- OPENWIKI:START -->" in ag and not info["exists"] else []))
     if gone:
         add("warn", "AGENTS.md 指向不存在的层",

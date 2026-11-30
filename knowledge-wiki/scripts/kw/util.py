@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.2.0"
+KW_VERSION = "0.3.0"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -343,7 +343,7 @@ def entry_groups(root):
 
 
 def call_depth(cfg):
-    """调用链深度（wiki.json 的 call_depth，默认 3）。手改成非数字就给一句话，别让 pages / template / brief 裸崩。"""
+    """调用链深度（wiki.json 的 call_depth，默认 3）。手改成非数字就给一句话，别让 pages / brief 裸崩。"""
     try:
         return int(cfg.get("call_depth", 3))
     except (TypeError, ValueError):

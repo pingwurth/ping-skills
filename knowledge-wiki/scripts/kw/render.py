@@ -82,6 +82,9 @@ IGNORE_HEAD = "# knowledge-wiki 生成：这些路径不读、不写进 wiki"
 # 否则改了忽略项之后新忽略项永远传不到 OpenWiki（.openwikiignore 是它唯一的忽略清单）。
 OWNED = (".openwikiignore", "openwiki/INSTRUCTIONS.md")
 
+# render 会写的仓库根接线文件。stale 把它们当自己的产物排除：引导流程里 render --write 之后、提交之前，它们必然是「改过的」
+WIRED = ("AGENTS.md", "CLAUDE.md", ".gitignore", "Makefile")
+
 
 def kw_owned(path, head):
     """生成物还在不在 kw 手里：存在，且第一行仍是 kw 写下的抬头。用户改了抬头就归用户，不再覆盖。
@@ -102,10 +105,34 @@ def agents_block(root, cfg):
     return _fill(_template("agents-block.md"), {"automation": auto})
 
 
+def topic_lines(counts):
+    """OpenWiki 说明里的候选主题行：入口多的在前；根模块显示成「（仓库根）」而不是一个孤零零的点。"""
+    return ["- %s · %s：%d 个入口" % (st, "（仓库根）" if m == "." else m, n)
+            for (st, m), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def code_areas(files, cfg):
+    """按 ignore_globs 过滤后还有代码文件的模块路径。
+    wiki.json 的 modules 是 stack --write 那一刻的快照：照抄会把已忽略的脚手架、没代码的配置包也列进
+    OpenWiki 的目标里（openwiki_begin 原样读它）。
+    代码文件 = 模板层认的语言（lang_of），或扩展名在仓库所用栈的 entry_exts 里：只有迁移、proto 的模块也有入口、
+    也进候选主题行（topic_lines 读的是入口索引），不能光从这一行掉出去。"""
+    exts = {x.lower() for st in load_registry(cfg.get("stacks", [])) for x in st.get("entry_exts", [])}
+    mods = [(m.get("path", ".") if isinstance(m, dict) else str(m)) for m in cfg.get("modules", [])] or ["."]
+    ignore = list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE
+    out = []
+    for p in mods:
+        pre = "" if p in (".", "") else p.rstrip("/") + "/"
+        if any((lang_of(f) or "." + f.rsplit(".", 1)[-1].lower() in exts) and not matches(f, ignore)
+               and (not pre or f.startswith(pre)) for f in files):
+            out.append(p)
+    return out
+
+
 def plan_render(root, files, cfg):
     """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。"""
     host = cfg.get("host") or detect_host(root)
-    mods = cfg.get("modules", [])
+    files = files or repo_files(root)[0]        # doctor 只传配置进来：模块清单要看仓库里真实的代码
     reg = {s["id"]: s for s in load_registry(cfg.get("stacks", []))}
     entries = Path(root) / ENTRIES_NAME
     groups = entry_groups(root) if entries.exists() else []
@@ -145,13 +172,12 @@ def plan_render(root, files, cfg):
     for g in groups:
         k = (g["stack"], g["module"])
         counts[k] = counts.get(k, 0) + len(g["entries"])
-    topics = ["- %s · %s：%d 个入口" % (st, m, n)
-              for (st, m), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    topics = topic_lines(counts)
     pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md") if (Path(root) / name).exists()]
     instructions = _fill(_template("openwiki-INSTRUCTIONS.md"), {
         "language": cfg.get("language", "zh-CN"),
         "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),
-        "modules": "、".join(m["path"] for m in mods if m.get("path") not in (".", "")) or "（单模块仓库）",
+        "modules": "、".join(p for p in code_areas(files, cfg) if p not in (".", "")) or "（单模块仓库）",
         "ignored": "、".join("`%s`" % g for g in cfg.get("ignore_globs", [])) or "（无）",
         "pitfalls": "、".join(pit) or "（暂无，写第一篇走查时补）",
         "topics": "\n".join(topics) or "（先跑 kw.py entries --write）",
