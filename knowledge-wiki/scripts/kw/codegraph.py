@@ -282,13 +282,13 @@ class Graph(object):
         return best
 
     def members(self, cls):
-        """类的直接成员函数（不含嵌在别的函数里的）。"""
+        """类的直接成员函数（不含嵌在别的函数里的，也不含嵌套类、匿名类里的——它们按行范围落在类里，却不是这个类的成员）。"""
         out = []
         for m in self.by_file.get(cls.path, ()):
             if m.kind not in FUNC_KINDS or not (cls.start <= m.start and m.end <= cls.end):
                 continue
             inner = self.enclosing(m.path, m.start, FUNC_KINDS)
-            if inner is m:
+            if inner is m and self.enclosing_class(m) is cls:
                 out.append(m)
         return out
 

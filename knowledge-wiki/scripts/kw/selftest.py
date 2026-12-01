@@ -629,6 +629,27 @@ def _t_evidence(ok):
         ok(st[0] == "unstamped" and st[1] == {} and "指向的行段已不存在" in (st[3] or ""),
            "evidence: 没盖戳的卡链接指空 → 还是「待盖戳」、毛病写进说明、证据表给空的（--write 靠它知道不给这张盖戳）——"
            "不说「过期」，它没有可过的指纹（%s）" % st[3])
+        # ---- 入口索引页的链接不带行号、不是证据，指纹管不到：索引页改名、合并之后卡片照样「新鲜」，只有体检的链接检查报
+        (d / "knowledge/entries/backend/svc").mkdir(parents=True)
+        (d / "knowledge/entries/backend/svc/Here.md").write_text("# 页\n", encoding="utf-8")
+        (d / "src.txt").write_text("one\n", encoding="utf-8")
+        text = skel + ("见 [b](../../src.txt#L1-L1) 与 [在的](../entries/backend/svc/Here.md)、"
+                       "[没了](../entries/backend/svc/Gone.md#接口)；代码块里的不算：\n\n```\n](../entries/backend/svc/In Fence.md)\n```\n")
+        LINE_CACHE.clear()
+        card.write_text(text, encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "unstamped" and st[1] == {} and "入口索引页链接先要能解析" in (st[3] or "") and "Gone.md" in (st[3] or ""),
+           "evidence: 没盖戳的卡指向不存在的入口索引页 → 还是「待盖戳」、说明里点名、证据表给空的——盖了戳它就成了一张永远"
+           "「新鲜」的坏链卡；围栏里的链接、指向别处的链接不管（%s）" % st[3])
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}})
+        ok(st[0] == "stale" and st[1] == {} and "入口索引页链接指向的页面已不存在" in (st[3] or "") and "Gone.md" in (st[3] or ""),
+           "evidence: 盖过戳的卡，入口索引页被改名、合并之后 → 「过期」并点名是哪个链接——内容未必过期，改指链接再盖戳即可，"
+           "不用整卡重写（%s）" % st[3])
+        text = text.replace("[没了](../entries/backend/svc/Gone.md#接口)", "[挪了](../entries/backend/svc/Here.md)")
+        LINE_CACHE.clear()
+        card.write_text(text, encoding="utf-8")
+        ok(inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}})[0]
+           == "fresh", "evidence: 把失效的链接改指到现在的页面、重新盖戳 → 回到「新鲜」")
         ok(note_of("big.txt", 3)[3] == "big.txt:L1-L3 的内容变了", "evidence: 没超上限、原文找不到的才是内容变了")
         (d / "huge.txt").write_text("".join("h%d\n" % i for i in range(60000)), encoding="utf-8")      # 60001 行
         ok("收到 66 行以内" in note_of("huge.txt", 80)[3],
@@ -649,6 +670,27 @@ def _t_evidence(ok):
         (d / "fence.md").write_text("````md\n```\n````\n[dead](nope.md)\n", encoding="utf-8")
         ok(any(f["url"] == "nope.md" for f in check_links(d, ["fence.md"])),
            "links: 四反引号块里的 ``` 不再把围栏翻面——后面的死链照查（%s）" % check_links(d, ["fence.md"]))
+        (d / "links").mkdir()
+        for name in ("订单(新).md", "x(1).md"):                     # 文件名里带成对的括号：GitHub 上 [..](x(1).md) 点得开
+            (d / "links" / name).write_text("# t\n", encoding="utf-8")
+        (d / "links/l.md").write_text('[a](订单(新).md) [b](x(1).md "T") [c](gone(1).md) [d](https://x.org/Foo_(bar))\n',
+                                     encoding="utf-8")
+        ok([f["url"] for f in check_links(d, ["links/l.md"])] == ["gone(1).md"],
+           "links: 目标里成对的括号是路径的一部分——不再截在第一个「)」误报目标不存在（那算硬失败）；真不存在的照报（%s）"
+           % check_links(d, ["links/l.md"]))
+        (d / "links/l.md").write_text('[![徽章](b.svg)](订单(新).md) [![徽章](b.svg)](gone(1).md) ![图](nope.png)\n', encoding="utf-8")
+        ok([f["url"] for f in check_links(d, ["links/l.md"])] == ["gone(1).md"],
+           "links: 链接文字是一张图（[![徽章](b.svg)](页.md)）——查的是外层的目标；图的路径不当成链接报，纯图片照旧不查（%s）"
+           % check_links(d, ["links/l.md"]))
+        (d / "links/s.md").write_text(
+            '---\nokf_version: "0.2"\n---\n接口约定\n=====\n\n正文\n\n小节\n-----\n\n```\n围栏里\n===\n```\n\n## 真 ATX\n',
+            encoding="utf-8")
+        (d / "links/l.md").write_text(
+            "# 主干流程\n\n[a](#主干流程) [b](#没有的) [c](s.md#接口约定) [d](s.md#小节) [e](s.md#围栏里) [f](s.md#okf_version-02) [g](s.md#真-atx)\n",
+            encoding="utf-8")
+        ok([f["url"] for f in check_links(d, ["links/l.md"])] == ["#没有的", "s.md#围栏里", "s.md#okf_version-02"],
+           "links: 同页锚点（#x）照查；setext 标题（正文行 + 下一行 === / ---）也是锚点——围栏里的、YAML front matter 里的行不算标题（%s）"
+           % check_links(d, ["links/l.md"]))
         (d / "svc.proto").write_text(
             "service Ord {\n"
             "  rpc A(Req) returns (Res) { option (google.api.http) = { post: \"/a\" body: \"*\" }; }\n"
@@ -817,6 +859,8 @@ def _t_registry(ok):
           grp("f2", "index.vue", "ts-vue", "ui", "frontend", "ui/src/views/system/role/index.vue")]
     pkg = propose_by(bg, {"tiers": [{"id": "frontend"}, {"id": "backend"}]}, None, ".", "package")
     ids = [f["id"] for f in pkg["features"]]
+    ok(pkg["tiers"] == ["frontend", "backend"],
+       "cards --by: 草案盖全部档，tiers 列全——只写第一档的话，别的档的入口没归功能也不报（%s）" % pkg["tiers"])
     ok("svc-user" in ids and "svc-dept" in ids and "fe-system-user" in ids and "fe-system-role" in ids,
        "cards --by package: 按「模块 × 域」与 views 的两级目录分派；模块短名去掉全体共有的前缀（yudao-module-）、"
        "与兄弟模块共有的 -server 后缀，前端 id 去扩展名、转小写（%s）" % ids)
@@ -1390,18 +1434,44 @@ def _t_calls(ok):
         ok(("x/PayApiImpl.java", "GET /rpc/pay/get") in fent and not [x for x in fent if x[0] == "x/PayApi.java"],
            "entries: Feign 契约接口（@FeignClient）不再当成服务端路由——入口记在实现类上，触发词用接口注解里的路径，"
            "同一文件的常量解出来（%s）" % fent)
+        # ---- 映射注解下面跟着数组式注解（Swagger 的 @Parameters({ … })）：回扫注解块不能把以 { 结尾的注解行当成边界，
+        #      不然 @PutMapping 被挡在外面、触发词解不出来，实现类上就没有这个入口（芋道 16 个契约接口的 39 个方法）
+        (d / "x/StockApi.java").write_text(
+            "package p;\n\n@FeignClient(name = \"x-server\")\npublic interface StockApi {\n    String PREFIX = \"/rpc/pay\";\n\n"
+            "    @GetMapping(PREFIX + \"/gone\") void gone();\n"       # 注解与声明同一行的成员：它不归下一个方法的注解块
+            "    @PutMapping(PREFIX + \"/stock\")\n    @Operation(summary = \"扣库存\")\n    @Parameters({\n"
+            "            @Parameter(name = \"id\", required = true),\n            @Parameter(name = \"count\", required = true),\n"
+            "    })\n    CommonResult<Boolean> stock(@RequestParam(\"id\") Long id, @RequestParam(\"count\") Integer count);\n}\n",
+            encoding="utf-8")
+        (d / "x/StockApiImpl.java").write_text("package p;\n\n@RestController\npublic class StockApiImpl implements StockApi {\n"
+                                              "    @Override\n    public CommonResult<Boolean> stock(Long id, Integer count) {\n        BIZ\n"
+                                              "    }\n}\n", encoding="utf-8")
+        for row in (("c:StockApi", "interface", "StockApi", "p.StockApi", "x/StockApi.java", 4, 16),
+                    ("m:api-stock", "method", "stock", "StockApi::stock", "x/StockApi.java", 8, 14),
+                    ("c:StockApiImpl", "class", "StockApiImpl", "p.StockApiImpl", "x/StockApiImpl.java", 4, 9),
+                    ("m:impl-stock", "method", "stock", "StockApiImpl::stock", "x/StockApiImpl.java", 5, 8)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        conn.execute("insert into edges values ('c:StockApiImpl', 'c:StockApi', 'implements', NULL, 4, 1, NULL)")
+        gs, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                {"ignore_globs": [], "modules": [{"path": "x", "stacks": ["java-spring"]}]}, REG, Graph(conn, d))
+        sent = sorted((e["file"], e["trigger"]) for g in gs for e in g["entries"] if e["file"] == "x/StockApiImpl.java")
+        ok(sent == [("x/StockApiImpl.java", "PUT /rpc/pay/stock")],
+           "entries: 契约方法的映射注解下面跟着 @Parameters({ … }) 这类数组式注解时，注解块照样收全——触发词解得出来，"
+           "入口落在实现类上；注解与声明同一行的成员（`@GetMapping(…) void gone();`）照样是边界，它的映射不算到下一个方法头上（%s）" % sent)
 
         # ---- 靠实现接口进来的回调（监听器、任务类）：方法上没有注解、名字与父类相同，只能按覆写认
         (d / "x").mkdir(exist_ok=True)
-        (d / "x/Parent.java").write_text("package p;\n\ninterface Parent {\n    void onEvent();\n}\n", encoding="utf-8")
+        (d / "x/Parent.java").write_text("package p;\n\ninterface Parent {\n    void onEvent();\n    default String label() {\n        return \"\";\n    }\n}\n", encoding="utf-8")
         (d / "x/MyListener.java").write_text("package p;\n\nclass MyListener implements Parent {\n    public void onEvent() {\n"
-                                           "    }\n    public void helper() {\n    }\n}\n", encoding="utf-8")
+                                           "    }\n    public String label() {\n        return \"x\";\n    }\n    public void helper() {\n    }\n}\n", encoding="utf-8")
         (d / "x/FakeListener.java").write_text("package p;\n\nclass FakeListener {\n}\n", encoding="utf-8")
-        conn.execute("insert into nodes values ('c:Parent', 'interface', 'Parent', 'p.Parent', 'x/Parent.java', 'java', 3, 5, '', '', '[]')")
+        conn.execute("insert into nodes values ('c:Parent', 'interface', 'Parent', 'p.Parent', 'x/Parent.java', 'java', 3, 8, '', '', '[]')")
         conn.execute("insert into nodes values ('m:parent-on', 'method', 'onEvent', 'p.Parent::onEvent', 'x/Parent.java', 'java', 4, 4, '', '', '[]')")
-        conn.execute("insert into nodes values ('c:MyListener', 'class', 'MyListener', 'p.MyListener', 'x/MyListener.java', 'java', 3, 8, '', '', '[]')")
+        conn.execute("insert into nodes values ('m:parent-label', 'method', 'label', 'p.Parent::label', 'x/Parent.java', 'java', 5, 7, '', '', '[]')")
+        conn.execute("insert into nodes values ('c:MyListener', 'class', 'MyListener', 'p.MyListener', 'x/MyListener.java', 'java', 3, 11, '', '', '[]')")
         conn.execute("insert into nodes values ('m:listener-on', 'method', 'onEvent', 'MyListener::onEvent', 'x/MyListener.java', 'java', 4, 5, '', '', '[]')")
-        conn.execute("insert into nodes values ('m:listener-helper', 'method', 'helper', 'p.MyListener::helper', 'x/MyListener.java', 'java', 6, 7, '', '', '[]')")
+        conn.execute("insert into nodes values ('m:listener-label', 'method', 'label', 'MyListener::label', 'x/MyListener.java', 'java', 6, 8, '', '', '[]')")
+        conn.execute("insert into nodes values ('m:listener-helper', 'method', 'helper', 'p.MyListener::helper', 'x/MyListener.java', 'java', 9, 10, '', '', '[]')")
         conn.execute("insert into nodes values ('c:FakeListener', 'class', 'FakeListener', 'p.FakeListener', 'x/FakeListener.java', 'java', 3, 4, '', '', '[]')")
         conn.execute("insert into edges values ('c:MyListener', 'c:Parent', 'implements', NULL, 3, 1, NULL)")
         REG = load_registry(["java-spring"])
@@ -1417,7 +1487,39 @@ def _t_calls(ok):
            "entries: 启动类的入口页按类名命名——注解挂在类上时入口节点就是那个类，不再退回成源文件路径（%s）" % app_pages)
         ok(lent == [("event_listener", "MyListener::onEvent")] and "x/FakeListener.java" in {s["file"] for s in susp_x},
            "entries: 实现 ApplicationListener 这类接口的回调按「覆写了父类成员」认出来——芋道的 18 个事件监听子类、"
-           "Flowable 的监听器、Quartz 任务都靠它；类里的辅助方法不算（%s）" % lent)
+           "Flowable 的监听器、Quartz 任务都靠它；类里的辅助方法不算，接口里给了实现的 default 方法也不算（%s）" % lent)
+        # ---- 覆写只认祖先的抽象成员，且只看类自己的成员：芋道 IoT 的轮询调度器继承一个抽象基类，基类里只有 pollPoint 是抽象的。
+        #      按「与祖先成员同名」认的话，覆写基类具体方法的模板步骤、嵌套类里同名的 getter 全成了入口（一个类 6 条，5 条是假的）
+        (d / "x/AbstractPollScheduler.java").write_text(
+            "package p;\n\nabstract class AbstractPollScheduler {\n"
+            "    public void updatePolling() {\n    }\n"
+            "    protected Integer getPollInterval() {\n        return null;\n    }\n"
+            "    protected void pollTask() {\n    }\n"
+            "    protected abstract void pollPoint();\n"
+            "}\n", encoding="utf-8")
+        (d / "x/TcpPollScheduler.java").write_text(
+            "package p;\n\nclass TcpPollScheduler extends AbstractPollScheduler {\n"
+            "    @Override\n    protected void pollTask() {\n    }\n"
+            "    @Override\n    protected void pollPoint() {\n    }\n"
+            "    static class Key {\n        Integer getPollInterval() {\n            return null;\n        }\n    }\n"
+            "}\n", encoding="utf-8")
+        for row in (("c:Abs", "class", "AbstractPollScheduler", "p.AbstractPollScheduler", "x/AbstractPollScheduler.java", 3, 12),
+                    ("m:abs-update", "method", "updatePolling", "AbstractPollScheduler::updatePolling", "x/AbstractPollScheduler.java", 4, 5),
+                    ("m:abs-get", "method", "getPollInterval", "AbstractPollScheduler::getPollInterval", "x/AbstractPollScheduler.java", 6, 8),
+                    ("m:abs-task", "method", "pollTask", "AbstractPollScheduler::pollTask", "x/AbstractPollScheduler.java", 9, 10),
+                    ("m:abs-point", "method", "pollPoint", "AbstractPollScheduler::pollPoint", "x/AbstractPollScheduler.java", 11, 11),
+                    ("c:Tcp", "class", "TcpPollScheduler", "p.TcpPollScheduler", "x/TcpPollScheduler.java", 3, 15),
+                    ("m:tcp-task", "method", "pollTask", "TcpPollScheduler::pollTask", "x/TcpPollScheduler.java", 4, 6),
+                    ("m:tcp-point", "method", "pollPoint", "TcpPollScheduler::pollPoint", "x/TcpPollScheduler.java", 7, 9),
+                    ("c:Key", "class", "Key", "p.TcpPollScheduler::Key", "x/TcpPollScheduler.java", 10, 14),
+                    ("m:key-get", "method", "getPollInterval", "TcpPollScheduler::Key::getPollInterval", "x/TcpPollScheduler.java", 11, 13)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        conn.execute("insert into edges values ('c:Tcp', 'c:Abs', 'extends', NULL, 3, 1, NULL)")
+        gx, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()), cfg_x, REG, Graph(conn, d))
+        hooks = [(e["kind"], e["handler"]) for g in gx for e in g["entries"] if e["file"] == "x/TcpPollScheduler.java"]
+        ok(hooks == [("event_listener", "TcpPollScheduler::pollPoint")],
+           "entries: 覆写只认祖先的抽象成员、只看类自己的成员——覆写基类具体方法的模板步骤、嵌套类里同名的 getter 不算入口"
+           "（芋道 IoT 的轮询调度器：6 条里只有 1 条是真的）（%s）" % hooks)
         cfg_x["suspect_ignore"] = ["x/FakeListener.java"]
         _, susp_y, _ = scan_entries(d, all_f, cfg_x, REG, Graph(conn, d))
         ok("x/FakeListener.java" not in {s["file"] for s in susp_y},
@@ -1636,6 +1738,10 @@ def _t_repo(ok, with_index):
         ok(rc == 0 and cfg["stacks"] == ids and cfg["host"] == "none" and "已写入" in wrote.getvalue()
            and len(wrote.getvalue().strip().split("\n")) <= 3,
            "stack --write: 配置落盘，只报「已写入」（%d 行）" % len(wrote.getvalue().strip().split("\n")))
+        ok(all(g in cfg["ignore_globs"] for g in (".codegraph/**", "graphify-out/**", ".claude/**"))
+           and not (d / ".codegraph").exists(),
+           "stack --write: 本地索引目录还没建也进 ignore_globs——冷启动时 .codegraph/ 到阶段 2 才建，"
+           "而配置阶段 1 就写好了（%s）" % cfg["ignore_globs"])
         ok("vue" in buf.getvalue() and "tsx" in buf.getvalue(), "stack: 模块表的主要语言列有值")
         inh = Path(tempfile.mkdtemp(prefix="kw-selftest-inh-"))
         try:
@@ -1710,7 +1816,7 @@ def _t_repo(ok, with_index):
             ok("疑似脚手架、示例或 PoC 的模块" in out2 and "tools/scaffolds/demo" in out2,
                "stack: 疑似脚手架 / PoC 的模块点名（tools/scaffolds/demo）")
             ok("已有知识源" in out2 and ".qoder/repowiki" in out2, "stack: 已有知识源逐个提示处置")
-            ok("本地索引目录" in out2 and ".codegraph" in out2, "stack: 本地索引目录存在就默认进忽略")
+            ok("本地索引目录" in out2 and ".codegraph" in out2, "stack: 报告里列出已计入忽略的本地索引目录")
             ok("分档（tiers，必配）" in out2 and '"ui", "ui/**"' in out2,
                "stack: 界面端与服务端同仓时提议 tiers（前端 = 只有界面端栈的模块）")
             ok("最多的几处" in out2, "stack: 没归角色的文件列出最多的几处目录，不只报个数")
@@ -2330,13 +2436,11 @@ def _t_repo(ok, with_index):
                    "doctor: 查 CLAUDE.md 的指针；不在 git 仓库根时报失败；.gitignore 的等价写法算已忽略")
                 try:
                     from .doctor import INSTALL
-                    from .util import KW_HOME
                     hint = INSTALL["graphify"]
                 except (ImportError, KeyError):
                     hint = ""
-                ok(hint.endswith("install graphifyy")
-                   and "uv tool install graphifyy" in (KW_HOME / "references" / "bootstrap.md").read_text(encoding="utf-8"),
-                   "doctor: graphify 的安装提示与 bootstrap.md 一致——包名是 graphifyy（两个 y）")
+                ok(hint.endswith("install graphifyy"),
+                   "doctor: graphify 的安装提示——包名是 graphifyy（两个 y）；安装命令只写在脚本里，文档不重复")
                 # ---- 体检提醒缺指针，render 就得补得上；接线文件不是 UTF-8 时两边说法一致；标记原文出现在 start 之前不算坏
                 cm_text = (d / "CLAUDE.md").read_text(encoding="utf-8")
                 (d / "CLAUDE.md").write_text(cm_text.replace("@AGENTS.md\n", ""), encoding="utf-8")     # 标记还在、指针行被手删
@@ -2766,6 +2870,88 @@ def _t_repo(ok, with_index):
                    "cards --write: 默认提议落盘——第一档里一个入口组一个功能")
                 ok((d / MISSING_NAME).exists() and "| `commands` |" in (d / MISSING_NAME).read_text(encoding="utf-8"),
                    "cards --write: 默认提议落盘时缺卡清单也落盘——这时每个功能都缺卡")
+                # ---- 体检不能自己先崩：它读的状态文件读不了（权限 000、该是文件的地方是目录）或被手改坏形状时，照实报、开得出药方
+                def hurt(rel, mode="000"):
+                    """把 rel 弄坏（"000" 权限、"dir" 换成目录、其余 = 写入这段内容），跑体检，原样恢复。
+                    → 体检的各行；体检裸崩时是一行 ("crash", 异常类, 异常文本)。"""
+                    p, keep, had = d / rel, d / (rel + ".keep"), (d / rel).exists()
+                    if had:
+                        p.rename(keep)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    if mode == "dir":
+                        p.mkdir()
+                    else:
+                        p.write_bytes(keep.read_bytes() if mode == "000" and had else mode if isinstance(mode, bytes) else b"{}")
+                        if mode == "000":
+                            p.chmod(0o000)
+                    try:
+                        return doctor(d)[0]
+                    except Exception as e:         # 裸崩就是这条用例要抓的：包成一行让断言失败，别让自检自己崩
+                        return [("crash", type(e).__name__, str(e))]
+                    finally:
+                        p.rmdir() if mode == "dir" else p.unlink()
+                        if had:
+                            keep.rename(p)
+
+                state = [CONFIG_NAME, ENTRIES_NAME, TEMPLATE_DIR + "/manifest.json", CARDS_NAME, EVIDENCE_NAME,
+                         ".openwikiignore", "openwiki/INSTRUCTIONS.md", "openwiki/.last-update.json", ".mcp.json",
+                         "knowledge/README.md"]
+                broken = {}
+                for rel in state:
+                    for mode in ("000", "dir"):
+                        crash = [r for r in hurt(rel, mode) if r[0] == "crash"]
+                        if crash:
+                            broken["%s（%s）" % (rel, mode)] = crash[0][1:]
+                ok(not broken, "doctor: 状态文件读不了（权限 000 / 该是文件的地方是目录）时体检照实报，不裸崩（%s）" % broken)
+                ok(all(any(r[0] == "fail" and r[1] == name and "读不了" in r[2] for r in hurt(rel))
+                       for rel, name in ((CONFIG_NAME, CONFIG_NAME), (ENTRIES_NAME, ENTRIES_NAME),
+                                         (CARDS_NAME, "知识卡片"), (EVIDENCE_NAME, "知识卡片"))),
+                   "doctor: wiki.json / 入口索引 / 登记表 / 证据表读不了——各自那一行报失败并点名「读不了」，"
+                   "不说成「缺配置」「还没登记功能」，也不把卡都说成「待盖戳」")
+                rd = [r for r in hurt("knowledge/README.md") if r[1] == "knowledge/README.md"]
+                ok(len(rd) == 1 and rd[0][0] == "warn" and "读不了" in rd[0][2],
+                   "doctor: knowledge/README.md 读不了——漂移比对那一行照实说「读不了」、先修好它，不说它落后，也不裸崩（%s）" % (rd,))
+                for bad in (b'{"files":[1]}', b"{}", b'{"files":"README.md"}'):
+                    shape = [r for r in hurt(TEMPLATE_DIR + "/manifest.json", bad) if r[1] == "代码模板 manifest"]
+                    ok(len(shape) == 1 and shape[0][0] == "fail" and "template --write" in shape[0][2],
+                       "doctor: manifest 的 files 不是路径列表（%s）——报失败并让人重生成，不裸崩、也不报 ok「0 个产物」（%s）"
+                       % (bad.decode("utf-8"), shape))
+                mf_prev = mf.read_bytes()
+                mf.write_bytes(b'{"files":[1]}')
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = main(["template", "--write", "--repo", str(d)])
+                except Exception as e:         # 药方自己裸崩也是这条要抓的：记进 rc，别让自检死在这一条上
+                    rc = "%s: %s" % (type(e).__name__, e)
+                regen = json.loads(mf.read_text(encoding="utf-8")).get("files") if mf.is_file() else None
+                mf.write_bytes(mf_prev)
+                ok(rc == 0 and isinstance(regen, list) and TEMPLATE_DIR + "/README.md" in regen
+                   and not [r for r in doctor(d)[0] if r[1] == "代码模板 manifest"],
+                   "template --write: 旧 manifest 被手改坏（files 里混了数字）照样重生成——体检开的这张药方走得通，"
+                   "体检那一行随之消失（rc=%s）" % rc)
+                mcp = [r for r in hurt(".mcp.json", b'{"mcpServers":null}') if r[1] == "项目 MCP（codegraph）"]
+                ok(len(mcp) == 1 and mcp[0][0] == "skip",
+                   "doctor: .mcp.json 的 mcpServers 被手改成 null——当作没接、这一行照旧是 skip，不裸崩（%s）" % (mcp,))
+                # ---- README（走查页的目录，也是 render 的生成物）落后于走查页要提醒；openwiki/ 整个被删掉也算接线悬空
+                walk = d / "knowledge/支付走查.md"
+                walk.write_text("# 走查\n", encoding="utf-8")
+                behind = [r for r in doctor(d)[0] if r[1] == "knowledge/README.md"]
+                walk.unlink()
+                ok(len(behind) == 1 and behind[0][0] == "warn" and "render --write" in behind[0][2]
+                   and not [r for r in doctor(d)[0] if r[1] == "knowledge/README.md"],
+                   "doctor: knowledge/ 下新写了一篇走查、没重跑 render——README 的目录落后于走查页时提醒（链接检查只抓得到被删的那一篇）；"
+                   "走查页与 README 对得上时不出现（%s）" % (behind,))
+                away = d / "openwiki.away"
+                (d / "openwiki").rename(away)                      # 叙事层整个被删掉：路由块还在
+                try:
+                    dangling = [r[2] for r in doctor(d)[0] if r[1] == "AGENTS.md 指向不存在的层"]
+                finally:
+                    away.rename(d / "openwiki")
+                ok(len(dangling) == 1 and "openwiki/" in dangling[0]
+                   and not [r for r in doctor(d)[0] if r[1] == "AGENTS.md 指向不存在的层"],
+                   "doctor: 路由块在、openwiki/ 却被整个删掉——提醒接线悬空，不等 OpenWiki 自己写进 AGENTS.md 的块来作证"
+                   "（只认它的块的话，手粘的路由块、OpenWiki 改了标记写法，这一半永远不响）；"
+                   "目录还在、只是还没 init（只有说明文件）不算悬空（%s）" % (dangling,))
                 (d / CARDS_NAME).write_text(stable_json({"tiers": ["frontend"], "features": [
                     {"id": "commands", "title": "T", "entries": ["get_items"]},
                     {"id": "again", "title": "A", "entries": ["get_items"]}]}), encoding="utf-8")
@@ -3147,6 +3333,18 @@ def _t_repo(ok, with_index):
                 ok("tiers 第 1 项" in msg,
                    "util: tiers 的项缺 id——读配置时一句话拦下；放行的话 tier_of 归兜底的 misc、tier_ids 却算出 None，"
                    "入口目录与卡片目录各处对不上（%s）" % msg)
+                for bad_tiers, why in (([{"id": "ui", "display": "界面", "paths": ["ui/**"]}], "match 写成了 paths"),
+                                       ([{"id": "ui", "display": "界面", "match": []}], "match 是空列表")):
+                    (d / CONFIG_NAME).write_text(json.dumps(dict(good_cfg, tiers=bad_tiers)), encoding="utf-8")
+                    try:
+                        load_config(d)
+                        msg = ""
+                    except KwError as e:
+                        msg = str(e)
+                    ok("tiers 第 1 项" in msg and "match" in msg,
+                       "util: tiers 的%s——读配置时一句话拦下；放行的话这一档永远匹配不上，入口静默全归兜底档（%s）"
+                       % (why, msg))
+                (d / CONFIG_NAME).write_text(cfg_text, encoding="utf-8")
         else:
             ok(True, "integration: 本机没有 codegraph，跳过带索引的用例")
     finally:

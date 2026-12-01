@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.3"
+KW_VERSION = "0.3.4"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -333,6 +333,8 @@ def load_config(root):
         raise ConfigMissing("缺 %s：先运行 kw.py stack --repo <仓库> --write 生成配置" % CONFIG_NAME)
     try:
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as e:                          # 读不了（权限、该是文件的地方是目录）：下游只认 KwError，OSError 漏出去就是裸栈
+        raise ConfigMissing("%s 读不了（%s）" % (CONFIG_NAME, e))
     except ValueError as e:
         raise ConfigMissing("%s 不是合法 JSON：%s" % (CONFIG_NAME, e))
     if not isinstance(cfg, dict):
@@ -363,7 +365,8 @@ def load_config(root):
                               "现在是 %s" % (CONFIG_NAME, i + 1, shown(t)))
             if isinstance(t.get("match"), str):        # 写成单个 glob 也认：与 ignore_globs、登记表里的 glob 同一口径
                 t["match"] = [t["match"]]
-            if not _strs(t.get("match", [])):
+            # match 缺了、空了都拦：这样的档永远匹配不上，入口静默全归兜底档（把 match 写成 paths 是前车之鉴）
+            if not _strs(t.get("match")) or not t["match"]:
                 raise KwError("%s 的 tiers 第 %d 项（%s）的 match 要是 glob 的列表（如 [\"ui\", \"ui/**\"]），现在是 %s"
                               % (CONFIG_NAME, i + 1, t.get("id"), shown(t.get("match"))))
     return cfg

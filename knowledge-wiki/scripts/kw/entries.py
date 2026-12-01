@@ -527,6 +527,32 @@ def _route_explains(root, graph, registry, tables):
     return out
 
 
+def _abstract_member(graph, root, cls, m):
+    """祖先的成员是不是必须由子类实现的：抽象方法，或接口里没给实现（非 default / static / private）的方法。
+    覆写只认这一种——覆写基类具体方法的多半是模板步骤，不是从外面进来的入口。
+    索引的签名不带修饰词，看声明原文：从节点起点（第一个注解所在行）到方法体的 `{` 或收尾的 `;` 之间。
+    原文读不了、或索引的行范围伸到文件外面：按「是」算，宁可多认。"""
+    try:
+        lines = file_lines(root, cls.path)
+    except KwError:
+        return True
+    if not 0 < m.start <= len(lines):
+        return True
+    head, depth = [], 0
+    for ch in "\n".join(lines[m.start - 1:m.end]):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch in "{;":
+            break
+        head.append(ch)
+    head = "".join(head)
+    if cls.kind == "interface":
+        return not re.search(r"(?<![\w$])(?:default|static|private)(?![\w$])", head)
+    return re.search(r"(?<![\w$])abstract(?![\w$])", head) is not None
+
+
 def scan_entries(root, files, cfg, registry, graph):
     """扫出全部功能入口。返回 (groups, suspects, skipped)。
 
@@ -717,7 +743,8 @@ def scan_entries(root, files, cfg, registry, graph):
                 # 实现某个接口 / 继承某个父类进来的回调（监听器、任务类、Coap 资源）：方法上没有注解、名字与父类相同，只能按覆写认。
                 # 范围由 file_glob 限定（文件名已经说明它是哪一类）；extends_pattern 给了的话，还要求祖先里有名字对得上的。
                 # 祖先常常隔着中间那个抽象基类（芋道的 BpmProcessInstanceStatusEventListener），所以一路往上找。
-                # 只列覆写了祖先成员的方法；祖先的成员一个都没解析出来时一条都不出——宁可少，不把类里的辅助方法当入口
+                # 只列覆写了祖先抽象成员的方法（_abstract_member）：覆写基类具体方法的模板步骤不算；祖先的抽象成员一个都没解析出来时
+                # 一条都不出——宁可少，不把类里的辅助方法当入口
                 rx = re.compile(ed.get("extends_pattern", ".*$"))
                 globs = ed.get("file_glob", [])
                 for cid in sorted(graph.extends):
@@ -736,7 +763,7 @@ def scan_entries(root, files, cfg, registry, graph):
                     hit = next((p for p in chain if rx.search(p.name)), None)
                     if hit is None:
                         continue
-                    names = {m.name for p in chain for m in graph.members(p)}
+                    names = {m.name for p in chain for m in graph.members(p) if _abstract_member(graph, root, p, m)}
                     for m in graph.members(c):
                         # 挂着路由注解的方法是 HTTP 入口（http_route 那条已收），不再记成监听器
                         if m.name in names and not any(d.endswith("Mapping") for d in m.deco):

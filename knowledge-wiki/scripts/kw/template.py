@@ -330,8 +330,9 @@ def cmd_template(args):
     try:                                   # 旧清单要在写新清单之前读：写在后面，读到的就是新的，过期产物永远删不掉
         doc = json.loads(mf.read_text(encoding="utf-8")) if mf.exists() else {}
         old = doc.get("files", []) if isinstance(doc, dict) else []
-    except ValueError:
+    except (OSError, ValueError):          # 读不了、JSON 坏了：当作没有旧清单——体检让人来重生成，重生成不能反过来被它拦住
         old = []
+    old = [r for r in old if isinstance(r, str) and r] if isinstance(old, list) else []   # 手改坏的清单（混进数字、写成字符串）：只认得出路径的条目
     written = same = 0
     for rel in sorted(out):
         target = (root / rel).resolve()

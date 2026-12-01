@@ -199,10 +199,32 @@ ANNOTATION_DOC = (re.compile(r'@\s*(?:[\w.]+\.)?Operation\s*\(\s*(?:summary\s*=\
 CLASS_TAG = re.compile(r'@\s*(?:[\w.]+\.)?Tag\s*\(\s*(?:name\s*=\s*)?"((?:[^"\\]|\\.)*)"')
 
 
+def _annot_only(t):
+    """这一行是不是只有注解（名字加括号里的参数；括号可以没配平，可以带 { 数组），后面没跟声明。
+    回扫注解块时用它区分 `@Parameters({`（注解，不是边界）与 `@Deprecated void a();`、`@Override public void x() {`
+    （带着声明的成员，是边界）。"""
+    m = re.match(r"@\s*[\w.]+", t)
+    if not m:
+        return False
+    rest = t[m.end():]
+    if not rest.startswith("("):
+        return not rest.strip(" ,;")
+    depth = 0
+    for j, ch in enumerate(rest):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return not rest[j + 1:].strip(" ,;")   # 配平之后只剩逗号、空白
+    return True                                      # 括号没配平：折行的注解，这一行到头了
+
+
 def _annot_block(lines, n, lang):
     """声明块里的注解行（含折行的续行），每行去掉行尾注释。
     索引常把方法上方的注解算进方法节点（节点首行就是第一个注解行），所以先从节点首行起跳过注解行，找到声明那一行；
     再从声明往上收到第一个「边界」——空行、注释行、以 ; } { 结尾的行（成员声明、成员体的收尾）。
+    以 { 结尾但只有注解的行（`@Parameters({`）不是边界：当成边界的话，它上面的映射注解被挡在外面。
     不用 decl_top：它只认「以 @ 开头」和「括号没配平」，折行注解的最后一行往往恰好把括号配平，会被当成边界。"""
     if not lines or n.start < 1:
         return []
@@ -218,7 +240,7 @@ def _annot_block(lines, n, lang):
     cut = end
     for i in range(end - 1, max(end - 1 - 60, -1), -1):
         t = lines[i].strip()
-        if not t or t.startswith(("/*", "*/", "//", "*")) or t.endswith((";", "}", "{")):
+        if not t or t.startswith(("/*", "*/", "//", "*")) or (t.endswith((";", "}", "{")) and not _annot_only(t)):
             break
         cut = i
     out = []

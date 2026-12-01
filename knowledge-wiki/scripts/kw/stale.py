@@ -123,7 +123,7 @@ def openwiki_stale(root):
     if lp.exists():
         try:
             doc = json.loads(lp.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError):             # 读不了（权限、该是文件的地方是目录）与 JSON 坏了同样对待：上次状态说「未知」
             doc = None
         last = doc if isinstance(doc, dict) else {}
     # 叙事层建没建看有没有页面：render 一跑就写出 openwiki/INSTRUCTIONS.md，光看目录在不在会把「一页都没有」当成已建，

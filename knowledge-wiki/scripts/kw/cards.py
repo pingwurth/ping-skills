@@ -38,6 +38,8 @@ def load_registry(root):
         return None
     try:
         doc = json.loads(path.read_text(encoding="utf-8-sig"))       # 记事本存出来的 JSON 带 BOM：与 wiki.json、entries.json 一样认
+    except OSError as e:                          # 读不了（权限、该是文件的地方是目录）：下游只认 KwError，OSError 漏出去就是裸栈
+        raise KwError("%s 读不了（%s）" % (CARDS_NAME, e))
     except ValueError as e:
         raise KwError("%s 不是合法 JSON：%s" % (CARDS_NAME, e))
     if not isinstance(doc, dict) or not isinstance(doc.get("features", []), list) \
@@ -394,7 +396,7 @@ def propose_by(groups, cfg, graph, root, mode="package"):
                          "entry_controllers": sorted({g["group"].rsplit("::", 1)[-1].rsplit(".", 1)[-1]
                                                       for g in (gg for gg, _ in picked)
                                                       if g.get("tier") != "frontend"})})
-    tiers = [t.get("id") for t in cfg.get("tiers", [])][:1]
+    tiers = [t.get("id") for t in cfg.get("tiers", [])]     # 草案盖全部档：只写第一档的话，别的档的入口没归功能也不报
     return {"kw_version": KW_VERSION, "tiers": tiers, "features": features, "skip": {}}
 
 
@@ -471,7 +473,7 @@ def cmd_cards(args):
     # 缺卡不算没做完：卡片按需写，登记了功能还没人点它写卡是常态
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
-    bad = sum(1 for state, cur, _, _ in states if state == "unstamped" and not cur)      # 其中证据链接指空、盖不了戳的
+    bad = sum(1 for state, cur, _, _ in states if state == "unstamped" and not cur)      # 其中链接指空（证据、入口索引页）、盖不了戳的
     # 拦住的三道闸：卡没写好、盖了戳但问题清单没填、卡写了但还没盖戳（没盖戳就不会在清单里留位）；
     # 放错位置或没写 card: 的卡也一样——它们既盖不了戳，也进不了清单
     blocked = todo or problems["uncovered"] or unfilled or unstamp or others
@@ -525,7 +527,7 @@ def cmd_cards(args):
             len(unfilled), FINDINGS_NAME, "、".join(unfilled[:12]) + (" …" if len(unfilled) > 12 else "")))
     if unstamp:
         out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位%s" % (unstamp,
-                   "；其中 %d 张证据链接指空（见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
+                   "；其中 %d 张链接指空（证据链接或入口索引页链接，见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
     out.append("")
 
     if not args.write:
@@ -545,7 +547,7 @@ def cmd_cards(args):
     stamped = repaired = healed = 0
     fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
     for f, (state, cur, drift, _) in zip(features, states):
-        if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：证据链接指空（说明里点了名），不盖
+        if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：链接指空（说明里点了名），不盖
             continue
         path, text = root / f["card"], read_exact(root / f["card"])     # 要写回去：严格解码，坏了就停，不按替换后的内容盖戳
         if drift:

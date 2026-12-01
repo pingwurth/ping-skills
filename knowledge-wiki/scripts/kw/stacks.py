@@ -18,7 +18,8 @@ from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_H
 
 
 # 本地索引目录：不入库，但 OpenWiki 生成期间它们一直在变（codegraph 的文件监听写库），
-# 不忽略的话 finish 之后元数据永远停在 interrupted
+# 不忽略的话 finish 之后元数据永远停在 interrupted。一律忽略、不看在不在：冷启动时
+# .codegraph/ 到阶段 2 才建，而 wiki.json 阶段 1 就写好了
 LOCAL_INDEX_DIRS = (".codegraph", "graphify-out", ".claude")
 
 # 已有的知识源（目录 → 是什么）：逐个问用户纳入 / 忽略 / 移出版本库
@@ -267,7 +268,7 @@ def cmd_stack(args):
     generated = detect_generated_dirs(files, root)
     gen_out = detect_generator_output(files, root)
     gradle = {f.rsplit("/", 1)[0] if "/" in f else "." for f in files if f.rsplit("/", 1)[-1] in GRADLE_FILES}
-    local = [d + "/**" for d in LOCAL_INDEX_DIRS if (root / d).is_dir()]
+    local = [d + "/**" for d in LOCAL_INDEX_DIRS]
     old = existing_config(root)                 # 已有 wiki.json：按它确认过的忽略项过滤，这里的数字才和之后各步看到的一致
     old_raw = old or existing_raw(root)         # 形状坏了也要把手维护的裁决带出重建：--force 只重算「扫出来的那几样」
     ig = old_raw.get("ignore_globs")
@@ -326,10 +327,9 @@ def cmd_stack(args):
         if gen_out:
             out.append("代码生成器的产物（按 .openapi-generator/FILES 清单，已计入忽略）：%s" % "、".join(gen_out))
         out.append("")
-    if local:
-        out.append("本地索引目录（已计入忽略——OpenWiki 生成期间它们一直在变，不忽略就永远停在 interrupted）：%s"
-                   % "、".join(g[:-3] for g in local))
-        out.append("")
+    out.append("本地索引目录（已计入忽略——OpenWiki 生成期间它们一直在变，不忽略就永远停在 interrupted）：%s"
+               % "、".join(g[:-3] for g in local))
+    out.append("")
     if user:
         out.append("已有 %s：按它确认过的 %d 条忽略项过滤——下面的文件数、模块表、角色命中数才是之后各步看到的。"
                    % (CONFIG_NAME, len(user)))

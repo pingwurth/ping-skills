@@ -12,11 +12,14 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import CARDS_DIR, EVIDENCE_NAME, file_lines, read_text
+from .util import CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, cr_to_lf, fence_state, file_lines, read_text
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
 LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d+)(?:-L?(\d+))?\)")
+
+# 不带行号的链接（入口索引页这类）：不是证据，指纹管不到，只查它的页面还在不在
+PAGE_LINK = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
 
 CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
 
@@ -49,6 +52,8 @@ def load_evidence(root):
         return {}
     try:
         doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as e:                          # 读不了（权限、该是文件的地方是目录）不等于没有：当成没有的话，体检只说卡都「待盖戳」，原因一个字不提
+        raise KwError("%s 读不了（%s）" % (EVIDENCE_NAME, e))
     except ValueError:
         return {}
     if not isinstance(doc, dict):
@@ -134,6 +139,24 @@ def wide_refs(refs):
     return [ref_key(r) for r in refs if r[2] - r[1] + 1 > 80]
 
 
+def dead_page_links(text, base, root):
+    """卡片里指向入口索引页、页面却不存在的链接 → [仓库相对路径]。
+    这种链接不带行号，不是证据：索引页改名、合并之后（引擎的规则变了、代码重构了）卡片照样「新鲜」，
+    以前只有体检的链接检查报。围栏里的、指向别处的、外部链接不管。"""
+    out, fence = [], 0
+    for raw in cr_to_lf(text).split("\n"):
+        fence, tog = fence_state(fence, raw)
+        if tog or fence:
+            continue
+        for m in PAGE_LINK.finditer(raw):
+            if re.match(r"^[a-z][a-z0-9+.\-]*:", m.group(1), re.I):
+                continue                           # 外部链接
+            path = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
+            if path.startswith(ENTRIES_DIR + "/") and not (Path(root) / path).is_file():
+                out.append(path)
+    return sorted(set(out))
+
+
 def inspect(root, rel, fid, record):
     """一张卡的现状 → (状态, 证据表, 漂移, 说明)。
 
@@ -155,6 +178,7 @@ def inspect(root, rel, fid, record):
     bad = [r for r in refs if (r[0].startswith(("../", "/")) or posixpath.isabs(r[0]) or not (Path(root) / r[0]).is_file()
             or not 1 <= r[1] <= r[2] <= len(file_lines(root, r[0])))]
     current = evidence_of(root, text, rel)
+    dead = dead_page_links(text, posixpath.dirname(rel), root)
     if record is None or record.get("card") != text_hash(text):
         # 没盖过戳的卡说「过期」会让人看不懂（它没有可「过」的指纹）：还是「待盖戳」，链接的毛病写进说明
         wide = wide_refs(refs)
@@ -162,9 +186,15 @@ def inspect(root, rel, fid, record):
         if bad:                 # 证据表给空的：--write 靠它知道这张不盖——盖了，假指纹进了 evidence.json，下一遍就成了「过期」
             note = "；".join(x for x in (note, "证据链接先要能解析：%s 指向的行段已不存在" % ref_key(bad[0])) if x)
             current = {}
+        if dead:                 # 同理：入口索引页的链接指空也不盖——盖了，这张坏链卡就永远是「新鲜」
+            note = "；".join(x for x in (note, "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
+            current = {}
         return "unstamped", current, [], note
     if bad:
         return "stale", {}, [], "%s 指向的行段已不存在" % ref_key(bad[0])
+    if dead:                    # 内容未必过期：索引页挪走了而已，把链接改指到现在的页面再盖戳，不用整卡重写
+        return "stale", {}, [], ("入口索引页链接指向的页面已不存在：%s——索引页改名或合并了，把链接改指到现在的页面，再重新盖戳"
+                                 % dead[0])
     want = record.get("evidence") or {}
     moved, drift = {}, []
     for r in refs:

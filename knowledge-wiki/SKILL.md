@@ -66,12 +66,12 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 阶段 | 命令 | 你要做的事 | 停 |
 |---|---|---|---|
 | 0 预检 | `$KW doctor --preflight` | 缺什么工具就给安装命令，停 | 缺工具 |
-| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 六步见 bootstrap.md 阶段 1：看结构、补栈、配角色、跨栈分档（跨前后端必配：`tiers` 把入口索引按前端/后端分层）、处置已有知识源、`ignore_globs` 带上本地索引目录 | **① 技术栈、模块、扫描器、角色、分档** |
+| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 四步见 bootstrap.md 阶段 1：看结构、补栈、配角色、跨栈分档（跨前后端必配：`tiers` 把入口索引按前端/后端分层）；已有知识源的处置在脚本输出的「待确认」里 | **① 技术栈、模块、扫描器、角色、分档** |
 | 2 抽取 | `codegraph init -y .`（已有索引则跳过）→ `$KW entries` → `$KW entries --write` | 按栈与种类报数量；列出"疑似漏识别"的文件并判断真伪 | **② 入口清单** |
 | 3 入口索引 | `$KW pages` → `$KW pages --write` | 抽看 3 页（Java 一个 Controller、一个 BFF 路由文件、一个 Tauri command 文件） | — |
-| 4 功能登记 | `$KW cards` → `$KW cards --write` → 改登记表 → 用户点了要写的卡就走「写卡」 | 看默认提议，提议功能怎么切，给用户功能表和规模，问这次写哪几张 | **③ 功能怎么切、这次写哪几张** |
+| 4 功能登记 | `$KW cards`（模块多时 `--by package` 出草案）→ `$KW cards --write` → 改登记表 → 用户点了要写的卡就走「写卡」 | 提议功能怎么切，给用户功能表和规模，问这次写哪几张 | **③ 功能怎么切、这次写哪几张** |
 | 5 模板 | `$KW template` → `$KW template --write` | 把「模块 × 角色」表和「没归角色的文件」给用户看，见 [references/template.md](references/template.md) | **④ 角色表与没归角色的文件**；**⑤ 补注草稿审阅** |
-| 6 接线 | `$KW render` → `$KW render --write`（有 Makefile 且用户要就加 `--makefile`） | 逐文件给用户看 diff | **⑥ 接线文件** |
+| 6 接线 | `$KW render` → `$KW render --write`（有 Makefile 且用户要就加 `--makefile`；没有 `CLAUDE.md` 就加 `--claude-md`） | 逐文件给用户看 diff | **⑥ 接线文件** |
 | 7 叙事 | 调 `openwiki` skill（没有 `openwiki/` 用 init，有则 update） | 先告知预计页数；生成的规矩已写进 `openwiki/INSTRUCTIONS.md` | **⑦ 叙事层规模** |
 | 8 存储 | `git status --short` | 列出入库清单；`openwiki/`、`knowledge/`、`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`.openwikiignore`、`Makefile`（用了 `--makefile` 才有） | **⑧ 提交** |
 | 9 演练 | `$KW doctor`、`$KW stale`、`$KW cards`（空跑） | 给用户一张"以后怎么用"的说明 | — |
