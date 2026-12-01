@@ -1,12 +1,12 @@
 ---
 name: knowledge-wiki
 description: >-
-  Bootstrap and keep fresh a repository's code knowledge wiki — AGENTS.md routing, deterministic entry scanning into an entry index (knowledge/entries/) and code templates (one per module × role: the representative file's top declarations with JetBrains-style placeholders instead of real names, plus what its peers agree on),
-  LLM-written feature cards (knowledge/cards/: detailed design per feature, with evidence fingerprints),
-  an OpenWiki narrative layer, a hand-written knowledge/ layer, a CodeGraph index and a Graphify
-  map. Also writes or rewrites one card per feature the user names (feature id, entry name or a
-  word from the title): interfaces, tables, components, main flows, an evidence link on every fact,
-  stamped and logged. Use when the user arrives at a new repository and wants a knowledge base or onboarding,
+  Bootstrap and keep fresh a repository's code knowledge wiki: AGENTS.md routing,
+  a deterministic entry index (knowledge/entries/), per-module×role code templates
+  (knowledge/template/), on-demand LLM feature cards (knowledge/cards/), an OpenWiki
+  narrative layer, plus doctor/refresh/map. Also writes or rewrites a named feature's
+  card (interfaces, tables, components, main flows, an evidence link on every fact).
+  Use when the user arrives at a new repository and wants a knowledge base or onboarding,
   or asks to initialize, refresh, health-check or map an existing one, or to write a card: "搭建代码知识库",
   "初始化 wiki", "给这个仓库做 onboarding", "生成入口索引", "生成代码模板/脚手架", "更新 wiki",
   "保鲜", "wiki 体检", "未归类文件", "补注", "生成知识卡片", "写知识卡片", "给 X 写张卡",
@@ -26,10 +26,11 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 叙事 | `openwiki/`：架构、流程、坑，每条论断带证据指纹 | `openwiki` skill（agent 写） |
 | 人工 | `knowledge/*.md`：人写的实现走查 | 人 |
 
-之外的两个接线物：**入口**是 `AGENTS.md` 的 `knowledge-wiki` 路由块（`kw.py render` 产出）；**索引**是 `.codegraph/`（检索与抽取源）与 `graphify-out/`（地图，CodeGraph、Graphify 产出），不入库。代码模板里代表文件每种声明（类型 / 变量 / 函数）最多登记 3 条、名字换成占位符，加同类的共识与变体，细节见 [references/template.md](references/template.md)。
+卡片与接线产物的格式模板（卡片骨架、AGENTS 路由块、README……）在 `templates/`，脚本渲染时取用。之外的两个接线物：**入口**是 `AGENTS.md` 的 `knowledge-wiki` 路由块（`kw.py render` 产出）；**索引**是 `.codegraph/`（检索与抽取源）与 `graphify-out/`（地图，CodeGraph、Graphify 产出），不入库。代码模板里代表文件每种声明（类型 / 变量 / 函数）最多登记 3 条、名字换成占位符，加同类的共识与变体，细节见 [references/template.md](references/template.md)。
 
-引擎：`KW=<技能目录>/scripts/kw.py`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入；下同）。用法：`python3 "$KW" <子命令> --repo .`。
-下面写 `$KW` 的地方都指 `python3 "$KW"`。
+引擎（设一次，全技能统一）：`KW="python3 <技能目录>/scripts/kw.py"`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入；下同）。用法：`$KW <子命令> --repo .`——`$KW` 已含 `python3`，直接执行。
+
+本文件只管路由与骨架：进了哪个模式，先读该模式指向的 reference 再动手——流程细节、话术与排障都在那边。
 
 ## 模式
 
@@ -51,7 +52,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 ## 不可破的规矩
 
 1. **确定性第一**：扫描、入口索引、模板、接线全由脚本产出。同样输入跑两遍必须字节相同——不要手改生成物，改输入（`knowledge/wiki.json`、`NOTES.md`）再重跑。
-2. **LLM 只做四件事**：认识工作空间（补登记表缺口）、起草补注、写知识卡片（按需，见「写卡」）、写 OpenWiki 叙事页。其余一律交给 `$KW`。
+2. **LLM 只做四件事**：认识工作空间（补登记表缺口）、起草补注（`NOTES.md` 里模板的说明，人定稿）、写知识卡片（按需，见「写卡」）、写 OpenWiki 叙事页。其余一律交给 `$KW`。
 3. **八个确认点必须停**：把脚本输出原样给用户看，等明确同意再往下。不要替用户做裁决。
 4. **只写 `knowledge/` 与接线文件**；不写任何索引库；提交只 `git add` 明确路径（仓库里可能有别人未提交的改动）。
 5. **不执行仓库代码**：只用 `$KW`、`codegraph`、`graphify`、`openwiki` 这些工具，不跑构建、不跑测试来"了解"仓库。
@@ -65,7 +66,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 阶段 | 命令 | 你要做的事 | 停 |
 |---|---|---|---|
 | 0 预检 | `$KW doctor --preflight` | 缺什么工具就给安装命令，停 | 缺工具 |
-| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 看目录结构；登记表里没有的栈补一份 `stacks/*.json`；看默认角色在各模块的命中数，仓库自己的叫法写进 `wiki.json` 的 `roles`；跨前后端的仓库提议 `tiers` 分档（前端/后端，入口索引按档分目录，必配）；已有知识源逐个问处置 | **① 技术栈、模块、扫描器、角色、分档** |
+| 1 认识 | `$KW stack` → 确认后 `$KW stack --write` | 六步见 bootstrap.md 阶段 1：看结构、补栈、配角色、跨栈分档（跨前后端必配：`tiers` 把入口索引按前端/后端分层）、处置已有知识源、`ignore_globs` 带上本地索引目录 | **① 技术栈、模块、扫描器、角色、分档** |
 | 2 抽取 | `codegraph init -y .`（已有索引则跳过）→ `$KW entries` → `$KW entries --write` | 按栈与种类报数量；列出"疑似漏识别"的文件并判断真伪 | **② 入口清单** |
 | 3 入口索引 | `$KW pages` → `$KW pages --write` | 抽看 3 页（Java 一个 Controller、一个 BFF 路由文件、一个 Tauri command 文件） | — |
 | 4 功能登记 | `$KW cards` → `$KW cards --write` → 改登记表 → 用户点了要写的卡就走「写卡」 | 看默认提议，提议功能怎么切，给用户功能表和规模，问这次写哪几张 | **③ 功能怎么切、这次写哪几张** |
@@ -106,7 +107,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 **写卡的规矩**（接上面的「不可破的规矩」）
 
 1. **只写四样**：`knowledge/cards.json`（登记新功能）、卡片、问题清单、`knowledge/cards/子代理回报.md`（子 agent 回报的草稿，填完问题清单就删，不入库）。不提交，用户要提交时只 `git add` 明确路径。
-2. **盖戳由主会话统一做**：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而每次重新盖戳都会在问题清单里多留一行待补。
+2. **盖戳由主会话统一做**（盖戳 = `cards --write` 记证据指纹）：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而每次重新盖戳都会在问题清单里多留一行待补。
 3. **发现核过才记**：「没接进」「没调用方」「没实现」这类否定性结论，先到定义处全文搜一遍再写。
 
 定目标每种结果怎么办、登记新功能、派子 agent、重写卡、问题清单的写法与排障，都在 [references/write-card.md](references/write-card.md)。

@@ -1,19 +1,19 @@
 # 保鲜、体检、地图
 
-`KW=<技能目录>/scripts/kw.py`（本技能 SKILL.md 所在目录，按实际加载路径代入），全程 `--repo <仓库>`。
+`KW="python3 <技能目录>/scripts/kw.py"`（本技能 SKILL.md 所在目录，按实际加载路径代入），全程 `--repo <仓库>`。
 
 ## `--refresh`：保鲜
 
 目标：确定性层零 token 重算，agent 写的层只重写证据变了的东西。按顺序：
 
 ```bash
-python3 "$KW" doctor --repo .            # 1. 先体检
-python3 "$KW" entries --repo . --write   # 2. 入口与上次做差
-python3 "$KW" pages --repo . --write     # 3. 只重写内容变了的入口索引页
-python3 "$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；卡有问题（过期、开头不对、待盖戳、放错位置）、入口没归功能或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
-python3 "$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 的「没归角色的文件」「还没有说明的角色模板」
-python3 "$KW" render --repo . --write    # 6. 走查索引、路由块、OpenWiki 说明与 .openwikiignore（都按当前配置重生成）
-python3 "$KW" stale --repo .             # 7. 叙事层：有过期页退出码 1
+"$KW" doctor --repo .            # 1. 先体检
+"$KW" entries --repo . --write   # 2. 入口与上次做差
+"$KW" pages --repo . --write     # 3. 只重写内容变了的入口索引页
+"$KW" cards --repo . --write     # 4. 知识卡片：盖戳、自动改行号漂移；卡有问题（过期、开头不对、待盖戳、放错位置）、入口没归功能或问题清单没填退出码 1；缺卡不拦，但点名列出并记进缺卡清单
+"$KW" template --repo . --write  # 5. 全量重生成（秒级）；看 README 的「没归角色的文件」「还没有说明的角色模板」
+"$KW" render --repo . --write    # 6. 走查索引、路由块、OpenWiki 说明与 .openwikiignore（都按当前配置重生成）
+"$KW" stale --repo .             # 7. 叙事层：有过期页退出码 1
 ```
 
 1. 体检有 FAIL：先修（回到 bootstrap.md 对应阶段），修不了就告诉用户卡在哪，不要继续。

@@ -3,7 +3,7 @@
 全程 `--repo <仓库>`，或在仓库根执行。先设：
 
 ```bash
-KW=<技能目录>/scripts/kw.py   # <技能目录> = 本技能 SKILL.md 所在目录，按实际加载路径代入
+KW="python3 <技能目录>/scripts/kw.py"   # <技能目录> = 本技能 SKILL.md 所在目录，按实际加载路径代入
 ```
 
 每个确认点：把脚本的输出**原样**贴给用户（可以加一句你的判断），提出需要裁决的具体问题，等明确答复。用户说"都用默认"才算同意默认值。
@@ -11,7 +11,7 @@ KW=<技能目录>/scripts/kw.py   # <技能目录> = 本技能 SKILL.md 所在�
 ## 阶段 0 · 预检
 
 ```bash
-python3 "$KW" doctor --repo . --preflight
+"$KW" doctor --repo . --preflight
 ```
 
 有 FAIL 就停，给出对应的安装命令：
@@ -27,7 +27,7 @@ python3 "$KW" doctor --repo . --preflight
 ## 阶段 1 · 认识工作空间（确认点 ①）
 
 ```bash
-python3 "$KW" stack --repo .
+"$KW" stack --repo .
 ```
 
 你要做的：
@@ -53,7 +53,7 @@ python3 "$KW" stack --repo .
 确认后：
 
 ```bash
-python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
+"$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
 `wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）；`scan`（可选：按仓库给某个栈补页面扫描的 glob，见阶段 2）；`suspect_ignore`（可选：核实过不用管的「疑似漏识别」文件，见阶段 2）。
@@ -62,7 +62,7 @@ python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确�
 
 ```bash
 codegraph init -y .                        # 已有 .codegraph/ 就跳过；看一眼 codegraph status。上万个文件的仓库要等十几分钟，先告诉用户
-python3 "$KW" entries --repo .             # 只看不写
+"$KW" entries --repo .             # 只看不写
 ```
 
 给用户看：总数、按栈与种类的分布、"落在容器函数体内"的条数、"疑似漏识别"的文件。
@@ -77,14 +77,14 @@ python3 "$KW" entries --repo .             # 只看不写
 索引不可用时 `kw.py` 会自动走兜底正则并在输出里说明；没有兜底定义的入口种类会被跳过并点名。**停下等确认**，然后：
 
 ```bash
-python3 "$KW" entries --repo . --write
+"$KW" entries --repo . --write
 ```
 
 ## 阶段 3 · 入口索引
 
 ```bash
-python3 "$KW" pages --repo .
-python3 "$KW" pages --repo . --write
+"$KW" pages --repo .
+"$KW" pages --repo . --write
 ```
 
 抽看几页再继续：一个 Java Controller、一个 BFF 路由文件、一个 Tauri command 文件；有前端就再看一个路由表页和一个页面文件页。检查：入口清单对不对、位置链接点得开、调用链像不像话。不对就回到阶段 1 调配置或登记表，不要手改索引页。
@@ -94,8 +94,8 @@ python3 "$KW" pages --repo . --write
 入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图）。这一阶段只切功能、落登记表；写卡按需，走 SKILL.md 的「写卡」。登记表怎么写、卡片的状态与保鲜见 [cards.md](cards.md)。
 
 ```bash
-python3 "$KW" cards --repo .              # 没有登记表：打印默认提议（第一档里一个索引页一个功能）
-python3 "$KW" cards --repo . --write      # 落盘 knowledge/cards.json
+"$KW" cards --repo .              # 没有登记表：打印默认提议（第一档里一个索引页一个功能）
+"$KW" cards --repo . --write      # 落盘 knowledge/cards.json
 ```
 
 你要做的：
@@ -107,7 +107,7 @@ python3 "$KW" cards --repo . --write      # 落盘 knowledge/cards.json
 ## 阶段 5 · 代码模板（确认点 ④ ⑤）
 
 ```bash
-python3 "$KW" template --repo .             # 只看不写：模块 × 角色的表、没归角色的文件
+"$KW" template --repo .             # 只看不写：模块 × 角色的表、没归角色的文件
 ```
 
 把「模块 × 角色」表和「没归角色的文件」给用户看（长的先按目录归并），按 [template.md](template.md) 过确认点 ④：哪类加角色、哪类不用管，由用户定。改完重跑到剩下的都是用户认下不用管的，再 `--write`。接着是确认点 ⑤：README 的「还没有说明的角色模板」，用户点了才起草补注。这一关可能要来回几轮：改 `wiki.json` 或 `NOTES.md` → 重跑 → 再看报告。
@@ -115,7 +115,7 @@ python3 "$KW" template --repo .             # 只看不写：模块 × 角色的
 ## 阶段 6 · 接线（确认点 ⑥）
 
 ```bash
-python3 "$KW" render --repo .              # 逐文件出 diff
+"$KW" render --repo .              # 逐文件出 diff
 ```
 
 会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 `AGENTS.md` 时：原先的入口小节还在就只补一行指针，首次接线在文末追加一小节）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个每次都按当前配置重生成；想自己维护前两个，把文件第一行的抬头改掉，`render` 就不再碰它）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标（`KW` 写成 `$(HOME)/…`，不写本机绝对路径）。
@@ -150,9 +150,9 @@ git status --short
 ## 阶段 9 · 演练
 
 ```bash
-python3 "$KW" doctor --repo .
-python3 "$KW" stale --repo .
-python3 "$KW" cards --repo .
+"$KW" doctor --repo .
+"$KW" stale --repo .
+"$KW" cards --repo .
 ```
 
 把 `$KW cards`、`doctor` 报的缺卡原样列给用户：登记表里还有哪些功能没有卡（清单在 `knowledge/cards/缺卡清单.md`）。缺卡不算没做完，但不能不说。
@@ -176,8 +176,8 @@ python3 "$KW" cards --repo .
 先重读 SKILL.md 与本文件，再空跑体检与卡片，从磁盘产物推断走到哪一步——进度物化在文件里，不在对话里：
 
 ```bash
-python3 "$KW" doctor --repo .
-python3 "$KW" cards --repo .
+"$KW" doctor --repo .
+"$KW" cards --repo .
 ```
 
 | 磁盘上有什么 | 说明进行到 |
