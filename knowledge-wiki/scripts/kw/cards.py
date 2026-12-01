@@ -19,16 +19,17 @@ from .scan import tag_of
 from .evidence import LABEL, apply_drift, evidence_of, heal_labels, inspect, load_evidence, stray_cards, text_hash
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
-from .util import (CARDS_DIR, CARDS_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
+from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
     IndexUnavailable, KwError, entry_groups, read_exact, read_text, short_hash, stable_json, write_if_changed)
 
 
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")     # \Z 而不是 $：$ 还匹配行尾换行之前，「pay\n」会溜进文件名
 
-# 登记表写错的五类（写错了就不给 --write）；uncovered 只是待补
+# 登记表写错的六类（写错了就不给 --write）；uncovered 只是待补
 WRONG = (("bad_id", "功能 id 不合规（只能小写字母、数字、连字符）"), ("dup", "功能 id 重复"),
          ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」；不同目录下还有同名文件时写全路径「文件路径::入口名」，仓库根下的文件写「./文件名::入口名」"),
-         ("bad_tier", "功能声明的 tier 不是 wiki.json 里 tiers 的 id"))
+         ("bad_tier", "功能声明的 tier 不是 wiki.json 里 tiers 的 id"),
+         ("bad_want", "顶层 tiers 里有认不出的档 id（拼错的档会把没归功能的入口静默清零）"))
 
 
 def load_registry(root):
@@ -45,6 +46,9 @@ def load_registry(root):
     if not isinstance(doc, dict) or not isinstance(doc.get("features", []), list) \
             or not isinstance(doc.get("skip", {}), dict):
         raise KwError("%s 里 features 要是列表、skip 要是对象" % CARDS_NAME)
+    if not all(isinstance(v, str) for v in doc.get("skip", {}).values()):
+        # skip 的理由会被直接拼进 resolve 的一句话里：值不是字符串，那里就是 TypeError 裸栈
+        raise KwError("%s 里 skip 的理由要是字符串（如 {\"run\": \"命令行工具，不立卡\"}）" % CARDS_NAME)
     tiers = doc.get("tiers", [])
     if not isinstance(tiers, list) or not all(isinstance(t, str) and t for t in tiers):
         # 写成字符串会被 set() 逐字符拆开：档一个都对不上、uncovered 静默归零，汇总表还印出一串字母
@@ -68,9 +72,8 @@ def entry_index(groups):
                 by_name.setdefault(name, []).append((g, e))
                 base = "%s::%s" % (e["file"].rsplit("/", 1)[-1], name)
                 by_qual.setdefault(base, []).append((g, e))
-                full = "%s::%s" % (root_path(e["file"]), name)
-                if full != base:
-                    by_qual.setdefault(full, []).append((g, e))
+                full = "%s::%s" % (root_path(e["file"]), name)      # 带目录时 full≠base，不带时 root_path 加 ./ 前缀：恒不相等，无条件登记
+                by_qual.setdefault(full, []).append((g, e))
             else:
                 by_file.setdefault(e["file"], []).append((g, e))
     return by_name, by_qual, by_file
@@ -125,10 +128,10 @@ def check_registry(reg, groups, tiers=()):
     features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）、wrong（这个功能上写错了什么）。
     tiers：wiki.json 里档的 id。功能声明的 tier 要是档的 id——拼错的档名会落出一个各处都不报的孤儿目录；
     没给 tiers 时按入口组实际归的档核（体检与 resolve 不读配置，走的也是这条路，不能只有 cards 命令拦）。
-    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、uncovered 没归功能的入口。
+    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、bad_want 顶层 tiers 拼错、uncovered 没归功能的入口。
     uncovered 只是待补，其余五类是写错了——写错了就不给 --write。"""
     index = entry_index(groups)
-    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "uncovered": []}
+    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "bad_want": [], "uncovered": []}
     known = {g.get("tier") for g in groups} | set(tiers or ())      # 档的 id：入口组实际用到的，加上调用方给的（wiki.json 的 tiers）
     features, seen, covered = [], set(), set()
 
@@ -156,7 +159,7 @@ def check_registry(reg, groups, tiers=()):
             problems["dup"].append(fid)
         seen.add(fid)
         tier, wrong = f.get("tier") if isinstance(f, dict) else None, []
-        if tier is not None and (not isinstance(tier, str) or (tier and tier not in known)):
+        if tier is not None and (not isinstance(tier, str) or tier not in known):   # 声明了空串也一样报："" 不可能是档 id
             problems["bad_tier"].append("%s → %s" % (fid, tier))
             wrong.append("声明的 tier %s 不是 wiki.json 里 tiers 的 id" % (tier,))
             tier = None                      # 卡落回入口自己那一档，不落出一个谁都不报的孤儿目录
@@ -174,10 +177,12 @@ def check_registry(reg, groups, tiers=()):
         covered.update(ids)
         title = f.get("title") if isinstance(f, dict) else None
         features.append({"id": fid, "title": title if isinstance(title, str) and title else fid,
-                         "refs": refs, "picked": picked, "card": card_path(fid, picked, tier), "wrong": wrong})
+                         "refs": [r for r in refs if isinstance(r, str) and r],    # 手改混进来的数字/空串拦在上面了，这里不再带着它去拼缺卡清单
+                         "picked": picked, "card": card_path(fid, picked, tier), "wrong": wrong})
     for ref in reg.get("skip", {}):
         covered.update(e["id"] for _, e in take(ref, "skip", []))
     want = set(reg.get("tiers") or [])
+    problems["bad_want"] += sorted(want - known)
     for g in groups:
         if want and g.get("tier") not in want:
             continue
@@ -188,30 +193,34 @@ def check_registry(reg, groups, tiers=()):
     return features, problems
 
 
+def _kebab(s):
+    """PingController、user_index → ping-controller、user-index。"""
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", s)
+    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "-", s).replace("_", "-").lower()
+
+
+def _ascii_id(s):
+    """功能 id 只许小写字母、数字、连字符：中文路径折成连字符。"""
+    return re.sub(r"[^0-9a-z]+", "-", s.lower()).strip("-")[:60] or "feature"
+
+
 def propose_registry(groups, cfg):
     """默认提议：第一档里一个入口组一个功能（没配 tiers 就覆盖全部入口）。"""
     tiers = [t.get("id") for t in cfg.get("tiers", [])][:1]
     picked = [g for g in groups if not tiers or g.get("tier") == tiers[0]]
     index = entry_index(groups)
 
-    def kebab(s):            # PingController、DemoSeataAccountRpcController → ping-controller、demo-seata-account-rpc-controller
-        s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", s)
-        return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "-", s).lower()
-
     noise = ("src", "views", "pages")        # 人人都有的目录名：带进 id 只会变长（web-antd-src-views-crm-product-index）
-
-    def ascii_id(s):          # 功能 id 只能是小写字母、数字、连字符：中文目录名（src/views/订单管理）折成连字符
-        return re.sub(r"[^0-9a-z]+", "-", s.lower()).strip("-")[:60] or "feature"
 
     def dirs_of(g, full):
         return [d for d in g["group"].split("/")[:-1] if full or d not in noise]
 
     def stem(g, up, full):      # 组名；up 是带上几级父目录
         dirs = dirs_of(g, full)
-        return "-".join(dirs[len(dirs) - up:] + [kebab(g["group_name"].rsplit(".", 1)[0])])
+        return "-".join(dirs[len(dirs) - up:] + [_kebab(g["group_name"].rsplit(".", 1)[0])])
     level = {g["id"]: 0 for g in picked}
     full = {g["id"]: False for g in picked}
-    ids = {g["id"]: ascii_id(stem(g, 0, False)) for g in picked}
+    ids = {g["id"]: _ascii_id(stem(g, 0, False)) for g in picked}
     while True:               # 同名的组不止一个（三个 commands.rs、几百个 index.vue）：还重名就再带一级父目录
         counts = {}
         for i in ids.values():
@@ -227,7 +236,7 @@ def propose_registry(groups, cfg):
                 full[gid], level[gid] = True, len(dirs_of(g, False)) + 1
             else:
                 continue
-            ids[gid] = ascii_id(stem(g, level[gid], full[gid]))
+            ids[gid] = _ascii_id(stem(g, level[gid], full[gid]))
             deeper = True
         if not deeper:
             break
@@ -248,24 +257,37 @@ def propose_registry(groups, cfg):
     return {"kw_version": KW_VERSION, "tiers": tiers, "features": features, "skip": {}}
 
 
+def stamped_ids(features, states, evidence):
+    """盖过戳且卡还在的卡 id：盖了戳才在问题清单里给它留位。cards 命令与体检都得用这个口径。"""
+    return {f["id"] for f, state in zip(features, states) if f["id"] in evidence and state != "missing"}
+
+
+def entries_stale(reg, groups):
+    """登记表 tiers 指定的档在入口索引里一条入口都没有：多半是 wiki.json 配了档、entries.json 还是配档之前扫的。"""
+    want = set(reg.get("tiers") or [])
+    return bool(want) and bool(groups) and not any(g.get("tier") in want for g in groups)
+
+
 def cards_summary(root, groups):
     """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id)；
     没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
     reg = load_registry(root)
     if reg is None:
         return None
+    if (Path(root) / CONFIG_NAME).exists() and not existing_config(root):
+        # wiki.json 坏了档名就核不了：把配置的锅报成配置，别记成「登记表写错」算在 cards.json 头上
+        raise KwError("%s 坏了，功能声明的档没法核：先修配置（kw.py stack）" % CONFIG_NAME)
     features, problems = check_registry(reg, groups, tier_ids(root))
     evidence = load_evidence(root)
-    counts, stamped, missing = {}, set(), []
+    counts, states, missing = {}, [], []
     for f in features:
         state = inspect(root, f["card"], f["id"], evidence.get(f["id"]))[0]
+        states.append(state)
         counts[state] = counts.get(state, 0) + 1
         if state == "missing":
             missing.append(f["id"])
-        if f["id"] in evidence and state != "missing":      # 只算盖过戳的卡：盖戳时才在问题清单里给它留位
-            stamped.add(f["id"])
     return (len(features), counts, len(problems["uncovered"]), sum(len(problems[k]) for k, _ in WRONG),
-            len(pending_findings(root, {f["id"] for f in features}, stamped)), missing)
+            len(pending_findings(root, {f["id"] for f in features}, stamped_ids(features, states, evidence))), missing)
 
 
 def missing_rows(features):
@@ -276,6 +298,11 @@ def missing_rows(features):
 # 清单类的行最多列这么多：够人扫一眼，多出来的报个数、指到完整清单（大仓库里一列几百行没人读得了）
 LIST_CAP = 12
 PAGE_NAMES = 5      # 缺卡清单「入口」一列每个功能最多列几个入口名
+
+
+def more(items, cap, unit="处"):
+    """清单类的项只列前 cap 个、多出来的报总数——裸截断会让长清单看起来像已经列全。"""
+    return "、".join(items[:cap]) + (" …共 %d %s" % (len(items), unit) if len(items) > cap else "")
 
 
 def missing_page(rows):
@@ -291,7 +318,7 @@ def missing_page(rows):
     return "\n".join(L) + "\n"
 
 
-def head_names(names, cap=LIST_CAP):
+def head_names(names, cap):
     """入口名列表（顿号隔开的字符串）只留前 cap 个，其余写「共 N 条」。"""
     parts = names.split("、")
     return "、".join(parts[:cap]) + (" …共 %d 条" % len(parts) if len(parts) > cap else "")
@@ -301,8 +328,10 @@ def write_missing(root, rows):
     """把缺卡清单落盘；没有缺卡就删掉它——留着一份过期的清单比没有更糟。"""
     path = Path(root) / MISSING_NAME
     if not rows:
-        if path.exists():
-            path.unlink()
+        try:
+            path.unlink(missing_ok=True)      # 全文件唯一没兜 OSError 的文件系统操作：该是文件的地方是目录时裸栈
+        except OSError as e:
+            raise KwError("删不了 %s（%s）" % (MISSING_NAME, e))
         return
     write_if_changed(path, missing_page(rows))
 
@@ -324,83 +353,116 @@ def propose_rows(doc, picked_of, controllers=False):
     return out
 
 
-def _kebab(s):
-    """PingController、user_index → ping-controller、user-index。"""
-    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", s)
-    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "-", s).replace("_", "-").lower()
-
-
-def _ascii_id(s):
-    """功能 id 只许小写字母、数字、连字符：中文路径折成连字符。"""
-    return re.sub(r"[^0-9a-z]+", "-", s.lower()).strip("-")[:60] or "feature"
-
-
 def _short(module, bases):
-    """模块短名：去掉全体模块共有的前缀（yudao-module-）、以及「同名兄弟只有它带」的 -server / -api 后缀。"""
+    """模块短名：去掉全体模块共有的前缀（yudao-module-）、以及「同名兄弟只有它带」的 -server / -api 后缀；
+    不同路径下的同名模块（a/core 与 b/core）带上父目录，剥后缀会与真实模块撞名的（svc 与 svc-server）不剥。"""
     if module in ("", "."):
         return "root"
-    base = module.rsplit("/", 1)[-1]
+    parts = module.split("/")
+    base = parts[-1]
     common = os.path.commonprefix(sorted(bases)) if bases else ""
     if len(common) >= 4 and common.endswith("-") and base.startswith(common):
         base = base[len(common):]
-        bases = {b[len(common):] for b in bases if b.startswith(common)}
+        bases = [b[len(common):] for b in bases if b.startswith(common)]       # 保持带重复：同名模块的个数就是靠它数的
+    names = {}
+    for b in bases:
+        names[b] = names.get(b, 0) + 1
     for suf in ("-server", "-api", "-core", "-gateway"):
         stem = base[:-len(suf)]
         if base.endswith(suf) and any(b != base and b.startswith(stem + "-") for b in bases):
-            return stem                                    # 有同名的兄弟模块（svc-server / svc-api）才说明这是「这一半」的后缀
+            # 有同名的兄弟模块（svc-server / svc-api）才说明这是「这一半」的后缀；剥了会与真实模块撞名的（svc 与 svc-server）不剥
+            if not names.get(stem):
+                return stem
+            break
+    if names.get(base, 0) > 1 and len(parts) > 1:
+        return "%s-%s" % (parts[-2], base)                 # a/core 与 b/core：带上父目录才分得开
     return base
+
+
+def _fe_tiers(cfg, groups):
+    """前端档的 id：约定叫 frontend；用户改了名（web）时按「这一档的入口多半是页面文件」认回来——
+    硬编码 frontend 的话，改了名的仓库里前端入口会静默走后端分支、并成一个巨型功能。"""
+    fe = set()
+    for t in cfg.get("tiers", []):
+        tid = t.get("id") if isinstance(t, dict) else None
+        if tid == "frontend":
+            fe.add(tid)
+            continue
+        files = [e["file"] for g in groups if g.get("tier") == tid for e in g["entries"]]
+        if files and sum(1 for f in files if f.endswith((".vue", ".tsx", ".jsx"))) * 2 > len(files):
+            fe.add(tid)
+    return fe
+
+
+def _fe_fid(e, mode):
+    """前端入口的功能 id：route 模式按路由前两段；认不出路由（文件路径 trigger、单段路由）或 package 模式
+    按 views/pages 之下的目录段；再认不出（pages/**、app/** 这类布局）退到页面文件路径的最后两级目录——
+    都不该并进一个 fe-shell。"""
+    if mode == "route":
+        m = re.match(r"(?:[A-Z]+ )?/([^/]+)/([^/]+)", e["trigger"])
+        if m:
+            return "fe-%s-%s" % (m.group(1), m.group(2))
+    m = re.search(r"/(?:src/)?(?:views|pages)/([^/]+)(?:/([^/]+))?", e["handler"] or e["file"])
+    segs = [_kebab(re.sub(r"\.\w+$", "", s)) for s in (m.groups() if m else ()) if s]
+    if not segs:
+        segs = [_kebab(d) for d in e["file"].split("/")[:-1] if d not in ("src", "views", "pages", "app")][-2:]
+    return "fe-" + "-".join(segs) if segs else "fe-shell"
 
 
 def propose_by(groups, cfg, graph, root, mode="package"):
     """按规则分派的功能草案（替代手写一次性脚本）：后端按「模块 × 域」，前端按 views 的两级目录
     （mode=route 时按路由路径的前两段）。一个功能里带它装了哪些控制器类，切错了能看出来。"""
     index = entry_index(groups)
+    fe = _fe_tiers(cfg, groups)
     # 短名的公共前缀只按后端模块算：前端模块（yudao-ui-admin-vue2 这类）与后端不在一个命名体系里，混进来会把前缀打散
-    bases = {g["module"].rsplit("/", 1)[-1] for g in groups
-             if g["module"] not in ("", ".") and g.get("tier") != "frontend"}
-    buckets = {}
+    bases = [g["module"].rsplit("/", 1)[-1] for g in groups
+             if g["module"] not in ("", ".") and g.get("tier") not in fe]
+    raw = {}                    # 折叠前的功能 id → [(入口组, 入口)]：先按原文分桶，折叠后撞了名再拆开
     for g in groups:
         short = _short(g["module"], bases)
         for e in g["entries"]:
-            fid = None
-            if g.get("tier") == "frontend":
-                if mode == "route":
-                    m = re.match(r"(?:[A-Z]+ )?/([^/]+)/([^/]+)", e["trigger"])
-                    fid = "fe-%s-%s" % (m.group(1), m.group(2)) if m else "fe-shell"
-                else:
-                    m = re.search(r"/src/views/([^/]+)(?:/([^/]+))?", e["handler"] or e["file"])
-                    segs = [_kebab(re.sub(r"\.\w+$", "", s)) for s in (m.groups() if m else ()) if s]
-                    fid = "fe-" + "-".join(segs) if segs else "fe-shell"
+            if g.get("tier") in fe:
+                fid = _fe_fid(e, mode)
             else:
                 m = re.search(r"\.controller\.(?:admin|app)\.([a-z][\w]*)(?:\.|::)", g["group"])
                 fid = "%s-%s" % (short, m.group(1)) if m else short
-            if fid:
-                buckets.setdefault(_ascii_id(fid), []).append((g, e))
+            raw.setdefault(fid, []).append((g, e))
+    key_of, taken = {}, set()
+    for fid in raw:             # 中文目录折成连字符后撞名（fe-订单管理-list 与 fe-用户中心-list 都折成 fe-list）：加短哈希拆开
+        key = _ascii_id(fid)
+        if key in taken:
+            key = "%s-%s" % (key[:51], short_hash(fid))
+            n = 2
+            while key in taken:      # 连哈希都撞（理论上）：再带上序号
+                key = "%s-%s-%d" % (key[:51], short_hash(fid), n)
+                n += 1
+        taken.add(key)
+        key_of[fid] = key
     features = []
-    for fid, picked in sorted(buckets.items()):
+    for fid, picked in sorted(raw.items(), key=lambda kv: key_of[kv[0]]):
         refs = []
         for g, e in picked:
             r = ref_of(e, index)
             if r not in refs:
                 refs.append(r)
         by_group = {}
-        for g, _ in picked:
-            by_group[g["id"]] = by_group.get(g["id"], 0) + len(g["entries"])
+        for g, _ in picked:     # 按这个桶实际收到的入口数计：只贡献 1 条的大组不该赢过贡献 15 条的小组
+            by_group[g["id"]] = by_group.get(g["id"], 0) + 1
         top = max(by_group, key=lambda k: by_group[k]) if by_group else None
         title = ""
-        if top and graph is not None:
+        if top:
             g0 = next(g for g in groups if g["id"] == top)
             node = next((graph.nodes[e["handler_id"]] for e in g0["entries"] if e["handler_id"] in graph.nodes), None)
             title = tag_of(root, graph.enclosing_class(node)) if node is not None else ""
-        features.append({"id": fid[:60], "title": title or fid, "entries": refs,
+        features.append({"id": key_of[fid], "title": title or key_of[fid], "entries": refs,
                          "entry_controllers": sorted({g["group"].rsplit("::", 1)[-1].rsplit(".", 1)[-1]
                                                       for g in (gg for gg, _ in picked)
-                                                      if g.get("tier") != "frontend"})})
+                                                      if g.get("tier") not in fe})})
     tiers = [t.get("id") for t in cfg.get("tiers", [])]     # 草案盖全部档：只写第一档的话，别的档的入口没归功能也不报
     return {"kw_version": KW_VERSION, "tiers": tiers, "features": features, "skip": {}}
 
 
-def _cmd_propose(args, root, groups, cfg, graph=None):
+def _cmd_propose(args, root, groups, cfg, graph):
     if args.by:
         doc = propose_by(groups, cfg, graph, root, args.by)
     else:
@@ -410,8 +472,8 @@ def _cmd_propose(args, root, groups, cfg, graph=None):
         return 0
     index = entry_index(groups)
 
-    def picked_of(f):            # 名字解析成入口的条数：同名入口散在几处就算几条——落盘后再看 cards，两边的口径要一致
-        return sum(len(resolve_ref(r, index)) for r in dict.fromkeys(f["entries"]))
+    def picked_of(f):            # 名字解析成入口的条数（按入口 id 去重）：与 cards 命令的口径一致——歧义/重复写法不虚增
+        return len({e["id"] for r in dict.fromkeys(f["entries"]) for _, e in resolve_ref(r, index)})
 
     if args.by:
         out = ["还没有 %s：下面是按「%s」规则分派的草案（%d 个功能）。入口多的功能和控制器类列出来，切错了能看见；"
@@ -440,7 +502,9 @@ def _cmd_propose(args, root, groups, cfg, graph=None):
 
 
 def cmd_cards(args):
-    root, files, cfg, registry, graph = open_context(args)
+    if args.json and args.write:             # --json 先于一切落盘返回：不拦的话打出 JSON、退出码 0，却一个字不写
+        raise KwError("--json 只输出结果、不落盘：要写就去掉 --json")
+    root, files, cfg, _stack_registry, graph = open_context(args)     # 第 4 个值是栈登记表，cards 用不上；卡登记表是下面的 reg
     prev = root / ENTRIES_NAME
     if not prev.exists():
         raise KwError("缺 %s：先运行 kw.py entries --write" % ENTRIES_NAME)
@@ -449,6 +513,8 @@ def cmd_cards(args):
         raise IndexUnavailable("没有可用的 CodeGraph 索引：登记表按入口名认入口，先运行 codegraph init -y")
     reg = load_registry(root)
     if reg is None:
+        if args.brief:
+            raise KwError("还没有 %s，--brief 无从谈起：先 kw.py cards 看提议、--write 落盘后再问" % CARDS_NAME)
         return _cmd_propose(args, root, groups, cfg, graph)
     features, problems = check_registry(reg, groups, [t.get("id") for t in cfg.get("tiers", [])])
     if args.brief:
@@ -467,19 +533,19 @@ def cmd_cards(args):
     ids = {f["id"] for f in features}
     missing = [f for f, (state, _, _, _) in zip(features, states) if state == "missing"]   # 不拦，但要点名报、要落盘
     orphans, others = stray_cards(root, {f["card"] for f in features}, ids)
-    unfilled = pending_findings(root, ids, {            # 只算盖过戳的卡：盖戳时才在问题清单里给它留位
-        f["id"] for f, (state, _, _, _) in zip(features, states) if f["id"] in evidence and state != "missing"})
+    unfilled = pending_findings(root, ids, stamped_ids(features, [s[0] for s in states], evidence))
     wrong = {k: problems[k] for k, _ in WRONG if problems[k]}
+    stale = entries_stale(reg, groups)
     # 缺卡不算没做完：卡片按需写，登记了功能还没人点它写卡是常态
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
     bad = sum(1 for state, cur, _, _ in states if state == "unstamped" and not cur)      # 其中链接指空（证据、入口索引页）、盖不了戳的
-    # 拦住的三道闸：卡没写好、盖了戳但问题清单没填、卡写了但还没盖戳（没盖戳就不会在清单里留位）；
-    # 放错位置或没写 card: 的卡也一样——它们既盖不了戳，也进不了清单
+    # 拦住的是五个析取项：卡没写好（stale/invalid）、入口没归功能（uncovered）、盖了戳但问题清单没填、
+    # 卡写了但还没盖戳（没盖戳就不会在清单里留位）、放错位置或没写 card: 的卡（它们既盖不了戳，也进不了清单）
     blocked = todo or problems["uncovered"] or unfilled or unstamp or others
     if args.json:
         sys.stdout.write(stable_json({"features": rows, "problems": problems, "orphans": orphans,
-                                      "stray": others, "findings_pending": unfilled}))
+                                      "stray": others, "findings_pending": unfilled, "entries_stale": stale}))
         return 1 if blocked else 0
 
     counts = {}
@@ -512,19 +578,23 @@ def cmd_cards(args):
                 len(missing), "看上面状态列，含标题与入口的完整清单" if listed else "看缺卡清单，逐个点名的清单", where))
     for key, text in WRONG:
         if problems[key]:
-            out.append("  登记表写错——%s：%s" % (text, "、".join(problems[key][:12])))
+            out.append("  登记表写错——%s：%s" % (text, more(problems[key], LIST_CAP)))
+    if stale:
+        out.append("  注意：登记表 tiers 指定的档（%s）在入口索引里一条入口都没有——多半是 wiki.json 配了档、"
+                   "%s 还是配档之前扫的：先重跑 kw.py entries --write，不然「没归功能的入口」是空的"
+                   % ("、".join(reg.get("tiers") or []), ENTRIES_NAME))
     if problems["uncovered"]:
         out.append("  登记表待补——%d 条入口没归功能：%s%s" % (
             len(problems["uncovered"]), "、".join(problems["uncovered"][:20]),
             " …" if len(problems["uncovered"]) > 20 else ""))
     if orphans:
         out.append("  孤儿卡 %d 张（登记表里已没有这个功能，不自动删——重命名过功能 id 的把卡挪到新 id 下再改开头，"
-                   "确认无用的手工删）：%s" % (len(orphans), "、".join(orphans[:10])))
+                   "确认无用的手工删）：%s" % (len(orphans), more(orphans, 10, "张")))
     if others:
-        out.append("  位置不对或没写 card: 的卡 %d 张（只报不删，手工挪或补开头）：%s" % (len(others), "、".join(others[:10])))
+        out.append("  位置不对或没写 card: 的卡 %d 张（只报不删，手工挪或补开头）：%s" % (len(others), more(others, 10, "张")))
     if unfilled:
         out.append("  问题清单待填——%d 张卡的发现还没记进 %s：%s" % (
-            len(unfilled), FINDINGS_NAME, "、".join(unfilled[:12]) + (" …" if len(unfilled) > 12 else "")))
+            len(unfilled), FINDINGS_NAME, more(unfilled, LIST_CAP, "张")))
     if unstamp:
         out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位%s" % (unstamp,
                    "；其中 %d 张链接指空（证据链接或入口索引页链接，见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
@@ -536,7 +606,7 @@ def cmd_cards(args):
         return 1 if blocked else 0
     if wrong:
         raise KwError("登记表写错了，先改 %s 再 --write：%s" % (
-            CARDS_NAME, "；".join("%s：%s" % (text, "、".join(problems[k][:5])) for k, text in WRONG if problems[k])))
+            CARDS_NAME, "；".join("%s：%s" % (text, more(problems[k], 5)) for k, text in WRONG if problems[k])))
     # 卡片路径拼自 wiki.json 的 tiers 与登记表的 id：落盘前守住「只写 knowledge/ 之下」
     cards_dir = str((root / CARDS_DIR).resolve()) + os.sep
     outside = [f["card"] for f in features if not str((root / f["card"]).resolve()).startswith(cards_dir)]
@@ -544,6 +614,9 @@ def cmd_cards(args):
         raise KwError("卡片路径越出 %s（wiki.json 里 tiers 的 id 不能带路径分隔符）：%s" % (CARDS_DIR, "、".join(outside[:5])))
     if (root / FINDINGS_NAME).exists():
         read_exact(root / FINDINGS_NAME)        # 问题清单读不了（不是 UTF-8）就什么都先别写：它是人维护的流水
+    for f, (state, cur, _, _) in zip(features, states):
+        if state in ("unstamped", "fresh") and cur:
+            read_exact(root / f["card"])        # 这一轮会写的卡先全部严格读一遍：中途坏一张会把已改的卡留成「卡已改、指纹还是旧的」半写状态
     stamped = repaired = healed = 0
     fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
     for f, (state, cur, drift, _) in zip(features, states):
@@ -568,6 +641,7 @@ def cmd_cards(args):
                 healed += n
         if state == "unstamped":
             fresh.append(f["id"])
+    # shortcut: 同一轮里后处理的卡改了先记卡引用的行段时，先记的指纹下一轮会误报 stale（模板规定关联节只写名字，低频），接受
     evidence = {k: v for k, v in evidence.items() if k in ids}
     if evidence or (root / EVIDENCE_NAME).exists():
         write_if_changed(root / EVIDENCE_NAME, stable_json(evidence))

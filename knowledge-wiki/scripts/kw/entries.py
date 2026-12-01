@@ -9,10 +9,13 @@ import re
 import sys
 from pathlib import Path
 
-from .codegraph import N, annotated_nodes
+from .codegraph import N, annotated_nodes, decorates_of
 from .routes import page_file, pages_json, resolve_import, route_table
 from .scan import _annot_block, annot_text, node_doc, resolve_route_handler
-from .util import lang_of as _lang_of
+from .stacks import open_context, pad
+from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
+    TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches,
+    module_of, read_text, safe_name, short_hash, stable_json, tier_of, write_if_changed,)
 
 ANNOT_TRIGGER_CAP = 100     # 入口触发词里的注解原文最多这么长：启动类的包扫描参数有几百个字符，只留注解名
 
@@ -81,6 +84,17 @@ def _plugin_names(arg):
     return [one.group(1)] if one else []
 
 
+def _import_names(text):
+    """文本里导入进来的本地名字 → 模块路径（IMPORT_RX 全文匹配：多行 import、命名空间 import 都认）。"""
+    out = {}
+    for m in IMPORT_RX.finditer(text):
+        for n in [m.group(1) or ""] + (m.group(2) if m.group(2) is not None else m.group(3) or m.group(4)).split(","):
+            nm = n.strip().split(" as ")[-1].strip()      # as 后面才是本地名字：register(…) 里写的是它
+            if nm:
+                out[nm] = m.group(5)
+    return out
+
+
 def register_prefixes(root, files):
     """在注册处挂前缀的栈（Fastify）：路由文件里写的路径不带前缀，前缀在装配处 app.register(routes, { prefix: "/v1" })。
     → {(注册的插件解析出来的路由文件): [前缀…]}：第一个实参是导入进来的插件（routes、ns.plugin、fp(routes)、adminRoutes(deps)、
@@ -93,12 +107,7 @@ def register_prefixes(root, files):
         if not f.endswith((".ts", ".js", ".mts", ".cts")):
             continue
         text = read_text(Path(root) / f)
-        names = {}
-        for m in IMPORT_RX.finditer(text):
-            for n in [m.group(1) or ""] + (m.group(2) if m.group(2) is not None else m.group(3) or m.group(4)).split(","):
-                nm = n.strip().split(" as ")[-1].strip()      # as 后面才是本地名字：register(…) 里写的是它
-                if nm:
-                    names[nm] = m.group(5)
+        names = _import_names(text)
 
         def target_of(spec):
             t = resolve_import(spec, f, files, root)
@@ -145,11 +154,10 @@ def apply_register_prefixes(root, files, registry, groups):
                 e["trigger"] = head + " " + pre + path
             elif t.startswith("/") and not has_pre(t):
                 e["trigger"] = pre + t
+            if e["trigger"] != t:      # id 是拿触发词拼的：改了触发词同步重拼（尾部 #N 的跨组编号保留），不然 id 永久对不上
+                suf = re.search(r"#\d+$", e["id"])
+                e["id"] = e["id"].rsplit("|", 1)[0] + "|" + e["trigger"] + (suf.group(0) if suf else "")
     return groups, {t: ps for t, ps in prefixes.items() if len(ps) > 1}
-from .stacks import open_context, pad
-from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
-    TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches, module_of, read_text, safe_name, short_hash,
-    stable_json, tier_of, write_if_changed,)
 
 
 def _fmt_trigger(template, m, line, path):
@@ -168,17 +176,6 @@ def _is_comment(line):
     return s.startswith(("//", "*", "/*")) or (s.startswith("#") and not s.startswith("#["))
 
 
-def _leading_comment(lines, limit=5):
-    out = []
-    for raw in lines[:40]:
-        m = re.match(r"\s*(?:--|#|//)\s?(.*)$", raw)
-        if m:
-            out.append(m.group(1).strip())
-            if len(out) >= limit:
-                break
-        elif out or raw.strip():
-            break
-    return " ".join(x for x in out if x)[:300]
 
 
 # ---------------------------------------------------------------- Feign 契约
@@ -208,7 +205,8 @@ def _constants(root, files):
 
 
 def _pick_class(consts, cls, path, imports):
-    """`ApiConstants` 这类常量类每个模块都有同名的一份：按这个文件的 import 认是哪一份；认不出、或只有一份时直接用它。"""
+    """`ApiConstants` 这类常量类每个模块都有同名的一份：按这个文件的 import 认是哪一份。只有一份时直接用它；
+    多份且 import 对不上时返回 None——宁可不解（触发词退注解原文），也不解错一份。"""
     cands = consts.get(cls) or {}
     if len(cands) <= 1:
         return next(iter(cands.values()), None)
@@ -249,10 +247,10 @@ def _resolve(expr, consts, local, path, imports, depth=0):
 
 def _is_feign(root, path):
     """文件的主类型上是不是 @FeignClient（契约接口）：它不是服务端路由，入口记在实现类上。"""
-    names = _feign_cache.get(path)
+    names = _feign_cache.get((str(root), path))       # 键带 root：自检/库模式下一个进程先后算多个仓库，不能串
     if names is None:
         try:
-            names = _feign_cache[path] = bool(FEIGN_RX.search(
+            names = _feign_cache[(str(root), path)] = bool(FEIGN_RX.search(
                 "\n".join(file_lines(root, path)[:80])))
         except KwError:
             names = False
@@ -262,33 +260,14 @@ def _is_feign(root, path):
 _feign_cache = {}
 
 
-def _fmt_trigger(template, m, line, path):
-    out = template
-    for gi in range(1, 5):
-        val = (m.group(gi) or "") if m and m.lastindex and gi <= m.lastindex else ""
-        out = out.replace("{m%d}" % gi, val).replace("{u%d}" % gi, val.upper())
-    out = out.replace("{line}", line.strip()[:120]).replace("{file}", path.rsplit("/", 1)[-1])
-    return " ".join(out.split())
-
-
-def _is_comment(line):
-    """兜底正则用的注释行判断——文档散文里的示例调用不该当成入口。
-    `#[` 不算（Rust 属性就是 # 开头）。"""
-    s = line.lstrip()
-    return s.startswith(("//", "*", "/*")) or (s.startswith("#") and not s.startswith("#["))
-
-
-def _leading_comment(lines, limit=5):
-    out = []
-    for raw in lines[:40]:
-        m = re.match(r"\s*(?:--|#|//)\s?(.*)$", raw)
-        if m:
-            out.append(m.group(1).strip())
-            if len(out) >= limit:
-                break
-        elif out or raw.strip():
-            break
-    return " ".join(x for x in out if x)[:300]
+def _mapping_arg(args):
+    """映射注解的实参串 → 路径表达式。value=/path= 的命名参数认（produces 这些命名参数不是路径，别被第一个实参抢了）；
+    数组写法取第一个元素——Spring 把 {"/a", "/b"} 映射成两条路由，触发词记第一条，不裸拼成不存在的 /a/b。"""
+    m = re.search(r"(?:^|,)\s*(?:value|path)\s*=\s*(\{[^}]*\}|\"[^\"]*\"|[^,)]+)", args)
+    arg = (m.group(1) if m else args.split(",", 1)[0]).strip()
+    if arg.startswith("{"):
+        arg = arg[1:].split(",", 1)[0].strip()
+    return arg
 
 
 def feign_triggers(root, iface, graph, consts):
@@ -298,28 +277,16 @@ def feign_triggers(root, iface, graph, consts):
     imports = JAVA_IMPORT_RX.findall(text)
     out = {}
     for m in graph.members(iface):
-        block = " ".join(_annot_block(file_lines(root, iface.path), m, _lang_of(iface.path) or ""))
+        block = " ".join(_annot_block(file_lines(root, iface.path), m, lang_of(iface.path) or ""))
         hit = MAPPING_RX.search(block)
         if not hit:
             continue
-        arg = hit.group(2).split(",", 1)[0].strip()
+        arg = _mapping_arg(hit.group(2))
         path = _resolve(arg, consts, local, iface.path, imports) if arg else None
         out[m.name] = "%s %s" % (hit.group(1).upper(), path) if path is not None else hit.group(0)
     return out
 
 
-def usable(path, cfg, graph):
-    """这条路径算不算代码全集：不在忽略项与测试里，也不是索引标成的生成物。"""
-    return (not matches(path, list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE) and not matches(path, TEST_GLOBS)
-            and not (graph is not None and graph.is_generated(path)))
-
-
-def _globs(pat, f):
-    return any(glob_regex(p).match(f) for p in (pat if isinstance(pat, list) else [pat]))
-
-
-
-# ---------------------------------------------------------------- Feign 契约
 def usable(path, cfg, graph):
     """这条路径算不算代码全集：不在忽略项与测试里，也不是索引标成的生成物。"""
     return (not matches(path, list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE) and not matches(path, TEST_GLOBS)
@@ -344,6 +311,7 @@ def _extras(cfg, files):
     if not isinstance(raw, list):
         raise KwError("wiki.json 的 extra_entries 要是列表：%s" % json.dumps(raw, ensure_ascii=False)[:120])
     fset = set(files)
+    ig = list(cfg.get("ignore_globs", []))      # 被 ignore_globs 盖住的文件不进：用户明确忽略的代码不该靠点名绕回索引
     out = []
     for i, spec in enumerate(raw):
         def bad(why):
@@ -365,12 +333,14 @@ def _extras(cfg, files):
                 bad("的 file 要是非空字符串")
             if spec["file"] not in fset:
                 bad("的 file 指的 %s 不在代码全集里（不存在，或被 ignore_globs 忽略）" % spec["file"])
+            if matches(spec["file"], ig):
+                bad("的 file 指的 %s 被 ignore_globs 忽略——先从忽略项里放行，或换个文件" % spec["file"])
             out.append((spec, [spec["file"]]))
         else:
             pats = spec["glob"] if isinstance(spec["glob"], list) else [spec["glob"]]
             if not pats or not all(isinstance(p, str) and p for p in pats):
                 bad("的 glob 要是非空字符串或字符串列表")
-            out.append((spec, sorted(f for f in files if _globs(pats, f))))
+            out.append((spec, sorted(f for f in files if _globs(pats, f) and not matches(f, ig))))
     return out
 
 
@@ -394,26 +364,17 @@ def _as_page(n):
     return p
 
 
-IMPORT = re.compile(r"\s*import\s+(?:([\w$]+)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s*['\"]([^'\"]+)['\"]")
 LOCAL_IMPORT = re.compile(r"\bconst\s+([\w$]+)\s*=\s*(?:\(\)\s*=>\s*)?import\(\s*['\"]([^'\"]+)['\"]")
 
 
 def _import_spec(lines, sym):
-    """文件里标识符 sym 是从哪导入的：import 语句，或 `const X = () => import('…')`。"""
-    for ln in lines:
-        m = IMPORT.match(ln)
-        if m:
-            names = {m.group(1): m.group(3)}
-            for part in (m.group(2) or "").split(","):
-                w = part.split()
-                if w:
-                    names[w[2] if len(w) == 3 else w[0]] = m.group(3)
-            if sym in names:
-                return names[sym]
-        m = LOCAL_IMPORT.search(ln)
-        if m and m.group(1) == sym:
-            return m.group(2)
-    return None
+    """文件里标识符 sym 是从哪导入的：import 语句（多行、命名空间写法都认——IMPORT_RX 全文匹配），或 `const X = () => import('…')`。"""
+    text = "\n".join(lines)
+    names = _import_names(text)
+    if sym in names:
+        return names[sym]
+    m = next((m for m in LOCAL_IMPORT.finditer(text) if m.group(1) == sym), None)
+    return m.group(2) if m else None
 
 
 def _page_node(graph, path, sym=None):
@@ -460,12 +421,14 @@ def _page_imports(root, graph, files, pf):
     return _imports(root, files, pf) if pf and _page_node(graph, pf) is None else None
 
 
-def _page_handler(root, graph, files, path, r=None, route=None, here=False, base=None):
+def _page_handler(root, graph, files, path, r=None, route=None, here=False, base=None, pf=None):
     """页面路由 → 页面文件的根节点（按文件路径命名）。路由对象里的组件导入优先，其次索引给的边；
-    here：路由节点就在页面文件里（Nuxt、Next 的文件路由）；base：路由表里相对组件路径的起点目录。"""
+    here：路由节点就在页面文件里（Nuxt、Next 的文件路由）；base：路由表里相对组件路径的起点目录；
+    pf：调用方已解出的页面文件，传进来不重复解。"""
     n = None
     if graph is not None:
-        pf = _page_file(root, files, path, r, base)
+        if pf is None:
+            pf = _page_file(root, files, path, r, base)
         n = _page_node(graph, pf, r["sym"]) if pf else None
     if n is None and route is not None:
         calls = graph.calls.get(route.id, ())
@@ -539,7 +502,8 @@ def _abstract_member(graph, root, cls, m):
     if not 0 < m.start <= len(lines):
         return True
     head, depth = [], 0
-    for ch in "\n".join(lines[m.start - 1:m.end]):
+    # 字符串字面量里的括号不参与配平：注解串里一个落单的「(」会让深度回不到 0，头就吞进后面的成员
+    for ch in re.sub(r'"(?:[^"\\]|\\.)*"', "", "\n".join(lines[m.start - 1:m.end])):
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -565,11 +529,9 @@ def scan_entries(root, files, cfg, registry, graph):
     # 同一种语言可以有多个栈（前端路由与 BFF 路由都是 TS）：靠模块分——模块认出了哪些栈，入口就只记到它们名下；
     # 带清单文件却一个栈都没认出的模块（没登记的框架）不归任何栈；没有清单的目录不限。
     # 被挡下的候选入口记在 rejected 里，最后没有被别的栈记下的，随「疑似漏识别」点名，不悄悄消失
-    owners = {}
-    for st in registry:
-        for lang in st.get("languages", []):
-            owners.setdefault(lang, set()).add(st["id"])
-    claimed = {m.get("path", "."): set(m.get("stacks") or ()) for m in modules if isinstance(m, dict)}
+    # 路径字符串的模块与 dict 空列表同款：模块在清单里、一个栈都没认——它的候选入口被挡下并点名，不是整批放行
+    claimed = {m.get("path", ".") if isinstance(m, dict) else str(m): set(m.get("stacks") or ()) if isinstance(m, dict) else set()
+               for m in modules}
     scopes = {}
     fset = set(files)
     tables = _route_tables(root, files, cfg, graph, registry)
@@ -586,7 +548,12 @@ def scan_entries(root, files, cfg, registry, graph):
             specs[f] = set(IMPORT_SPEC.findall("\n".join(file_lines(root, f))))
         return any(spec == lib or spec.startswith(lib + "/") for lib in libs for spec in specs[f])
 
-    def need_import(ed, st, f):     # 接收者不限的兜底正则（.get("/x")）会撞上前端的接口封装（api.get("/users")）：只认导入了框架的文件
+    def need_import(ed, st, f):     # 兜底正则的框架归属：接收者不限的写法（.get("/x")）会撞上前端的接口封装（api.get("/users")），
+        # 只认导入了框架的文件（require_import）；反过来，导入了**别的**框架的文件（迁移期混栈、没自己清单的目录）不碰
+        # （imports_exclude）——不然 ts-fastify 的兜底正则把裸 Express 写法也各记一遍。fastify 插件文件不 import fastify
+        # （app 是参数），所以不能用 require_import 正向卡，只能反向排除
+        if ed.get("imports_exclude") and imports_lib(f, ed["imports_exclude"]):
+            return False
         return not ed.get("require_import") or imports_lib(f, st.get("imports", []))
 
     def stacks_of(path):
@@ -638,7 +605,7 @@ def scan_entries(root, files, cfg, registry, graph):
         for ed in st.get("entries", []):
             kind, src = ed.get("kind", "entry"), ed.get("source", "regex")
             rule = ed if src in ("regex",) else ed.get("fallback")
-            if graph is None and src in ("route", "annot", "decorator", "extends") and not rule:
+            if graph is None and src in ("route", "annot", "decorator", "extends", "feign", "override") and not rule:
                 skipped.append("%s/%s" % (st["id"], kind))
                 continue
             if src == "route" and (graph is not None or ed.get("table")):
@@ -655,18 +622,21 @@ def scan_entries(root, files, cfg, registry, graph):
                             rejected.append((st["id"], kind, n.path, n.start))   # 同一个模块认出的别的栈能解释这一行：归它
                             continue
                         here = tabs.get(n.path, {}).get(n.start - 1) or []
-                        r = next((x for x in here if x["imp"] or x["sym"]), here[0] if here else None)
+                        # 一行写多条路由时两个节点 n.start 相同：按路径对号，对不上再退旧行为（第一个带 imp/sym 的）
+                        r = next((x for x in here if x["full"] == n.name), None) or \
+                            next((x for x in here if x["imp"] or x["sym"]), here[0] if here else None)
                         if (ed.get("handler_path") and n.lang not in UI_LANGS and not r and not (who and st["id"] in who)
                                 and not matches(n.path, ed.get("route_file_glob", []))):
                             rejected.append((st["id"], kind, n.path, n.start))
                             continue      # 页面路由的栈不认领 .ts/.js 里的路由节点，除非路由表或兜底正则对得上那一行：
                                           # 那多半是没登记的后端框架（Hono、Express）的接口，不是页面
-                        h, cont = resolve_route_handler(root, graph, n)
                         label = ""
                         if ed.get("handler_path"):
                             h, cont = _page_handler(root, graph, fset, n.path, r, n, ed.get("file_route", False),
                                                     base=ed.get("component_base")), False
                             label = (r["title"] or r["name"] or "") if r else ""       # 路由自带的标题（meta.title）或路由名
+                        else:
+                            h, cont = resolve_route_handler(root, graph, n)
                         add(st, ed, kind, n.name, h, n.path, n.start, n.end, "codegraph:route", cont, label,
                             _page_imports(root, graph, fset, n.path) if (not h and ed.get("file_route") and n.lang in UI_LANGS) else None)
                         seen.setdefault(n.path, []).append((n.start, n.name))
@@ -674,15 +644,20 @@ def scan_entries(root, files, cfg, registry, graph):
                             page_files.add(h.path)
                 for f, tab in sorted(tabs.items()):     # 索引没有的（多半索引也没解析出组件）：路由表里读到的补上
                     for ln, lst in sorted(tab.items()):
-                        if any(a == ln + 1 for a, _ in seen.get(f, [])):   # 索引的路由节点就落在 path 那一行
-                            continue
+                        near = [nm for a, nm in seen.get(f, []) if a == ln + 1]   # 索引的路由节点就落在 path 那一行
+                        if near:
+                            if len(lst) == 1:           # 一行一条：整行算索引已收
+                                continue
+                            lst = [x for x in lst if x["full"] not in near]   # 一行多条：按路径对号，索引收走的不重复，其余照补
+                            if not lst:
+                                continue
                         seen.setdefault(f, []).extend((ln + 1, x["full"]) for x in lst)
                         for r in lst:
                             if r["imp"] or r["sym"]:  # 只有 component 的才是入口：纯跳转的、只用来分组的（没有 component）不算
                                 pf = _page_file(root, fset, f, r, ed.get("component_base"))
                                 if pf:
                                     page_files.add(pf)
-                                add(st, ed, kind, r["full"], _page_handler(root, graph, fset, f, r, base=ed.get("component_base")),
+                                add(st, ed, kind, r["full"], _page_handler(root, graph, fset, f, r, base=ed.get("component_base"), pf=pf),
                                     f, ln + 1, ln + 1, "table", False, r["title"] or r["name"] or "",
                                     _page_imports(root, graph, fset, pf))
                 if rule:                # 索引会漏个别路由（如某些装饰器写法）：用兜底正则补，同文件 ±3 行内已有的不重复
@@ -702,8 +677,14 @@ def scan_entries(root, files, cfg, registry, graph):
                             trig = _fmt_trigger(rule.get("trigger", "{line}"), m, line, f)
                             by_path = "{m" in rule.get("trigger", "{line}") or "{u" in rule.get("trigger", "{line}")
                             if m and not any(abs(a - i - 1) <= tol and (a == i + 1 or not by_path or nm == trig) for a, nm in near):
-                                h = graph.enclosing(f, i + 1, FUNC_KINDS) if graph is not None else None
-                                add(st, ed, kind, trig, h, f, i + 1, h.end if h else i + 1, "regex")
+                                # 与索引臂同一个口径找处理函数：索引没这个节点（它漏了），造一个最小的给它
+                                if graph is not None:
+                                    rt = N()
+                                    rt.id, rt.path, rt.start = "%s:%d" % (f, i + 1), f, i + 1
+                                    h, cont = resolve_route_handler(root, graph, rt)
+                                else:
+                                    h, cont = None, False
+                                add(st, ed, kind, trig, h, f, i + 1, h.end if h else i + 1, "regex", cont)
             elif src == "decorator" and graph is not None:
                 names = set(ed.get("decorators", []))
                 for n in graph.nodes.values():
@@ -717,7 +698,7 @@ def scan_entries(root, files, cfg, registry, graph):
                 kinds = set(ed.get("node_kinds", list(FUNC_KINDS)))
                 for ref, lst in sorted(annotated_nodes(graph, ed.get("annotations", [])).items()):
                     for n in lst:
-                        if n.kind in kinds and (not langs or n.lang in langs) and usable(n.path, cfg, graph):
+                        if n.kind in kinds and n.lang in langs and usable(n.path, cfg, graph):
                             # 触发词带注解参数（@Scheduled 的时间表达式是定时入口最要紧的信息）；太长的只留名字
                             text = annot_text(root, n, ref)
                             add(st, ed, kind, "@" + (text if len(text) <= ANNOT_TRIGGER_CAP else ref), n, n.path,
@@ -758,15 +739,19 @@ def scan_entries(root, files, cfg, registry, graph):
                         if p is None or p.id in seen or len(chain) > 30:
                             continue
                         seen.add(p.id)
+                        if p.kind == "interface" and _is_feign(root, p.path):
+                            continue          # 契约祖先归 feign 入口收（http_route 记在实现类上），不算监听器覆写
                         chain.append(p)
                         stack.extend(graph.extends.get(p.id, ()))
                     hit = next((p for p in chain if rx.search(p.name)), None)
                     if hit is None:
                         continue
                     names = {m.name for p in chain for m in graph.members(p) if _abstract_member(graph, root, p, m)}
+                    deco_of = decorates_of(graph)   # Java 注解在 unresolved_refs(decorates) 里，节点的 deco 列表收不到
                     for m in graph.members(c):
                         # 挂着路由注解的方法是 HTTP 入口（http_route 那条已收），不再记成监听器
-                        if m.name in names and not any(d.endswith("Mapping") for d in m.deco):
+                        if m.name in names and not (any(d.endswith("Mapping") for d in m.deco)
+                                                    or any(d.endswith("Mapping") for d in deco_of.get(m.id, ()))):
                             add(st, ed, kind, "%s %s" % (hit.name, m.name), m, m.path, m.start, m.end,
                                 "codegraph:override")
             elif src == "extends" and graph is not None:
@@ -816,6 +801,8 @@ def scan_entries(root, files, cfg, registry, graph):
                 for f in files:
                     if not _globs(rule["file_glob"], f) or not usable(f, cfg, graph) or not need_import(ed, st, f):
                         continue
+                    if kind == "http_route" and _is_feign(root, f):
+                        continue              # 兜底模式同守卫：契约接口上的映射注解不是服务端路由
                     for i, line in enumerate(file_lines(root, f)):
                         m = None if _is_comment(line) else rx.search(line)
                         if not m:
@@ -950,7 +937,9 @@ def _suspects(root, files, registry, cfg, graph, groups):
 
 
 def diff_entries(old, new):
-    """与上次比较。只动行号算 moved，其余算 changed。"""
+    """与上次比较。只动行号算 moved，其余算 changed——来源（codegraph 还是兜底正则）、容器、直接依赖变了也算：
+    索引降级重扫时不报 0 变化，让人误以为降级没代价。handler_id 不算：它是含行号的内容哈希，
+    代码挪一行它必跟着变，算进去的话 moved 信号就没了。"""
     def flat(doc):
         return {e["id"]: e for g in doc.get("groups", []) for e in g["entries"]}
     o, n = flat(old), flat(new)
@@ -959,7 +948,8 @@ def diff_entries(old, new):
     changed, moved = [], []
     for k in sorted(set(o) & set(n)):
         a, b = o[k], n[k]
-        if any(a.get(f) != b.get(f) for f in ("trigger", "title", "handler", "signature", "has_doc", "file")):
+        if any(a.get(f) != b.get(f) for f in ("trigger", "title", "handler", "signature", "has_doc",
+                                              "file", "source", "container", "imports")):
             changed.append(k)
         elif (a.get("line"), a.get("end_line")) != (b.get("line"), b.get("end_line")):
             moved.append(k)
@@ -970,6 +960,8 @@ def diff_entries(old, new):
 
 
 def cmd_entries(args):
+    if args.json and args.write:             # --json 先于一切落盘返回：不拦的话打出 JSON、退出码 0，却一个字不写
+        raise KwError("--json 只输出结果、不落盘：要写就去掉 --json")
     root, files, cfg, registry, graph = open_context(args)
     groups, suspects, skipped = scan_entries(root, files, cfg, registry, graph)
     groups, multi = apply_register_prefixes(root, files, registry, groups)

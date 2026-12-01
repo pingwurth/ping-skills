@@ -293,6 +293,12 @@ def stack_exts(registry):
     return {st["id"]: {e.lower() for e in st.get("entry_exts", [])} for st in registry}
 
 
+def _sits_out(f, usable):
+    """不参与认角色的文件：被忽略的、生成物、测试、package-info。"""
+    return (f not in usable or matches(f, TEST_GLOBS) or matches(f, TEST_CASE_GLOBS)
+            or f.rsplit("/", 1)[-1] in _SKIP_FILES)
+
+
 def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
     """文件按「模块 → 该模块的栈 → 角色顺序」归位，一个文件只归第一个认它的角色
     （用户点名的角色带 overlap 时例外：coexist 两处都记，preempt 抢先认）。
@@ -310,8 +316,7 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
     roles_of, exts_in, members, unroled, skipped, overlap = {}, {}, {}, {}, {}, {}
     for f in sorted(files):
         lang = lang_of(f)
-        if (f not in usable or lang is None or matches(f, TEST_GLOBS) or matches(f, TEST_CASE_GLOBS)
-                or f.rsplit("/", 1)[-1] in _SKIP_FILES):
+        if lang is None or _sits_out(f, usable):      # 引擎没有登记器的语言（.sql、.proto……）在这一关放下：unsupported_files 单列
             continue
         module = module_of(f, mods)
         if module not in roles_of:        # 几个栈都定义了的角色（page）：排在前面的栈说了算
@@ -349,6 +354,19 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
         elif roles_of[module]:
             unroled.setdefault(module, {}).setdefault(rel_dir(f, module), []).append(f)
     return members, unroled, skipped, overlap
+
+
+def unsupported_files(files, usable, mods, exts_of):
+    """出不了模板的源文件 → {模块: {扩展名: 个数}}：本仓库认出的栈声称认这种扩展名，模板引擎却没有它的登记器
+    （.sql、.proto……不在 SKELETON_LANG 里）。assign_roles 在 lang is None 那一关把它们放下了——不进角色、不进「没归角色」、
+    也不进「没参与」，三个桶都看不见；登记表认 sql-migration / proto，补 stacks/*.json 这张药方治不了它，所以单列一栏。"""
+    known, out = set().union(*exts_of.values()), {}
+    for f in sorted(files):
+        name = f.rsplit("/", 1)[-1]
+        ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext in known and lang_of(f) is None and not _sits_out(f, usable):
+            out.setdefault(module_of(f, mods), Counter())[ext] += 1
+    return out
 
 
 # ---------------------------------------------------------------- 选代表

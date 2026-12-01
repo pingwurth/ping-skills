@@ -46,7 +46,8 @@ def _link(page, target, text=None, line=None):
     url = md_path(os.path.relpath(target, base))
     if line:
         url += "#L%d" % line
-    return "[%s](%s)" % (text or target.rsplit("/", 1)[-1], url)
+    t = text or target.rsplit("/", 1)[-1]
+    return "[%s](%s)" % (t.replace("[", "\\[").replace("]", "\\]"), url)   # 文本侧也要转义：Next 的 app/[slug] 这类组名
 
 
 # 一个文件是不是测试文件与入口无关：各索引页共用一份缓存（每页会被几千条调用边问到）
@@ -58,9 +59,13 @@ def first_para(doc, maxlen=220):
     para = " ".join(doc.split("\n\n")[0].split())
     para = re.sub(r"\{@\w+\s+([^}]*)\}", r"\1", para)      # {@link X} → X
     para = re.sub(r"<[^>]+>", "", para)                     # 去掉 javadoc 的 HTML 标签
+    m = re.search(r"\s@[A-Za-z]\w+", para)                  # 块标签（@param/@return…）：描述与标签之间没空行时也从这里截掉
+    para = para[:m.start()] if m else para
     para = " ".join(re.sub(r"[\-─━=═_]{3,}", "—", para).split())
-    # 中日韩字符一个顶两个：按字母数卡 6 个，短的中文说明（「订单页。」）会被整句滤掉
-    if sum(2 if ord(ch) > 0x2E7F else 1 for ch in re.sub(r"[\W_]+", "", para)) < 6:
+    # 中日韩字符一个顶两个：按字母数卡 6 个，短的中文说明（「订单页。」）会被整句滤掉。
+    # 假名（0x3040–0x30FF）与谚文（0xAC00–0xD7AF）落在阈值之下，一并算 2
+    wide = lambda ch: ord(ch) > 0x2E7F or 0x3040 <= ord(ch) <= 0x30FF or 0xAC00 <= ord(ch) <= 0xD7AF
+    if sum(2 if wide(ch) else 1 for ch in re.sub(r"[\W_]+", "", para)) < 6:
         return ""
     return para if len(para) <= maxlen else para[:maxlen - 1] + "…"
 
@@ -70,9 +75,9 @@ def openapi_index(root, files):
     idx = {}
     for f in files:
         base = f.rsplit("/", 1)[-1]
-        if not f.endswith((".yaml", ".yml")):
+        if not f.lower().endswith((".yaml", ".yml")):
             continue
-        if not (re.search(r"(openapi|swagger)", base) or "/openapi/" in f):
+        if not (re.search(r"(?i)(openapi|swagger)", base) or "/openapi/" in f.lower()):
             continue
         paths_indent = path_indent = None
         cur_path = cur_method = None
@@ -108,7 +113,7 @@ def openapi_index(root, files):
 
 
 def proto_rpc_index(root, files):
-    """(service, rpc) → [(文件, 行)]。"""
+    """(service, rpc) → [(文件, 行, proto 里声明的 rpc 原名)]。键按小写对齐。"""
     idx = {}
     for f in files:
         if not f.endswith(".proto"):
@@ -123,8 +128,8 @@ def proto_rpc_index(root, files):
             if svc:
                 m = re.match(r"rpc\s+(\w+)\s*\(", s)
                 if m:
-                    # rpc 在 proto 里多是大驼峰，实现方法是小驼峰：按小写对齐
-                    idx.setdefault((svc, m.group(1).lower()), []).append((f, i + 1))
+                    # rpc 在 proto 里多是大驼峰，实现方法是小驼峰：键按小写对齐，值里留着原名给页面打印
+                    idx.setdefault((svc, m.group(1).lower()), []).append((f, i + 1, m.group(1)))
                 elif s == "}" and not raw[:1].isspace():
                     svc = None      # 只认顶格的 }：块式 rpc（带 option）自己的收尾是缩进的，不能把 service 关掉
     return idx
@@ -150,14 +155,16 @@ def build_page(root, group, graph, cfg, ctx):
     es = group["entries"]
     page = group["page"]
     depth = call_depth(cfg)
-    L = ["---", "kind: entry_group", "stack: %s" % group["stack"],
+    L = ["---", "kind: entry_group", "stack: %s" % json.dumps(group["stack"], ensure_ascii=False),
          "group: %s" % json.dumps(group["group"], ensure_ascii=False),
          "module: %s" % json.dumps(group["module"], ensure_ascii=False)]
     if group.get("tier"):
-        L.append("tier: %s" % group["tier"])
+        L.append("tier: %s" % json.dumps(group["tier"], ensure_ascii=False))
     L += ["generated_by: kw %s" % KW_VERSION, "---", ""]
-    cls = next((graph.enclosing_class(graph.nodes[e["handler_id"]]) for e in es
-                if e["handler_id"] and e["handler_id"] in graph.nodes), None) if graph is not None else None
+    # 类上的 @Tag 只在全组同一个类时出横幅：组里跨多个类时第一个类的分组对整组失真
+    clss = {graph.enclosing_class(graph.nodes[e["handler_id"]]) for e in es
+            if e["handler_id"] and e["handler_id"] in graph.nodes} - {None}
+    cls = next(iter(clss)) if len(clss) == 1 else None
     tag = tag_of(root, cls) if cls is not None else ""
     L += ["# %s" % (group.get("title") or group["group_name"]), ""]
     if tag:          # 类上的 @Tag：芋道写「管理后台 - 用户」这类接口分组
@@ -168,7 +175,9 @@ def build_page(root, group, graph, cfg, ctx):
           "|---|---|---|---|" if titled else "|---|---|---|"]
     for e in es:
         name = e["file"].rsplit("/", 1)[-1]
-        loc = _link(page, e["file"], "%s:L%d" % (name, e["line"]), e["line"])
+        # 索引过期时会指到已经不存在的文件：这里也不给链接（与调用链的过滤同口径）
+        loc = (_link(page, e["file"], "%s:L%d" % (name, e["line"]), e["line"])
+               if not ctx.get("files") or e["file"] in ctx["files"] else "%s:L%d" % (name, e["line"]))
         if e["container"]:
             sig = "%s（容器函数）" % code(e["handler"])
         elif e["handler"] and e["signature"]:
@@ -198,29 +207,40 @@ def build_page(root, group, graph, cfg, ctx):
         reach = {k: v for k, v in reach.items() if graph.nodes[k].path in ctx["files"]}
     live = (lambda ids: [i for i in ids if graph.nodes[i].path in ctx["files"]]) if ctx.get("files") else (lambda ids: ids)
     own_files = set(group["files"])
-    loose = [(e, e["imports"]) for e in es if not e["handler_id"] and e.get("imports")]
+    loose = [(e, [q for q in e["imports"] if not ctx.get("files") or q in ctx["files"]])
+             for e in es if not e["handler_id"] and e.get("imports")]
+    loose = [(e, ims) for e, ims in loose if ims]
     if loose:        # 索引没解析出这个文件：没有调用链，至少给出按导入串找到的直接依赖
         L += ["", "## 直接依赖（索引没解析出处理函数，按导入串找的）", ""]
         for e, ims in loose:
-            L.append("- %s：%s" % (code(e["trigger"]), "、".join(_link(page, q, q.rsplit("/", 1)[-1]) for q in ims[:20])))
+            more = "（另 %d 个）" % (len(ims) - 20) if len(ims) > 20 else ""
+            L.append("- %s：%s%s" % (code(e["trigger"]),
+                     "、".join(_link(page, q, q.rsplit("/", 1)[-1]) for q in ims[:20]), more))
     if seeds:
         L += ["", "## 调用链", ""]
-        if any(e["container"] for e in es):
-            L.append("入口落在容器函数 %s 体内（回调没有被索引）：调用链按文件级计算，是本文件全部入口的并集。"
-                     % code(es[[e["container"] for e in es].index(True)]["handler"]))
+        conts = {e["handler"] for e in es if e["container"]}
+        if conts:
+            # 全组同一个容器函数才点名：跨多个容器时第一个的名字对整组失真
+            who = code(next(iter(conts))) if len(conts) == 1 else "多个容器函数"
+            L.append("入口落在容器函数 %s 体内（回调没有被索引）：调用链按文件级计算，是本文件全部入口的并集。" % who)
             L.append("")
         weak_shown = set()          # 「待核」里已经列出的文件：篇末的「另有 N 个」只该数没列出来的
         for e in es:
             if e["container"] or not e["handler_id"]:
                 continue
-            rows = _by_file(graph, live(graph.closure([e["handler_id"]], 1)), 6)[:8]
+            all_rows = _by_file(graph, live(graph.closure([e["handler_id"]], 1)), 6)
+            rows = all_rows[:8]
             L.append("### %s → %s" % (code(e["trigger"]), code(e["handler"])))
             L.append("")
-            if not rows:
+            if e["handler_id"] not in graph.nodes:
+                L.append("- 索引重建过、节点 id 变了：重跑 kw.py entries --write 跟上")
+            elif not rows:
                 L.append("- 直接被调用方：索引里没有解析出调用")
             for p, cnt, names, more in rows:
                 tag = "同文件" if p in own_files else _link(page, p, p.rsplit("/", 1)[-1])
                 L.append("- %s：%s%s" % (tag, "、".join(names), "（另 %d 个）" % more if more > 0 else ""))
+            if len(all_rows) > 8:
+                L.append("- … 另 %d 个文件" % (len(all_rows) - 8))
             guessed = _by_file(graph, live(list(graph.calls_weak.get(e["handler_id"], ()))), 4)[:4]
             if guessed:      # 索引按名字连过来的同名方法：不混进上面的清单，单独点出来让人核
                 weak_shown |= {p for p, _, _, _ in guessed}
@@ -237,19 +257,20 @@ def build_page(root, group, graph, cfg, ctx):
                 tag = "同文件" if p in own_files else _link(page, p, p.rsplit("/", 1)[-1])
                 L.append("- %s：%s%s" % (tag, "、".join(names), "（另 %d 个）" % more if more > 0 else ""))
             L.append("")
-        deeper = {nid: d for nid, d in reach.items() if d >= 2}
-        rows = _by_file(graph, deeper, 4)
-        L.append("深层可达（L2–L%d，共 %d 个符号、%d 个文件）：" % (depth, len(deeper), len(rows)))
-        L.append("")
-        for p, cnt, names, more in rows[:60]:
-            L.append("- %s：%d 个符号（%s%s）" % (_link(page, p, p.rsplit("/", 1)[-1]), cnt, "、".join(names),
-                                                 "…" if more else ""))
-        if len(rows) > 60:
-            L.append("- … 另 %d 个文件" % (len(rows) - 60))
-        loose_n = len({t for nid in list(reach) + seeds for t in graph.calls_weak.get(nid, ())
-                       if t in graph.nodes and graph.nodes[t].path not in weak_shown})
-        if loose_n:
-            L.append("- 另有 %d 个按名字推断的符号没有列进来（入口直连的在各入口下面的「待核」，更深层符号上的没有展开）" % loose_n)
+        if depth >= 2:      # call_depth 手改成 1 时不输出「L2–L1」的空壳标题
+            deeper = {nid: d for nid, d in reach.items() if d >= 2}
+            rows = _by_file(graph, deeper, 4)
+            L.append("深层可达（L2–L%d，共 %d 个符号、%d 个文件）：" % (depth, len(deeper), len(rows)))
+            L.append("")
+            for p, cnt, names, more in rows[:60]:
+                L.append("- %s：%d 个符号（%s%s）" % (_link(page, p, p.rsplit("/", 1)[-1]), cnt, "、".join(names),
+                                                     "…" if more else ""))
+            if len(rows) > 60:
+                L.append("- … 另 %d 个文件" % (len(rows) - 60))
+            loose_n = len({t for nid in list(reach) + seeds for t in graph.calls_weak.get(nid, ())
+                           if graph.nodes[t].path not in weak_shown})   # 边的端点由加载层保证存在
+            if loose_n:
+                L.append("- 另有 %d 个按名字推断的符号没有列进来（入口直连的在各入口下面的「待核」，更深层符号上的没有展开）" % loose_n)
     else:
         L += ["", "## 调用链", ""]
         L.append("（%s 是文件/契约型入口，没有处理函数。）" % code(es[0]["kind"]) if not loose
@@ -267,22 +288,25 @@ def build_page(root, group, graph, cfg, ctx):
     top = sorted(own_files)[0].split("/", 1)[0] if own_files else ""
     near = [nid for nid in list(reach) + seeds if nid in graph.nodes and graph.nodes[nid].path in own_files]
     near += [t for nid in seeds for t in graph.calls.get(nid, ())      # 同一个工程里的直接被调方：只调了它的测试也算（service 的测试）
-             if t in graph.nodes and graph.nodes[t].path.split("/", 1)[0] == top and graph.nodes[t].path not in own_files]
+             if graph.nodes[t].path.split("/", 1)[0] == top and graph.nodes[t].path not in own_files]
     for nid in near:                 # 只算调到本文件代码（或同工程的直接被调方）的测试：公共符号（success、convertList）谁都用，
-        for src in graph.callers.get(nid, ()):   # 按它们连过来的测试跟这一页无关
-            sp = graph.nodes[src].path if src in graph.nodes else ""
-            if sp and sp not in own_files and is_test(sp) and (not ctx.get("files") or sp in ctx["files"]):
+        for src in graph.callers.get(nid, ()):   # 按它们连过来的测试跟这一页无关；边的端点由加载层保证存在
+            sp = graph.nodes[src].path
+            if sp not in own_files and is_test(sp) and (not ctx.get("files") or sp in ctx["files"]):
                 tests.setdefault(sp, set()).add(nid)
     for h in seeds:                      # 实例化了入口所在类的测试也算
-        cls = graph.enclosing_class(graph.nodes[h]) if h in graph.nodes else None
+        cls = graph.enclosing_class(graph.nodes[h]) if h in graph.nodes else None   # seeds 可能过期，这个守卫要留
         for src in graph.instantiates.get(cls.id, ()) if cls is not None else ():
-            sp = graph.nodes[src].path if src in graph.nodes else ""
-            if sp and sp not in own_files and is_test(sp) and (not ctx.get("files") or sp in ctx["files"]):
+            sp = graph.nodes[src].path
+            if sp not in own_files and is_test(sp) and (not ctx.get("files") or sp in ctx["files"]):
                 tests.setdefault(sp, set()).add(cls.id)
     if tests:
         L += ["", "## 测试", "", "调用边能到达上述符号的测试文件：", ""]
-        for p in sorted(tests, key=lambda x: (-len(tests[x]), x))[:15]:
+        trows = sorted(tests, key=lambda x: (-len(tests[x]), x))
+        for p in trows[:15]:
             L.append("- %s（到达 %d 个符号）" % (_link(page, p, p.rsplit("/", 1)[-1]), len(tests[p])))
+        if len(trows) > 15:
+            L.append("- … 另 %d 个测试文件" % (len(trows) - 15))
 
     if ctx["openapi"] or ctx["proto"]:
         rows = []
@@ -293,8 +317,8 @@ def build_page(root, group, graph, cfg, ctx):
                     rows.append((e["trigger"], "OpenAPI `%s`" % op, _link(page, f, f.rsplit("/", 1)[-1], ln)))
             m = re.match(r"grpc\s+(\w+)\.(\w+)$", e["trigger"])
             if m and (m.group(1), m.group(2).lower()) in ctx["proto"]:
-                for f, ln in ctx["proto"][(m.group(1), m.group(2).lower())]:
-                    rows.append((e["trigger"], "proto `rpc %s`" % e["handler"].rsplit("::", 1)[-1], _link(page, f, f.rsplit("/", 1)[-1], ln)))
+                for f, ln, rpc in ctx["proto"][(m.group(1), m.group(2).lower())]:
+                    rows.append((e["trigger"], "proto `rpc %s`" % rpc, _link(page, f, f.rsplit("/", 1)[-1], ln)))
         if rows:
             L += ["", "## 契约", "", "| 入口 | 契约 | 位置 |", "|---|---|---|"]
             for a, b, c in rows:
@@ -310,11 +334,13 @@ def build_page(root, group, graph, cfg, ctx):
         L += ["", "## 关联页", ""]
         for c in callees[:30]:
             L.append("- 被它调用：%s" % _link(page, c["page"], c["group_name"]))
+        if len(callees) > 30:
+            L.append("- … 另 %d 页" % (len(callees) - 30))
         for c in siblings[:12]:
             t = c["title"]
-            if "/" in t:            # 只从最后一段里去扩展名：目录名里的点（v2.0/orders）不是扩展名
-                head, _, last = t.rpartition("/")
-                t = head + "/" + last.rsplit(".", 1)[0] if "." in last else t
+            head, _, last = t.rpartition("/")    # 只从最后一段里去扩展名：目录名里的点（v2.0/orders）不是扩展名；根级模块同样去
+            last = last.rsplit(".", 1)[0] if "." in last else last
+            t = (head + "/" + last) if head else last
             L.append("- 同模块：%s" % _link(page, c["page"], t))
         # 不写「另有 N 页」：那个数随模块里页的增删而变，多一页整个模块的页都要跟着改写（大仓库里一次 300 多页）
     L.append("")
@@ -330,8 +356,9 @@ def cmd_pages(args):
     if graph is None:
         raise IndexUnavailable("没有可用的 CodeGraph 索引：索引页要靠它算调用链。先运行 codegraph init -y")
     cfiles = [f for f in files if usable(f, cfg, graph)]   # 契约索引过可用性闸：被忽略或生成的 spec 不再产重复的契约行
+    # git --cached 里有、工作区已删（未提交的 rm）的文件不算在：页面不给这种路径出链接
     ctx = {"openapi": openapi_index(root, cfiles), "proto": proto_rpc_index(root, cfiles), "pages": {}, "by_handler": {},
-           "files": set(files)}
+           "files": {f for f in files if (root / f).exists()}}
     for g in groups:
         ctx["pages"][g["id"]] = g
         ctx["by_handler"][g["id"]] = {"handler_ids": {e["handler_id"] for e in g["entries"] if e["handler_id"]}}
@@ -344,6 +371,10 @@ def cmd_pages(args):
     if outside:
         raise KwError("索引页路径越出 %s：%s（%s 里的 page 被手改过，先运行 kw.py entries --write 重生成）" % (
             ENTRIES_DIR, "、".join(outside[:3]), ENTRIES_NAME))
+    if (not groups and args.write and (root / ENTRIES_DIR).exists()
+            and any((root / ENTRIES_DIR).rglob("*.md"))):
+        # 形状合法的空 groups 也会走到删除循环：那会把现有索引页全删掉还退出 0，这里拦下
+        raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
     for g in groups:
         text = build_page(root, g, graph, cfg, ctx)
         sizes.append(text.count("\n"))

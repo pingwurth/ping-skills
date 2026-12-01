@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.4"
+KW_VERSION = "0.3.7"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -344,7 +344,7 @@ def load_config(root):
     def bad(key, want):
         raise KwError("%s 的 %s 要是%s，现在是 %s" % (CONFIG_NAME, key, want, shown(cfg.get(key))))
 
-    for key in ("ignore_globs", "stacks"):
+    for key in ("ignore_globs", "stacks", "suspect_ignore"):
         if key in cfg and not _strs(cfg[key]):
             bad(key, "字符串列表（如 [\"**/Modal.tsx\"]）")
     mods = cfg.get("modules", [])
@@ -352,6 +352,11 @@ def load_config(root):
             (isinstance(m, str) and m) or (isinstance(m, dict) and isinstance(m.get("path", "."), str)
                                            and ("stacks" not in m or _strs(m["stacks"]))) for m in mods):
         bad("modules", "列表（每项是 {\"path\", \"stacks\"} 或路径字符串）")
+    for i, m in enumerate(mods):   # 手写成 "svc/" 或 "" 的归一：下游拿模块路径当字典键、按「路径长度 + 1」切模块相对路径，带尾斜杠就对不上
+        if isinstance(m, dict):
+            m["path"] = m.get("path", ".").rstrip("/") or "."
+        else:
+            mods[i] = m.rstrip("/") or "."
     for key in ("roles", "extra_entries"):      # 里面的每一项由用到的命令自己细查（说得出第几条错在哪）
         if key in cfg and not isinstance(cfg[key], list):
             bad(key, "列表")

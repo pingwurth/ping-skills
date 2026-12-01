@@ -105,6 +105,7 @@
       "kind": "http_route",
       "source": "route",
       "group_by": "file",
+      "imports_exclude": ["express", "hono", "koa", "@koa/router"],
       "fallback": {
         "file_glob": "**/src/**/*.ts",
         "pattern": "\\b(app|scope|server|router|fastify)\\.(get|post|put|patch|delete|route)\\(\\s*[\"'`]([^\"'`]+)[\"'`]",

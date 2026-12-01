@@ -40,7 +40,7 @@ def pending_findings(root, ids, present):
     """发现还没记进问题清单的卡片 → 排序后的 id 列表。
 
     清单里一行「待补」没换成真话（或者问题一格是空的）就算没记；清单还不存在时，盘上已有的卡全算。
-    `present` 是盘上已有的卡的 id。清单不是 UTF-8 时同样报「读不了」：宽容解码会把「（待补）」变成替换符，
+    `present` 是盖过戳且卡还在的卡的 id（两个调用方 cards_summary 与 cmd_cards 传的都是这个口径）。清单不是 UTF-8 时同样报「读不了」：宽容解码会把「（待补）」变成替换符，
     没填的行就被当成已填，只读的 `cards` 与体检会给出「没事」的假结论，而 `--write` 又拒写——两条读路径得一致。"""
     path = Path(root) / FINDINGS_NAME
     if not path.exists():

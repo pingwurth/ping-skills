@@ -11,7 +11,6 @@ from pathlib import Path
 
 from .codegraph import open_graph
 from .roles import assign_roles, load_roles, stack_exts
-from .routes import loose_json
 from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_HOME, KW_VERSION, KwError,
     MANIFEST_NAMES, detect_host, glob_regex, lang_of, load_config, matches, module_of, read_text, repo_files,
     stable_json, write_if_changed,)
@@ -44,6 +43,64 @@ def _norm_globs(d, where):
                           % (where, k, json.dumps(d[k], ensure_ascii=False)[:120]))
 
 
+def _norm_rules(d):
+    """手写的识别规则形状不对给一句话（与 _norm_globs 同一口径）：detect_stacks 直接取下标、编译正则，
+    缺了 file、正则写错的话是 KeyError / re.error 的裸堆栈。"""
+    where = "stacks/%s.json 的 " % d["id"]
+    shown = lambda v: json.dumps(v, ensure_ascii=False)[:120]     # noqa: E731
+
+    def checked(what, rx):
+        try:
+            re.compile(rx)
+        except re.error as e:
+            raise KwError("%s%s的正则写错了（%s）：%s" % (where, what, e, rx))
+
+    rules = d.get("detect", [])
+    if not isinstance(rules, list):
+        raise KwError("%sdetect 要是规则列表（每条 {\"file\": glob, \"contains\": 正则}），现在是 %s" % (where, shown(rules)))
+    for i, rule in enumerate(rules):
+        if (not isinstance(rule, dict) or not isinstance(rule.get("file"), str) or not rule["file"]
+                or not isinstance(rule.get("contains") or "", str)):
+            raise KwError("%sdetect 第 %d 条要是 {\"file\": glob[, \"contains\": 正则]}，现在是 %s" % (where, i + 1, shown(rule)))
+        if rule.get("contains"):
+            checked("detect 第 %d 条的 contains " % (i + 1), rule["contains"])
+    for key in ("detect_any_file", "code_detect", "entry_exts", "code_exts"):
+        val = d.get(key, [])
+        if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+            raise KwError("%s%s 要是字符串列表，现在是 %s" % (where, key, shown(val)))
+        for x in (val if key == "code_detect" else []):       # 这一个的每一项是正则；其余是 glob，写错了只是匹配不上，不会崩
+            checked(key + " ", x)
+
+
+def _norm_lists(d, where, keys):
+    """非 glob 的列表键与 glob 同一口径：写成单个字符串也认；别的形状给一句话——
+    不归的话字符串被逐字符迭代（annotations: "Scheduled" 成了 ['S','c',…]），整类入口静默归零还不知道。"""
+    for k in keys:
+        if k not in d:
+            continue
+        if isinstance(d[k], str):
+            d[k] = [d[k]]
+        elif not isinstance(d[k], list) or not all(isinstance(x, str) and x for x in d[k]):
+            raise KwError("%s 的 %s 要是字符串（或字符串列表），现在是 %s"
+                          % (where, k, json.dumps(d[k], ensure_ascii=False)[:120]))
+
+
+def _check_fallback(st_id, ed):
+    """fallback 是工具请用户手补的部分（「补 stacks/*.json，重跑」）：缺 pattern / file_glob、拼错键名的话，
+    扫的时候是 KeyError / TypeError 裸堆栈——读进来就校验，坏了给一句话。"""
+    fb = ed.get("fallback")
+    fg = fb.get("file_glob") if isinstance(fb, dict) else None
+    where = "stacks/%s.json 的 %s 的 fallback" % (st_id, ed.get("kind", ""))
+    if (not isinstance(fb, dict) or not isinstance(fb.get("pattern"), str) or not fb["pattern"]
+            or not (isinstance(fg, str) and fg or isinstance(fg, list) and all(isinstance(g, str) and g for g in fg))):
+        raise KwError("%s要是 {\"pattern\": 正则, \"file_glob\": glob[, \"trigger\": …]}，现在是 %s"
+                      % (where, json.dumps(fb, ensure_ascii=False)[:120]))
+    try:
+        re.compile(fb["pattern"])
+    except re.error as e:
+        raise KwError("%s 的正则写错了（%s）：%s" % (where, e, fb["pattern"]))
+
+
 def load_registry(only=None):
     out = []
     for p in sorted((KW_HOME / "stacks").glob("*.json")):
@@ -53,9 +110,21 @@ def load_registry(only=None):
             continue
         if isinstance(d, dict) and d.get("id"):
             _norm_globs(d, d["id"])
+            _norm_rules(d)
+            _norm_lists(d, "stacks/%s.json" % d["id"], ("imports", "languages"))
+            n_route = 0
             for ed in d.get("entries", []) if isinstance(d.get("entries"), list) else []:
                 if isinstance(ed, dict):
                     _norm_globs(ed, "%s 的 %s" % (d["id"], ed.get("kind", "")))
+                    _norm_lists(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")),
+                                ("imports_exclude", "node_kinds", "annotations", "decorators", "ext"))
+                    if ed.get("fallback") is not None:
+                        _check_fallback(d["id"], ed)
+                    if ed.get("source") == "route":
+                        n_route += 1
+            if n_route > 1:      # 第二条的路由表与兜底正则会静默盖掉第一条（一个赢在前、一个赢在后），没有任何报错
+                raise KwError("stacks/%s.json 的 entries 里 source:\"route\" 的入口至多一条——要覆盖别的路由写法，"
+                              "把 table_glob / fallback 并进那一条；两条的话第二条的路由表永远不被读" % d["id"])
             out.append(d)
     if only:
         want = set(only)
@@ -100,12 +169,18 @@ def detect_generator_output(files, root):
                       if l.strip() and not l.startswith("#")} & known
         except (OSError, ValueError):
             continue
-        for d in sorted(by_dir):
-            if not d.startswith(base + "/"):
+        for d in sorted(by_dir):           # 包根自己也算：openapi-generator 把 pom.xml、go.mod 这类列在包根
+            if d != base and not d.startswith(base + "/"):
                 continue
             mine = [f for f in by_dir[d] if f in listed]
-            if mine:
-                (out.append(d + "/**") if len(mine) == len(by_dir[d]) else out.extend(mine))
+            if not mine:
+                continue
+            if len(mine) == len(by_dir[d]):
+                out.append(d + "/**")
+                if d == base:              # 包根的文件全在清单里：整包都是产物，下面的目录不用再列（包根排在它们前面）
+                    break
+            else:
+                out.extend(mine)
     return sorted(set(out))
 
 
@@ -178,7 +253,7 @@ def detect_stacks(files, root, registry):
 
 
 def detect_modules(files, found, root=None):
-    """模块 = 含清单文件的目录（src-tauri 归到上一层）。给了 root 才读各包的 package.json（判断要不要继承上层的栈）。"""
+    """模块 = 含清单文件的目录（src-tauri 归到上一层）。给了 root 才让没认出栈的模块继承上层的栈；继承来的带 inherited 记号。"""
     counts = {}
     for f in files:
         base = f.rsplit("/", 1)[-1]
@@ -208,9 +283,12 @@ def detect_modules(files, found, root=None):
         parent = next((p for p in sorted(mods, key=lambda p: -len(p["path"])) if p["stacks"] and p["path"] != "."
                        and m["path"].startswith(p["path"] + "/")), None)
         mans = [f for f in files if f.rsplit("/", 1)[-1] in MANIFEST_NAMES and f.rsplit("/", 1)[0] == m["path"]]
-        # 自己的清单里没有框架标记（Maven 的纯 API 子模块只依赖内部包：yudao-module-mp-api 就是这样）：跟着声明依赖的那一层走
+        # shortcut: 不看清单声明了什么依赖——按「声明了依赖就不继承」分的话，只依赖内部包的 Maven API 子模块（yudao 的 mp-api）
+        # 又会落回「未识别的模块」。代价是用了登记表不认的框架的子模块也跟着上层走，所以带 inherited 记号、报告里点名让人判；
+        # 能分开内部依赖与外部框架时再补门槛
         if parent and mans:
             m["stacks"] = list(parent["stacks"])
+            m["inherited"] = True
     own = {}
     for f in files:                      # 各算各的：子模块的文件不再算进父模块
         mp = module_of(f, mods)
@@ -221,20 +299,6 @@ def detect_modules(files, found, root=None):
 
 
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
-
-
-# 清单里声明了依赖的样子（package.json 另按 JSON 判断）
-DEP_MARK = re.compile(r"^\s*dependencies\s*=\s*\[\s*[^\]\s]|^\s*\[tool\.poetry\.dependencies\]"
-                      r"|^\s*\[dependencies\]|\b(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\b"
-                      r"|<dependencies>\s*<dependency>", re.M | re.S)
-
-
-def declares_deps(manifest):
-    """这份清单文件有没有声明依赖。没声明依赖的包，栈多半跟着声明依赖的那一层走。"""
-    if manifest.name == "package.json":
-        doc = loose_json(read_text(manifest, cap=1024 * 1024))
-        return any(doc.get(k) for k in ("dependencies", "devDependencies", "peerDependencies"))
-    return bool(DEP_MARK.search(read_text(manifest, cap=1024 * 1024)))
 
 
 def unknown_modules(files, mods):
@@ -262,6 +326,8 @@ def top_languages(files, k=3):
 
 
 def cmd_stack(args):
+    if args.json and args.write:             # --json 先于 --write 返回：不拦的话打出 JSON、退出码 0，却一个字不写
+        raise KwError("--json 只输出结果、不落盘：要写 %s 就去掉 --json" % CONFIG_NAME)
     root = Path(args.repo).resolve()
     files, _ = repo_files(root)
     registry = load_registry()
@@ -283,14 +349,29 @@ def cmd_stack(args):
         ignore = sorted(set(ignore) | set(by_stack))
         files = [f for f in files if not matches(f, ignore)]
     mods = detect_modules(files, found, root)
-    for s_ in found:                      # 给人看的证据截到 60 处（给模块认栈时用的是全量）
+    for s_ in found:                      # 给人看的证据截到 60 处（给模块认栈时用的是全量）；总数另记，报告与 --json 都报全量
+        s_["count"] = len(s_["evidence"])
         del s_["evidence"][60:]
     ts_js, no_code, rest = unknown_modules(files, mods)
     host = detect_host(root)
     # 角色：代码模板按「模块 × 角色」各出一份。这里是登记表默认角色在各模块的命中数；
     # 靠入口种类认的角色（路由文件、页面）要等有了入口索引才看得出，不在这里
-    rcfg = {"modules": mods, "roles": old.get("roles", [])}    # 仓库自己在 wiki.json 里加的角色也算进命中数
-    role_map = load_roles(rcfg, registry)
+    roles = old_raw.get("roles") if isinstance(old_raw.get("roles"), list) else []   # 仓库自己的角色也算进命中数；按 existing_raw 取，与落盘同一口径
+    rcfg = {"modules": mods, "roles": roles}
+    try:
+        role_map, bad_roles = load_roles(rcfg, registry), []
+    except KwError:
+        # 一条坏角色不能挡住整个报告——stack 是修复的入口。逐条读：坏的点名，好的照算
+        good, bad_roles = [], []
+        for i, raw in enumerate(roles):
+            try:
+                load_roles({"roles": [raw]}, registry)
+            except KwError as e:
+                bad_roles.append("第 %d 条：%s" % (i + 1, e))
+            else:
+                good.append(raw)
+        rcfg = {"modules": mods, "roles": good}
+        role_map = load_roles(rcfg, registry)
     members, unroled, _, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
     hits = [{"module": m, "role": v["role"]["id"], "files": len(v["files"])} for (m, _), v in sorted(members.items())]
     result = {
@@ -301,6 +382,7 @@ def cmd_stack(args):
         "roles": {s["id"]: [r["id"] for r in role_map.get(s["id"], [])] for s in found},
         "role_hits": hits,
         "unroled": {m: {d: len(fs) for d, fs in sorted(ds.items())} for m, ds in sorted(unroled.items())},
+        "bad_roles": bad_roles,
         "generated_dirs": generated,
         "generator_output": gen_out,
         "ignore_globs": ignore,
@@ -309,15 +391,33 @@ def cmd_stack(args):
     if args.json:
         sys.stdout.write(stable_json(result))
         return 0
+    out = ["仓库：%s（托管：%s）  文件 %d" % (root, host, len(files)), ""]
+    out += _write_cfg(root, old_raw, result, bad_roles, args.force) if args.write else (
+        _report(root, files, result, registry, old_raw, user, by_stack, bad_roles)
+        + ["", "确认后运行：kw.py stack --repo . --write  → 生成 %s" % CONFIG_NAME])
+    sys.stdout.write("\n".join(out) + "\n")
+    return 0
 
+
+def _bad_role_lines(bad_roles):
+    """roles 里读不了的条目：空跑的报告与 --write 的结果里都要点名——重建时原样留着它们，不点名的话用户以为重建修好了。"""
+    if not bad_roles:
+        return []
+    return (["%s 的 roles 里有 %d 条读不了——没算进角色命中，重建时原样保留；改好或删掉再跑：" % (CONFIG_NAME, len(bad_roles))]
+            + ["    " + b for b in bad_roles])
+
+
+def _report(root, files, res, registry, old_raw, user, by_stack, bad_roles):
+    """空跑的确认报告（--write 只报结果，不出这份）。res 是 --json 输出的那份数据。→ 报告行"""
+    found, mods, hits, unroled = res["stacks"], res["modules"], res["role_hits"], res["unroled"]
+    ts_js, no_code, rest = (res["unknown_modules"][k] for k in ("ts_js", "no_code", "rest"))
+    generated, gen_out = res["generated_dirs"], res["generator_output"]
+    local = [d + "/**" for d in LOCAL_INDEX_DIRS]
     out = []
-    out.append("仓库：%s（托管：%s）  文件 %d" % (root, host, len(files)))
-    out.append("")
     out.append("技术栈（按清单文件识别）")
     for s in found:
-        n = len(s["evidence"])
-        first = s["evidence"][0]["file"]
-        out.append("  ✓ %-16s %-26s 依据 %s%s" % (s["id"], s["display"], first, " 等 %d 处" % n if n > 1 else ""))
+        n, first = s["count"], s["evidence"][0]["file"]
+        out.append("  ✓ %s %s 依据 %s%s" % (pad(s["id"], 16), pad(s["display"], 26), first, " 等 %d 处" % n if n > 1 else ""))
     if not found:
         out.append("  （登记表里没有匹配的栈：需要 AI 看代码后补一份 stacks/*.json）")
     out.append("")
@@ -344,6 +444,11 @@ def cmd_stack(args):
         sub = files if m["path"] == "." else [f for f in files if f.startswith(m["path"].rstrip("/") + "/")]
         out.append("  %s %s %6d  %s" % (pad(m["path"], 44), pad(",".join(m["stacks"]) or "(未识别)", 34),
                                        m["files"], ",".join(top_languages(sub))))
+    inh = [m["path"] for m in mods if m.get("inherited")]
+    if inh:
+        out.append("  跟着上层认栈的模块 %d 个（%s）：自己的清单没认出栈，按最近一层认出了栈的上层模块算。"
+                   "其中有用了别的框架的（登记表没认出来），补 stacks/*.json 后重跑——不然它按上层的栈出模板"
+                   % (len(inh), "、".join(inh[:8]) + (" 等" if len(inh) > 8 else "")))
     fake = [m["path"] for m in mods if looks_like_scaffold(m["path"])]
     if fake:
         out.append("  疑似脚手架、示例或 PoC 的模块 %d 个（%s）：多半不是真实代码，不该扫入口、出模板——"
@@ -361,8 +466,9 @@ def cmd_stack(args):
                        % (len(rest), "、".join(rest[:8]) + (" 等" if len(rest) > 8 else "")))
     out.append("")
     out.append("角色（确认点 ①）：代码模板按「模块 × 角色」各出一份。下面是登记表里默认角色的命中数")
+    out += _bad_role_lines(bad_roles)
     for s in found:
-        ids = [r["id"] for r in role_map.get(s["id"], [])]
+        ids = res["roles"][s["id"]]
         if ids:
             out.append("  %-16s %s" % (s["id"], "、".join(ids)))
     by_mod = {}
@@ -370,11 +476,11 @@ def cmd_stack(args):
         by_mod.setdefault(h["module"], []).append("%s %d" % (h["role"], h["files"]))
     for m in sorted(by_mod):
         out.append("    %s  %s" % (pad(m, 44), "、".join(by_mod[m])))
-    unc = {m: sum(len(v) for v in d.values()) for m, d in unroled.items()}
+    unc = {m: sum(d.values()) for m, d in unroled.items()}        # unroled 在 res 里已经是「模块 → 目录 → 个数」
     if unc:
         out.append("  没归角色的文件 %d 个：%s——要出模板的，在 %s 的 roles 里加角色；"
                    "不想要的不用管。" % (sum(unc.values()), top_join(unc), CONFIG_NAME))
-        dirs = sorted(((m, d, len(fs)) for m, ds in unroled.items() for d, fs in ds.items()),
+        dirs = sorted(((m, d, n) for m, ds in unroled.items() for d, n in ds.items()),
                       key=lambda t: (-t[2], t[0], t[1]))      # 只报模块的总数的话，确认点 ① 上看不出该给哪一层加角色
         out.append("    最多的几处：%s（完整列表看 kw.py template 的空跑报告）"
                    % "、".join("%s %s %d" % (m.rsplit("/", 1)[-1], "/".join(d.split("/")[-2:]) or ".", n)
@@ -388,13 +494,18 @@ def cmd_stack(args):
     client = {st["id"] for st in registry if st.get("side") == "client"}
     ui = sorted(s["id"] for s in found if s["id"] in client)
     server = sorted(s["id"] for s in found if s["id"] not in client)
-    if ui and server and not old_raw.get("tiers"):      # 跨界面端与服务端的仓库 tiers 必配：入口索引按层分目录，不分的话两层混在一个平级目录里
+    # 跨界面端与服务端的仓库 tiers 必配：入口索引按层分目录，不分的话两层混在一个平级目录里。
+    # 写了列表（哪怕是空的）就是定过了，不再替用户提议
+    if ui and server and not isinstance(old_raw.get("tiers"), list):
         front = [m["path"] for m in mods if m["stacks"] and not (set(m["stacks"]) - client)]
         front = [p for p in front if not any(p != q and p.startswith(q.rstrip("/") + "/") for q in front)]   # 嵌在别的条目下的不再单列
-        out.append("  %d. 分档（tiers，必配）：仓库同时有界面端（%s）与服务端（%s）的栈，入口索引要按层分目录。提议写进 %s："
-                   % (n, "、".join(ui), "、".join(server), CONFIG_NAME))
-        out.append('     [{"id": "frontend", "display": "前端", "match": [%s]}, {"id": "backend", "display": "后端", "match": ["**"]}]'
-                   % ", ".join('"%s", "%s/**"' % (p, p) for p in front))
+        out.append("  %d. 分档（tiers，必配）：仓库同时有界面端（%s）与服务端（%s）的栈，入口索引要按层分目录。%s"
+                   % (n, "、".join(ui), "、".join(server), "提议写进 %s：" % CONFIG_NAME if front else
+                      "没有只有界面端栈的模块（前后端写在同一个模块里），给不出能用的提议——按目录结构手写 %s 的 tiers；"
+                      "确认两层混在一个目录也行，写 \"tiers\": []。" % CONFIG_NAME))
+        if front:                 # match 为空的提议不能给：照抄进去，读配置就报错
+            out.append('     [{"id": "frontend", "display": "前端", "match": [%s]}, {"id": "backend", "display": "后端", "match": ["**"]}]'
+                       % ", ".join('"%s", "%s/**"' % (p, p) for p in front))
         n += 1
     # knowledge/ 里有 wiki.json 就是本技能自己的产物（--write 之后重跑 stack 很常见），不算「已有知识源」
     known = [(d, what) for d, what in KNOWLEDGE_SOURCES
@@ -403,34 +514,31 @@ def cmd_stack(args):
         out.append("  %d. 已有知识源（%s）：逐个问用户纳入 / 忽略 / 移出版本库；过期又没有指纹机制的（如 Qoder 导出）建议移出，"
                    "至少把路径加进 ignore_globs。" % (n, "、".join("%s（%s）" % kv for kv in known)))
         n += 1
-    result = []                       # --write 只报结果：报告是空跑时给用户确认用的，确认之后不用再印一遍
-    if args.write:
-        path = root / CONFIG_NAME
-        if path.exists() and not args.force:
-            result.append("已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
-                          "tiers / roles / extra_entries / scan / call_depth / language 原样保留）。" % CONFIG_NAME)
-        else:
-            lang, cdepth = old_raw.get("language"), old_raw.get("call_depth")
-            cfg = {
-                "kw_version": KW_VERSION,
-                "host": host,
-                "language": lang if isinstance(lang, str) and lang else "zh-CN",
-                "stacks": sorted(s["id"] for s in found),
-                "modules": [{"path": m["path"], "stacks": m["stacks"]} for m in mods],
-                "ignore_globs": ignore,
-                "call_depth": cdepth if isinstance(cdepth, int) and not isinstance(cdepth, bool) else 3,
-            }
-            for key in ("tiers", "roles", "extra_entries", "scan"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉。
-                if old_raw.get(key):                                   # 形状坏了的键也照留：丢裁决比留下一句能点名的报错更糟
-                    cfg[key] = old_raw[key]
-            write_if_changed(path, stable_json(cfg))
-            result.append("已写入 %s。" % CONFIG_NAME)
-        out = [out[0], ""] + result
-    else:
-        out.append("")
-        out.append("确认后运行：kw.py stack --repo . --write  → 生成 %s" % CONFIG_NAME)
-    sys.stdout.write("\n".join(out) + "\n")
-    return 0
+    return out
+
+
+def _write_cfg(root, old_raw, res, bad_roles, force):
+    """--write：已有配置又没带 --force 就只报一句；不然重建「扫出来的那几样」，手维护的键原样留着。→ 给人看的几行"""
+    path = root / CONFIG_NAME
+    if path.exists() and not force:
+        return ["已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
+                "tiers / roles / extra_entries / scan / suspect_ignore / call_depth / language 原样保留）。" % CONFIG_NAME]
+    lang, cdepth = old_raw.get("language"), old_raw.get("call_depth")
+    cfg = {
+        "kw_version": KW_VERSION,
+        "host": res["host"],
+        "language": lang if isinstance(lang, str) and lang else "zh-CN",
+        "stacks": sorted(s["id"] for s in res["stacks"]),
+        "modules": [{"path": m["path"], "stacks": m["stacks"]} for m in res["modules"]],
+        "ignore_globs": res["ignore_globs"],
+        "call_depth": cdepth if isinstance(cdepth, int) and not isinstance(cdepth, bool) else 3,
+    }
+    for key in ("tiers", "roles", "extra_entries", "scan", "suspect_ignore"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉。
+        # 形状坏了的键也照留：丢裁决比留下一句能点名的报错更糟。tiers 是空列表也留：「定了不分档」也是裁决，按真值判断会把它抹掉
+        if old_raw.get(key) or (key == "tiers" and isinstance(old_raw.get(key), list)):
+            cfg[key] = old_raw[key]
+    write_if_changed(path, stable_json(cfg))
+    return ["已写入 %s。" % CONFIG_NAME] + _bad_role_lines(bad_roles)
 
 
 def top_join(counts, cap=8):

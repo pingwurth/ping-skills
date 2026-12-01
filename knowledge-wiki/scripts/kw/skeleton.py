@@ -278,6 +278,11 @@ def _same_line_nested(lines, n, m, lang):
     return bool(mt and pair[1] < mt.start() < pair[3])
 
 
+def in_file(n, lines):
+    """节点的行范围落在文件里。没落的（伸到文件外面）是索引过期，或文件被截断、只读了前半截：登记与共识统计都不认。"""
+    return 0 < n.start <= n.end <= len(lines)
+
+
 def file_decls(root, path, graph, lang, deco=None):
     """一个文件里能登记的声明 → ([(节点, 类别, 写法键, 是否嵌在函数里)], 注解处理器生成的成员数)。按源码顺序。
 
@@ -286,7 +291,7 @@ def file_decls(root, path, graph, lang, deco=None):
     deco 是 decorates_of 的结果：没有索引连接（自检的手写节点）时注解集合是空的。
     """
     lines = file_lines(root, path)
-    nodes = [n for n in graph.by_file.get(path, ()) if 0 < n.start <= n.end <= len(lines)]
+    nodes = [n for n in graph.by_file.get(path, ()) if in_file(n, lines)]
     tests = _rust_test_modules(lines) if lang == "rust" else []
     extra = record_decls(lines, {n.name for n in nodes if n.kind in CLASS_KINDS}) if lang in ("java", "kotlin") else []
     funcs = [n for n in nodes if n.kind in FUNC_KINDS and not _generated(lines, n)]     # 判断「嵌在函数里」只看有源码的函数
@@ -561,7 +566,7 @@ def decl_text(lines, n, lang, stem):
 
     只取声明头：有函数体的到函数体的 { 为止，后面是 $END$；没有函数体的（抽象方法、Go 接口方法）原样登记。
     """
-    if not 0 < n.start <= n.end <= len(lines):
+    if not in_file(n, lines):
         return None                             # 行范围伸到文件外面：索引过期
     cat = category(n)
     first = lines[n.start - 1]
@@ -650,7 +655,7 @@ def decl_text(lines, n, lang, stem):
 
 
 def parse_notes(text):
-    """NOTES.md → (生效区 {键: [行]}, 草稿区 {键: [行]})。键 = `### 路径::符号`。"""
+    """NOTES.md → (生效区 {键: [行]}, 草稿区 {键: [行]})。键 = `### 路径::符号`；只有标题、没有正文的键不登记。"""
     active, draft, section, key, bucket = {}, {}, None, None, None
     for raw in text.split("\n"):
         if raw.startswith("## "):
@@ -669,9 +674,11 @@ def parse_notes(text):
         if bucket is not None:
             bucket.append(raw.rstrip())
     for d in (active, draft):
-        for k in d:
+        for k in list(d):
             while d[k] and not d[k][-1]:
                 d[k].pop()
+            if not d[k]:          # 只有标题、没有正文：不算一条——否则统计里算「有」、TODO 里算「没有」，模板头还让人去写这个已经写了的键
+                del d[k]
     return active, draft
 
 
