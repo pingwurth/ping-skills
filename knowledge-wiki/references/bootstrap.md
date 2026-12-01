@@ -56,7 +56,7 @@ python3 "$KW" stack --repo .
 python3 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
-`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）。
+`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）；`scan`（可选：按仓库给某个栈补页面扫描的 glob，见阶段 2）；`suspect_ignore`（可选：核实过不用管的「疑似漏识别」文件，见阶段 2）。
 
 ## 阶段 2 · 扫描功能入口（确认点 ②）
 
