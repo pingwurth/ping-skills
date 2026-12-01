@@ -22,7 +22,7 @@ from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_N
 
 LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
-# 没装时的安装提示。graphify 的包名是 graphifyy（两个 y），与 references/bootstrap.md 一致
+# 没装时的安装提示。graphify 的包名是 graphifyy（两个 y）——安装命令只写在脚本里，文档不重复
 INSTALL = {"graphify": "未安装：uv tool install graphifyy"}
 
 
@@ -105,11 +105,6 @@ def _node_ok():
     return bool(m) and tuple(int(x) for x in m.groups()) >= (22, 22, 0)
 
 
-def _between(text, start, end):
-    i, j = text.find(start), text.find(end)
-    return text[i + len(start):j] if i >= 0 and j > i else None
-
-
 def doctor(root, preflight=False, at=None):
     """→ [(状态, 检查项, 说明)]。状态：ok / warn / fail / skip。at 是用户指的目录，root 是上升到的 git 顶层。"""
     rows = []
@@ -126,7 +121,8 @@ def doctor(root, preflight=False, at=None):
     ow = has_tool("openwiki")
     need(ow, "openwiki", "未安装：npm i -g openwiki（需 Node >= 22.22）")
     if ow:
-        add("ok" if _node_ok() else "fail", "Node >= 22.22", "" if _node_ok() else "openwiki 需要更新的 Node")
+        node = _node_ok()
+        add("ok" if node else "fail", "Node >= 22.22", "" if node else "openwiki 需要更新的 Node")
     # 是不是仓库根由 git 说了算（--show-prefix 在顶层是空的）：拿路径字符串硬比，macOS 上大小写敲得不一样就误报
     top = run(["git", "-C", str(root), "rev-parse", "--show-toplevel"])
     prefix = run(["git", "-C", str(at or root), "rev-parse", "--show-prefix"])
