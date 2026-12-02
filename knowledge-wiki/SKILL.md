@@ -5,7 +5,8 @@ description: >-
   a deterministic entry index (knowledge/entries/), per-module×role code templates
   (knowledge/template/), on-demand LLM feature cards (knowledge/cards/), an OpenWiki
   narrative layer, plus doctor/refresh/map. Also writes or rewrites a named feature's
-  card (interfaces, tables, components, main flows, an evidence link on every fact).
+  card (interfaces, related-system interfaces, middleware usage, tables, components, main
+  flows, an evidence link on every fact).
   Use when the user arrives at a new repository and wants a knowledge base or onboarding,
   or asks to initialize, refresh, health-check or map an existing one, or to write a card: "搭建代码知识库",
   "初始化 wiki", "给这个仓库做 onboarding", "生成入口索引", "生成代码模板/脚手架", "更新 wiki",
@@ -21,7 +22,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 层 | 在哪 | 谁产出 |
 |---|---|---|
 | 入口索引 | `knowledge/entries/`：每个功能入口所属的类/文件一页，带调用链与证据 | `kw.py entries` + `pages`（零 LLM） |
-| 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图），每条事实带证据 | agent 按需写（「写卡」一节）；`kw.py cards` 管名单与指纹 |
+| 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图、关联系统接口、中间件与应用场景），每条事实带证据 | agent 按需写（「写卡」一节）；`kw.py cards` 管名单与指纹 |
 | 代码模板 | `knowledge/template/`：每个模块每种角色一份模板（Controller、Service、Mapper……） | `kw.py template`（零 LLM）；说明来自 `NOTES.md` |
 | 叙事 | `openwiki/`：架构、流程、坑，每条论断带证据指纹 | `openwiki` skill（agent 写） |
 | 人工 | `knowledge/*.md`：人写的实现走查 | 人 |
@@ -82,7 +83,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 
 ## 写卡（按需）
 
-给用户点名的功能写知识卡片。一张卡 = 一个功能的详细设计：从哪进、碰到哪些接口和表、主干怎么走；每条事实带证据链接，必要的主干逻辑配图。卡片、登记表、指纹、问题清单都在仓库的 `knowledge/` 下，各在哪、谁写见 [references/cards.md](references/cards.md)。
+给用户点名的功能写知识卡片。一张卡 = 一个功能的详细设计：从哪进、碰到哪些接口和表、和别的系统怎么来往、用了哪些中间件、主干怎么走；每条事实带证据链接，必要的主干逻辑配图。卡片、登记表、指纹、问题清单都在仓库的 `knowledge/` 下，各在哪、谁写见 [references/cards.md](references/cards.md)。
 
 **前置**：仓库走完上面的阶段 0–4——有 `knowledge/wiki.json`、`knowledge/entries/entries.json`、`knowledge/cards.json` 和 CodeGraph 索引。缺哪个就先去跑它，停下。不在仓库根执行时：`kw.py` 一律带 `--repo <仓库>`，`codegraph_explore` 带 `projectPath`。
 
@@ -107,7 +108,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 **写卡的规矩**（接上面的「不可破的规矩」）
 
 1. **只写四样**：`knowledge/cards.json`（登记新功能）、卡片、问题清单、`knowledge/cards/子代理回报.md`（子 agent 回报的草稿，填完问题清单就删，不入库）。不提交，用户要提交时只 `git add` 明确路径。
-2. **盖戳由主会话统一做**（盖戳 = `cards --write` 记证据指纹）：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而每次重新盖戳都会在问题清单里多留一行待补。
+2. **盖戳由主会话统一做**（盖戳 = `cards --write` 记证据指纹）：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而手改之后重新盖戳，问题清单都会再多留一行待补（`--write` 自己修的行号漂移不算改过，不留行）。
 3. **发现核过才记**：「没接进」「没调用方」「没实现」这类否定性结论，先到定义处全文搜一遍再写。
 
 定目标每种结果怎么办、登记新功能、派子 agent、重写卡、问题清单的写法与排障，都在 [references/write-card.md](references/write-card.md)。
@@ -118,11 +119,11 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 $KW stack [--write]        认识工作空间：栈、模块、角色；--write 生成 knowledge/wiki.json
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
-$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹
+$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹（--legacy 只给 evidence.json 丢了之后用）
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
 $KW resolve <词>…          把用户点的功能对到登记表上（写卡第 1 步）
 $KW template [--write]     生成代码模板（模块 × 角色各一份）+ README
-$KW stale                  OpenWiki 证据指纹比对，列出过期页（有过期退出码 1）
+$KW stale                  OpenWiki 证据指纹比对，列出过期页（有过期或没比对过的退出码 1）
 $KW doctor [--preflight]   体检
 $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitignore、OpenWiki 说明、knowledge/README
 $KW selftest               自检

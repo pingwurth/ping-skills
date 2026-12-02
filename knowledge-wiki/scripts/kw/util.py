@@ -224,19 +224,27 @@ def _size(n):
     return "%dB" % n
 
 
-def read_text(path, cap=READ_CAP):
+def read_text(path, cap=None):
+    """整个文件读成文本。cap 缺省用默认上限并在超限时提醒（行号、行段指纹对 4MB 之后的内容全是错的）；
+    显式给 cap 的调用方本来就只要开头（认生成标记、认栈、看卡片抬头、全文搜索），文件比上限长是常态，静默截断。"""
+    warn = cap is None
+    cap = READ_CAP if warn else cap
     try:
         with open(str(path), "rb") as fh:
             data = fh.read(cap + 1)
     except OSError:
         return ""
     if len(data) > cap:
-        # 静默截断更糟：行号、行段指纹对 4MB 之后的内容全是错的。只在默认上限上提醒——
-        # 显式给了小上限的调用方本来就只要开头（认生成标记、认栈、看卡片抬头），文件比上限长是常态，不是事
-        if cap == READ_CAP:
+        if warn:
             sys.stderr.write("kw: %s 超过 %s，只按前 %s 算——后面的行号与行段指纹不准\n"
                              % (path, _size(READ_CAP), _size(READ_CAP)))
+        # 刀口落在多字节字符中间时整只丢掉末尾字符，不让 replace 塞个 U+FFFD 进内容
         data = data[:cap]
+        j = len(data) - 1
+        while j >= 0 and (data[j] & 0xC0) == 0x80:
+            j -= 1
+        if j >= 0 and data[j] & 0x80 and len(data) - j < 2 + (data[j] >= 0xE0) + (data[j] >= 0xF0):
+            data = data[:j]
     return data.decode("utf-8", "replace")
 
 
@@ -256,13 +264,17 @@ def stable_json(obj):
 
 
 def write_if_changed(path, text):
-    """内容相同就不写（保 mtime、保 git 安静）。返回 written / same。"""
+    """内容相同就不写（保 mtime、保 git 安静）。返回 written / same。
+    写不了（只读、磁盘满）抛 KwError：下游只认它（cli 只捕它），OSError 漏出去就是裸栈——收在这里，调用点不用各自包。"""
     path = Path(path)
     new = text.encode("utf-8")
-    if path.exists() and path.read_bytes() == new:
-        return "same"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(new)
+    try:
+        if path.exists() and path.read_bytes() == new:
+            return "same"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(new)
+    except OSError as e:
+        raise KwError("%s 写不了（%s）：修好再重跑 --write" % (path, e))
     return "written"
 
 
@@ -430,13 +442,27 @@ def to_lf(text):
 
 
 def fence_state(fence, raw):
-    """围栏状态走一步：开的围栏只能被「不短于它」的反引号串关上——四反引号块里记着 ``` 示例的，
-    按老写法每行一翻，从那里到文件尾的内容全被当成围栏里的跳过。→ (新的围栏长度, 这一行是不是开 / 关围栏)"""
+    """围栏状态走一步：开的围栏只能被「不短于它」的同一串关上——四反引号块里记着 ``` 示例的，
+    按老写法每行一翻，从那里到文件尾的内容全被当成围栏里的跳过；``` 开的围栏 ~~~ 关不上，反过来也一样。
+    fence 是开着的围栏长度：正数是反引号围栏，负数是波浪线围栏。→ (新的围栏长度, 这一行是不是开 / 关围栏)"""
     s = raw.lstrip()
-    run = len(s) - len(s.lstrip("`")) if s.startswith("`") else 0
-    if run >= 3 and (fence == 0 or run >= fence):
-        return (0 if fence else run), True
+    run = len(s) - len(s.lstrip(s[0])) if s[:1] in ("`", "~") else 0
+    if run >= 3 and (fence == 0 or (run >= abs(fence) and (fence > 0) == (s[0] == "`"))):
+        return (0 if fence else run if s[0] == "`" else -run), True
     return fence, False
+
+
+def open_fence(text):
+    """文件尾还开着的围栏长度（0 = 都闭合了）。开着的围栏延伸到文件尾：它认不出后面的标记，追加的内容也整个落进围栏。"""
+    fence = 0
+    for ln in cr_to_lf(text).split("\n"):
+        fence = fence_state(fence, ln)[0]
+    return fence
+
+
+def fence_closer(fence):
+    """关上这个围栏要补的那一串（``` 或 ~~~，长度不短于开着的那个）。"""
+    return ("`" if fence > 0 else "~") * abs(fence)
 
 
 def bare_line(text, want):
@@ -475,10 +501,10 @@ def module_of(path, modules):
 LINE_CACHE = {}
 
 
-def file_lines(root, path):
-    key = (str(Path(root)), path)    # 带上仓库根：自检/库模式下一个进程里先后算多个仓库，不能串
+def file_lines(root, path, cap=None):
+    key = (str(Path(root)), path, cap)    # 带上仓库根：自检/库模式下一个进程里先后算多个仓库，不能串；cap 也得进键
     if key not in LINE_CACHE:
-        LINE_CACHE[key] = read_text(Path(root) / path).split("\n")
+        LINE_CACHE[key] = read_text(Path(root) / path, cap=cap).split("\n")
     return LINE_CACHE[key]
 
 

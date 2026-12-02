@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import posixpath
 import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, cr_to_lf, fence_state, file_lines, read_text
+from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, READ_CAP, cr_to_lf, fence_state, file_lines, open_fence,
+    read_exact, read_text, to_lf)
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
@@ -23,9 +25,14 @@ PAGE_LINK = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
 
 CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
 
+# 协议开头的样子（https:、mailto:）。带 // 的才是外部地址，见 _external；入口索引页的死链检查也拿它滤外部链接
+SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.I)
+
 # 紧挨在链接前面、文字里带着行号的方括号：[文件:L起-L止、[文件:L起 或 [L起-L止（卡片模板把行号写了两遍）。
-# 链接的匹配从 ] 开始，所以这里给的文本止于 ] 之前——不带右括号。第 1 组是带冒号的「文件名:」，只有行号时没有
-LABEL_NUMS = re.compile(r"\[((?:[^\[\]\n]*?):)?L(\d+)(?:-L?(\d+))?$")
+# 链接的匹配从 ] 开始，所以这里给的文本止于 ] 之前——不带右括号。第 1 组是带冒号的「文件名:」，只有行号时没有。
+# 收尾用向前看：标签后面只剩空白（同一行、折了行的、中间空一行的都算，LF / CRLF / 只有 CR 不挑）就到链接了，空白留给调用方接回去。
+# 以前是裸 $、后来只容一个行尾：CRLF 的卡上折了行的标签配不上，空行隔开的标签永远配不上——锚点改了，卡面一直留着旧行号
+LABEL_NUMS = re.compile(r"\[((?:[^\[\]\n]*?):)?L(\d+)(?:-L?(\d+))?(?=\s*\Z)")
 
 # 行数 × 行段超过这个数就不逐窗口找漂移了（见 find_window）
 WINDOW_CAP = 4 * 10 ** 6
@@ -35,14 +42,50 @@ FRONT_RE = re.compile(r"\A﻿?---\r?\n(.*?)\r?\n---\r?\n", re.S)
 
 LABEL = {"missing": "缺卡", "invalid": "开头不对", "unstamped": "待盖戳", "stale": "过期", "fresh": "新鲜"}
 
-# 九节的标题，与 templates/card.md 的骨架一一对应
-SECTIONS = ("功能全貌", "接口", "数据库表", "核心组件", "主干流程", "关键规则", "边界与异常", "需求 ↔ 实现", "关联")
+# 节的标题，与 templates/card.md 的骨架一一对应。第 10、11 节是后加的：盖过戳、没再动过的老卡只认前九节（见 inspect）
+SECTIONS = ("功能全貌", "接口", "数据库表", "核心组件", "主干流程", "关键规则", "边界与异常", "需求 ↔ 实现", "关联",
+            "关联系统接口", "中间件与应用场景")
+OLD_COUNT = 9     # 加节之前的节数：放宽只对盖过戳、正文没动的老卡，放宽到这一节
+OLD_NOTE = "老骨架：缺%s——不拦，改到哪张补哪张；补上后 --write 重新盖戳"
+ADDED = "第 %s 节（%s）" % ("、".join(str(i) for i in range(OLD_COUNT + 1, len(SECTIONS) + 1)), "、".join(SECTIONS[OLD_COUNT:]))
+LEGACY_HINT = "补上缺的节再自检；例外：加后两节之前写的九节老卡、evidence.json 又丢了，才用 cards --write --legacy 盖回戳"
 
 
-def lost_sections(text):
-    """九节里缺的或标题写错的 → ["第 3 节 数据库表", …]。"""
-    return ["第 %d 节 %s" % (i, name) for i, name in enumerate(SECTIONS, 1)
-            if not re.search(r"^## %d\. %s\s*$" % (i, re.escape(name)), text, re.M)]
+def _scan_sections(text, count):
+    """前 count 节按模板顺序对不上的 → [(第几节, 标题, 排到了它后面的那一节)]。
+    第三项是 0：缺这一节，或标题写错了。不是 0：这一节在，只是太靠前——第 2、3 节贴反时报第 3 节，跟在它后面的第 2 节记在第三项。"""
+    body, at, prev, out = _blank_fenced(text), 0, 0, []
+    for i, name in enumerate(SECTIONS[:count], 1):
+        m = re.search(r"^## %d\. %s\s*$" % (i, re.escape(name)), body[at:], re.M)
+        if m is None:
+            early = prev and re.search(r"^## %d\. %s\s*$" % (i, re.escape(name)), body[:at], re.M)
+            out.append((i, name, prev if early else 0))
+        else:
+            at += m.start()
+            prev = i
+    return out
+
+
+def _misplaced(scan):
+    """排反了的节 → ["第 2 节 接口 排到了第 3 节 数据库表 后面", …]。"""
+    return ["第 %d 节 %s 排到了第 %d 节 %s 后面" % (late, SECTIONS[late - 1], i, name) for i, name, late in scan if late]
+
+
+def _sections_note(scan):
+    """「开头不对」里讲节的那一句。缺的、标题写错的排前面；只是排得靠前的（lost_sections 也把它们算作缺）不混进去——
+    混在一起说「第 3 节 不对」，作者对着模板看第 3 节，标题没毛病；另起一句点明是谁排到了谁后面。"""
+    lost = "、".join("第 %d 节 %s" % (i, name) for i, name, late in scan if not late)
+    after = _misplaced(scan)
+    return "；".join(x for x in (
+        "各节要齐全、标题照模板：%s 不对" % lost if lost else "",
+        ("各节的顺序照模板：" if not lost else "") + "、".join(after) if after else "",
+        LEGACY_HINT if not after and all(i > OLD_COUNT for i, _, _ in scan) else "") if x)
+
+
+def lost_sections(text, count=len(SECTIONS)):
+    """前 count 节里缺的、标题写错的、顺序不对的 → ["第 3 节 数据库表", …]。
+    ``` 围栏里的标题不算有（卡里嵌了一份骨架示例的）；一章要比一章靠后，贴反了的算缺。谁排到了谁后面见 _scan_sections。"""
+    return ["第 %d 节 %s" % (i, name) for i, name, _ in _scan_sections(text, count)]
 
 
 def load_evidence(root):
@@ -58,35 +101,77 @@ def load_evidence(root):
         return {}
     if not isinstance(doc, dict):
         return {}
-    return {k: v for k, v in doc.items() if isinstance(v, dict)}   # 值不是对象的（merge 留下的 null、字符串）当作没有：重新盖戳
+    # 形状坏的记录（merge 留下的 null、字符串、列表，被并成数组的指纹）当作没有：重新盖戳（什么算坏见 _sane）
+    return {k: v for k, v in doc.items() if _sane(v)}
+
+
+def _sane(record):
+    """evidence.json 的一条记录形状对不对：{正文哈希, {证据: 指纹}}，指纹是字符串。
+    只滤外层的话，正文哈希对得上的卡走到指纹比对时裸崩，cards 整条命令报 traceback；指纹不是字符串的留下的话，
+    卡与源码都没动也永远「过期」（拿它去比 sha256 永远不相等）。"""
+    table = record.get("evidence", {}) if isinstance(record, dict) else None
+    return isinstance(table, dict) and all(isinstance(h, str) for h in table.values())
+
+
+def _outside(path):
+    """越出仓库的路径：绝对路径（含 UNC、Windows 盘符——盘符相对的 `C:src` 也算，它在 Windows 上相对的是那个盘的当前目录），或归一之后
+    还带 .. 的——反引号写法原样存路径，`a/../../x` 这样夹在中间的也算（只看开头它就绕过去了）。反斜杠先当分隔符折过来再判：
+    Linux 上 `a\\..\\..\\x`、`C:\\src` 只是个怪文件名，Windows 上却读得到仓库外。
+    盘符在 Windows 上都算；别的平台只认后面还有分隔符的——名字第二个字符是冒号的文件（`c:x.rs`）在那儿是仓库里的普通文件。
+    先归一再判，链接、反引号两种写法同一个口径（`a/../b` 折叠后还在仓库里，不算）。这样的证据只报、不读：
+    读了就能拿一张卡探仓库外有没有某个文件（stale 同一条规矩）"""
+    n = posixpath.normpath(path.replace("\\", "/"))
+    drive = re.match(r"[A-Za-z]:", n) and (os.name == "nt" or "/" in n)
+    return bool(drive) or n.startswith("/") or ".." in Path(n).parts
+
+
+def _external(raw):
+    """是不是外部地址：带 // 的协议开头（https://…、ftp://…）。只认带 // 的——文件名里带冒号的（`weird:name.rs:L5-L6`）、
+    Windows 绝对路径（`C:\\src\\a.rs`）长得也像「协议:路径」，按协议一刀切会把它们悄悄丢掉：前者从此没人核对，后者文件没了连坏链都不报。
+    它们留给后面的检查去说。"""
+    return bool(SCHEME.match(raw)) and "://" in raw
+
+
+def _blank_fenced(text):
+    """``` 围栏里（连同开、关围栏的行）抹成等长的空格：位置不动，里面的链接与反引号路径就匹配不上了（围栏按 fence_state 认）。"""
+    out, fence = [], 0
+    for raw in cr_to_lf(text).split("\n"):
+        fence, tog = fence_state(fence, raw)
+        out.append(" " * len(raw) if tog or fence else raw)
+    return "\n".join(out)
 
 
 def _refs(text, base, root=None):
-    """文本里每处证据 → [(match, 证据)]，按出现位置排。证据 = (仓库相对路径, 起, 止, 原文, 是不是链接)。
+    """文本里每处证据 → [(match, 证据)]，按出现位置排。证据 = (仓库相对路径, 起, 止, 是不是链接)。
 
     链接的相对路径按卡片所在目录还原；引擎给索引页的链接是转义过的（括号、空格、中文），卡片照抄它，所以解回来——
     解码写法找得到文件就解码（两种拼法都在时解码的赢，且一直赢：不然文件一出现一消失，记在 evidence.json 里的键会来回翻）。
-    反引号里直接写仓库相对路径；一格反引号里夹着散文塞了两处引用的（`a.rs:L10 and b.rs:L20`）不是证据。"""
+    反引号里直接写仓库相对路径；一格反引号里夹着散文塞了两处引用的（`a.rs:L10 and b.rs:L20`）不是证据。
+    ``` 围栏里的是示例、贴的报错原文，不是证据：与 dead_page_links、体检的链接检查同一条规矩。"""
+    body = _blank_fenced(text)
     out = []
-    for m in LINK_REF.finditer(text):
-        if re.match(r"^[a-z][a-z0-9+.\-]*:", m.group(1), re.I):
+    for m in LINK_REF.finditer(body):
+        if _external(m.group(1)):
             continue                           # 外部链接不是证据
         start = int(m.group(2))
         path = posixpath.normpath(posixpath.join(base, m.group(1)))
         decoded = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
-        if decoded != path and (root is None or (Path(root) / decoded).is_file()):
+        # 解码后越出仓库的也用解码写法：后面的检查才认得出它越界、说明才说得出「越出了仓库」（照旧不读、不探）
+        if decoded != path and (_outside(decoded) or (root is None or (Path(root) / decoded).is_file())):
             path = decoded
-        out.append((m, (path, start, int(m.group(3) or start), m.group(0)[2:-1], True)))
-    for m in CODE_REF.finditer(text):
+        out.append((m, (path, start, int(m.group(3) or start), True)))
+    for m in CODE_REF.finditer(body):
+        if _external(m.group(1)):
+            continue                           # 外部地址不是证据
         if re.search(r":L\d", m.group(1)):
             continue                           # 一格反引号里两处引用夹着散文
         start = int(m.group(2))
-        out.append((m, (m.group(1), start, int(m.group(3) or start), m.group(0)[1:-1], False)))
+        out.append((m, (posixpath.normpath(m.group(1)), start, int(m.group(3) or start), False)))   # 先归一：`src/./a.rs` 与 `src/a.rs` 是同一个键
     return sorted(out, key=lambda x: x[0].start())
 
 
 def parse_refs(text, base, root=None):
-    """卡片里的证据 → [(仓库相对路径, 起, 止, 原文, 是不是链接)]，同一行段只留一条，稳定排序。"""
+    """卡片里的证据 → [(仓库相对路径, 起, 止, 是不是链接)]，同一行段只留一条，稳定排序。"""
     out = {}
     for _, ref in _refs(text, base, root):
         out[(ref[0], ref[1], ref[2])] = ref
@@ -103,20 +188,26 @@ def range_hash(lines, start, end):
 
 
 def text_hash(text):
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """卡片正文的指纹。行尾与开头的 BOM 先归一再算：同一个文件在 Windows 上保存、或 git autocrlf 检出不算改过——
+    逐字节算的话换一次平台全部卡翻成「待盖戳」，重盖又翻回去。LF、无 BOM 的卡算出来的哈希不变，不用重盖戳。"""
+    return hashlib.sha256(to_lf(text.lstrip("\ufeff")).encode("utf-8")).hexdigest()
 
 
-def find_window(lines, start, span, want):
-    """行号漂移：被引用的 span 行原文搬到了哪里。多处命中取离原位置最近的；找不到返回 None。
-    shortcut: 行数 × 行段超过 400 万就不找了、当过期（宽引用在大文件里逐窗口重哈希要跑上几分钟），真遇到再换滚动哈希"""
-    if span * len(lines) > WINDOW_CAP:
+def _nlines(lines):
+    """文件的真实行数。file_lines 按换行切开，以换行结尾的文件末尾多出一个空串——它不是一行：拿它当行数的话，
+    指到 EOF 之后一行的引用能过边界检查，指纹算的是那个空串，不存在的行也盖戳成「新鲜」；漂移还会往它上面挪。"""
+    return len(lines) - 1 if lines and lines[-1] == "" else len(lines)
+
+
+def find_window(lines, span, want):
+    """行号漂移：被引用的 span 行原文在文件里的所有位置 → [起始行, …]，按行号排；只有一处才是漂移，inspect 据此改行号。
+    不止一处的（单行的 }、return;、@Override，多行的一字不差的复制段）inspect 当过期处理：原位置的内容变了，就近找一处
+    同内容的顶上，等于拿一处无关的位置当证据。一次扫出全部位置，inspect 不用为了区分「不止一处」再扫第二遍。
+    shortcut: 行数 × 行段超过 400 万就不扫了、返回 None（宽引用在大文件里逐窗口重哈希要跑上几分钟），真遇到再换滚动哈希"""
+    n = _nlines(lines)
+    if span * n > WINDOW_CAP:
         return None
-    best = None
-    for i in range(len(lines) - span + 1):
-        if (range_hash(lines, i + 1, i + span) == want
-                and (best is None or abs(i + 1 - start) < abs(best - start))):
-            best = i + 1
-    return best
+    return [i + 1 for i in range(n - span + 1) if range_hash(lines, i + 1, i + span) == want]
 
 
 def front_id(text):
@@ -149,73 +240,113 @@ def dead_page_links(text, base, root):
         if tog or fence:
             continue
         for m in PAGE_LINK.finditer(raw):
-            if re.match(r"^[a-z][a-z0-9+.\-]*:", m.group(1), re.I):
-                continue                           # 外部链接
+            if _external(m.group(1)):
+                continue                           # 外部地址（判法与 _refs 同一个）：像协议开头、其实落在 knowledge/entries/ 里的照查
             path = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
             if path.startswith(ENTRIES_DIR + "/") and not (Path(root) / path).is_file():
                 out.append(path)
     return sorted(set(out))
 
 
-def inspect(root, rel, fid, record):
+def _bad_note(ref):
+    """证据链接解析不了时说明里的那一句。越出仓库的、路径里写了反斜杠的单独说：文件在、行号也对，只是拼法不对——
+    报成「行段已不存在」的话，作者照着去核对行段，找不到任何问题"""
+    if _outside(ref[0]):
+        return "%s 越出了仓库：证据只能指仓库里的文件——链接从卡片所在目录算层数，反引号里写从仓库根算起的相对路径" % ref_key(ref)
+    if "\\" in ref[0]:
+        return "%s 的路径里写了反斜杠：卡片里一律写 /（Windows 上也一样）——反斜杠在 Markdown 里不是分隔符，链接点不开，换到 Linux 上也对不上文件" % ref_key(ref)
+    return "%s 指向的行段已不存在" % ref_key(ref)
+
+
+def inspect(root, rel, fid, record, legacy=False):
     """一张卡的现状 → (状态, 证据表, 漂移, 说明)。
+
+    legacy（cards --write --legacy）：evidence.json 丢了之后的恢复——九节的老卡证明不了自己盖过戳，用户显式要求按老骨架对待。
 
     状态：missing 缺卡 / invalid 开头不对 / unstamped 待盖戳（新写的，或盖戳之后又被改过）/
     stale 过期 / fresh 新鲜。漂移 = [(证据, 新起始行)]：原文还在，只是上方增删了行。
-    待盖戳的卡如果引得太宽，说明里点名，写卡的 agent 自检时就能看到。"""
+    证据表 = 这张卡当下的指纹（键照卡片里现有的引用，与 evidence_of 同一个）；盖不了戳的卡给空的，--write 靠「空」知道这张不盖。
+    待盖戳的卡如果引得太宽，说明里点名，写卡的 agent 自检时就能看到；老骨架的新鲜卡（盖过戳、没动过、缺后加的节）
+    说明里提醒，不拦。``` 围栏没闭合的卡也算开头不对：围栏延伸到文件尾，后面的证据都当围栏里的、没人核对。
+    读不了的卡（不是 UTF-8、没有权限）同理，说明里是读不了的原因。"""
     path = Path(root) / rel
     if not path.is_file():
         return "missing", {}, [], ""
-    text = read_text(path)
+    try:
+        text = read_exact(path)      # 与 --write 记指纹时读的是同一份全文：按 4MB 截断的话，超长的卡两边哈希对不上、永远「待盖戳」
+    except KwError as e:             # 读不了（权限、不是 UTF-8）：说得出原因，不按替换后的内容去判
+        return "invalid", {}, [], str(e)
     if front_id(text) != fid:
         return "invalid", {}, [], "开头的 front matter 要有 kind: feature_card 和 card: %s" % fid
+    if open_fence(text):          # 不拦的话 --write 照盖，围栏后面的证据不在指纹表里，它指的代码删了卡还是「新鲜」
+        return "invalid", {}, [], "有 ``` 围栏没闭合——它后面的链接与反引号路径都不算证据了，把围栏收上"
     refs = parse_refs(text, posixpath.dirname(rel), root)
     if not refs:
         return "invalid", {}, [], "卡片里没有证据链接"
-    lost = lost_sections(text)
-    if lost:
-        return "invalid", {}, [], "九节要齐全、标题照模板：%s 不对" % "、".join(lost)
-    bad = [r for r in refs if (r[0].startswith(("../", "/")) or posixpath.isabs(r[0]) or not (Path(root) / r[0]).is_file()
-            or not 1 <= r[1] <= r[2] <= len(file_lines(root, r[0])))]
-    current = evidence_of(root, text, rel)
+    # 盖过戳、正文没再动过的才是老卡：只认前九节。没盖过、改过（哪怕一个字）的都照新骨架。
+    # 依据只能是记录里的正文哈希，不能是「这一轮 --write 盖过」：漂移与 heal 都会在新鲜的卡上重盖，
+    # 按后者判的话老卡修一次行号就会被要求补节
+    # 旧引擎存的是逐字节的正文哈希（行尾、BOM 都算）：那种记录也认，不然在 Windows 上盖过戳的九节老卡一升级就翻成「开头不对」
+    stamped = record is not None and record.get("card") in (text_hash(text), hashlib.sha256(text.encode("utf-8")).hexdigest())
+    # legacy 默认不开：开到底的话，新写的卡漏了两节也盖得上
+    scan = _scan_sections(text, OLD_COUNT if stamped or legacy else len(SECTIONS))
+    if scan:
+        return "invalid", {}, [], _sections_note(scan)
+    bad = [r for r in refs if "\\" in r[0] or _outside(r[0]) or not (Path(root) / r[0]).is_file()      # 反斜杠路径哪个平台都算坏链（见 _bad_note）
+           or not 1 <= r[1] <= r[2] <= _nlines(file_lines(root, r[0]))]
     dead = dead_page_links(text, posixpath.dirname(rel), root)
-    if record is None or record.get("card") != text_hash(text):
+    # 有毛病的卡证据表给空的：--write 靠它知道这张不盖——盖了，假指纹进了 evidence.json，下一遍就成了「过期」，坏链卡永远是「新鲜」。
+    # 所以指纹只给没毛病的卡算：被判非法的引用不读（越出仓库的见了就是拿卡片探仓库外，见 _outside）
+    current = {} if bad or dead else evidence_of(root, text, rel)
+    if not stamped:
         # 没盖过戳的卡说「过期」会让人看不懂（它没有可「过」的指纹）：还是「待盖戳」，链接的毛病写进说明
         wide = wide_refs(refs)
         note = ("证据范围过大 %d 处：%s" % (len(wide), "、".join(wide[:4]))) if wide else ""
-        if bad:                 # 证据表给空的：--write 靠它知道这张不盖——盖了，假指纹进了 evidence.json，下一遍就成了「过期」
-            note = "；".join(x for x in (note, "证据链接先要能解析：%s 指向的行段已不存在" % ref_key(bad[0])) if x)
-            current = {}
-        if dead:                 # 同理：入口索引页的链接指空也不盖——盖了，这张坏链卡就永远是「新鲜」
+        if bad:
+            note = "；".join(x for x in (note, "证据链接先要能解析：%s" % _bad_note(bad[0])) if x)
+        if dead:
             note = "；".join(x for x in (note, "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
-            current = {}
         return "unstamped", current, [], note
     if bad:
-        return "stale", {}, [], "%s 指向的行段已不存在" % ref_key(bad[0])
+        return "stale", {}, [], _bad_note(bad[0])
     if dead:                    # 内容未必过期：索引页挪走了而已，把链接改指到现在的页面再盖戳，不用整卡重写
         return "stale", {}, [], ("入口索引页链接指向的页面已不存在：%s——索引页改名或合并了，把链接改指到现在的页面，再重新盖戳"
                                  % dead[0])
     want = record.get("evidence") or {}
-    moved, drift = {}, []
+    drift = []
     for r in refs:
         old = want.get(ref_key(r))
         if old is None:
             return "unstamped", current, [], ""        # 指纹与卡片对不上：重新盖
         if old == current[ref_key(r)]:
-            moved[ref_key(r)] = old
             continue
         lines = file_lines(root, r[0])
-        span = r[2] - r[1] + 1
-        start = find_window(lines, r[1], span, old)
-        if start is None:
-            if span * len(lines) > WINDOW_CAP:    # 不是真变了，是太宽没找：不用整卡重写
-                return "stale", {}, [], ("%s 太宽，不逐窗口找漂移（%d 行的引用 × %d 行的文件，超过上限）：内容未必变了——"
-                                         "证据收到 %d 行以内、行号对到现在的位置，再重新盖戳"
-                                         % (ref_key(r), span, len(lines), min(80, max(1, WINDOW_CAP // len(lines)))))
-            return "stale", {}, [], "%s 的内容变了" % ref_key(r)
-        moved["%s:L%d-L%d" % (r[0], start, start + r[2] - r[1])] = old
-        drift.append((r, start))
-    return "fresh", moved, drift, ""
+        span, n = r[2] - r[1] + 1, _nlines(lines)
+        hits = find_window(lines, span, old)
+        if hits is None:                          # 不是真变了，是太宽没找：不用整卡重写
+            return "stale", {}, [], ("%s 太宽，不逐窗口找漂移（%d 行的引用 × %d 行的文件，超过上限）：内容未必变了——"
+                                     "证据收到 %d 行以内、行号对到现在的位置，再重新盖戳"
+                                     % (ref_key(r), span, n, min(80, max(1, WINDOW_CAP // n))))
+        if len(hits) != 1:
+            if hits:                              # 原文在文件里不止一处：单行的 }、return;，多行的一字不差的复制段——分不清该引哪一处，没敢自动改行号
+                return "stale", {}, [], ("%s 的原文在文件里不止一处（}、return; 这类，一字不差的复制段、重复的分支），脚本分不清该引哪一处、"
+                                         "没敢自动改行号——核对这句话还成立不成立，把行号对到该引的那一处，再重新盖戳" % ref_key(r))
+            return "stale", {}, [], "%s 的内容变了" % ref_key(r)      # 一处都对不上：就是内容变了
+        drift.append((r, hits[0]))
+    lack = _scan_sections(text, len(SECTIONS))   # 走到这里前九节是齐的，只剩后加的节：只提醒，不拦
+    missing = "、".join("第 %d 节 %s" % (i, name) for i, name, late in lack if not late)
+    after = _misplaced(lack)             # 两节都在、只是排到了第 9 节前面的，说「缺」就不对了
+    return "fresh", current, drift, "；".join(x for x in (
+        OLD_NOTE % missing if missing else "", "%s——挪回模板的顺序，再重新盖戳" % "、".join(after) if after else "") if x)
+
+
+def _template_label(lm, ref):
+    """链接前面那个带行号的方括号是不是这条证据的模板写法：纯行号 [L2-L3]，文件名 [a.rs:L2-L3]，或把仓库相对路径写全的 [src/a.rs:L2-L3]
+    （分隔符是 / 还是 \\ 都行）。要整个对上：xa.rs 不是 a.rs，models/user.rs 不是 src/user.rs——只比结尾的文件名，别的目录下同名文件的
+    标签会被当成模板写法、行号被改。前缀是别的文件、别的文字的（[order.rs:L2-L2](src/a.rs#…)、[历史位置:L9]）是有意的交叉引用，
+    apply_drift 与 heal_labels 都不动。"""
+    pre = (lm.group(1) or "").replace("\\", "/")      # Windows 上手写的反斜杠分隔也算
+    return not pre or pre in (posixpath.basename(ref[0]) + ":", ref[0] + ":")     # 文件名，或仓库相对路径写全
 
 
 def apply_drift(text, drift, base, root=None):
@@ -231,14 +362,14 @@ def apply_drift(text, drift, base, root=None):
             continue
         nums = _nums(start, start + r[2] - r[1])
         head = text[last:m.start()]
-        lm = LABEL_NUMS.search(head) if r[4] else None
-        if lm and int(lm.group(2)) == r[1] and int(lm.group(3) or r[1]) == r[2]:
+        lm = LABEL_NUMS.search(head) if r[3] else None
+        if lm and _template_label(lm, r) and int(lm.group(2)) == r[1] and int(lm.group(3) or r[1]) == r[2]:
             # 卡片模板的写法把行号写了两遍：[文件:L起-L止](路径#L起-L止)。只改锚点的话卡面上留着旧行号，
-            # 状态却是「新鲜」。文字里的行号就是这条证据的旧行号才改——引的是别处行号的不动。
-            # lm.end() 之后的文本要接回去：$ 锚在行尾换行之前，标签与链接之间折了行的，不接就丢了那个换行
+            # 状态却是「新鲜」。文字里的行号就是这条证据的旧行号、文件名也对得上才改——引的是别处行号的不动（见 _template_label）。
+            # lm.end() 之后的文本要接回去：锚用向前看停在标签后面的空白之前（折了行、空了一行的都认），不接就丢了换行、每写一次卡重排一次
             head = head[:lm.start()] + "[" + (lm.group(1) or "") + nums + head[lm.end():]      # 右括号在后面的替换串里
         out.append(head)
-        out.append("](%s#%s)" % (m.group(1), nums) if r[4] else "`%s:%s`" % (m.group(1), nums))
+        out.append("](%s#%s)" % (m.group(1), nums) if r[3] else "`%s:%s`" % (m.group(1), nums))
         last = m.end()
     out.append(text[last:])
     return "".join(out)
@@ -248,19 +379,17 @@ def heal_labels(text, base, root=None):
     """旧引擎修行号漂移时只改了锚点、没改链接文字：卡面上写着旧行号，状态却是「新鲜」。
     把链接文字里与锚点对不上的行号改成锚点里的（锚点是以现在为准的）。→ (新文本, 改了几处)
 
-    只认模板写法的标签：纯行号 [L2-L3]，或文件名与锚点文件对得上的 [a.rs:L2-L3]。前缀是别的文字的
-    （[历史位置:L9]）是有意的交叉引用——apply_drift 对同一种写法也是不动的（「引的是别处行号的不动」），
-    这里不能把它当成旧引擎的漏改。"""
+    只认模板写法的标签（判法与 apply_drift 同一个，见 _template_label）：纯行号 [L2-L3]，或文件名与锚点文件对得上的
+    [a.rs:L2-L3]。前缀是别的文字的（[历史位置:L9]）、文件名对不上的（[order.rs:L9](src/a.rs#…)）是有意的交叉引用，
+    不能把它当成旧引擎的漏改。"""
     out, last, n = [], 0, 0
     for m, r in _refs(text, base, root):
-        if not r[4] or m.start() < last:
+        if not r[3] or m.start() < last:
             continue
         head = text[last:m.start()]
         lm = LABEL_NUMS.search(head)
-        pre = (lm.group(1) or "") if lm else ""
-        template_shape = not pre or pre.endswith(posixpath.basename(r[0]) + ":")
-        if lm and template_shape and lm.group(0) != "[" + pre + _nums(r[1], r[2]):
-            head, n = head[:lm.start()] + "[" + pre + _nums(r[1], r[2]) + head[lm.end():], n + 1
+        if lm and _template_label(lm, r) and lm.group(0) != "[" + (lm.group(1) or "") + _nums(r[1], r[2]):
+            head, n = head[:lm.start()] + "[" + (lm.group(1) or "") + _nums(r[1], r[2]) + head[lm.end():], n + 1
         out.append(head)
         out.append(text[m.start():m.end()])
         last = m.end()
@@ -283,7 +412,7 @@ def stray_cards(root, wanted, ids):
         return orphans, others
     for p in sorted(base.rglob("*.md")):
         rel = p.relative_to(root).as_posix()
-        cid = front_id(read_text(p, cap=4096)) if rel not in wanted else None
+        cid = front_id(read_text(p, cap=READ_CAP)) if rel not in wanted else None     # 显式给默认上限：不给的话，卡片目录里超过 4MB 的文件每次打一条与认卡头无关的提醒；给小了，front matter 比它长的卡认不出来、从报表里消失
         if cid is None:
             continue                     # 在对的位置上，或者不是卡片：都不归这里管
         (orphans if cid and cid not in ids else others).append(rel)

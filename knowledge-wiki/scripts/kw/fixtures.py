@@ -238,7 +238,7 @@ FIXTURE = {
     "Makefile": "help:\n\t@echo hi\n",
     "AGENTS.md": "# 原有说明\n\n保持不动。\n",
     "CLAUDE.md": "# 原有 CLAUDE.md\n",
-    "svc/build.gradle.kts": 'plugins { id("org.springframework.boot") version "3.5.0") }\n',
+    "svc/build.gradle.kts": 'plugins { id("org.springframework.boot") version("3.5.0") }\n',
     "svc/src/main/java/demo/api/PingController.java": """package demo.api;
 
 import org.springframework.web.bind.annotation.GetMapping;
@@ -577,7 +577,7 @@ r.get("/inherited/items", (req, res) => {
 /** Express 应用。 */
 export const app = express();
 
-app.get("/g/users", (req, res) => res.json(BUSINESS_USERS));
+app.get("/g/users", (req, res) => res.json(BIZ_USERS));
 """,
     "gateway/src/koa.ts": """import Router from "@koa/router";
 

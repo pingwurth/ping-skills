@@ -11,30 +11,56 @@ from pathlib import Path
 from .entries import usable
 from .pages import code, first_para
 from .scan import node_doc
-from .util import (FUNC_KINDS, KW_HOME, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
+from .util import (FUNC_KINDS, KW_HOME, READ_CAP, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
 
 
-UI_LANGS = ("vue", "tsx", "jsx", "ts", "js")       # 路由串只到前端的源文件里搜
+UI_EXTS = ("vue", "nvue", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "svelte", "html")
+    # 路由串只到前端的源文件里搜，按扩展名认：lang_of 不认 .svelte/.html——路由串不该因索引不认这种文件就搜不到
 CALLER_CAP = 3      # brief 里每一处上游调用点最多带几个调用方（原来带 12 个，大仓库里一行上千个字符）
 TEST_CAP = 5        # 「测试里另有 N 处」最多列几个测试文件（原来全列，大仓库里一行列几百个）
+SCAN_CAP = READ_CAP     # 搜索只认前 4MB：显式传 cap，read_text 不打「行号不准」的告警（那是给要行号对齐的调用方看的）
+PLACE = re.compile(r"\$\{[^}]*\}|\{[^}]*\}|:[A-Za-z_]\w*")       # 路由里的占位符：${id}、{id}、:id
+
+
+def prefix_of(route):
+    """占位符路由（/user/{id}、/user/:id）在前端文件里搜不到整条：只搜得到第一个占位符前的静态前缀。"""
+    return re.split(r"[{:$]", route, 1)[0]
+
+
+def searchable(prefix):
+    """静态前缀至少要有一段完整的路径（/user/）：占位符在第一段的路由（/{module}/list）前缀只剩 /，搜它等于搜所有斜杠。"""
+    return prefix.count("/") >= 2
+
+
+def shape(route):
+    """整条路由的正则：占位符处是一段不含斜杠、引号的串。"""
+    return re.compile(r'''[^/"'`\s]+'''.join(re.escape(x) for x in PLACE.split(route)))
 
 
 def upstream(root, files, cfg, graph, names, own, cap=8, scope=None, routes=(), seeds=None):
     """上游调用点：入口名在别的文件里出现在哪，所在函数又被谁调用（沿可信的调用边往上 call_depth - 1 层）。
 
-    → ({入口名或路由串: [(文件, 行, 所在函数, [(调用方文件, 调用方符号)], 调用方总数)]}, {入口名: {测试文件: 处数}})
     入口名是跨进程边界的线索（`invoke("命令名")`、路由路径字面量），只是起点，不是结论。
     scope：入口所在的工程（顶层目录）——名字只在它里面的文件里找。多模块的仓库里同名方法成百上千
     （createUser、execute、convertList），不限范围的话一节的命中全是别的模块的同名方法，真正的调用方淹没在里面。
     routes：HTTP 入口的路径串，到前端源文件里搜——前端调用方跟后端不在一个工程，按名字搜不到。
-    seeds：{入口名: [处理函数的节点 id]}——沿调用边真正调到入口的文件，不管在哪个工程都算（跨服务的 Feign 调用方）。"""
+    seeds：{入口名: [处理函数的节点 id]}——沿调用边真正调到入口的文件，不管在哪个工程都算（跨服务的 Feign 调用方）。
+    → ({入口名或路由串: [(文件, 行, 所在函数, [(调用方文件, 调用方符号)], 调用方总数)]}, {入口名: 截掉的文本命中数},
+       {入口名: {测试文件: 处数}})。graph 必须非 None——cards 在调用前已拦。"""
     names = sorted({n for n in names if n})
     routes = sorted({r for r in routes if r})
     seeds = seeds or {}
     if not names and not routes and not seeds:
-        return {}, {}
-    rx = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(n) for n in names)) if names else None
-    rrx = re.compile("|".join(re.escape(r) for r in routes)) if routes else None
+        return {}, {}, {}
+    # 名字边界用索引层同款 lookaround（codegraph.py）：\b 对 $helper、#parse 这类名字左边界永远不成立
+    rx = re.compile(r"(?<![\w$])(?:%s)(?![\w$])" % "|".join(re.escape(n) for n in names)) if names else None
+    # 占位符路由（/user/{id}、/user/:id、${…}）在前端文件里只有具体路径或拼接串，搜字面量永远搜不到：改搜第一个
+    # 占位符前的静态前缀。长短混排时短串会遮蔽长串（/update 吞掉 /update-password 的调用行）：长前缀排前。
+    # 右边界只给不以 / 结尾的前缀（/update 不吞 /update-password）——前缀以 / 结尾时后面跟的就是具体编号，
+    # 加边界的话 /user/5 永远搜不到。命中挂在静态前缀名下，输出时再翻回原路由串。
+    rsearch = {r: prefix_of(r) for r in routes}
+    pats = sorted({rsearch[r] for r in routes if not PLACE.search(r) or searchable(rsearch[r])}, key=len, reverse=True)
+    rrx = re.compile("|".join(re.escape(p) + ("" if p.endswith("/") else r"(?![\w/-])") for p in pats)) if pats else None
     depth = max(0, call_depth(cfg) - 1)
     hits, tests = {}, {}
 
@@ -57,14 +83,17 @@ def upstream(root, files, cfg, graph, names, own, cap=8, scope=None, routes=(), 
 
     for f in files:
         test_file = matches(f, TEST_GLOBS)    # 测试文件不走 usable（它把测试排除在外）：入口名在测试里的出处另算一类线索
-        if f in own or lang_of(f) is None or not (test_file or usable(f, cfg, graph)):
+        name = f.rsplit("/", 1)[-1]
+        ui = "." in name and name.rsplit(".", 1)[-1].lower() in UI_EXTS
+        if f in own or (lang_of(f) is None and not ui) or not (test_file or usable(f, cfg, graph)):
             continue
         near = not scope or f.split("/", 1)[0] in scope
         by_name = rx is not None and near                # 名字只在这个功能所在的工程里找；别的工程里的同名方法、测试都是噪声
-        by_route = rrx is not None and not test_file and lang_of(f) in UI_LANGS
+        by_route = rrx is not None and not test_file and ui
         if not by_name and not by_route:
             continue
-        for i, line in enumerate(file_lines(root, f)):
+        # shortcut: 超 4MB 的源文件后半截不被搜（显式 cap 换静默），真在意超大文件时升级为分段读
+        for i, line in enumerate(file_lines(root, f, cap=SCAN_CAP)):
             if by_name:
                 for name in set(rx.findall(line)):
                     if test_file:
@@ -74,28 +103,50 @@ def upstream(root, files, cfg, graph, names, own, cap=8, scope=None, routes=(), 
             if by_route:
                 for r in set(rrx.findall(line)):
                     hits.setdefault(r, []).append((f, i + 1))
-    for name, ids in seeds.items():                 # 沿可信的调用边真正调到入口的：不限工程
-        for nid in ids:
+    seed_hits = {}
+    for name, ids in seeds.items():                 # 沿可信的调用边真正调到入口的：不限工程、不占 cap 名额（挤掉它的多半是同名方法的文本噪声）
+        taken = set()                               # 文本命中记调用行的行号、seed 记所在函数的起始行：按 (文件, 所在函数) 对得上
+        for f, ln in hits.get(name, []):
+            node = graph.enclosing(f, ln, FUNC_KINDS)
+            taken.add((f, node.start if node is not None else ln))
+        for nid in sorted(set(ids)):                # 同一个处理函数登记成两条入口时这里是同一个 id 两遍
             for src in sorted(graph.callers.get(nid, ())):
                 n = graph.nodes.get(src)
                 if n is None or n.path in own or matches(n.path, TEST_GLOBS):
                     continue
-                if all(f != n.path or ln != n.start for f, ln in hits.get(name, [])):
-                    hits.setdefault(name, []).append((n.path, n.start))
-    out = {}
+                if (n.path, n.start) not in taken:  # 记进 taken：两个处理函数共用一个调用方时也只出一行
+                    taken.add((n.path, n.start))
+                    seed_hits.setdefault(name, []).append((n.path, n.start))
+    out, more = {}, {}
     for key in names + [r for r in routes if r not in names]:
+        src = rsearch.get(key, key)                 # 占位符路由的命中挂在静态前缀名下
+        text = sorted(hits.get(src, []))
+        if key in rsearch and sum(1 for r in routes if rsearch[r] == src) > 1:
+            # 几条路由共用一个静态前缀（/user/{id} 与 /user/{id}/roles 都只搜得到 /user/）：命中行再按整条路由对一遍，
+            # 对得上的只归最长的那条（一样长的都算）；拼接串（'/user/' + id）哪条都对不上，几条都列
+            shapes = [(r, shape(r)) for r in routes if rsearch[r] == src]
+            mine = []
+            for f, ln in text:
+                line = re.sub(r"\$\{[^}]*\}", "X", file_lines(root, f, cap=SCAN_CAP)[ln - 1])   # 模板串里的 ${id} 当成一段具体路径
+                fit = [(len(m.group(0)), r) for r, rx in shapes for m in [rx.search(line)] if m]
+                if not fit or (max(n for n, _ in fit), key) in fit:      # 一样长的几条都算
+                    mine.append((f, ln))
+            text = mine
         rows = []
-        for f, ln in sorted(hits.get(key, []))[:cap]:
-            node = graph.enclosing(f, ln, FUNC_KINDS) if graph is not None else None
+        for f, ln in text[:cap] + sorted(seed_hits.get(src, [])):
+            node = graph.enclosing(f, ln, FUNC_KINDS)
             callers = callers_of(node)
             rows.append((f, ln, node.name if node is not None else "", callers[:CALLER_CAP], len(callers)))
         out[key] = rows
-    return out, {n: {f: len(v) for f, v in by.items()} for n, by in tests.items()}
+        if len(text) > cap:                         # 命中被截也打招呼：只列 8 行、看似全集比少列更误导
+            more[key] = len(text) - cap
+    return out, more, {n: {f: len(v) for f, v in by.items()} for n, by in tests.items()}
 
 
 def head_note(root, rel):
     """文件型入口（迁移、proto）文件头第一行注释 → brief 的「现有说明」列。只读开头：一行注释不值得整读一个大文件。"""
-    for l in read_text(Path(root) / rel, cap=8192).split("\n")[:10]:
+    # 窗口 40 行（8192 字节不变）：proto 开头 syntax/package/import 就占十几行，说明常在 10 行之外；非注释行不腾位
+    for l in read_text(Path(root) / rel, cap=8192).split("\n")[:40]:
         s = l.strip()
         if s.startswith("#!") or not (s[:2] in ("--", "//", "/*") or s.startswith("#")):
             continue                                    # shebang 不是说明
@@ -108,34 +159,44 @@ def head_note(root, rel):
 
 
 def brief(root, files, cfg, graph, features, feat, problems):
-    """一个功能的 brief（Markdown，打到标准输出）。"""
+    """一个功能的 brief（Markdown，打到标准输出）。graph 必须非 None——cmd_cards 调用前已拦。"""
     ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
-    L = ["# 功能卡 brief：%s —— %s" % (feat["id"], feat["title"]), "",
+    # 登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让 agent 照抄的围栏块和 H1 被它弄坏
+    title = " ".join(str(feat["title"]).split()).replace("`", "'")
+    L = ["# 功能卡 brief：%s —— %s" % (feat["id"], title), "",
          "- 卡片落盘：`%s`" % feat["card"],
          "- 证据链接的相对前缀：卡片在 knowledge/cards/ 下，从卡片到仓库根是 `%s`、到 knowledge/ 根是 `%s`"
          % ("../" * (ups - 1) + "..", "../" * (ups - 2) + ".."),
-         "- 卡片模板：%s（九节骨架与写卡规矩，先读）" % (KW_HOME / "templates" / "card.md"),
-         "- 开头的 front matter 原样照抄：", "",
-         "  ```",
-         "  kind: feature_card",
-         "  card: %s" % feat["id"],
-         "  title: %s" % feat["title"],
-         "  ```", "",
+         "- 卡片模板：%s（十一节骨架与写卡规矩，先读）" % (KW_HOME / "templates" / "card.md"),
+         "- 开头的 front matter 原样照抄（连 --- 各一行，行首不缩进）：", "",
+         "```",
+         "---",
+         "kind: feature_card",
+         "card: %s" % feat["id"],
+         "title: %s" % title,
+         "---",
+         "```", "",
          "## 入口（%d 条）" % len(feat["picked"]), "",
          "| 入口 | 签名 | 现有说明 | 位置 |", "|---|---|---|---|"]
+    labels = [e["handler"] or e["trigger"] for _, e in feat["picked"]]
+    dup = {x for x in labels if labels.count(x) > 1}   # 两条入口共用一个 handler：入口列带上触发词，不然两行逐字相同分不清是两个端点
     for _, e in feat["picked"]:
         doc = ""
         if not e["handler"]:        # 文件型入口（迁移、proto）：按文件名归功能容易猜错，写卡的人得看见它是什么
             doc = head_note(root, e["file"])
-        if graph is not None and e.get("handler_id") in graph.nodes:
+        if e.get("handler_id") in graph.nodes:
             doc = first_para(node_doc(root, graph.nodes[e["handler_id"]]))
-        L.append("| %s | %s | %s | `%s:L%d` |" % (code(e["handler"] or e["trigger"]),
+        label = e["handler"] or e["trigger"]
+        if label in dup and e["trigger"] and e["trigger"] != label:
+            label = "%s（%s）" % (label, e["trigger"])
+        L.append("| %s | %s | %s | `%s:L%d` |" % (code(label),
                                                  code(e["signature"], 160) if e["signature"] else "—",
                                                  doc.replace("|", "\\|") or "—", e["file"], e["line"]))
-    own = {e["file"] for _, e in feat["picked"]}
+    own = ({e["file"] for _, e in feat["picked"]}
+           | {graph.nodes[e["handler_id"]].path for _, e in feat["picked"] if e["handler_id"] in graph.nodes})
+           # 入口登记的文件（如路由表）与 handler 所在的文件都不算「上游调用点」：页面路由型入口别把自己组件的声明行当调用方
     names = [e["handler"].rsplit("::", 1)[-1] for _, e in feat["picked"]]
-    where = {graph.nodes[e["handler_id"]].path for _, e in feat["picked"] if e["handler_id"] in graph.nodes} | own
-    scope = {p.split("/", 1)[0] for p in where if "/" in p} or None          # 入口所在的工程：名字只在它里面找
+    scope = {p.split("/", 1)[0] for p in own if "/" in p} or None          # 入口所在的工程：名字只在它里面找
     # 只搜带前缀的路径（至少两段）：应用端路由的触发词只有方法路径（GET /select），太短，前端里到处都是
     routes = [m.group(1) for _, e in feat["picked"] for m in [re.search(r"\S+ (/[^ ]+)$", e["trigger"])]
               if m and m.group(1).count("/") >= 2]
@@ -143,16 +204,26 @@ def brief(root, files, cfg, graph, features, feat, problems):
     for _, e in feat["picked"]:
         if e["handler_id"] in graph.nodes:
             seeds.setdefault(e["handler"].rsplit("::", 1)[-1], []).append(e["handler_id"])
-    up, tests = upstream(root, files, cfg, graph, names, own, scope=scope, routes=routes, seeds=seeds)
+    up, more, tests = upstream(root, files, cfg, graph, names, own, scope=scope, routes=routes, seeds=seeds)
     if up:
         L += ["", "## 上游调用点", "",
-              "入口名在这个功能所在的工程里的出处，括号里是所在函数；箭头后面是沿可信的调用边往上能到的调用方。",
+              "入口名在%s的出处，括号里是所在函数；箭头后面是沿可信的调用边往上能到的调用方。"
+              % ("这个功能所在的工程里" if scope else "全仓库里（入口在仓库根，圈不出更小的工程）"),
               "HTTP 入口的路径串另到前端文件里搜，沿调用边真正调到入口的文件不限工程（跨服务的调用方）。",
               "只是线索，以读到的代码为准。", ""]
         for name in sorted(up):
             L += ["### `%s`" % name, ""]
             if not up[name]:
-                L.append("- 别的文件里没有出现这个入口名")
+                if name in routes and PLACE.search(name) and not searchable(prefix_of(name)):
+                    L.append("- 占位符在路径开头，没有可搜的静态前缀，没搜——前端调用方自己按路由串找")
+                elif name.startswith("/"):
+                    L.append("- 前端文件里没有出现这个路径串")
+                else:
+                    L.append("- 别的%s文件里没有出现这个入口名" % ("非测试" if tests.get(name) else ""))
+            peers = [r for r in routes if r != name and prefix_of(r) == prefix_of(name)] if name in routes else []
+            if peers and up[name]:            # 没有命中就不用解释怎么分的
+                L.append("- 这条与另外 %d 条路由共用静态前缀 `%s`：命中已按整条路由对过一遍，对得上整条的各归各；"
+                         "拼接串（`'/user/' + id` 这类）对不上，几条都列，分不清是哪条" % (len(peers), prefix_of(name)))
             for f, ln, sym, callers, total in up[name]:
                 row = "- `%s:L%d`" % (f, ln)
                 if sym:
@@ -165,6 +236,8 @@ def brief(root, files, cfg, graph, features, feat, problems):
                 if total > len(callers):
                     row += "（另 %d 处）" % (total - len(callers))
                 L.append(row)
+            if name in more:
+                L.append("- （同名文本命中只列了前面这些，另有 %d 处没列）" % more[name])
             by = tests.get(name, {})
             if by:
                 shown = sorted(by)[:TEST_CAP]
@@ -172,7 +245,8 @@ def brief(root, files, cfg, graph, features, feat, problems):
                     sum(by.values()), "、".join("`%s`" % p for p in shown),
                     " 等 %d 个文件" % len(by) if len(by) > len(shown) else ""))
             L.append("")
-    L += ["## 入口索引页", "", "逐入口的调用链、边界点、测试、契约都在那里，写卡时指向它们，不重复抄：", ""]
+    L += ["## 入口索引页", "", "逐入口的调用链、边界点、测试、契约都在那里，写卡时指向它们，不重复抄；"
+          "「边界点」按名字认缓存、消息、远程客户端，是第 10、11 节的线索：", ""]
     L += ["- `%s`" % p for p in sorted({g["page"] for g, _ in feat["picked"]})]
     shared = {}
     for f in features:
@@ -183,13 +257,18 @@ def brief(root, files, cfg, graph, features, feat, problems):
     if both:
         L += ["", "## 与别的功能共用的入口", "", "本卡只讲这个功能里的用法，别的用法点到为止：", ""]
         L += ["- `%s`：%s" % (n, "、".join(t)) for n, t in both]
-    mark = feat["id"] + " → "
-    wrong = [p for p in problems["unknown"] + problems["ambiguous"] + problems["bad_tier"] if p.startswith(mark)]
+    # check_registry 专为这个功能算好的 wrong 直接用；dup 记的是裸 fid，按 id 点名——重复 id 时 --brief 只服务靠前的一条，得让人知道
+    wrong = list(feat.get("wrong", ()))
+    if feat["id"] in problems.get("dup", ()):
+        wrong.append("功能 id 重复：--brief 只服务登记表里靠前的一条，另一条声明的入口不在上面")
+    if feat["id"] in problems.get("bad_id", ()):
+        wrong.append("功能 id 不合规（只能小写字母、数字、连字符）")
     if wrong:
         L += ["", "## 登记表里这个功能的错", ""] + ["- %s" % p for p in wrong]
     L += ["", "## 接下来", "",
-          "1. 往下探索：入口 → 内核 / 服务 → 存储或网络，直到摸到表、文件、外部接口。",
+          "1. 往下探索：入口 → 内核 / 服务 → 存储或网络，直到摸到表、文件、外部接口；调了哪些系统的什么接口、用了哪些中间件，"
+          "两头都找（调出去的、被调进来的），记下来写第 10、11 节。",
           "2. 往上探索：上游调用点 → 界面或调用方，直到摸到用户从哪进来。",
           "3. 按卡片模板写卡，写到 `%s`。" % feat["card"],
-          "4. 写完跑 `kw.py cards --repo .`：九节的标题照模板、证据链接要能解析，状态应是「待盖戳」。", ""]
+          "4. 写完跑 `kw.py cards --repo .`：各节的标题照模板、证据链接要能解析，状态应是「待盖戳」。", ""]
     return "\n".join(L)

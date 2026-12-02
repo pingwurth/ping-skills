@@ -6,10 +6,10 @@ import re
 import sys
 from pathlib import Path
 
-from .stacks import load_registry
+from .stacks import LOCAL_INDEX_DIRS, load_registry
 from .util import (AGENTS_END, AGENTS_START, DEFAULT_IGNORE, ENTRIES_NAME, KW_HOME, KwError, agents_pointer, bare_line,
-    cr_to_lf, detect_host, entry_groups, eol_of, gitignored, lang_of, load_config, matches, module_of, read_exact, read_text,
-    repo_files, write_if_changed,)
+    cr_to_lf, detect_host, entry_groups, eol_of, fence_closer, fence_state, gitignored, lang_of, load_config, matches, md_path,
+    module_of, open_fence, read_exact, repo_files, to_lf, write_if_changed,)
 
 
 MAKE_BLOCK_START = "# knowledge-wiki:start"
@@ -30,7 +30,7 @@ def _kw_make_ref():
 
 MAKE_BLOCK = "\n".join([
     MAKE_BLOCK_START,
-    "KW ?= %s" % _kw_make_ref(),
+    'KW ?= "%s"' % _kw_make_ref(),       # 值带引号：技能装在带空格的路径下，$(KW) 展开后 shell 拿到的是带引号的路径
     ".PHONY: wiki-doctor wiki-entries wiki-pages wiki-cards wiki-template wiki-stale",
     "wiki-doctor:",
     "\tpython3 $(KW) doctor --repo .",
@@ -61,24 +61,58 @@ def _template(name):
 
 def _fill(text, vars_):
     def sub(m):
-        return str(vars_.get(m.group(1), ""))
+        if m.group(1) not in vars_:           # 模板加了占位符、代码没配值：当场点名，别静默替换成空串——残缺行过任何闸都不响
+            raise KwError("模板里有未登记的占位符 {{%s}}：模板与代码谁改了都对不上，查 render.py 的填值字典" % m.group(1))
+        return str(vars_[m.group(1)])
     return re.sub(r"\{\{\s*(\w+)\s*\}\}", sub, text)
 
 
+def unfenced_find(text, want, after=0):
+    """want 独占一行、且在围栏外的第一次出现（>= after）；没有返回 -1。
+    围栏按 fence_state 认——上方文档在代码块里引用标记原文时那只是示例，不能当成接线标记去替换（换它会毁掉用户写的示例、
+    把真块写进围栏里）。只认独占一行的：正文里、行内代码里提到标记原文的不算，render 写的标记从来都是独占一行。"""
+    fence, off = 0, 0
+    for ln in cr_to_lf(text).split("\n"):     # cr_to_lf 逐字符替换，行内偏移与原文本一一对应
+        fence, tog = fence_state(fence, ln)
+        if not fence and not tog and off >= after and ln.strip() == want:
+            return off + len(ln) - len(ln.lstrip())
+        off += len(ln) + 1
+    return -1
+
+
 def _replace_block(text, start, end, block):
-    """把 start..end 标记块换成 block，新块沿用文件原本的行尾。有 start 却找不到它后面的 end，是标记被手改坏了：不猜，报错。"""
-    i, eol = text.find(start), eol_of(text)
+    """把 start..end 标记块换成 block，新块沿用文件原本的行尾；标记只认围栏外、独占一行的（unfenced_find）。
+    有 start 却找不到它后面的 end，是标记被手改坏了：不猜，报错。"""
+    eol = eol_of(text)
+    i = unfenced_find(text, start)
     if i < 0:
-        return text.rstrip("\r\n") + eol * 2 + block.replace("\n", eol) if text.strip() else block
-    j = text.find(end, i + len(start))        # 只认 start 之后的 end：上方文档里引用了标记原文不算
+        if open_fence(text):
+            # 文件尾还开着一个围栏：真块多半被它吞了（标记认不出来），这时追加的第二段也落进围栏——
+            # 不猜，报错。照旧追加的话每跑一遍多一整段，越跑越长
+            raise KwError("接线文件里还有没闭合的围栏，认不出 %s 在哪：先补上闭合的围栏再重跑" % start)
+        return (text.rstrip("\r\n") + eol * 2 + block.replace("\n", eol)) if text.strip() else block
+    j = unfenced_find(text, end, i + len(start))     # 只认 start 之后的 end：上方文档里引用了标记原文不算
     if j < 0:
         raise KwError("接线文件里 %s 之后找不到 %s：标记被手改坏了，补上 end 标记（或删掉那半截旧块）再重跑" % (start, end))
+    if unfenced_find(text, start, j + len(end)) >= 0:
+        raise KwError("接线文件里还有第二处 %s（分支合并把两份接线文件拼到一起时的典型产物）：render 每次只换第一段，"
+                      "第二段会一直留着路由到旧内容——先手工删掉旧的那段再重跑" % start)
     return text[:i] + block.rstrip("\n").replace("\n", eol) + text[j + len(end):]
 
 
 IGNORE_HEAD = "# knowledge-wiki 生成：这些路径不读、不写进 wiki"
 
-# kw 生成的两个文件。它们的抬头还在，就仍然归 kw：跟着 wiki.json 与入口索引重生成——
+# kw 写过的第一行，逐字：盘上文件的第一行与其中任一条全等（BOM、行尾空白不算）才归 kw，跟着 wiki.json 重生成。
+# 模板抬头的措辞改了就把新写法加进来、旧写法留着——存量仓库里还是旧抬头的生成物才认得出来（自检核模板第一行在表里；
+# plan_render 核新内容的第一行在表里）。不用前缀匹配：用户只在第一行后半补了一句、或自己维护的文件恰好以同一抬头开头，
+# 都会被整份覆盖
+KW_HEADS = {
+    ".openwikiignore": (IGNORE_HEAD,),
+    "openwiki/INSTRUCTIONS.md": ("# OpenWiki 说明（knowledge-wiki 生成的定稿；OpenWiki 只读不改）",),
+    "knowledge/README.md": ("# knowledge/（索引由 `kw.py render` 生成，勿手改本页）",),
+}
+
+# kw 的两个生成物。它们的抬头还在，就仍然归 kw：跟着 wiki.json 与入口索引重生成——
 # 否则改了忽略项之后新忽略项永远传不到 OpenWiki（.openwikiignore 是它唯一的忽略清单）。
 OWNED = (".openwikiignore", "openwiki/INSTRUCTIONS.md")
 
@@ -92,15 +126,16 @@ OPENWIKI_IGNORE = ("knowledge/entries/**", "knowledge/template/**", "knowledge/R
                    "knowledge/cards.json", "knowledge/cards/evidence.json", "knowledge/cards/缺卡清单.md")
 
 
-def kw_owned(path, head):
-    """生成物还在不在 kw 手里：存在，且第一行仍是 kw 写下的抬头。用户改了抬头就归用户，不再覆盖。
-    只读第一行、宽松解码：存成了别的编码、读不出抬头（或读不了），也当作用户的——这类文件 render 不去动，更不该被它拦住。"""
+def kw_owned(path, heads):
+    """生成物还在不在 kw 手里：存在，且第一行与 kw 写过的抬头（KW_HEADS 里的任一条）逐字相同——BOM、行尾空白不算。
+    第一行是别的（用户改过开头、自己维护的文件、存成了别的编码读不出抬头）就归用户，render 不去动，更不该被它拦住。
+    只读第一行：不为看抬头读整个文件。"""
     try:
         with open(str(path), "rb") as fh:
             first = fh.readline(4096)
     except OSError:
         return False
-    return first.decode("utf-8", "replace").strip() == head
+    return first.decode("utf-8-sig", "replace").strip() in heads
 
 
 def agents_block(root, cfg):
@@ -125,16 +160,17 @@ def code_areas(files, cfg):
     代码文件 = 模板层认的语言（lang_of），或扩展名在仓库所用栈的 entry_exts 里：只有迁移、proto 的模块也有入口、
     也进候选主题行（topic_lines 读的是入口索引），不能光从这一行掉出去。"""
     exts = {x.lower() for st in load_registry(cfg.get("stacks", [])) for x in st.get("entry_exts", [])}
-    mods = [(m.get("path", ".") if isinstance(m, dict) else str(m)) for m in cfg.get("modules", [])] or ["."]
+    # 手写重复的模块（字符串与对象混写同一个）先保序去重：load_config 只验形状不验唯一，不去重的话归并计数翻倍
+    mods = list(dict.fromkeys((m.get("path", ".") if isinstance(m, dict) else str(m))
+                              for m in cfg.get("modules", []))) or ["."]
     ignore = list(cfg.get("ignore_globs", [])) + DEFAULT_IGNORE
+    code = [f for f in files if (lang_of(f) or "." + f.rsplit(".", 1)[-1].lower() in exts) and not matches(f, ignore)]
     out = []
-    for p in mods:
+    for p in mods:                       # ignore 过滤与语言判定只算一遍：万文件 × 几十模块时逐模块重跑要贵一个数量级
         pre = "" if p in (".", "") else p.rstrip("/") + "/"
-        if any((lang_of(f) or "." + f.rsplit(".", 1)[-1].lower() in exts) and not matches(f, ignore)
-               and (not pre or f.startswith(pre)) for f in files):
+        if not pre or any(f.startswith(pre) for f in code):
             out.append(p)
     return out
-
 
 
 def _modules_line(files, cfg):
@@ -155,14 +191,14 @@ def _modules_line(files, cfg):
 def _stack_ignores(cfg):
     """仓库自己加的忽略项（栈自带的、用户手加的）：默认忽略项（`**/*.pb.go` 这些）与本仓库无关，
     逐条写进说明只是噪声。本地索引目录照写——OpenWiki 不看 .gitignore，只认这一份清单。"""
-    from .stacks import LOCAL_INDEX_DIRS
     return sorted(g for g in cfg.get("ignore_globs", [])
                   if isinstance(g, str) and g not in DEFAULT_IGNORE
                   and not any(g.startswith(d + "/") for d in LOCAL_INDEX_DIRS))
 
-def plan_render(root, files, cfg, claude_md=False):
-    """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。"""
-    host = cfg.get("host") or detect_host(root)
+def plan_render(root, files, cfg, claude_md=False, wiring=True):
+    """→ [(相对路径, 新内容或 None)]。不写盘。None 表示这个文件不归我们动。
+    wiring=False 只算三个生成物（OpenWiki 说明、.openwikiignore、走查目录）：体检只要它们的——AGENTS.md 坏了
+    不该把它们的漂移行一起吞掉。"""
     files = files or repo_files(root)[0]        # doctor 只传配置进来：模块清单要看仓库里真实的代码
     reg = {s["id"]: s for s in load_registry(cfg.get("stacks", []))}
     entries = Path(root) / ENTRIES_NAME
@@ -172,66 +208,96 @@ def plan_render(root, files, cfg, claude_md=False):
     def put(rel, new):
         plan.append((rel, new))
 
-    def own_or_create(rel, head, new):    # 抬头还是 kw 写的就重生成；用户改了抬头（None）就不动
+    def own_or_create(rel, new):      # 第一行还是 kw 写过的那几种才重生成；用户改过开头（None）就不动
+        heads = KW_HEADS[rel]
+        if new.partition("\n")[0] not in heads:
+            # 模板第一行改了却没登记：重生成一次之后它就不在表里、被判成「归用户维护」——当场点名，别静默失管
+            raise KwError("%s 模板的第一行没登记在 render.py 的 KW_HEADS 里：抬头改了措辞就把新写法加进去、旧写法留着" % rel)
         p = Path(root) / rel
-        put(rel, None if (p.exists() and not kw_owned(p, head)) else new)
+        put(rel, None if (p.exists() and not kw_owned(p, heads)) else new)
 
-    agents = Path(root) / "AGENTS.md"
-    old = read_exact(agents) if agents.exists() else ""
-    put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, agents_block(root, cfg)))
-    cm = Path(root) / "CLAUDE.md"
-    if cm.exists():
-        text = read_exact(cm)
-        if not agents_pointer(text):          # 只认 `@AGENTS.md` 独占一行、且不在围栏里（体检查的也是它）
-            eol = eol_of(text)
-            at = bare_line(text, CLAUDE_MARK)
-            if at >= 0:                      # 那一节还在、只是指针行没了：把这一行补回标记后面，不再追加一节
-                ls = cr_to_lf(text).split("\n")
-                ls.insert(at + 1, "@AGENTS.md" + ("\r" if ls[at].endswith("\r") else ""))
-                put("CLAUDE.md", "\n".join(ls))
-            else:                            # 没有标记，或标记只在围栏里当示例：在文末追加一节，指针不能落进围栏
-                put("CLAUDE.md", text.rstrip("\r\n") + eol * 2 + eol.join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
-    elif claude_md:                          # 冷启动的仓库没有 CLAUDE.md：Claude Code 不会加载 AGENTS.md 的路由块
-        put("CLAUDE.md", "\n".join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
-    miss = [e for e in (".codegraph/", "graphify-out/") if not gitignored(root, e)]
-    if miss:
-        gi = Path(root) / ".gitignore"
-        gtext = read_exact(gi) if gi.exists() else ""
-        eol = eol_of(gtext)
-        put(".gitignore", gtext.rstrip("\r\n") + (eol if gtext.strip() else "")
-            + eol.join(["", "# knowledge-wiki：本地索引"] + miss + [""]))
+    if wiring:
+        agents = Path(root) / "AGENTS.md"
+        old = read_exact(agents) if agents.exists() else ""
+        put("AGENTS.md", _replace_block(old, AGENTS_START, AGENTS_END, agents_block(root, cfg)))
+        cm = Path(root) / "CLAUDE.md"
+        if cm.exists():
+            text = read_exact(cm)
+            if not agents_pointer(text):          # 只认 `@AGENTS.md` 独占一行、且不在围栏里（体检查的也是它）
+                eol = eol_of(text)
+                at = bare_line(text, CLAUDE_MARK)
+                if at >= 0:                      # 那一节还在、只是指针行没了：把这一行补回标记后面，不再追加一节
+                    sep = "\r" if ("\r" in text and "\n" not in text) else "\n"    # 纯 CR 的老文件保原行尾，不整份重排成 LF
+                    ls = text.split(sep)
+                    ls.insert(at + 1, "@AGENTS.md" + ("\r" if sep == "\n" and ls[at].endswith("\r") else ""))
+                    put("CLAUDE.md", sep.join(ls))
+                else:                            # 没有标记，或标记只在围栏里当示例：在文末追加一节，指针不能落进围栏
+                    fence = open_fence(text)
+                    closer = (eol + fence_closer(fence)) if fence else ""
+                    # 文件尾还在未闭合的围栏里时先补一行闭合：否则追加的一节整个落进围栏——标记与指针都「不算数」，
+                    # 每跑一遍 render 再追加一节，无界增长
+                    put("CLAUDE.md", text.rstrip("\r\n") + closer + eol * 2
+                        + eol.join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
+        elif claude_md:                          # 冷启动的仓库没有 CLAUDE.md：Claude Code 不会加载 AGENTS.md 的路由块
+            put("CLAUDE.md", "\n".join(["## 知识库入口", "", CLAUDE_MARK, "@AGENTS.md", ""]))
+        miss = [e for e in (".codegraph/", "graphify-out/") if not gitignored(root, e)]
+        if miss:
+            gi = Path(root) / ".gitignore"
+            gtext = read_exact(gi) if gi.exists() else ""
+            eol = eol_of(gtext)
+            head = "# knowledge-wiki：本地索引"
+            have = any(l.strip() == head for l in gtext.split("\n"))
+            put(".gitignore", gtext.rstrip("\r\n") + (eol if gtext.strip() else "")
+                + eol.join((["", head] if not have else []) + miss + [""]))   # 已有注释头（上次只补了一半）就只补缺的条目，不写第二个头
 
     counts = {}
     for g in groups:
         k = (g["stack"], g["module"])
         counts[k] = counts.get(k, 0) + len(g["entries"])
     topics = topic_lines(counts)
-    # AGENTS.md 是这次 render 一定写出来的：按「写完之后」算。按盘上有没有算的话，首次接线写出的 OpenWiki 说明
-    # 自己就落后于配置——体检提醒重跑，第二遍 render 还要改它（同样输入两遍字节不同）
+    # AGENTS.md 是这次 render 一定写出来的、CLAUDE.md 在 --claude-md 下也是：坑清单按「写完之后」算。按盘上有没有算的话，
+    # 首次接线写出的 OpenWiki 说明自己就落后于配置——体检提醒重跑，第二遍 render 还要改它（同样输入两遍字节不同）
     pit = ["根目录 %s 里的约定与坑" % name for name in ("CLAUDE.md", "AGENTS.md")
-           if name == "AGENTS.md" or (Path(root) / name).exists()]
+           if name == "AGENTS.md" or claude_md or (Path(root) / name).exists()]
     instructions = _fill(_template("openwiki-INSTRUCTIONS.md"), {
-        "language": cfg.get("language", "zh-CN"),
+        "language": cfg.get("language") or "zh-CN",     # 写成 null 时 cfg.get 的默认值不生效，str(None) 会把字面量 None 写进说明
         "stacks": "、".join("%s（%s）" % (x, reg[x]["display"]) if x in reg else x for x in cfg.get("stacks", [])),
         "modules": _modules_line(files, cfg),
         "ignored": "、".join("`%s`" % g for g in _stack_ignores(cfg)) or "（无）",
         "pitfalls": "、".join(pit) or "（暂无，写第一篇走查时补）",
         "topics": "\n".join(topics) or "（先跑 kw.py entries --write）",
     })
-    own_or_create("openwiki/INSTRUCTIONS.md", instructions.split("\n", 1)[0], instructions)
-    own_or_create(".openwikiignore", IGNORE_HEAD, IGNORE_HEAD + "\n"
+    own_or_create("openwiki/INSTRUCTIONS.md", instructions)
+    own_or_create(".openwikiignore", IGNORE_HEAD + "\n"
                   + "\n".join(sorted(set(cfg.get("ignore_globs", [])) | set(OPENWIKI_IGNORE))) + "\n")
+    def _field(head, label, keep=""):
+        """走查页开头引用块里的「**是什么**：值」：成员判断与剥前缀用同一条正则——写成列表（> - **是什么**：…）、
+        或行文里提到标记，都不该把整行原文放进表格单元。"""
+        for l in head:
+            m = re.match(r"^>\s*(?:[-*]\s+)?\*\*%s\*\*[:：]\s*(.*)$" % label, l)
+            if m:
+                return m.group(1).strip(keep) if keep else m.group(1).strip()
+        return ""
+
+    def _cell(s):
+        return s.replace("|", "\\|") or "—"        # 单元格里裸 | 会把四列表格撑成五列
+
     walk = []
     kdir = Path(root) / "knowledge"
     for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
-        if p_.name == "README.md":
+        if p_.name == "README.md" or p_.name.startswith("."):   # pathlib 的 glob 不跳点号开头文件，隐藏草稿不进目录
             continue
-        head = read_text(p_).split("\n")[:12]
-        what = next((re.sub(r"^>\s*\*\*是什么\*\*[:：]\s*", "", l).strip() for l in head if "**是什么**" in l), "")
-        co = next((re.sub(r"^>\s*\*\*交付坐标\*\*[:：]\s*", "", l).strip("` ") for l in head if "**交付坐标**" in l), "")
-        walk.append("| [%s](%s) | %s | %s |" % (p_.name, p_.name, what or "—", co or "—"))
-    put("knowledge/README.md", _fill(_template("knowledge-README.md"),
-                                     {"walkthroughs": "\n".join(walk) or "| （还没有） | | |"}))
+        try:                              # 只为抬头读前 64KB：读不了的走查页点名跳过，不在目录里静默退化成「— | —」
+            with open(str(p_), "rb") as fh:
+                # 行尾先统一：CRLF 存的走查页，引用块里的值会带着行尾的回车进单元格（`strip("` ")` 剥不掉它，表格行就此断开）
+                head = to_lf(fh.read(65536).decode("utf-8", "replace")).split("\n")[:12]
+        except OSError as e:
+            sys.stderr.write("kw: 走查页 %s 读不了（%s）：README 目录里跳过它，修好后再跑 kw.py render --write\n" % (p_.name, e))
+            continue
+        walk.append("| [%s](%s) | %s | %s |" % (_cell(p_.name), md_path(p_.name),          # 链接在空格/括号处断掉
+                                                _cell(_field(head, "是什么")), _cell(_field(head, "交付坐标", "` "))))
+    readme = _fill(_template("knowledge-README.md"), {"walkthroughs": "\n".join(walk) or "| （还没有） | | |"})
+    own_or_create("knowledge/README.md", readme)
     return plan
 
 
@@ -253,8 +319,10 @@ def cmd_render(args):
         if new is None:                      # 归用户维护的文件：不去读（它是什么编码都不该拦住接线），如实说没动
             n_user += 1
             continue
-        # kw 的生成物按字节比、宽松解码：它们的抬头还在 kw 手里，读不出编码也该被重生成
-        old = ((p.read_bytes().decode("utf-8", "replace") if p.exists() else "") if rel in OWNED
+        # kw 的生成物按字节比、宽松解码：它们的抬头还在 kw 手里，读不出编码也该被重生成——严格读会让
+        # 「render --write」这张药方自己走不通
+        old = ((p.read_bytes().decode("utf-8", "replace") if p.exists() else "")
+               if rel in OWNED or rel == "knowledge/README.md"
                else (read_exact(p) if p.exists() else ""))
         if new == old:
             n_same += 1
@@ -274,9 +342,11 @@ def cmd_render(args):
     if args.write:
         for rel, new in plan:
             if new is not None:
-                write_if_changed(Path(root) / rel, new)
+                    write_if_changed(Path(root) / rel, new)
+                    # 写不了由它抛 KwError（一句话、退出码 3），不裸抛 PermissionError 栈
         out.append("已写入：新增 %d，修改 %d，未变 %d。%s" % (n_new, n_chg, n_same, untouched))
     else:
-        out.append("（未写文件；确认后加 --write。要加 Makefile 目标再加 --makefile。未变 %d 个。）%s" % (n_same, untouched))
+        out.append("（未写文件；确认后加 --write。%s未变 %d 个。）%s"
+                   % ("要加 Makefile 目标再加 --makefile。" if not args.makefile else "", n_same, untouched))
     sys.stdout.write("\n".join(out) + "\n")
     return 0

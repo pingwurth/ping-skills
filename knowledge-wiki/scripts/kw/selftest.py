@@ -24,23 +24,24 @@ from .brief import upstream
 from .codegraph import Graph, N, open_graph
 from .doctor import check_links, doctor, has_tool
 from .entries import _abstract_member, _assign_pages, _extras, _is_feign, diff_entries, feign_triggers, indexer_skipped, scan_entries
-from .evidence import (SECTIONS, apply_drift, find_window, front_id, heal_labels, inspect, load_evidence, lost_sections,
-    parse_refs, range_hash, text_hash)
-from .findings import PENDING, open_section, pending_findings
+from .evidence import (SECTIONS, apply_drift, evidence_of, find_window, front_id, heal_labels, inspect, load_evidence,
+    dead_page_links, lost_sections, parse_refs, range_hash, stray_cards, text_hash, _outside)
+from .findings import HEAD, PENDING, _cells, open_section, pending_findings
+from . import findings as findings_mod
 from .fixtures import FIXTURE, GO_SAMPLE, JAVA_SAMPLE, PY_SAMPLE, ROUTE_SAMPLE, RUST_SAMPLE, TS_SAMPLE, VUE_OPTIONS_SAMPLE, VUE_SAMPLE
 from .routes import _strip_json, pages_json, resolve_import, route_table, tokens
-from .resolve import id_hint, report, resolve, shown
+from .resolve import LISTED, id_hint, report, resolve, shown, skip_map
 from .roles import (_sig_parts, _split_params, assign_roles, load_roles, pick_representative, rel_dir, rel_path, role_facts,
     stack_exts, type_decls)
 from .scan import code_chars
 from .skeleton import TOP_N, _rust_test_modules, decl_text, file_decls, role_decls
 from .stacks import detect_modules, detect_stacks, load_registry, top_join
-from .stale import changed_since, openwiki_stale
+from .stale import changed_since, openwiki_stale, untracked_files
 from .template import SKEL_SUFFIX, build_template, template_readme, unroled_rows
 from .util import (AGENTS_END, AGENTS_START, CARDS_NAME, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME,
-    FINDINGS_NAME, GROUP_SHAPE, IndexUnavailable, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, READ_CAP, TEMPLATE_DIR, agents_pointer,
-    call_depth, detect_host, eol_of, entry_groups, gitignored, matches, module_of, repo_files, run, stable_json, write_if_changed,
-    KwError, bare_line,)
+    FINDINGS_NAME, GROUP_SHAPE, IndexUnavailable, KW_HOME, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, READ_CAP, TEMPLATE_DIR, agents_pointer,
+    call_depth, detect_host, eol_of, entry_groups, gitignored, matches, module_of, repo_files, read_exact, run, stable_json,
+    write_if_changed, KwError, bare_line,)
 
 
 class _FakeGraph(Graph):
@@ -79,7 +80,7 @@ def _reg(sample, path, lang, specs, notes=None, score=None):
     """
     lines = sample.split("\n")
     nodes = [_fn(path, kind, name, lines, s, e) for kind, name, s, e in specs]
-    LINE_CACHE[(".", path)] = lines         # 键带仓库根（file_lines 的规矩）
+    LINE_CACHE[(".", path, None)] = lines         # 键带仓库根（file_lines 的规矩）
     g = _FakeGraph(nodes)
     try:
         decls, generated = file_decls(".", path, g, lang)
@@ -87,7 +88,7 @@ def _reg(sample, path, lang, specs, notes=None, score=None):
                                       path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
         return "\n".join(body).lstrip("\n"), kept, used, decls, generated, nodes, lines
     finally:
-        LINE_CACHE.pop((".", path), None)
+        LINE_CACHE.pop((".", path, None), None)
 
 
 @contextlib.contextmanager
@@ -193,11 +194,11 @@ def _t_decl(ok):
     ghost = _fn(p, "method", "ghost", lines, r"public class WebConfig", r"^\}$")
     ghost.start, ghost.end = 10 ** 6, 10 ** 6 + 3
     anon = _fn(p, "class", "<TypeReference$anon@24>", lines, r"public class WebConfig", r"^\}$")
-    LINE_CACHE[(".", p)] = lines
+    LINE_CACHE[(".", p, None)] = lines
     try:
         ds, generated = file_decls(".", p, _FakeGraph([cls, ping, ghost, anon]), "java")
     finally:
-        LINE_CACHE.pop((".", p), None)
+        LINE_CACHE.pop((".", p, None), None)
     ok([n.name for n, _, _, _ in ds] == ["WebConfig", "ping"] and decl_text(lines, ghost, "java", "WebConfig") is None,
        "索引过期（行范围伸到文件外面）的节点、名字不是普通标识符的（匿名类）不登记，也不崩")
     lombok = "package demo;\n\n/** 配置。 */\n@Data\npublic class DemoProperties {\n    /** 是否开启。 */\n    private Boolean enable = true;\n}\n"
@@ -603,17 +604,43 @@ def _t_evidence(ok):
     refs = parse_refs(text, base)
     ok([r[:3] for r in refs] == [("app/(app)/page.tsx", 1, 3), ("my dir/Foo.java", 3, 5), ("src/a.rs", 2, 2), ("src/a.rs", 3, 3)],
        "evidence: 链接里的转义解回来、带空格的反引号路径也认、同一行段的两种写法算一条（%s）" % [r[:3] for r in refs])
-    moved = apply_drift(text, [(("src/a.rs", 2, 2, "", True), 4)], base)
+    got = parse_refs("[a](src/a.rs#L2-L3) 与 `my dir/b.rs:L4`\n", ".")
+    ok(got == [("my dir/b.rs", 4, 4, False), ("src/a.rs", 2, 3, True)],
+       "evidence: 证据是四元组（仓库相对路径, 起, 止, 是不是链接）——原来第 4 位还存着一份引用原文，引擎里没有谁读它，"
+       "手工构造漂移的地方都得填一个占位空串（%s）" % got)
+    ok(parse_refs("见 `src/./a.rs:L1-L1` 与 `src/a.rs:L1`\n", ".") == [("src/a.rs", 1, 1, False)],
+       "evidence: 反引号路径先归一再当键——`src/./a.rs:L1-L1` 与 `src/a.rs:L1` 是同一行，以前是两个键、指纹表存两份（%s）"
+       % parse_refs("见 `src/./a.rs:L1-L1` 与 `src/a.rs:L1`\n", "."))
+    moved = apply_drift(text, [(("src/a.rs", 2, 2, True), 4)], base)
     ok("`src/a.rs:L4`" in moved and "#L4)" in moved and "L2" not in moved and "#L3-L3)" in moved,
        "evidence: 行号漂移时同一行段的链接与反引号两种写法都改到")
-    labeled = ("见 [a.rs:L2-L3](src/a.rs#L2-L3) 与 [b.rs:L2](src/a.rs#L2)、[别的说明:L9](src/a.rs#L3-L3)；"
-               "[c.rs:L3-L3](src/a.rs#L3-L3) 与 [L3-L3](src/a.rs#L3-L3)")
-    got = apply_drift(labeled, [(("src/a.rs", 2, 3, "", True), 5), (("src/a.rs", 2, 2, "", True), 7),
-                                (("src/a.rs", 3, 3, "", True), 9)], ".")
-    ok("[a.rs:L5-L6](src/a.rs#L5-L6)" in got and "[b.rs:L7](src/a.rs#L7)" in got and "[c.rs:L9](src/a.rs#L9)" in got
+    labeled = ("见 [a.rs:L2-L3](src/a.rs#L2-L3) 与 [a.rs:L2](src/a.rs#L2)、[别的说明:L9](src/a.rs#L3-L3)；"
+               "[a.rs:L3-L3](src/a.rs#L3-L3) 与 [L3-L3](src/a.rs#L3-L3)")
+    got = apply_drift(labeled, [(("src/a.rs", 2, 3, True), 5), (("src/a.rs", 2, 2, True), 7),
+                                (("src/a.rs", 3, 3, True), 9)], ".")
+    ok("[a.rs:L5-L6](src/a.rs#L5-L6)" in got and "[a.rs:L7](src/a.rs#L7)" in got and "[a.rs:L9](src/a.rs#L9)" in got
        and " [L9](src/a.rs#L9)" in got and "[别的说明:L9](src/a.rs#L9)" in got and "L2" not in got,
        "evidence: 链接文字里照卡片模板重复了一遍行号的（[文件:L起-L止](路径#L起-L止)，或只有行号的 [L起-L止]），漂移时跟锚点一起改；"
        "文字里的行号与这条证据对不上的（引的是别处的行号）不动（%s）" % got)
+    cross = "迁移前的写法见 [order.rs:L2-L2](src/a.rs#L2-L2)，迁移后见 [a.rs:L3](src/a.rs#L3)"
+    got = apply_drift(cross, [(("src/a.rs", 2, 2, True), 8), (("src/a.rs", 3, 3, True), 9)], ".")
+    ok(got == "迁移前的写法见 [order.rs:L2-L2](src/a.rs#L8)，迁移后见 [a.rs:L9](src/a.rs#L9)",
+       "evidence: 链接文字里的文件名与锚点文件对不上的（[order.rs:L2-L2](src/a.rs#…)，有意的交叉引用）漂移时只改锚点、不动文字——"
+       "以前只比行号，引着别的文件同号行段的文字被改成引擎没核实过的行号；与 heal_labels 同一条口径（%s）" % got)
+    alike = "对照 [xa.rs:L2-L2](src/a.rs#L2-L2) 与 [UserList.java:L9](pkg/List.java#L10-L10)"
+    got = apply_drift(alike, [(("src/a.rs", 2, 2, True), 12)], ".")
+    ok(got == "对照 [xa.rs:L2-L2](src/a.rs#L12) 与 [UserList.java:L9](pkg/List.java#L10-L10)" and heal_labels(alike, ".") == (alike, 0)
+       and apply_drift("[src/a.rs:L2-L2](src/a.rs#L2-L2)", [(("src/a.rs", 2, 2, True), 12)], ".") == "[src/a.rs:L12](src/a.rs#L12)",
+       "evidence: 标签里的文件名要与锚点文件名整个对上才算模板写法——xa.rs 不是 a.rs、UserList.java 不是 List.java，这样的交叉引用不动；"
+       "带路径的 [src/a.rs:L2-L2] 照旧对得上（以前只比结尾几个字，xa.rs 撞 a.rs 的被改了行号）")
+    ok(heal_labels("见 [src\\a.rs:L2-L3](src/a.rs#L9-L9)", ".") == ("见 [src\\a.rs:L9](src/a.rs#L9-L9)", 1)
+       and apply_drift("[src\\a.rs:L2-L3](src/a.rs#L2-L3)", [(("src/a.rs", 2, 3, True), 9)], ".") == "[src\\a.rs:L9-L10](src/a.rs#L9-L10)",
+       "evidence: 标签前缀用反斜杠分隔的（[src\\a.rs:L2-L3]，Windows 上手写的）也算模板写法——文件名改成整个对上之后它被当成交叉引用，"
+       "锚点改了、标签留着旧行号，heal 也数成 0 处")
+    alike2 = "对照 [models/user.rs:L9](src/user.rs#L3-L3) 与 [src/user.rs:L9](src/user.rs#L5-L5) 与 [user.rs:L9](src/user.rs#L7-L7)"
+    ok(heal_labels(alike2, ".") == ("对照 [models/user.rs:L9](src/user.rs#L3-L3) 与 [src/user.rs:L5](src/user.rs#L5-L5) 与 [user.rs:L7](src/user.rs#L7-L7)", 2),
+       "evidence: 标签里的路径要与锚点在仓库里的路径整个对上才算模板写法——别的目录下同名文件的（[models/user.rs:L9](src/user.rs#…)）是有意的交叉引用，不动；"
+       "写文件名、或写全仓库相对路径的才改（以前只比结尾的文件名，models/user.rs 撞 src/user.rs 的被改了行号）")
     healed, n = heal_labels("见 [a.rs:L2-L3](src/a.rs#L5-L6)、[L2](src/a.rs#L7) 与 `a.rs:L2`", ".")
     ok(healed == "见 [a.rs:L5-L6](src/a.rs#L5-L6)、[L7](src/a.rs#L7) 与 `a.rs:L2`" and n == 2,
        "evidence: 文字里的行号与锚点对不上的链接按锚点改齐；反引号写法的不归它管（%s）" % healed)
@@ -622,24 +649,36 @@ def _t_evidence(ok):
        "evidence: heal 只认模板写法的标签（纯行号、或文件名与锚点文件对得上）——有意交叉引用别处行号的标签不改写，"
        "与 apply_drift「引的是别处行号的不动」同一条口径（%s）" % healed)
     wrapped = "见 [a.rs:L2-L2\n](src/a.rs#L2-L2)"
-    ok(apply_drift(wrapped, [(("src/a.rs", 2, 2, "", True), 4)], ".") == "见 [a.rs:L4\n](src/a.rs#L4)"
+    ok(apply_drift(wrapped, [(("src/a.rs", 2, 2, True), 4)], ".") == "见 [a.rs:L4\n](src/a.rs#L4)"
        and heal_labels("见 [a.rs:L2-L2\n](src/a.rs#L4)", ".") == ("见 [a.rs:L4\n](src/a.rs#L4)", 1),
-       "evidence: 标签与链接之间折了行的，换行原样保住——$ 锚在行尾换行之前 matched，尾巴要接回去")
-    swapped = apply_drift(text, [(("src/a.rs", 2, 2, "", True), 3), (("src/a.rs", 3, 3, "", True), 2)], base)
+       "evidence: 标签与链接之间折了行的，换行原样保住——锚用向前看停在行尾换行之前，尾巴要接回去")
+    crlf = "见 [a.rs:L2-L2\r\n](src/a.rs#L2-L2)\r\n"
+    ok(apply_drift(crlf, [(("src/a.rs", 2, 2, True), 4)], ".") == "见 [a.rs:L4\r\n](src/a.rs#L4)\r\n"
+       and heal_labels("见 [a.rs:L2-L2\r\n](src/a.rs#L4)", ".") == ("见 [a.rs:L4\r\n](src/a.rs#L4)", 1),
+       "evidence: CRLF 的卡上折了行的标签也改得到、行尾原样保住——锚只认 \\n 的话，锚点改了、卡面留着旧行号，heal 也数成 0 处")
+    blank = "见 [a.rs:L2-L2\n\n](src/a.rs#L2)"
+    ok(apply_drift(blank, [(("src/a.rs", 2, 2, True), 4)], ".") == "见 [a.rs:L4\n\n](src/a.rs#L4)"
+       and heal_labels("见 [a.rs:L2-L2\n\n](src/a.rs#L4)", ".") == ("见 [a.rs:L4\n\n](src/a.rs#L4)", 1),
+       "evidence: 标签与链接之间空了一行的也改得到、空行原样保住——锚只容一个行尾的话，空行隔开的标签永远配不上，锚点改了、卡面一直留着旧行号")
+    swapped = apply_drift(text, [(("src/a.rs", 2, 2, True), 3), (("src/a.rs", 3, 3, True), 2)], base)
     ok(swapped.count("#L3)") == 1 and swapped.count("#L2)") == 1 and "`src/a.rs:L3`" in swapped,
        "evidence: 两条证据前后互换时各改各的，不会都指到同一行段（%s）" % swapped.strip())
     overlap = apply_drift("见 `x](src/a.rs#L5):L9` 尾",
-                          [(("src/a.rs", 5, 5, "", True), 15), (("x](src/a.rs#L5)", 9, 9, "", False), 19)], ".")
+                          [(("src/a.rs", 5, 5, True), 15), (("x](src/a.rs#L5)", 9, 9, False), 19)], ".")
     ok(overlap == "见 `x](src/a.rs#L5):L19` 尾",
        "evidence: 反引号里包着链接、两处引用都漂移——按外层那处改，不再拼出乱码（%s）" % overlap)
     head = chr(0xFEFF) + "---\r\nkind: feature_card\r\ncard: demo\r\n---\r\n\r\n## 1. 功能全貌\r\n"
     ok(front_id(head) == "demo" and lost_sections(head)[0] == "第 2 节 接口", "evidence: 带 BOM、CRLF 的开头也认得出")
     prose = "见 `a.rs:L10 and b.rs:L20` 与 `x.py:L1\ny.py:L2`"
     ok(parse_refs(prose, ".") == [], "evidence: 一格反引号里两处引用夹着散文、跨了行的，都不算证据（%s）" % parse_refs(prose, "."))
+    urls = "参考 `https://github.com/x/y/blob/main/a.rs:L40-L42`，见 `src/a.rs:L2-L2`\n"
+    ok([r[:3] for r in parse_refs(urls, ".")] == [("src/a.rs", 2, 2)],
+       "evidence: 反引号里的外部地址不是证据（链接那边早就这样）——以前当成仓库相对路径，文件永远找不到，整张卡卡在「待盖戳」（%s）"
+       % [r[:3] for r in parse_refs(urls, ".")])
     big = ["x%d" % i for i in range(5000)]
-    ok(find_window(big, 1, 1000, range_hash(big, 4001, 5000)) is None          # 1000 × 5000 超过上限：原文在也不找
-       and find_window(big[:2000], 1, 500, range_hash(big, 1501, 2000)) == 1501,  # 500 × 2000 没超：找得到
-       "evidence: 宽引用在大文件里不逐窗口重哈希；没超上限的照常找得到")
+    ok(find_window(big, 1000, range_hash(big, 4001, 5000)) is None          # 1000 × 5000 超过上限：原文在也不找
+       and find_window(big[:2000], 500, range_hash(big, 1501, 2000)) == [1501],  # 500 × 2000 没超：找得到
+       "evidence: 宽引用在大文件里不逐窗口重哈希；没超上限的照常找得到——一次扫出全部位置，inspect 不用再扫第二遍")
     with _tmp("kw-selftest-wide-") as d:
         (d / "big.txt").write_text("".join("line %d\n" % i for i in range(5000)), encoding="utf-8")
         (d / "pct%20dir").mkdir()
@@ -667,6 +706,59 @@ def _t_evidence(ok):
         ok(st[0] == "unstamped" and st[1] == {} and "指向的行段已不存在" in (st[3] or ""),
            "evidence: 没盖戳的卡链接指空 → 还是「待盖戳」、毛病写进说明、证据表给空的（--write 靠它知道不给这张盖戳）——"
            "不说「过期」，它没有可过的指纹（%s）" % st[3])
+        # ---- 越出仓库的证据（../、绝对路径，转义成 %2E%2E 的 ../ 也一样）：只报，不读——读了就能拿一张卡探仓库外有没有某个文件（stale 同一条规矩）
+        r = d / "r"                                                   # 仓库是临时目录的子目录：仓库外的文件跟着临时目录一起清
+        (r / "knowledge/cards").mkdir(parents=True)
+        (r / "src.txt").write_text("one\n", encoding="utf-8")
+        (d / "outside.txt").write_text("outside\n", encoding="utf-8")
+        rcard, reads = r / "knowledge/cards/w.md", []
+        for away in ("../../../outside.txt", str(d / "outside.txt"), "../../%2E%2E/outside.txt"):
+            rcard.write_text(skel + "见 [b](../../src.txt#L1-L1) 与 [o](%s#L1-L1)。\n" % away, encoding="utf-8")
+            LINE_CACHE.clear()
+            st = inspect(r, "knowledge/cards/w.md", "w", None)
+            reads.append((st[0], st[1], sorted(k[1] for k in LINE_CACHE)))
+        ok(all(s == "unstamped" and cur == {} for s, cur, _ in reads)
+           and all("src.txt" in paths for _, _, paths in reads)                    # 仓库里的那条照常读：行缓存这条线索是通的
+           and not [p for _, _, paths in reads for p in paths if p.endswith("outside.txt")],
+           "evidence: 越出仓库的证据（../、绝对路径、转义成 %%2E%%2E 的 ../）只报、不读——以前判非法之前已经读进内存算过指纹，"
+           "拿一张卡就能探仓库外有没有某个文件（%s）" % [paths for _, _, paths in reads])
+        text = skel + "见 [o](../../../outside.txt#L1-L1) 与 `../../../outside.txt:L1`。\n"
+        rcard.write_text(text, encoding="utf-8")
+        st, st2 = [inspect(r, "knowledge/cards/w.md", "w", rec) for rec in (None, {"card": text_hash(text), "evidence": {}})]
+        ok([st[0], st2[0]] == ["unstamped", "stale"]
+           and all("越出了仓库" in s[3] and "行段已不存在" not in s[3] for s in (st, st2)),
+           "evidence: 证据越出仓库时说明里说的是路径拼法——文件在、行号也对，只是写成了卡片目录相对的或绝对路径；"
+           "以前一律报「指向的行段已不存在」，作者照着去核对行段，找不到任何问题（%s / %s）" % (st[3], st2[3]))
+        # ---- 反引号写法原样存路径：中间夹 .. 的（`a/../../x`）也算越出仓库——只看开头的话它绕过检查，仓库外的文件照样被读
+        (r / "a").mkdir()
+        rcard.write_text(skel + "见 `a/../../outside.txt:L1-L1`。\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        st = inspect(r, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "unstamped" and st[1] == {} and "越出了仓库" in (st[3] or "")
+           and not [k[1] for k in LINE_CACHE if k[1].endswith("outside.txt")],
+           "evidence: 反引号路径中间夹 .. 的（`a/../../outside.txt:L1-L1`）也算越出仓库：只报、不读、不盖戳——以前只认 ../ 开头的，"
+           "它绕过检查，仓库外那一行的哈希进了证据表（%s / %s）" % (st[1], st[3]))
+        # ---- 反斜杠的拼法也算越界：`a\..\..\x`、UNC、Windows 盘符——Linux 上它只是个怪文件名，Windows 上读得到仓库外
+        rcard.write_text(skel + "见 `a\\..\\..\\outside.txt:L1-L1` 与 `C:\\src\\a.rs:L1`。\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        st = inspect(r, "knowledge/cards/w.md", "w", None)
+        ok(all(_outside(p) for p in ("a\\..\\..\\x", "\\\\srv\\share\\x.rs", "C:\\src\\a.rs", "C:src/a.rs"))
+           and not _outside("src\\a.rs") and not _outside("weird:name.rs")
+           and st[0] == "unstamped" and st[1] == {} and "越出了仓库" in st[3]
+           and not [k[1] for k in LINE_CACHE if k[1].endswith("outside.txt")],
+           "evidence: 反斜杠拼的越界路径（`a\\..\\..\\x`、UNC、Windows 盘符，含盘符相对的 `C:src`）也算越出仓库：只报、不读——"
+           "以前 Linux 上把它当成仓库里的怪文件名、"
+           "说明说成「行段已不存在」，Windows 上更会读到仓库外（%s / %s）" % (st[0], st[3]))
+        # ---- 百分号编码的越界路径：解码之后越出仓库的，用解码写法往下走——说明才说得出「越出了仓库」（照旧不读、不探）
+        rcard.write_text(skel + "见 [o](../../src%2F..%2F..%2Foutside.txt#L1-L1)。\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        st = inspect(r, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "unstamped" and st[1] == {} and "越出了仓库" in st[3]
+           and not [k[1] for k in LINE_CACHE if k[1].endswith("outside.txt")],
+           "evidence: 百分号编码的越界路径（`../../src%%2F..%%2F..%%2Foutside.txt`）说明里也说是越出了仓库——以前只报通用的「行段已不存在」，"
+           "作者照着去核对行段一无所获（%s）" % st[3])
+        shutil.rmtree(str(r), ignore_errors=True)
+        (d / "outside.txt").unlink()
         # ---- 入口索引页的链接不带行号、不是证据，指纹管不到：索引页改名、合并之后卡片照样「新鲜」，只有体检的链接检查报
         (d / "knowledge/entries/backend/svc").mkdir(parents=True)
         (d / "knowledge/entries/backend/svc/Here.md").write_text("# 页\n", encoding="utf-8")
@@ -688,6 +780,179 @@ def _t_evidence(ok):
         card.write_text(text, encoding="utf-8")
         ok(inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}})[0]
            == "fresh", "evidence: 把失效的链接改指到现在的页面、重新盖戳 → 回到「新鲜」")
+        # ---- 入口索引页的死链：外部地址的判法与证据解析同一条（带 // 才算）——像协议开头、其实落在 knowledge/entries/ 里的照查
+        got = [dead_page_links("见 [y](%s)。\n" % u, "knowledge/cards", d) for u in
+               ("x:../../../entries/backend/svc/Gone.md", "https://x.io/Foo.md", "mailto:a@b.c")]
+        ok(got == [["knowledge/entries/backend/svc/Gone.md"], [], []],
+           "evidence: 入口索引页的死链检查与证据解析同一条判法——像协议开头、其实落在 knowledge/entries/ 里的链接照查；"
+           "以前只看协议开头就当外部地址跳过，页面改名后的死链没人报（%s）" % got)
+        # ---- ``` 围栏里的是示例、贴的报错原文，不是证据：与入口索引页的死链、体检的链接检查同一条规矩
+        (d / "b.rs").write_text("1\n2\n3\n4\n5\n", encoding="utf-8")
+        text = skel + ("见 [a](../../b.rs#L1-L1)，围栏里的是贴的报错原文、不算：\n\n"
+                       "```md\n错在 [b.rs:L9](../../b.rs#L2-L2)、`../../b.rs:L3`\n```\n\n还有 [c](../../b.rs#L5-L5)。\n")
+        LINE_CACHE.clear()
+        card.write_text(text, encoding="utf-8")
+        want = evidence_of(d, text, "knowledge/cards/w.md")
+        got = sorted(want)
+        (d / "b.rs").write_text("1\nx\ny\n4\n5\n", encoding="utf-8")                  # 只动了围栏里引的那两行
+        LINE_CACHE.clear()
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        (d / "b.rs").write_text("9\nx\ny\n4\n5\n", encoding="utf-8")                  # 正文里引的那一行也变了
+        LINE_CACHE.clear()
+        st2 = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        ok(got == ["b.rs:L1-L1", "b.rs:L5-L5"] and st[0] == "fresh" and st2[0] == "stale" and st2[3].startswith("b.rs:L1-L1")
+           and heal_labels(text, "knowledge/cards", d) == (text, 0),
+           "evidence: ``` 围栏里的链接、反引号路径不是证据（与入口索引页的死链、体检的链接检查同一条规矩），heal 也不动它——"
+           "以前照收进指纹表，围栏里贴的行段一变整张卡就被判过期；正文里引的行变了照旧过期（%s / %s / %s）" % (got, st[0], st2[0]))
+        # ---- ``` 围栏没闭合：围栏延伸到文件尾，它后面的链接、反引号路径都当围栏里的、不再是证据——不拦的话这一段从此没人核对
+        (d / "c.rs").write_text("1\n", encoding="utf-8")
+        text = skel + "见 [a](../../b.rs#L1-L1)。\n\n```\n示例忘收回栏\n\n还引了 [c](../../c.rs#L1-L1)。\n"
+        card.write_text(text, encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "invalid" and "围栏没闭合" in st[3] and st[1] == {},
+           "evidence: 卡里有 ``` 围栏没闭合 → 「开头不对」、说明里点名，不给它盖戳——以前照盖，围栏后那条证据不在指纹表里，"
+           "它指的代码删了卡还是「新鲜」（%s）" % st[3])
+        # ---- 原文在文件里不止一处的（单行的 }、return;、建表脚本里重复的列定义，多行的一字不差的复制段）：不当成漂移
+        (d / "brace.rs").write_text("}\nfn a() {\n}\nfn b() {\n}\n", encoding="utf-8")
+        text = skel + "见 [b](../../brace.rs#L1-L1)。\n"
+        card.write_text(text, encoding="utf-8")
+        (d / "brace.rs").write_text("x\nfn a() {\n}\nfn b() {\n}\n", encoding="utf-8")     # 引的那一行变了；文件里另有两处 }
+        LINE_CACHE.clear()
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"brace.rs:L1-L1": range_hash(["}"], 1, 1)}})
+        (d / "dup.txt").write_text("a\nb\n", encoding="utf-8")
+        text = skel + "见 [b](../../dup.txt#L1-L2)。\n"
+        card.write_text(text, encoding="utf-8")
+        (d / "dup.txt").write_text("x\ny\na\nb\na\nb\n", encoding="utf-8")                # 原来那两行改掉了，别处有两段一模一样的
+        LINE_CACHE.clear()
+        st2 = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"dup.txt:L1-L2": range_hash(["a", "b"], 1, 2)}})
+        lone = ["fn a() {", "}", "", "fn b() {", "}", ""]
+        ok(st[0] == "stale" and st[2] == [] and "不止一处" in st[3]                   # 以前：就近挪到 L3，新鲜、漂移 1 处
+           and find_window(lone, 1, range_hash(lone, 1, 1)) == [1]                     # 单行、全文唯一：照旧找得到
+           and find_window(["}", "", "x"], 2, range_hash(["}", ""], 1, 2)) == [1]       # 多行、全文唯一：照旧找得到
+           and find_window(["}", "", "x", "}", "", "y"], 2, range_hash(["}", ""], 1, 2)) == [1, 4]   # 多行、两处一样：inspect 当过期
+           and st2[0] == "stale" and st2[2] == [] and "不止一处" in st2[3],             # 以前：挪到 L3 那段复制段上，新鲜、漂移 1 处
+           "evidence: 原文在文件里不止一处的（单行的 }、return; 这类，多行的一字不差的复制段）不当成漂移——原位置的内容变了，"
+           "就近找一处同内容的顶上，等于拿一处无关的位置当证据、状态还是「新鲜」；现在按过期处理、说明里写怎么改。全文唯一的照旧找得到（%s / %s）"
+           % (st[3], st2[3]))
+        # ---- 文件末尾的换行不是一行：指到 EOF 之后一行的引用是坏链，不能盖戳成「新鲜」，漂移也不能往它上面挪
+        (d / "one.txt").write_text("a\n", encoding="utf-8")
+        text = skel + "见 [x](../../one.txt#L2-L2)。\n"
+        card.write_text(text, encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        phantom = range_hash([""], 1, 1)
+        st2 = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"one.txt:L2-L2": phantom}})
+        ok(st[0] == "unstamped" and st[1] == {} and "指向的行段已不存在" in st[3] and st2[0] == "stale"
+           and find_window(["a", "b", ""], 1, phantom) == [],
+           "evidence: 指到 EOF 之后一行的引用是坏链——不给盖戳，盖过的算过期，漂移也不往它上面挪。以前 file_lines 多出的末尾空串被算成一行，"
+           "不存在的行盖戳成「新鲜」（%s / %s / %s）" % (st[0], st2[0], find_window(["a", "b", ""], 1, phantom)))
+        # ---- 只引一行、这一行在文件里一处都对不上：就是内容变了，说明里不提「不止一处」
+        (d / "gone.txt").write_text("one\none\none\n", encoding="utf-8")
+        text = skel + "见 [b](../../gone.txt#L1-L1)。\n"
+        card.write_text(text, encoding="utf-8")
+        st3 = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": {"gone.txt:L1-L1": range_hash(["nine"], 1, 1)}})
+        ok(st3[0] == "stale" and st3[3] == "gone.txt:L1-L1 的内容变了",
+           "evidence: 只引一行、这一行在文件里一处都对不上 → 就是内容变了，说明里不再提「不止一处」——以前单行的不分开判，"
+           "说明让人去找并不存在的重复行（%s）" % st3[3])
+        # ---- 卡片正文的指纹对行尾、开头的 BOM 不敏感：同一个文件在 Windows 上保存、或 git autocrlf 检出，不算改过
+        text = skel + "见 [b](../../src.txt#L1-L1)。\n"
+        rec = {"card": text_hash(text), "evidence": {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}}
+        states = []
+        for raw in (text.replace("\n", "\r\n"), chr(0xFEFF) + text.replace("\n", "\r\n")):
+            card.write_bytes(raw.encode("utf-8"))
+            states.append(inspect(d, "knowledge/cards/w.md", "w", rec)[0])
+        ok(states == ["fresh", "fresh"] and text_hash(text) == text_hash(text.replace("\n", "\r"))
+           and text_hash("a\nb\n") != text_hash("a\nbb\n"),
+           "evidence: 卡片只换了行尾（CRLF、带 BOM、只有 CR）、内容一个字没动 → 照旧「新鲜」——以前正文哈希逐字节算，"
+           "autocrlf 一检出全部卡翻成「待盖戳」、退出码 1，重盖又翻回去（%s）" % states)
+        # ---- 旧引擎存的是逐字节的正文哈希（在 Windows 上盖的戳，行尾是 CRLF）：那种记录也认，不然九节的老卡一升级就翻成「开头不对」
+        raw = (skel.split("## 10. ")[0] + "见 [b](../../src.txt#L1-L1)。\n").replace("\n", "\r\n")
+        card.write_bytes(raw.encode("utf-8"))
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                                                     "evidence": {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}})
+        ok(st[0] == "fresh" and "老骨架" in st[3],
+           "evidence: 旧引擎按字节存的正文哈希也认作盖过戳——正文哈希改成归一行尾之后，在 Windows 上盖过戳的九节老卡对不上号，"
+           "翻成「开头不对」、--write 拒盖，只有 --legacy 能救而说明里不提（%s / %s）" % (st[0], st[3]))
+        # ---- 各节的标题只出现在 ``` 围栏里的（卡里嵌了一份骨架示例）不算有
+        front, secs = skel.split("\n\n", 1)
+        card.write_text(front + "\n\n```\n" + secs + "```\n\n见 [b](../../src.txt#L1-L1)。\n", encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "invalid" and "第 1 节 功能全貌" in st[3]
+           and lost_sections(front + "\n\n```\n## 9. 关联\n```\n\n" + secs.replace("## 9. 关联\n", "## 9. 改名了\n")) == ["第 9 节 关联"],
+           "evidence: ``` 围栏里的节标题不算有——以前只看全文搜不搜得到标题，正文一节没写、围栏里贴了骨架示例的空壳卡照样过闸、"
+           "盖戳成「新鲜」；围栏之后的真标题照旧认（%s）" % st[3])
+        # ---- 第 10、11 节是后加的：盖过戳、没再动过的老卡（只有前九节）不拦只提醒；没盖过、动过的都照新骨架
+        ok(len(SECTIONS) == 11 and SECTIONS[9:] == ("关联系统接口", "中间件与应用场景"),
+           "evidence: 十一节的标题定死——与 templates/card.md 的骨架一一对应（%s）" % (SECTIONS,))
+        tpl = (KW_HOME / "templates" / "card.md").read_text(encoding="utf-8").split("```markdown\n", 1)[1].split("\n```", 1)[0]
+        ok(lost_sections(tpl) == [],
+           "evidence: templates/card.md 的骨架与 SECTIONS 对得上——模板少一节、标题写错，照它写出的卡全是「开头不对」（%s）"
+           % lost_sections(tpl))
+        old9 = skel.split("## 10. ")[0]
+        want = {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}
+        text = old9 + "见 [b](../../src.txt#L1-L1)。\n"
+        LINE_CACHE.clear()
+        card.write_text(text, encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        ok(st[0] == "fresh" and "第 10 节 关联系统接口" in st[3] and "第 11 节 中间件与应用场景" in st[3],
+           "evidence: 盖过戳、没再动过的老卡（只有前九节）→ 还是「新鲜」，说明里点名后两节——不拦（%s）" % st[3])
+        (d / "src.txt").write_text("x\none\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        ok(st[0] == "fresh" and len(st[2]) == 1 and "老骨架" in st[3],
+           "evidence: 老卡的行号漂移——照样新鲜、漂移照报，提醒也还在（%s）" % st[2])
+        ok(st[1] == evidence_of(d, text, "knowledge/cards/w.md") == {"src.txt:L1-L1": range_hash(["x\n"], 1, 1)},
+           "evidence: inspect 的第二返回值就是这张卡当下的证据表（键照卡片里现有的引用，与 evidence_of 同一个）——"
+           "以前带漂移的新鲜卡返回的是一张按漂移后行号改过键的表，没有谁读它（%s）" % st[1])
+        (d / "src.txt").write_text("one\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        card.write_text(text + "\n", encoding="utf-8")                       # 盖戳之后动了一个字
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        st2 = inspect(d, "knowledge/cards/w.md", "w", None)                   # evidence.json 丢了 / 坏了：记录没了
+        ok(st[0] == st2[0] == "invalid" and "各节要齐全" in st[3]
+           and "第 10 节 关联系统接口" in st[3] and "第 1 节" not in st[3],
+           "evidence: 老卡盖戳后动过、或记录没了 → 照新骨架：只报后两节，开头不对（%s）" % st[3])
+        ok(lost_sections(skel.replace("## 11. 中间件与应用场景", "## 11. 中间件")) == ["第 11 节 中间件与应用场景"]
+           and lost_sections(skel.replace("## 9. 关联\n", "## 9. 关联性\n")) == ["第 9 节 关联"]
+           and lost_sections(old9) == ["第 10 节 关联系统接口", "第 11 节 中间件与应用场景"],
+           "evidence: 十一节缺哪节、哪节标题写错都点名；前九节写错的照旧点名")
+        # ---- 节的标题按出现顺序核、只在围栏外算：贴反的、只出现在围栏示例里的，不算有这一节
+        fenced = old9 + "```markdown\n## 10. 关联系统接口\n## 11. 中间件与应用场景\n```\n见 [b](../../src.txt#L1-L1)。\n"
+        out_of_order = "\n".join("## %d. %s\n\n本功能不涉及。\n" % (i, SECTIONS[i - 1]) for i in list(range(1, 10)) + [11, 10])
+        ok(lost_sections(fenced) == ["第 10 节 关联系统接口", "第 11 节 中间件与应用场景"]
+           and lost_sections(out_of_order) == ["第 11 节 中间件与应用场景"] and lost_sections(skel) == [],
+           "evidence: 节的标题按出现顺序核、围栏里的不算——两节贴反、只把标题贴进代码块示例，都还算缺（%s / %s）"
+           % (lost_sections(fenced), lost_sections(out_of_order)))
+        LINE_CACHE.clear()
+        card.write_text(fenced, encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(fenced), "evidence": want})
+        ok(st[0] == "fresh" and "老骨架" in st[3],
+           "evidence: 只把两节的标题贴进围栏示例的老卡——仍是老骨架，照常提醒补两节（%s）" % st[3])
+        # ---- 节贴反了：按 lost_sections 的口径报「第 3 节 不对」之外，另点一句是谁排到了谁后面——只说前者，作者去查第 3 节一无所获
+        order = lambda seq: (front + "\n\n" + "\n".join("## %d. %s\n\n本功能不涉及。\n" % (i, SECTIONS[i - 1]) for i in seq)
+                             + "见 [b](../../src.txt#L1-L1)。\n")
+        card.write_text(order((1, 3, 2) + tuple(range(4, 12))), encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        card.write_text(order((1, 3, 2, 4, 5, 6, 8, 9, 10, 11)), encoding="utf-8")        # 第 2、3 节贴反，第 7 节真缺
+        st3 = inspect(d, "knowledge/cards/w.md", "w", None)
+        card.write_text(order(list(range(1, 9)) + [10, 11, 9]), encoding="utf-8")
+        st2 = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(card.read_text(encoding="utf-8")), "evidence": want})
+        ok(st[0] == "invalid" and st[3] == "各节的顺序照模板：第 2 节 接口 排到了第 3 节 数据库表 后面"
+           and st3[3] == "各节要齐全、标题照模板：第 7 节 边界与异常 不对；第 2 节 接口 排到了第 3 节 数据库表 后面"
+           and st2[0] == "fresh" and "第 9 节 关联 排到了第 10 节 关联系统接口 后面" in st2[3] and "缺" not in st2[3],
+           "evidence: 节贴反了时说明里点出是谁排到了谁后面，只是排反的节不混进「标题没照模板」那一句——以前先说「第 3 节 数据库表 不对」，"
+           "它明明在、标题也对；盖过戳的老卡后两节排到第 9 节前面时说「缺第 10、11 节」，两节都在（%s / %s / %s）" % (st[3], st3[3], st2[3]))
+        # ---- 只缺后两节的九节卡报「开头不对」时，说明里指一下恢复的路：evidence.json 丢了之后用 cards --write --legacy 盖回戳
+        card.write_text(old9 + "见 [b](../../src.txt#L1-L1)。\n", encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        card.write_text(skel.replace("## 3. 数据库表\n", "## 3. 表\n") + "见 [b](../../src.txt#L1-L1)。\n", encoding="utf-8")
+        st2 = inspect(d, "knowledge/cards/w.md", "w", None)
+        card.write_text(skel.replace("## 10. 关联系统接口\n", "## 10. 改名了\n") + "见 [b](../../src.txt#L1-L1)。\n", encoding="utf-8")   # 只缺第 10 节
+        st3 = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "invalid" and "cards --write --legacy" in st[3] and st2[0] == "invalid" and "--legacy" not in st2[3]
+           and "补上缺的节" in st3[3] and "这两节" not in st3[3],
+           "evidence: 只缺后两节的九节卡报「开头不对」时，说明里指一下 cards --write --legacy——resolve、写卡 agent 的自检都不带这个开关，"
+           "以前只叫人补两节，agent 会去重写一张没病的卡；缺的是别的节时不提它。只缺一节的也只说「补上缺的节」，"
+           "不说「补上这两节」——照字面做会重复补一节（%s / %s / %s）" % (st[3], st2[3], st3[3]))
         ok(note_of("big.txt", 3)[3] == "big.txt:L1-L3 的内容变了", "evidence: 没超上限、原文找不到的才是内容变了")
         (d / "huge.txt").write_text("".join("h%d\n" % i for i in range(60000)), encoding="utf-8")      # 60001 行
         ok("收到 66 行以内" in note_of("huge.txt", 80)[3],
@@ -705,9 +970,110 @@ def _t_evidence(ok):
             encoding="utf-8")
         ok(load_evidence(d) == {"ok": {"card": "0" * 64, "evidence": {}}},
            "evidence: 值不是对象的条目当作没有（全部重新盖戳），不当 AttributeError 裸栈崩（%s）" % load_evidence(d))
+        # ---- 指纹表本身不是对象的（merge 留下的字符串、列表）：整张记录当作没有。只滤外层的话，正文哈希对得上的那张走到指纹比对时裸崩，
+        #      cards 整条命令栈 traceback，后面所有卡都查不了
+        text = skel + "见 [b](../../src.txt#L1-L1)。\n"
+        card.write_text(text, encoding="utf-8")
+        (d / "knowledge/cards/evidence.json").write_text(
+            '{"w": {"card": "%s", "evidence": "merge 留下的"}, "u": {"card": "%s", "evidence": ["x"]}}' % ((text_hash(text),) * 2),
+            encoding="utf-8")
+        rec = load_evidence(d)
+        try:
+            got = [inspect(d, "knowledge/cards/w.md", "w", rec.get(k))[0] for k in ("w", "u")]
+        except AttributeError as e:                 # 裸崩就是这条用例要抓的：包成一行让断言失败，别让自检自己崩
+            got = "AttributeError: %s" % e
+        ok(rec == {} and got == ["unstamped", "unstamped"],
+           "evidence: 记录里的指纹表不是对象的，整张记录当作没有（这张卡重新盖戳）——以前只滤外层，正文哈希对得上的卡裸崩（%s / %s）"
+           % (rec, got))
+        # ---- 指纹不是字符串的记录（语义合并把一条指纹并成了数组）：也整张当作没有。留着的话，卡与源码都没动却报「过期」
+        (d / "knowledge/cards/evidence.json").write_text(
+            '{"w": {"card": "%s", "evidence": {"src.txt:L1-L1": ["%s"]}}}' % (text_hash(text), range_hash(["one\n"], 1, 1)),
+            encoding="utf-8")
+        rec = load_evidence(d)
+        st = inspect(d, "knowledge/cards/w.md", "w", rec.get("w"))
+        ok(rec == {} and st[0] == "unstamped",
+           "evidence: 指纹不是字符串的记录（语义合并把一条指纹并成数组）也整张当作没有、这张卡重新盖戳——以前记录留着，"
+           "卡与源码都没动却报「过期」（%s / %s）" % (rec, st[0]))
+        # ---- 超过 4MB 的卡：检查也按全文读，和 --write 记哈希用的是同一份文本；读不了的卡（不是 UTF-8）报得出原因
+        card.write_text(skel + "见 [b](../../src.txt#L1-L1)。\n\n" + "注" * 1500000 + "\n", encoding="utf-8")     # 4.5MB
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            st = inspect(d, "knowledge/cards/w.md", "w", None)                 # 普通一遍
+            full = read_exact(card)                                           # --write 记指纹时读的就是这一份
+            want = {"card": text_hash(full), "evidence": evidence_of(d, full, "knowledge/cards/w.md")}
+            st2 = inspect(d, "knowledge/cards/w.md", "w", want)                # 下一遍普通运行
+        card.write_bytes(b"---\nkind: feature_card\ncard: w\n---\n\n\xff\xfe\n")   # 不是 UTF-8
+        st3 = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(st[0] == "unstamped" and bool(st[1]) and st2[0] == "fresh" and err.getvalue() == ""
+           and st3[0] == "invalid" and "UTF-8" in st3[3],
+           "evidence: 检查卡片与 --write 记指纹读的是同一份全文，读不了的卡报「开头不对」、说得出原因——以前检查只读前 4MB，"
+           "超过 4MB 的卡普通运行永远「待盖戳」、--write 重盖后又对不上，退出码永远不是 0，4MB 之后的引用也没人查（%s / %s / %s）"
+           % (st[0], st2[0], st3[3][-40:]))
+        # ---- 路径里写了反斜杠的（Windows 上手写的）：哪个平台都判坏链、说明里说清要写成 /。不折过去——反斜杠在 Markdown 里
+        #      不是分隔符，折过去证据能过，卡面上的链接在 GitHub 上照样点不开
+        (d / "src").mkdir()
+        (d / "src/a.rs").write_text("one\ntwo\n", encoding="utf-8")
+        card.write_text(skel + "见 `src\\a.rs:L1-L1`。\n", encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        card.write_text(skel + "见 [a](..\\..\\src\\a.rs#L1-L1)。\n", encoding="utf-8")
+        st2 = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(all(s[0] == "unstamped" and s[1] == {} and "反斜杠" in s[3] for s in (st, st2)),
+           "evidence: 路径里写反斜杠的证据（`src\\a.rs:L1-L1`、[..\\..\\src\\a.rs#L1]）在哪个平台都判坏链、说明里说清要写成 /——"
+           "以前 Windows 上能盖戳，同一个仓库拿到 Linux 就报「行段已不存在」，文件明明在（%s / %s）" % (st[3], st2[3]))
+        # ---- 名字第二个字符是冒号的仓库文件（c:x.rs）不是盘符：能当证据
+        (d / "c:x.rs").write_text("x\n", encoding="utf-8")
+        card.write_text(skel + "见 [c](../../c:x.rs#L1-L1)。\n", encoding="utf-8")
+        st = inspect(d, "knowledge/cards/w.md", "w", None)
+        ok(not _outside("c:x.rs") and st[0] == "unstamped" and "c:x.rs:L1-L1" in st[1] and _outside("C:src/a.rs"),
+           "evidence: 名字第二个字符是冒号的仓库文件（c:x.rs）不是 Windows 盘符，能当证据——盘符只认后面还有分隔符的（C:src/a.rs 照旧越界）；"
+           "以前一律当越界、不给盖戳，说明还让作者去改一个没毛病的路径（%s / %s）" % (st[0], st[3]))
+        # ---- 放错位置的卡：front matter 比读入上限长的也认得出是卡
+        (d / "knowledge/cards/stray").mkdir()
+        (d / "knowledge/cards/stray/Big.md").write_text(
+            "---\nkind: feature_card\ncard: big\nnote: " + "长" * 3000 + "\n---\n正文\n", encoding="utf-8")
+        got = stray_cards(d, {"knowledge/cards/w.md"}, {"big"})
+        ok(got == ([], ["knowledge/cards/stray/Big.md"]),
+           "evidence: front matter 超过 4KB 的卡也认得出是卡、照报「位置不对」——以前只读前 4KB 认开头，认不出的既不算孤儿"
+           "也不算位置不对，从报表里静默消失（%s）" % (got,))
+        (d / "knowledge/cards/stray/Huge.md").write_text("# 不是卡片\n" + "长" * 1400000, encoding="utf-8")   # 4MB 出头
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = stray_cards(d, {"knowledge/cards/w.md"}, {"big"})
+        ok(got == ([], ["knowledge/cards/stray/Big.md"]) and err.getvalue() == "",
+           "evidence: 认放错位置的卡时，卡片目录里超过 4MB 的文件不打截断提醒——提醒说的是行号与行段指纹，跟认卡头无关（%r）"
+           % err.getvalue()[:80])
+        # ---- 文件名里带冒号的，长得像外部地址（`weird:name.rs:L1-L2`）：仓库里真有这个文件的算证据
+        (d / "weird:name.rs").write_text("1\n2\n", encoding="utf-8")
+        got = parse_refs("见 `weird:name.rs:L1-L2`、[w](../../weird:name.rs#L2-L2) 与 `https://x.io/y/a.rs:L1`\n",
+                         "knowledge/cards", d)
+        ok(got == [("weird:name.rs", 1, 2, False), ("weird:name.rs", 2, 2, True)],
+           "evidence: 文件名里带冒号的（`weird:name.rs:L1-L2`）长得像外部地址——仓库里真有这个文件的算证据，链接、反引号两种写法都认；"
+           "外部地址照旧不算（%s）" % got)
+        # ---- 长得像协议、仓库里又没有对应文件的引用（带冒号的文件名、Windows 绝对路径）：照坏链报出来，不悄悄丢掉
+        text = skel + "见 `weird:name.rs:L1-L2` 与 [a](../../src.txt#L1-L1)。\n"
+        card.write_text(text, encoding="utf-8")
+        want = evidence_of(d, text, "knowledge/cards/w.md")
+        (d / "weird:name.rs").unlink()                                     # 盖戳之后文件没了
+        LINE_CACHE.clear()
+        st = inspect(d, "knowledge/cards/w.md", "w", {"card": text_hash(text), "evidence": want})
+        ok("weird:name.rs:L1-L2" in want and st[0] == "stale" and "weird:name.rs:L1-L2 指向的行段已不存在" in st[3],
+           "evidence: 长得像协议、仓库里又没有对应文件的引用照坏链报出来——以前带冒号的文件名在盖戳之后被删，那条证据悄悄退出引用、"
+           "卡照常「新鲜」、说明是空的（%s / %s）" % (sorted(want), st[3]))
         (d / "fence.md").write_text("````md\n```\n````\n[dead](nope.md)\n", encoding="utf-8")
         ok(any(f["url"] == "nope.md" for f in check_links(d, ["fence.md"])),
            "links: 四反引号块里的 ``` 不再把围栏翻面——后面的死链照查（%s）" % check_links(d, ["fence.md"]))
+        (d / "tilde.md").write_text("~~~md\n[dead](nope.md)\n~~~\n[dead](nope2.md)\n", encoding="utf-8")
+        ok([f["url"] for f in check_links(d, ["tilde.md"])] == ["nope2.md"],
+           "links: ~~~ 围栏里的链接不算（与 ``` 是同一种围栏）——围栏里的示例死链不报，围栏外的照查（%s）" % check_links(d, ["tilde.md"]))
+        from .render import unfenced_find
+        from .util import fence_state
+        tilde = "~~~\n<!-- a -->\n~~~\n\n<!-- a -->\n"
+        ok(fence_state(0, "~~~") == (-3, True) and fence_state(-3, "```") == (-3, False) and fence_state(-3, "~~~") == (0, True)
+           and unfenced_find(tilde, "<!-- a -->") == len(tilde) - len("<!-- a -->\n")
+           and bare_line("# t\n~~~\n@AGENTS.md\n~~~\n\n@AGENTS.md\n", "@AGENTS.md") == 5,
+           "fence: ~~~ 也是围栏，``` 关不上它——围栏里的标记、指针行都不算（%s / %s / %s）"
+           % (fence_state(0, "~~~"), unfenced_find(tilde, "<!-- a -->"),
+              bare_line("# t\n~~~\n@AGENTS.md\n~~~\n\n@AGENTS.md\n", "@AGENTS.md")))
         (d / "links").mkdir()
         for name in ("订单(新).md", "x(1).md"):                     # 文件名里带成对的括号：GitHub 上 [..](x(1).md) 点得开
             (d / "links" / name).write_text("# t\n", encoding="utf-8")
@@ -720,6 +1086,16 @@ def _t_evidence(ok):
         ok([f["url"] for f in check_links(d, ["links/l.md"])] == ["gone(1).md"],
            "links: 链接文字是一张图（[![徽章](b.svg)](页.md)）——查的是外层的目标；图的路径不当成链接报，纯图片照旧不查（%s）"
            % check_links(d, ["links/l.md"]))
+        # ---- 链接检查与证据解析同一条规矩：带 #L 行号的证据链接不按「像协议开头」跳过；解码后的目标越出仓库的不去探
+        (d / "secret.txt").write_text("s\n", encoding="utf-8")                     # links2 之外、临时目录之内：仓库外的文件
+        (d / "links2/pkg").mkdir(parents=True)
+        (d / "links2/weird:name.md").write_text("# t\n", encoding="utf-8")
+        (d / "links2/pkg/p.md").write_text("[a](../weird:name.md) [b](weird:name.rs#L5-L6) [m](mailto:a@b.c) [z](..%2F..%2Fsecret.txt)\n",
+                                           encoding="utf-8")
+        got = [(f["url"], f["kind"]) for f in check_links(d / "links2", ["pkg/p.md"])]
+        ok(got == [("weird:name.rs#L5-L6", "missing-target"), ("..%2F..%2Fsecret.txt", "missing-target")],
+           "links: 体检的链接检查与证据解析同一条规矩——像协议开头、带 #L 行号的证据链接（`weird:name.rs#L5-L6`）目标不存在照报，"
+           "以前当外部地址跳过；解码后越出仓库的目标不去探，以前编码的 `../../secret.txt` 能拿一个页面探仓库外有没有某个文件（%s）" % got)
         (d / "links/s.md").write_text(
             '---\nokf_version: "0.2"\n---\n接口约定\n=====\n\n正文\n\n小节\n-----\n\n```\n围栏里\n===\n```\n\n## 真 ATX\n',
             encoding="utf-8")
@@ -790,7 +1166,7 @@ def _t_registry(ok):
        "cards: 跨档功能的卡落在哪一档——不声明时跟着第一条入口（调 entries 顺序就会「放错位置」），"
        "登记表里写 tier 就写死（%s → %s）" % (by_order[0]["card"], declared[0]["card"]))
     # 手改坏的登记表：tier 不是字符串、档名拼错、入口不是字符串——记进 problems、卡不落进孤儿目录、不裸崩；
-    # 不传 tiers 也照样查档名：体检与 resolve 走的就是这条路，只让 cards 命令拦的话它们报 ok
+    # 不传 tiers 也照样查档名：没配 wiki.json 的仓库（tier_ids 给空）只能按入口组实际归的档核，不能只有 cards 命令拦
     one_ref = [ref_of(entry("svc"), ti)]
 
     def shapes(reg):                            # 修之前：tier 是列表、入口不是字符串都会裸崩
@@ -846,11 +1222,23 @@ def _t_registry(ok):
     ok(topic_lines({("sql-migration", "."): 58, ("rust-tauri", "apps/desktop"): 140})
        == ["- rust-tauri · apps/desktop：140 个入口", "- sql-migration · （仓库根）：58 个入口"],
        "render: 候选主题入口多的在前，根模块显示成（仓库根）而不是一个孤零零的点")
+    ok(topic_lines({("manual", "apps/x"): 3}) == ["- 手工登记的入口 · apps/x：3 个入口"],
+       "render: manual 不是栈——用户点名的入口合成的组写成「手工登记的入口」")
+    from .render import _modules_line, _stack_ignores
+    ok(_modules_line(["a/x/f.py", "a/y/f.py", "b/f.py"], {"modules": ["a/x", "a/y", "b"], "ignore_globs": []})
+       == "a（2 个模块）、b；共 3 个模块",
+       "render: 说明里的模块行按一级目录归并、共几个——几十个 starter 不各占一项")
+    ok(_stack_ignores({"ignore_globs": ["**/*.pb.go", ".codegraph/**", "graphify-out/**", ".claude/**", "legacy/**"]})
+       == ["legacy/**"],
+       "render: 说明里的忽略行只写用户自己加的——默认忽略项与本地索引目录是噪声，不进来")
     from .render import code_areas
     areas = code_areas(["db/migrations/V1__init.sql", "svc/pom.xml", "api/a.proto"], {"modules": ["db", "svc", "api"]})
     ok(areas == ["db", "api"],
        "render: 只有迁移、proto 的模块也算有代码——它们的入口就在候选主题行里，不能从模块清单里掉出去；"
        "只有清单文件的模块不算；modules 写成字符串也认（%s）" % areas)
+    ok(code_areas(["a/x.py"], {"modules": ["a", "a", {"path": "a"}]}) == ["a"],
+       "render: modules 手写重复（字符串与对象混写同一个模块）先去重——归并计数不翻倍（%s）"
+       % code_areas(["a/x.py"], {"modules": ["a", "a", {"path": "a"}]}))
     from . import stacks as stacks_mod
     with _tmp("kw-selftest-stack-") as tmp:
         (tmp / "stacks").mkdir()
@@ -1087,6 +1475,81 @@ def _t_registry(ok):
         (d / FINDINGS_NAME).write_bytes(("| a | %s | | | |\r| b | %s | | | |\r" % (PENDING, PENDING)).encode("utf-8"))
         ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["a", "b"],
            "findings: 只有 CR 的行尾，读路径也分行——每一行的待补都认得出，不把后面的行并进第一行")
+        # ---- 读路径：行的写法从宽、坏掉的文件从严。下面每一条修之前都把没填的卡报成「已填」
+        for raw in (b"", b"\xef\xbb\xbf\r\n"):        # 被截空的清单；Windows 编辑器存出的空文件（只剩 BOM）
+            (d / FINDINGS_NAME).write_bytes(raw)
+            ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["a", "b"],
+               "findings: 清单被清空（%r）与清单不存在同口径——盖过戳且还在的卡全报待填，不报成全部已填、让记发现的义务静默丢失" % raw)
+        (d / FINDINGS_NAME).write_text("| a | 已填 |\n | b | %s | | | |\n" % PENDING, encoding="utf-8")
+        ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["b"],
+           "findings: 行首带空格的表格行照常渲染成表格，也照常算一行——不因为没顶格就报成已填")
+        (d / FINDINGS_NAME).write_bytes(("| a | %s | | | |\r| b | %s | | | |\n" % (PENDING, PENDING)).encode("utf-8"))
+        ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["a", "b"],
+           "findings: 混合行尾里夹着孤立的 CR 也照样分行——b 的待补不并进 a 那一行")
+        (d / FINDINGS_NAME).write_text("| `a` | %s |\n| **b** | %s |\n| [c](cards/c.md) | %s |\n" % (PENDING, PENDING, PENDING),
+                                       encoding="utf-8")
+        ok(pending_findings(d, {"a", "b", "c"}, {"a", "b", "c"}) == ["a", "b", "c"],
+           "findings: 卡片格加了反引号、加粗，或者写成了表格导航的链接——剥掉装饰、取链接文字，整行不因为对不上 id 就算已填")
+        (d / FINDINGS_NAME).write_text("| a |\n| b | 没有新发现 |\n", encoding="utf-8")
+        ok(pending_findings(d, {"a", "b"}, {"a", "b"}) == ["a"],
+           "findings: 只写了卡片格的残行（连问题格都没有）算没记——问题一格空着都算，格都没有更该报")
+        (d / FINDINGS_NAME).write_text("| a | 已填 |\n\n```\n| a | %s | | | |\n```\n" % PENDING, encoding="utf-8")
+        ok(pending_findings(d, {"a"}, {"a"}) == [],
+           "findings: 围栏里的行只是示例，不当活行——真行早就填掉的卡不永远报待填")
+        (d / FINDINGS_NAME).write_text("| a |  | | | |\n| b | %s | | | |\n| c | %s | | | |\n" % (PENDING, PENDING),
+                                       encoding="utf-8")
+        ok(pending_findings(d, {"a", "b", "c"}, {"a", "b"}) == ["a", "b"],
+           "findings: 问题一格留空也算没记；没盖戳的卡（不在盖过戳的那批里）清单里有它的行也不归这里报——它归「待盖戳」")
+        (d / FINDINGS_NAME).unlink()
+        (d / FINDINGS_NAME).symlink_to(d / "moved-away.md")        # 清单被挪走了，链接断着
+        gone = _err(pending_findings, d, {"a"}, {"a"}) + _err(open_section, d, ["x"])
+        ok(gone.count("断掉的符号链接") == 2 and not (d / "moved-away.md").exists(),
+           "findings: 问题清单是断掉的符号链接——读、写两条路径各报一句话；不照「还没有清单」处理，"
+           "不然 --write 顺着链接把被指走的那份重新建出来（%s）" % gone[:60])
+        (d / FINDINGS_NAME).unlink()
+        # ---- 写路径
+        (d / FINDINGS_NAME).write_text("| a | 已填 |\n\n```\n| b | %s |\n" % PENDING, encoding="utf-8")     # 文末的围栏没关：b 的待补行落在里面
+        before = (d / FINDINGS_NAME).read_bytes()
+        shut = _err(open_section, d, ["x"]) + _err(pending_findings, d, {"a", "b"}, {"a", "b"})
+        ok(shut.count("文末还开着围栏") == 2 and (d / FINDINGS_NAME).read_bytes() == before,
+           "findings: 文末还开着围栏——写路径不追加（整节会落进代码块），读路径也不把围栏后面的待补行当成没有；"
+           "两条路径各报一句话，让人先补上闭合（%s）" % shut[:40])
+        (d / FINDINGS_NAME).write_text("# 知识卡片 · 问题清单\n\n## 第 1 批 · a\n\n| a | 已填 |\n\n## 备注\n\n略。\n", encoding="utf-8")
+        open_section(d, ["x"])
+        ok("## 第 2 批 · x" in (d / FINDINGS_NAME).read_text(encoding="utf-8"),
+           "findings: 批号只数「## 第 N 批」——人加的二级标题（## 备注）不占批号，下一批不跳号")
+        (d / FINDINGS_NAME).write_bytes("| a | 已填 |\r## 第 2 批 · a\n".encode("utf-8"))       # 混合行尾：批标题前面是孤立的 CR
+        open_section(d, ["x"])
+        ok("## 第 3 批 · x" in (d / FINDINGS_NAME).read_text(encoding="utf-8"),
+           "findings: 批标题前面是孤立的 CR 也数得到——不再写出重号的批")
+        (d / FINDINGS_NAME).write_bytes(b"\r\n")        # Windows 编辑器存出的空清单
+        open_section(d, ["x"])
+        rebuilt = (d / FINDINGS_NAME).read_bytes()
+        ok(b"\r" not in rebuilt and rebuilt.startswith(HEAD.encode("utf-8")),
+           "findings: 空白的清单（哪怕行尾是 CRLF）当作还没有清单——抬头与追加的一节都是 LF，不写出混合行尾")
+        (d / FINDINGS_NAME).unlink()
+        kept, findings_mod.ROW_HEAD = findings_mod.ROW_HEAD, findings_mod.ROW_HEAD + ["备注"]     # 给清单加一列
+        try:
+            open_section(d, ["x"])
+            widths = [len(_cells(ln)) for ln in (d / FINDINGS_NAME).read_text(encoding="utf-8").split("\n") if ln.startswith("|")]
+        finally:
+            findings_mod.ROW_HEAD = kept
+        ok(widths == [6, 6, 6],
+           "findings: 数据行的格数跟着表头走（ROW_HEAD 加一列：表头、分隔行、数据行都是 6 格），不再写死 5 格（%s）" % widths)
+        if _NON_ROOT:              # root 不受权限位约束，「写不了」造不出来
+            ro = d / "只读.txt"
+            ro.write_text("旧\n", encoding="utf-8")
+            ro.chmod(0o444)
+            try:
+                try:
+                    denied = _err(write_if_changed, ro, "新\n")
+                except OSError as e:          # 修之前：PermissionError 裸着冒出来
+                    denied = "!!" + type(e).__name__
+            finally:
+                ro.chmod(0o644)
+            ok("写不了" in denied and ro.read_text(encoding="utf-8") == "旧\n",
+               "util: write_if_changed 写不了（只读权限）给一句话、文件不动——下游只认 KwError，26 个调用点不用各自包 OSError（%s）"
+               % denied[:50])
         (d / "Order.java").write_text("a\nb\nc\n", encoding="utf-8")
         ol = ["a", "b", "c"]
         late, early = _fn("Order.java", "route", "/x", ol, r"^c$", r"^c$"), _fn("Order.java", "route", "/x", ol, r"^a$", r"^a$")
@@ -1110,7 +1573,7 @@ def _t_registry(ok):
 
 
 def _t_resolve(ok):
-    """定目标：功能 id、入口、标题或入口里的词怎么对到登记表上。不读仓库。"""
+    """定目标：功能 id、入口、标题或入口里的词怎么对到登记表上。只在自己的临时目录里落登记表与入口索引，不依赖夹具仓与索引。"""
     def entry(fid, handler, line, trigger=""):
         return {"id": fid, "handler": handler, "file": "src/" + fid.split("|")[0], "line": line, "trigger": trigger}
 
@@ -1130,15 +1593,18 @@ def _t_resolve(ok):
         {"id": "assets", "title": "配图资产", "entries": ["read_asset", "save_asset", "src/x.vue"]},
         {"id": "new-steps", "title": "新建 / 编辑 Steps", "entries": ["read_asset"]}], "skip": {"show_window": "纯窗口管理"}}
 
-    def go(q):                 # 一个词 → (种类, 功能 id, 入口给人看的名字)
-        features, _ = check_registry(reg, groups)
-        kind, feats, hits = resolve(q, reg, features, groups)
-        return kind, [f["id"] for f in feats], [shown(e, entry_index(groups)) for _, e in hits]
+    def go(q, registry=reg, gs=groups):      # 一个词 → (种类, 功能 id, 入口给人看的名字)
+        idx = entry_index(gs)
+        features, _ = check_registry(registry, gs)
+        kind, feats, hits = resolve(q, features, gs, idx, skip_map(registry, idx))
+        return kind, [f["id"] for f in feats], [shown(e, idx) for _, e in hits]
 
-    def said(q):               # 报告全文：只问不碰磁盘的结果（没归功能、同名入口散在多个文件）
-        features, _ = check_registry(reg, groups)
-        kind, feats, hits = resolve(q, reg, features, groups)
-        return "\n".join(report(None, None, q, kind, feats, hits, reg, features, groups))
+    def said(q, registry=reg, gs=groups):    # 报告全文（卡一律按「还没有」算：只问、不碰夹具仓）
+        idx = entry_index(gs)
+        features, problems = check_registry(registry, gs)
+        kind, feats, hits = resolve(q, features, gs, idx, skip_map(registry, idx))
+        with _tmp() as root:                 # 空目录：卡一律「缺卡」
+            return "\n".join(report(root, {}, q, kind, feats, hits, features, idx, problems, skip_map(registry, idx)))
 
     ok(go("trash") == ("feature", ["trash"], []), "resolve: 功能 id")
     ok(go("TRASH_RESTORE") == ("feature", ["trash"], ["trash_restore"]), "resolve: 入口名，大小写随手敲")
@@ -1170,8 +1636,156 @@ def _t_resolve(ok):
     ok(go("run") == ("ambiguous", [], ["run", "run"]) and "- ./main.rs::run（main.rs:L13）" in said_run
        and "- cmd/main.rs::run（cmd/main.rs:L14）" in said_run,
        "resolve: 同名入口散在多个文件时，每一条都给出它自己分得开的写法，不让人去猜")
-    ok([id_hint(x) for x in ("trash_restore", "Handlers::CreatePublication", "proto/billing/v1/billing.proto", "__")]
-       == ["trash-restore", "create-publication", "billing", "feature"], "resolve: 入口名折成 id")
+    ok([id_hint(x) for x in ("trash_restore", "Handlers::CreatePublication", "proto/billing/v1/billing.proto", "__",
+                             "Handlers::URLSanitizer", "main.rs", "Dockerfile")]
+       == ["trash-restore", "create-publication", "billing", "feature", "url-sanitizer", "main", "dockerfile"],
+       "resolve: 入口名折成 id——连续大写与 cards 的提议折成同一个（URLSanitizer → url-sanitizer，不是 urlsanitizer）；"
+       "仓库根下的文件与带目录的一样剥扩展名（main.rs → main）")
+
+    # ---- 登记表写错了：入口显示成「还没归功能」时要说清是登记表的锅，别照起手再登记一个功能
+    r_skip = {"skip": {"Index": "不立卡"}}                   # Index 散在两个文件：cards 判这条 skip 有歧义、不算盖住了谁
+    r_typo = {"features": [{"id": "assets", "title": "配图资产", "entries": ["read_asst"]}]}   # 拼错了：cards 判「认不出」，这条入口没归上
+    ok(go("c.rs::Index", r_skip) == ("new", [], ["Index"]) and "登记表写错了" in said("c.rs::Index", r_skip)
+       and "skip → Index" in said("c.rs::Index", r_skip) and "起手" not in said("c.rs::Index", r_skip),
+       "resolve: skip 里的写法同名散在多个文件——不说「在 skip 里、从 skip 删掉它」，与 cards 同口径算没归功能，点出 skip → Index 写错了")
+    ok(go("read_asset", r_typo) == ("new", [], ["read_asset"]) and "登记表写错了" in said("read_asset", r_typo)
+       and "assets → read_asst" in said("read_asset", r_typo) and "起手" not in said("read_asset", r_typo),
+       "resolve: 功能把入口拼错了（认不出）——入口显示成「还没归功能」时点名 assets → read_asst、先改登记表，不给人再登记一个功能的起手")
+    far = said("c.rs::Index", {"features": [{"id": "x", "title": "X", "entries": ["no_such_handler"]}], "skip": {"run": "命令行"}})
+    ok("起手可以这样" in far and "登记表写错了" not in far,
+       "resolve: 登记表里认不出、有歧义的写法与这几条入口不相干时不在这里报——照常给起手"
+       "（不然登记表里一处陈旧的写法就把所有新入口的起手都挡了；cards 命令、体检照旧报）")
+
+    # ---- 同一个名字散在几个文件：路由、触发词也不例外，不并成一个建议功能
+    extra = [{"tier": "frontend", "module": "web", "entries": [
+        entry("a.ts|1", "loginA", 20, "POST /login"), entry("b.ts|1", "loginB", 21, "POST /login"),    # 两个文件登记了同一条路由
+        entry("deploy.ts|1", "", 22, "deploy"), entry("ci.rs|1", "Deploy", 23),                      # 触发词与别处的入口名只差大小写
+        {"id": "Sync|1", "handler": "", "file": "Sync", "line": 24, "trigger": ""},                 # 没有处理函数、仓库根下的文件就叫 Sync
+        entry("Synced.rs|1", "SYNC", 25),                                                          # 别处的处理函数叫 SYNC
+        entry("p.vue|1", "", 26, "/welcome"), entry("p.vue|2", "", 27, "/about"),                   # 同一个页面文件的两条路由
+        {"id": "odd|1", "handler": "", "file": "docs/weird::name.md", "line": 28, "trigger": ""},   # 路径里带 ::
+        {"id": "root-run|1", "handler": "run", "file": "run", "line": 29, "trigger": ""},           # 处理函数名恰好就是文件名
+        entry("e.rs|1", "Index2", 30), entry("Baz.java|1", "Baz::bar", 31),                         # 给「登记表的错误冲不冲着这条入口来」用
+        {"id": "pa|1", "handler": "", "file": "proto/a/billing.proto", "line": 32, "trigger": "billing.proto"},    # 同名的两个文件、同一条触发词
+        {"id": "pw|1", "handler": "", "file": "proto/weird::name.proto", "line": 33, "trigger": "billing.proto"}]}]  # 其中一个路径里带 ::
+    wide = groups + extra
+    r_ci = {"features": [{"id": "ci", "title": "持续集成", "entries": ["Deploy"]}]}
+    said_route = said("post /login", gs=wide)
+    ok(go("post /login", gs=wide) == ("ambiguous", [], ["adminRoutes POST /login", "loginA", "loginB"])
+       and "- routes.ts::adminRoutes（src/routes.ts:L8）" in said_route and "- a.ts::loginA（src/a.ts:L20）" in said_route,
+       "resolve: 同一条路由登记在两个文件里、又都没归功能——报散在多个文件、各给带文件名的写法，不并成一个新功能的起手")
+    ok(go("deploy", r_ci, wide) == ("feature", ["ci"], ["src/deploy.ts", "Deploy"])
+       and go("Deploy", r_ci, wide) == ("feature", ["ci"], ["Deploy"]),
+       "resolve: 触发词与别处的入口名只差大小写（deploy / Deploy）——两个都认，不因为命中了触发词就丢掉归着功能的那一个")
+    r_login = {"features": [{"id": "login", "title": "登录", "entries": ["loginA"]}]}
+    r_skip3 = {"skip": {"adminRoutes": "后台路由", "a.ts::loginA": "登录", "b.ts::loginB": "登录"}}
+    ok(go("post /login", r_login, wide) == ("feature", ["login"], ["adminRoutes POST /login", "loginA", "loginB"])
+       and go("post /login", r_skip3, wide) == ("skipped", [], ["adminRoutes POST /login", "loginA", "loginB"]),
+       "resolve: 触发词正好就是这个的，散在几个文件也不算歧义——有功能认领就报功能、全在 skip 里就报 skip，照常列出每一条的归宿"
+       "（一条路由、一个注解在几个文件里各登记一次是常态，报成「带上文件名再点」反而把人拦住）")
+    said_sync = said("sync", gs=wide)
+    ok(go("sync", gs=wide) == ("ambiguous", [], ["Sync", "SYNC"])
+       and "- Sync（Sync:L24）" in said_sync and "- Synced.rs::SYNC（src/Synced.rs:L25）" in said_sync
+       and "Sync::" not in said_sync,
+       "resolve: 同名入口散在多个文件时，没有处理函数的入口给文件路径——不给人一个它自己都认不出的「Sync::」")
+    ok(go("c.rs::index") == ("new", [], ["Index"]) and go("SRC/API/USERCONTROLLER.JAVA::GETUSER") == ("new", [], ["UserController::getUser"]),
+       "resolve: 带文件名的写法不分大小写也认——刚教人「带上文件名再点」，别因为大小写落空成「都没找到」、让人去重扫入口")
+    ok("同一个触发词" in said_route and "同名入口散在多个文件" not in said_route and "同名入口散在多个文件" in said_run,
+       "resolve: 散在几个文件的是同一个触发词（各是各的入口）时不说「同名入口」——说法对得上，才知道是带文件名点其中一个")
+    said_bill = said("billing.proto", gs=wide)
+    ok(go("billing.proto", gs=wide) == ("ambiguous", [], ["proto/a/billing.proto", "proto/weird::name.proto"])
+       and "- proto/a/billing.proto（proto/a/billing.proto:L32）" in said_bill and "- proto/weird::name.proto（" not in said_bill
+       and "`proto/weird::name.proto` 的路径里有 `::`，登记表认不出这种写法" in said_bill,
+       "resolve: 歧义分支给的写法与起手同一套——路径里带 :: 的不列成「带上文件名再点」（照着点引擎认不出），另起一句说它登记表认不出")
+
+    # ---- 登记表的错误是不是冲着这条入口来：认不出的带文件名的写法，名字要像、文件也要对得上
+    r_amb = {"features": [{"id": "x", "title": "X", "entries": ["Index"]}]}            # Index 有歧义：对到的是 c.rs、d.rs 那两条
+    r_far = {"features": [{"id": "x", "title": "X", "entries": ["Foo.java::bar"]}]}     # 认不出：方法名相同、文件不同
+    r_near = {"features": [{"id": "x", "title": "X", "entries": ["Baz.java::barx"]}]}   # 认不出：文件对得上、名字拼错了
+    r_root = {"features": [{"id": "x", "title": "X", "entries": ["./main.rs::runx"]}]}  # 同上，仓库根下的文件写成 ./main.rs::入口名
+    ok("起手" in said("Index2", r_amb, wide) and "登记表写错了" not in said("Index2", r_amb, wide)
+       and "起手" in said("Baz::bar", r_far, wide) and "登记表写错了" not in said("Baz::bar", r_far, wide),
+       "resolve: 有歧义的写法只按它对到的入口判、认不出的带文件名的还要文件对得上——与这条入口不相干就照常给起手"
+       "（按名字像不像乱认的话，别的类里同名的方法、名字相近的别的入口都会把它顶掉）")
+    near = said("Baz::bar", r_near, wide)
+    ok("登记表写错了" in near and "x → Baz.java::barx" in near and "入口 bar 可能本来就要归在" in near and "起手" not in near
+       and "登记表写错了" in said("./main.rs::run", r_root, wide),
+       "resolve: 认不出的写法文件对得上、名字拼错——算冲着这条入口来，点名是哪条入口、该改哪一处（./ 开头的全路径也算文件对得上）")
+    tie = ["在 skip 里：理由甲" in said("show_window", {"skip": s}, wide) for s in
+           ({"b.rs::show_window": "理由甲", "show_window": "理由乙"}, {"show_window": "理由乙", "b.rs::show_window": "理由甲"})]
+    ok(tie == [True, True], "resolve: 几条 skip 写法盖住同一条入口——理由按写法的字母序取第一条，不看登记表里键的先后")
+
+    # ---- 起手只收没归功能的入口；登记表认不出的写法不给人抄
+    said_half = said("asset", {"skip": {"read_asset": "只读"}})
+    ok('"entries": ["b.rs::save_asset"]' in said_half and "另有 1 条登记在不立卡的 `skip` 里" in said_half,
+       "resolve: 对上的入口一部分在 skip 里、一部分没归功能——起手只收没归功能的，skip 里的另起一句提醒（登记表两边同时盖住就自相矛盾）")
+    said_odd = said("docs/weird::name.md", gs=wide)
+    ok('"entries": []' in said_odd and "`docs/weird::name.md` 的路径里有 `::`，登记表认不出这种写法" in said_odd
+       and "同一个处理函数下的几条路由" not in said_odd and '"entries": ["run::run"]' in said("run::run", gs=wide),
+       "resolve: 起手的建议写法以登记表认得出为准——路径里带 :: 的不给人抄（抄了 cards 报「认不出」），"
+       "处理函数名恰好等于文件名的给 run::run")
+    ok(go("src/p.vue", gs=wide) == ("new", [], ["src/p.vue /welcome", "src/p.vue /about"]),
+       "resolve: 同一个页面文件的好几条路由——没有处理函数的入口按文件路径数重名、带上路由，不渲染成一样的两行")
+
+    # ---- 对上功能时的报告：清单有上限；功能 id 重复时说清是登记表写错了
+    ok("trash「回收站」｜ 入口 2 条：trash_plan、trash_restore" in said("trash") and "卡 knowledge/cards/frontend/app/trash.md：缺卡" in said("trash")
+       and "登记在不立卡的 `skip` 里" in said("show_window"),
+       "resolve: 对上功能、登记在 skip 里时的报告在自检里也渲染一遍（卡按「缺卡」算），不只靠夹具仓兜着")
+    said_many = said("用户", {"features": [{"id": "f%d" % i, "title": "用户管理 %d" % i, "entries": ["trash_plan"]} for i in range(30)]})
+    ok(said_many.count("｜ 入口") == LISTED and "另有 %d 个，换个更具体的词" % (30 - LISTED) in said_many,
+       "resolve: 标题里带这个词的功能很多——只列前 %d 个、其余报个数（每个都要读一次卡文件）" % LISTED)
+    said_dup = said("user-mgmt", {"features": [{"id": "user-mgmt", "title": "用户", "entries": ["trash_plan"]}] * 2})
+    ok(said_dup.count("user-mgmt「用户」") == 2 and "登记表写错了：功能 id 重复（user-mgmt）" in said_dup,
+       "resolve: 功能 id 重复——两段长得一模一样、用户无从点名，带一行「登记表写错了」")
+
+    # ---- cmd_resolve 只读登记表与入口索引：临时目录里落这两样就够
+    def full(e):                # 入口索引里一条入口的完整形状（util.ENTRY_SHAPE）
+        return dict(e, kind="", title="", end_line=e["line"], handler_id="", signature="", has_doc=False, container=False, source="")
+
+    def land(repo, gs, registry):
+        def group(g):           # 入口索引里一个入口组的完整形状（util.GROUP_SHAPE）
+            return dict(id="g", stack="", module=g["module"], group="", group_name="", title="", file="", files=[], page="x.md",
+                       tier=g["tier"], entries=[full(e) for e in g["entries"]])
+        (repo / ENTRIES_NAME).parent.mkdir(parents=True, exist_ok=True)
+        (repo / ENTRIES_NAME).write_text(stable_json({"groups": [group(g) for g in gs]}), encoding="utf-8")
+        (repo / CARDS_NAME).write_text(stable_json(registry), encoding="utf-8")
+
+    with _tmp() as repo:
+        land(repo, wide, reg)
+
+        def ran(*words):        # kw resolve <词>… → (退出码, stdout, stderr)
+            return _streams(["resolve"] + list(words), repo)
+
+        rc, out, err = ran("")
+        ok(rc == 2 and "要点名功能" in err and not out and ran("  ")[0] == 2 and ran()[0] == 2
+           and ran("", "trash")[:2] == (0, ran("trash")[1]),
+           "resolve: 空词（shell 变量为空时混进来的）与没给词同样回「要点名功能」、退出码 2——不报成「都没找到」让人去重扫入口（rc=%s）" % rc)
+        rc, out, _ = ran("trash", "zzz")
+        ok(rc == 1 and out.index("【trash】") < out.index("\n\n【zzz】") and ran("trash", "assets")[0] == 0 and ran("trash", "save_")[0] == 0,
+           "resolve: 给了几个词——每个词各报一段、空行隔开；都只对一个功能、对上的入口也都归了功能才退出码 0，"
+           "有一个要用户点就退出码 1（rc=%s）" % rc)
+        land(repo, wide, {"features": [{"id": "a1", "title": "配图", "entries": ["read_asset"]}]})
+        rc, out, _ = ran("asset")
+        ok(rc == 1 and "a1「配图」" in out and "save_asset" in out and "还没归功能" in out,
+           "resolve: 一个词同时命中已归与没归功能的入口——退出码 1，与「入口没归功能 = 1」一致，按退出码走的写卡 agent 不会跳过登记（rc=%s）" % rc)
+        land(repo, wide, {"features": [{"id": "a1", "title": "配图", "entries": ["read_asset"]}], "skip": {"save_asset": "只存不读"}})
+        ok(ran("asset")[0] == 0,
+           "resolve: 对上的入口归在功能里、或在不立卡的 skip 里，都算对上了——skip 是有意不立卡，不要用户再点什么，退出码 0")
+        raw = io.BytesIO()
+        gbk = io.TextIOWrapper(raw, encoding="gbk")            # Windows 中文系统的重定向 / 管道就是这个编码
+        try:
+            with contextlib.redirect_stdout(gbk):
+                rc = main(["resolve", "\U0001F600", "--repo", str(repo)])
+        except UnicodeEncodeError:                             # 修之前：裸栈
+            rc = -1
+        gbk.flush()
+        ok(rc == 1 and "都没有" in raw.getvalue().decode("gbk") and "\U0001F600" not in raw.getvalue().decode("gbk"),
+           "cli: 非 UTF-8 的输出流碰到编不了的字符（emoji）换成 ? 照常出报告，不 UnicodeEncodeError 裸栈（rc=%s）" % rc)
+        land(repo, wide, {"features": [{"id": "assets", "title": "配图资产", "tier": "api", "entries": ["read_asset"]}]})
+        (repo / CONFIG_NAME).write_text('{"tiers": [', encoding="utf-8")
+        rc, out, err = ran("read_asset")
+        ok(rc == 3 and "wiki.json 坏了" in err and "登记表写错" not in out,
+           "resolve: wiki.json 手改坏了——与 cards 同口径报「先修配置」、退出码 3，不把配置的锅记成「登记表写错」让人去改 cards.json（rc=%s）" % rc)
 
 
 class _cached(object):
@@ -1181,11 +1795,11 @@ class _cached(object):
         self.texts = texts
 
     def __enter__(self):
-        LINE_CACHE.update({(".", p): t.split("\n") for p, t in self.texts.items()})
+        LINE_CACHE.update({(".", p, None): t.split("\n") for p, t in self.texts.items()})
 
     def __exit__(self, *exc):
         for p in self.texts:
-            LINE_CACHE.pop((".", p), None)
+            LINE_CACHE.pop((".", p, None), None)
 
 
 def _t_roles(ok):
@@ -1775,18 +2389,18 @@ def _t_calls(ok):
         for rel, text in {"a/Peer.java": "package a;\n\nclass Peer {\n    void go() {\n        // todo: create\n    }\n}\n",
                           "b/Other.java": "package b;\n\nclass Other {\n    void create() {\n    }\n}\n",
                           "b/Caller.java": "package b;\n\nclass Caller {\n    void t() {\n        new Other().create();\n    }\n}\n",
-                          "b/Api.java": "package b;\n\nimport a.Svc;\n\nclass Api {\n    void call() {\n        BIZ\n    }\n}\n",
+                          "b/Api.java": "package b;\n\nimport a.Svc;\n\nclass Api {\n    void call() {\n        BIZ  // create\n    }\n}\n",
                           "ui/api/x.js": "export function create() {\n  return request({ url: '/x', method: 'post' })\n}\n"}.items():
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             (d / rel).write_text(text, encoding="utf-8")
         conn.execute("insert into nodes values ('m:svc-create', 'method', 'create', 'a.Svc::create', 'a/Svc.java', 'java', 13, 15, '', '', '[]')")
-        conn.execute("insert into nodes values ('m:api-call', 'method', 'call', 'b.Api::call', 'b/Api.java', 'java', 4, 6, '', '', '[]')")
+        conn.execute("insert into nodes values ('m:api-call', 'method', 'call', 'b.Api::call', 'b/Api.java', 'java', 6, 8, '', '', '[]')")
         conn.execute("insert into edges values ('m:api-call', 'm:svc-create', 'calls', ?, 5, 1, NULL)", (sure,))
         g2 = Graph(conn, d)
         LINE_CACHE.clear()
         all_files = sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
-        ups, uts = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, ["create"], {"a/Svc.java"},
-                            scope={"a"}, routes=["/x"], seeds={"create": ["m:svc-create"]})
+        ups, _, uts = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, ["create"], {"a/Svc.java"},
+                               scope={"a"}, routes=["/x"], seeds={"create": ["m:svc-create"]})
         hit = sorted({r[0] for r in ups.get("create", [])})
         ok(hit == ["a/Peer.java", "b/Api.java"] and "b/Caller.java" not in hit and "a/SvcTest.java" not in hit
            and uts.get("create", {}).get("a/SvcTest.java") == 1,
@@ -1794,6 +2408,134 @@ def _t_calls(ok):
            "沿可信调用边真正调到入口的文件不限工程都算；测试文件另算（%s）" % hit)
         ok([r[0] for r in ups.get("/x", [])] == ["ui/api/x.js"],
            "brief: HTTP 入口的路由串到前端文件里搜——前端调用方跟后端不在一个工程，按名字搜不到（%s）" % ups.get("/x"))
+
+        # ---- brief 路由匹配的三个洞：前缀遮蔽、占位符路由、seed 被 cap 挤掉
+        (d / "ui/api/y.js").write_text(
+            "export const updPw = () => request({ url: '/x/y/update-password' })\n"
+            "export const upd = () => request({ url: '/x/y/update' })\n"
+            "export const one = (id) => request({ url: '/x/y/item/' + id })\n", encoding="utf-8")
+        (d / "ui/sv").mkdir(parents=True, exist_ok=True)
+        (d / "ui/sv/App.svelte").write_text("<script>\n  export const load = (id) => fetch('/x/z/' + id)\n</script>\n", encoding="utf-8")
+        (d / "ui/old.html").write_text("<script>fetch('/x/z/' + id)</script>\n", encoding="utf-8")
+        for i in range(10):        # 同名文本命中灌满 cap=8，挤不挤得掉 seed 一验便知
+            (d / ("a/Noise%02d.java" % i)).write_text(
+                "package a;\n\nclass Noise%02d {\n    void x() { create(); }\n}\n" % i, encoding="utf-8")
+        (d / "a/Use.java").write_text("package a;\n\nclass Use {\n    void x() { $helper(); }\n}\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        all_files = sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
+        ups2, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, [], set(),
+                              routes=["/x/y/update", "/x/y/update-password", "/x/y/item/{id}", "/x/z/{id}"])
+        rows2 = {k: [(f, ln) for f, ln, *_ in v] for k, v in ups2.items()}
+        ok(rows2.get("/x/y/update") == [("ui/api/y.js", 2)] and rows2.get("/x/y/update-password") == [("ui/api/y.js", 1)],
+           "brief: 一条路由是另一条的前缀时互不遮蔽——短路由不再把长路由的前端调用行记到自己名下（%s）" % rows2)
+        ok(rows2.get("/x/y/item/{id}") == [("ui/api/y.js", 3)],
+           "brief: 带占位符的路由搜第一个占位符前的静态前缀——前端写具体路径或拼接串也搜得到，"
+           "不再断言式地报「没有出现」（%s）" % rows2.get("/x/y/item/{id}"))
+        ok(rows2.get("/x/z/{id}") == [("ui/old.html", 1), ("ui/sv/App.svelte", 2)],
+           "brief: 前端源文件按扩展名认（.svelte/.html 也搜）——lang_of 不认的文件不再整个跳过，"
+           "svelte 前端的调用方不再断言式地报「没有出现」（%s）" % rows2.get("/x/z/{id}"))
+        ups3, more3, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, ["create"], {"a/Svc.java"},
+                                  scope={"a"}, seeds={"create": ["m:svc-create"]})
+        ok(any(f == "b/Api.java" for f, *_ in ups3.get("create", [])),
+           "brief: 沿可信调用边找到的调用方不占 cap 名额——8 条以上同名文本命中挤不掉跨工程的真调用方（%s）"
+           % sorted(f for f, *_ in ups3.get("create", [])))
+        ok(more3.get("create") == 3,
+           "brief: 同名文本命中被 cap 截断时带出截掉的数量——只列 8 行、看似全集比少列更误导（%s）" % more3)
+        ups4, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, ["create"], {"a/Svc.java"},
+                              cap=50, seeds={"create": ["m:svc-create"]})
+        api_rows = [ln for f, ln, *_ in ups4.get("create", []) if f == "b/Api.java"]
+        ok(len(api_rows) == 1,
+           "brief: 文本命中（记调用行）与 seed（记所在函数起始行）指到同一调用方时只出一行——按 文件+所在函数 去重（%s）"
+           % api_rows)
+        ups5, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, ["$helper"], set(), scope={"a"})
+        ok([(f, ln) for f, ln, *_ in ups5.get("$helper", [])] == [("a/Use.java", 4)],
+           "brief: $ 开头的名字也搜得到——边界用索引层同款 lookaround，\\b 对它的左边界永远不成立（%s）"
+           % ups5.get("$helper"))
+
+        # ---- 占位符路由的三个尾巴：前缀以 / 结尾时右边界把具体路径挡掉；占位符在第一段时前缀只剩 /；同前缀的两条路由共用一桶
+        (d / "ui/api/z.js").write_text(
+            "export const a = () => request({ url: '/x/y/item/42' })\n"                 # 具体路径：/x/y/item/{id}
+            "export const b = () => request({ url: `/x/y/item/${id}/roles` })\n"        # 模板串：/x/y/item/{id}/roles
+            "export const c = () => request({ url: '/x/y/item/' + id + '/roles' })\n"  # 拼接串：分不清是哪条
+            "export const d = () => import('@/api/')\n"                                 # 只有一个斜杠：不是 /{module}/x 的调用
+            "export const e = () => request({ url: '/x/y/item/7' })\n", encoding="utf-8")
+        LINE_CACHE.clear()
+        all_files = sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
+        ups6, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, [], set(),
+                              routes=["/x/y/item/{id}", "/x/y/item/{id}/roles", "/{module}/x"])
+        rows6 = {k: [(f, ln) for f, ln, *_ in v] for k, v in ups6.items()}
+        ok(rows6.get("/x/y/item/{id}") == [("ui/api/y.js", 3), ("ui/api/z.js", 1), ("ui/api/z.js", 3), ("ui/api/z.js", 5)],
+           "brief: 占位符路由的前缀以 / 结尾时不加右边界——前端写具体路径（'/x/y/item/42'）也搜得到；"
+           "对不上整条路由的拼接串几条共用前缀的路由都列（%s）" % rows6.get("/x/y/item/{id}"))
+        ok(rows6.get("/x/y/item/{id}/roles") == [("ui/api/y.js", 3), ("ui/api/z.js", 2), ("ui/api/z.js", 3)],
+           "brief: 共用静态前缀的两条路由按整条路由分命中——对得上整条的只归它（模板串里的 /roles 归带 /roles 的那条），"
+           "不再两节一模一样（%s）" % rows6.get("/x/y/item/{id}/roles"))
+        ok(rows6.get("/{module}/x") == [],
+           "brief: 占位符在第一段的路由没有可搜的静态前缀，不搜——前缀 / 会把前端文件里所有斜杠都算成调用方（%s）"
+           % rows6.get("/{module}/x"))
+        # ---- seed 去重：同一个处理函数登记成两条入口（seeds 里同一个 id 两遍）、两个处理函数共用一个调用方，都只出一行
+        conn.execute("insert into nodes values ('m:svc-create2', 'method', 'create2', 'a.Svc2::create2', 'a/Svc2.java',"
+                     " 'java', 3, 5, '', '', '[]')")
+        conn.execute("insert into edges values ('m:api-call', 'm:svc-create2', 'calls', ?, 5, 1, NULL)", (sure,))
+        LINE_CACHE.clear()
+        ups7, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, Graph(conn, d), ["create2"], set(),
+                              seeds={"create2": ["m:svc-create", "m:svc-create", "m:svc-create2"]})
+        ok([(f, ln) for f, ln, *_ in ups7.get("create2", [])] == [("b/Api.java", 6)],
+           "brief: 沿调用边找到的调用方去重到底——同一个 id 两遍、两个处理函数共用一个调用方，都只出一行（%s）"
+           % ups7.get("create2"))
+        # ---- 上游调用点只讲别的文件：处理函数所在的文件整个不算（页面路由型入口别把自己组件的声明行当调用方），
+        #      同文件里的调用也不列。口径从来如此——后端入口的登记文件就是处理函数所在的文件
+        conn.execute("insert into nodes values ('m:page-x', 'function', 'PageX', 'PageX', 'ui/src/views/PageX.ts',"
+                     " 'ts', 1, 1, '', '', '[]')")
+        for rel, text in {"ui/src/views/PageX.ts": "export function PageX() { return 1 }\n"
+                                                     "export function sibling() { return PageX() }\n",
+                          "ui/src/router.ts": "export const routes = [{ path: '/p', component: PageX }]\n",
+                          "ui/src/other.ts": "export const go = () => PageX()\n"}.items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(text, encoding="utf-8")
+        LINE_CACHE.clear()
+        all_files = sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
+        ups8, _, _ = upstream(d, all_files, {"call_depth": 3, "ignore_globs": []}, Graph(conn, d), ["PageX"],
+                              {"ui/src/router.ts", "ui/src/views/PageX.ts"}, scope={"ui"})
+        ok([(f, ln) for f, ln, *_ in ups8.get("PageX", [])] == [("ui/src/other.ts", 1)],
+           "brief: 上游调用点只列别的文件——入口登记的文件、处理函数所在的文件都不算，同文件里的调用也不列（%s）"
+           % ups8.get("PageX"))
+
+        # ---- brief 入口表：两条入口共用一个 handler 时带上触发词，两行不再逐字相同
+        from .brief import brief
+        feat = {"id": "user", "title": "用户`列表\n(旧)", "card": "knowledge/cards/user.md", "picked": [
+            ({"page": "knowledge/entries/a/simple.md"},
+             {"handler": "UserController::getSimpleUserList", "trigger": "GET /a/list-all-simple",
+              "signature": "", "file": "a/Ctl.java", "line": 1, "handler_id": "", "id": "e1"}),
+            ({"page": "knowledge/entries/a/simple.md"},
+             {"handler": "UserController::getSimpleUserList", "trigger": "GET /a/simple-list",
+              "signature": "", "file": "a/Ctl.java", "line": 5, "handler_id": "", "id": "e2"})],
+                "wrong": ["入口 getSimpleUserList 同名散在多个文件，要写成「文件名::入口名」"]}
+        txt = brief(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, [], feat,
+                    {"dup": ["user"]})
+        ok("UserController::getSimpleUserList（GET /a/list-all-simple）" in txt
+           and "UserController::getSimpleUserList（GET /a/simple-list）" in txt
+           and "`UserController::getSimpleUserList` |" not in txt,
+           "brief: 两条入口共用一个 handler 时入口列带上触发词——两行分得清是两个端点（用户少漏写一个）")
+        ok("\n---\nkind: feature_card\ncard: user\ntitle: 用户'列表 (旧)\n---\n" in txt,
+           "brief: 照抄的 front matter 是带 --- 的完整块、行首不缩进；登记表标题里的换行与反引号先清掉——"
+           "抄出来的卡才能过「开头不对」这一关")
+        ok("同名散在多个文件" in txt and "只服务登记表里靠前的一条" in txt,
+           "brief: check_registry 算好的本功能错误直接渲染；dup 记的是裸 id，按 id 点名——"
+           "重复 id 时 --brief 只服务第一条这件事要让人看见")
+        # ---- brief 的两句话要对得上事实：没搜的路由不说「没有出现」；共用前缀的路由点明哪些命中分不清
+        feat_r = {"id": "item", "title": "条目", "card": "knowledge/cards/item.md", "picked": [
+            ({"page": "knowledge/entries/a/c.md"},
+             {"handler": "Ctl::get%d" % i, "trigger": t, "signature": "", "file": "a/Ctl.java", "line": 1,
+              "handler_id": "", "id": "e%d" % i})
+            for i, t in enumerate(("GET /x/y/item/{id}", "GET /x/y/item/{id}/roles", "GET /{module}/x"))], "wrong": []}
+        txt_r = brief(d, all_files, {"call_depth": 3, "ignore_globs": []}, g2, [], feat_r, {})
+        tail = txt_r.split("### `/{module}/x`")[1].split("\n## ")[0]
+        ok("没搜" in tail and "没有出现这个路径串" not in tail,
+           "brief: 占位符在路径开头、没搜的路由如实说没搜——不说「前端文件里没有出现这个路径串」")
+        sec = txt_r.split("### `/x/y/item/{id}/roles`")[1].split("\n### ")[0]
+        ok("与另外 1 条路由共用静态前缀 `/x/y/item/`" in sec and "分不清" in sec,
+           "brief: 与别的路由共用静态前缀时点明——对得上整条路由的各归各，拼接串对不上、分不清是哪条")
 
         # ---- 接口说明注解：芋道这类仓库不在源码里写 Javadoc，说明全在 @Operation / @Tag 上
         from .scan import annot_text, node_doc, tag_of
@@ -2599,9 +3341,9 @@ def _repo_template(ok, st):
                              for x in rg[0]["entries"][:1]])
     ok("## 直接依赖（索引没解析出处理函数，按导入串找的）" in build_page(st.root, g2, st.graph, st.cfg, st.ctx),
        "pages: 索引没解析出处理函数的入口，索引页列出按导入串找的直接依赖")
-    ups, _ = upstream(st.root, st.files, st.cfg, st.graph, ["useStats"], set(), cap=60)
+    ups, _, _ = upstream(st.root, st.files, st.cfg, st.graph, ["useStats"], set(), cap=60)
     ok(any(f.endswith("views/DashboardView.vue") for f, *_ in ups["useStats"]), "upstream: .vue 文件也进上游调用点")
-    _, uts = upstream(st.root, st.files, st.cfg, st.graph, ["pong"], set(), cap=60)
+    _, _, uts = upstream(st.root, st.files, st.cfg, st.graph, ["pong"], set(), cap=60)
     ok(uts.get("pong", {}).get("svc/src/test/java/demo/api/PingControllerTest.java") == 1,
        "upstream: 入口名在测试文件里的出处另算一类线索，brief 的「测试里另有」才出得来（%s）" % uts)
     react = [k for k in got if stack_of[k] == "ts-react"]
@@ -2757,6 +3499,9 @@ def _repo_write(ok, st):
        "template: 截前 25 条时留下的确实是文件最多的 25 个目录——模块名排在后面的不吃亏")
     rc, buf = _run(["render"], st.d)
     ok(rc == 0 and "新增" in buf and not (st.d / "openwiki/INSTRUCTIONS.md").exists(), "render: 默认只出 diff，不落盘")
+    rc, dbuf = _run(["render", "--makefile"], st.d)
+    ok(rc == 0 and "再加 --makefile" not in dbuf and "加 --write" in dbuf,
+       "render: 已带 --makefile 的空跑不再指人去重复加同一个参数——缺的是 --write")
     _run(["render", "--write", "--makefile"], st.d)
     buf = _run(["render", "--write", "--makefile"], st.d)[1]
     # openwiki/ 里此刻只有 render 写出的说明文件、一页叙事页都没有：不算叙事层已建，更不能说「没有过期页」
@@ -2780,8 +3525,9 @@ def _repo_write(ok, st):
     kw_py = _kw_home / "scripts" / "kw.py"
     kw_want = ("$(HOME)/" + kw_py.relative_to(Path.home()).as_posix()
                if str(kw_py).startswith(str(Path.home()) + os.sep) else kw_py.as_posix())
-    ok(kw_line == "KW ?= " + kw_want and (kw_want.startswith("/") or str(Path.home()) not in kw_line),
-       "render: Makefile 里的 KW 在家目录下写成 $(HOME)/…——不把本机绝对路径写进要提交的文件（%s）" % kw_line)
+    ok(kw_line == 'KW ?= "%s"' % kw_want and (kw_want.startswith("/") or str(Path.home()) not in kw_line),
+       "render: Makefile 里的 KW 在家目录下写成 $(HOME)/…——不把本机绝对路径写进要提交的文件；"
+       "值带引号：装在带空格的路径下 make 也能跑（%s）" % kw_line)
     ok(".codegraph/" in (st.d / ".gitignore").read_text(encoding="utf-8") and "graphify-out/" in (st.d / ".gitignore").read_text(encoding="utf-8"),
        "render: .gitignore 补了本地索引")
     ok("@AGENTS.md" in (st.d / "CLAUDE.md").read_text(encoding="utf-8"), "render: CLAUDE.md 指到 AGENTS.md")
@@ -2855,6 +3601,116 @@ def _repo_wiring(ok, st):
     ok(rc == 0 and (st.d / "openwiki/INSTRUCTIONS.md").read_bytes() == b"# caf\xe9\n",
        "render: 存成了 GBK 的 OpenWiki 说明——抬头读不出就归用户，--write 也不覆盖它")
     (st.d / "openwiki/INSTRUCTIONS.md").write_bytes(ow_bytes)
+    rm_gbk = "# \xd6\xd0\xce\xc4 README\n".encode("latin-1")                    # 存成 GBK 的走查目录
+    rm_ok = (st.d / "knowledge/README.md").read_bytes()
+    (st.d / "knowledge/README.md").write_bytes(rm_gbk)
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 0 and (st.d / "knowledge/README.md").read_bytes() == rm_gbk and "没动 1 个" in buf,
+       "render: 存成 GBK 的 knowledge/README.md 读不出抬头就归用户——不拦接线也不覆盖，与另两个生成物同一套规则（rc=%s）" % rc)
+    rm_user = "# 本 wiki 怎么用\n自定义目录\n"
+    (st.d / "knowledge/README.md").write_text(rm_user, encoding="utf-8")
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 0 and (st.d / "knowledge/README.md").read_text(encoding="utf-8") == rm_user and "没动 1 个" in buf
+       and not any(r[1] == "knowledge/README.md" for r in doctor(st.d)[0]),
+       "render: 用户改了 knowledge/README.md 的抬头就归用户——不再无声清掉、体检不催")
+    (st.d / "knowledge/README.md").write_bytes(rm_ok)      # 还原成 kw 的，别把「归用户」的状态留给后面的用例
+    gi_half = "# knowledge-wiki：本地索引\ngraphify-out/\n"        # 有注释头、只缺其中一条
+    (st.d / ".gitignore").write_text(gi_half, encoding="utf-8")
+    rc = _run(["render", "--write"], st.d)[0]
+    gt = (st.d / ".gitignore").read_text(encoding="utf-8")
+    ok(rc == 0 and gt.startswith(gi_half) and gt.count("# knowledge-wiki：本地索引") == 1 and gt.count(".codegraph/") == 1,
+       "render: .gitignore 已有注释头、只缺其中一条时只补缺的条目行——不追加第二个头（%r）" % gt)
+    # 纯 CR 行尾的老文件：补指针行也得保住 CR，不整份重排成 LF（git diff 会显示每一行都改了）
+    (st.d / "CLAUDE.md").write_bytes("# t\r\r<!-- knowledge-wiki:claude -->\r\r".encode("utf-8"))
+    rc = _run(["render", "--write"], st.d)[0]
+    raw = (st.d / "CLAUDE.md").read_bytes()
+    ok(rc == 0 and b"\n" not in raw and raw.count(b"@AGENTS.md") == 1,
+       "render: 纯 CR 的 CLAUDE.md 补指针——保住原行尾")
+    # 以未闭合围栏结尾的 CLAUDE.md：先把围栏补闭合再追加，指针不落进围栏、也不每跑一遍追加一节
+    (st.d / "CLAUDE.md").write_text("# t\n\n```python\nfoo()\n", encoding="utf-8")
+    rc = _run(["render", "--write"], st.d)[0]
+    fixed = (st.d / "CLAUDE.md").read_text(encoding="utf-8")
+    ok(rc == 0 and "```python\nfoo()\n```" in fixed and fixed.count("## 知识库入口") == 1
+       and fixed.rstrip().endswith("@AGENTS.md")
+       and any(r[1] == "CLAUDE.md 指针" and r[0] == "ok" for r in doctor(st.d)[0]),
+       "render: 未闭合围栏结尾的 CLAUDE.md——补一行闭合再追加一节，指针算数")
+    _run(["render", "--write"], st.d)
+    ok((st.d / "CLAUDE.md").read_text(encoding="utf-8") == fixed,
+       "render: 补好的 CLAUDE.md 再跑一遍一个字节不动——不再无界追加")
+    (st.d / "CLAUDE.md").write_text(st.cm_text, encoding="utf-8")
+    # 围栏里引用的标记原文只是示例：换的是围栏外那块真的，用户写的示例不能被动
+    fenced = ("# 说明\n\n```\n" + AGENTS_START + "\n示例\n" + AGENTS_END + "\n```\n\n"
+              + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n").encode("utf-8")
+    (st.d / "AGENTS.md").write_bytes(fenced)
+    rc = _run(["render", "--write"], st.d)[0]
+    raw = (st.d / "AGENTS.md").read_bytes()
+    ok(rc == 0 and "示例".encode("utf-8") in raw and raw.count(AGENTS_START.encode("utf-8")) == 2 and "旧块".encode("utf-8") not in raw
+       and not any(r[1] == "AGENTS.md 路由块" and r[0] != "ok" for r in doctor(st.d)[0]),
+       "render: AGENTS.md 围栏里的标记示例不算接线标记——替换围栏外那块真的，示例原样保留")
+    fenced_t = ("# 说明\n\n~~~\n" + AGENTS_START + "\n示例\n" + AGENTS_END + "\n~~~\n\n"
+                + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n").encode("utf-8")      # 波浪线围栏里的示例
+    (st.d / "AGENTS.md").write_bytes(fenced_t)
+    rc = _run(["render", "--write"], st.d)[0]
+    raw = (st.d / "AGENTS.md").read_bytes()
+    ok(rc == 0 and "示例".encode("utf-8") in raw and raw.count(AGENTS_START.encode("utf-8")) == 2
+       and "旧块".encode("utf-8") not in raw
+       and not any(r[1] == "AGENTS.md 路由块" and r[0] != "ok" for r in doctor(st.d)[0]),
+       "render: ~~~ 围栏与 ``` 围栏一样算围栏——里面的标记示例不被当成接线标记换掉（rc=%s）" % rc)
+    # 正文里、行内代码里提到标记原文：标记只认独占一行的，提到不算「第二处」
+    below = ("# 说明\n\n" + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n\n路由块是 `" + AGENTS_START + "` 到 `"
+             + AGENTS_END + "` 之间那一段。\n").encode("utf-8")
+    above = ("# 说明\n\n路由块是 `" + AGENTS_START + "` 到 `" + AGENTS_END + "` 之间那一段。\n\n"
+             + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n").encode("utf-8")
+    for tag, doc in (("下方", below), ("上方", above)):
+        (st.d / "AGENTS.md").write_bytes(doc)
+        rc, buf = _run(["render", "--write"], st.d)
+        raw = (st.d / "AGENTS.md").read_bytes()
+        ok(rc == 0 and "旧块".encode("utf-8") not in raw and "之间那一段".encode("utf-8") in raw
+           and raw.count(AGENTS_START.encode("utf-8")) == 2 and raw.count(AGENTS_END.encode("utf-8")) == 2
+           and not [r for r in doctor(st.d)[0] if r[1] == "AGENTS.md 路由块" and r[0] != "ok"],
+           "render / doctor: 路由块%s用行内代码提到标记原文——只换独占一行的那块真的，提到的那处原样保留，不当成「第二处」（%s）"
+           % (tag, buf.strip()[:120]))
+    # 路由块上方有没闭合的围栏：真块被围栏吞了、认不出标记在哪——报错让人先补上，不在文末一遍遍追加第二段
+    stray = ("# 说明\n\n```txt\n没闭合\n\n" + AGENTS_START + "\n旧块\n" + AGENTS_END + "\n").encode("utf-8")
+    (st.d / "AGENTS.md").write_bytes(stray)
+    rc, buf = _run(["render", "--write"], st.d)
+    rows = doctor(st.d)[0]
+    ok(rc == 3 and "围栏" in buf and (st.d / "AGENTS.md").read_bytes() == stray,
+       "render: 路由块上方有没闭合的围栏——报错、退出码 3，一个字不写（原先会在文末再追加一整段，越跑越长）（%s）"
+       % buf.strip()[:120])
+    ok(any(r[0] == "fail" and r[1] == "AGENTS.md 路由块" and "围栏" in r[2] for r in rows)
+       and not any(r[1] == "AGENTS.md 路由块" and "缺 knowledge-wiki 路由块" in r[2] for r in rows),
+       "doctor: 没闭合的围栏算失败、写明先补围栏——不开一张 render 兑现不了的「缺路由块」药方")
+    (st.d / "AGENTS.md").write_bytes("# 说明\n\n```txt\n到文件尾都没关\n".encode("utf-8"))
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 3 and "围栏" in buf and (st.d / "AGENTS.md").read_text(encoding="utf-8") == "# 说明\n\n```txt\n到文件尾都没关\n",
+       "render: 文件尾还在没闭合的围栏里——这时追加的路由块整个落进围栏，同样报错不写")
+    # 两段完整路由块拼在一起（分支合并的典型产物）：只换第一段的话第二段永远活着——拒绝写入、点名让人先删
+    two = ("# 说明\n\n" + AGENTS_START + "\n旧一\n" + AGENTS_END + "\n\n"
+           + AGENTS_START + "\n旧二\n" + AGENTS_END + "\n").encode("utf-8")
+    (st.d / "AGENTS.md").write_bytes(two)
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 3 and "第二" in buf and (st.d / "AGENTS.md").read_bytes() == two,
+       "render: 两段路由块拼在一起时拒绝写入、点名让人清理——不能只换第一段、旧段一直路由到已删除的层")
+    ok(any(r[0] == "fail" and r[1] == "AGENTS.md 路由块" and "第二" in r[2] for r in doctor(st.d)[0]),
+       "doctor: 两段路由块与坏标记同罪——fail 并写明先删旧段，不开一张 render 兑现不了的药方")
+    (st.d / "AGENTS.md").write_bytes(("# 说明\n\n" + AGENTS_START + "\n" + AGENTS_END + "\n").encode("utf-8"))
+    _run(["render", "--write"], st.d)
+    if _NON_ROOT:                                          # root 不受权限位约束，这项没法测
+        cfg_saved = (st.d / CONFIG_NAME).read_text(encoding="utf-8")
+        cfg2 = json.loads(cfg_saved)
+        cfg2["ignore_globs"] = sorted(set(cfg2.get("ignore_globs", [])) | {"wtest/**"})
+        write_if_changed(st.d / CONFIG_NAME, stable_json(cfg2))      # 改配置：INSTRUCTIONS 一定有 diff 要写
+        ow2 = st.d / "openwiki/INSTRUCTIONS.md"
+        ow2.chmod(0o444)
+        try:
+            rc, buf = _run(["render", "--write"], st.d)
+        finally:
+            ow2.chmod(0o644)
+        ok(rc == 3 and "写不了" in buf and "Traceback" not in buf,
+           "render: 写不了的生成物（只读权限）一句话、退出码 3——写路径与读路径一样收敛，不裸抛 OSError 栈（rc=%s）" % rc)
+        write_if_changed(st.d / CONFIG_NAME, cfg_saved)
+        _run(["render", "--write"], st.d)
 
 
 def _repo_owned(ok, st):
@@ -2863,6 +3719,16 @@ def _repo_owned(ok, st):
     cfgd = json.loads(cfg_text)
     cfgd["ignore_globs"] = sorted(set(cfgd.get("ignore_globs", [])) | {"legacy/**"})
     write_if_changed(st.d / CONFIG_NAME, stable_json(cfgd))
+    # AGENTS.md 的路由块坏了（两段拼在一起）：三个生成物的漂移提醒照报——它们的新内容不依赖 AGENTS.md
+    ag_ok = (st.d / "AGENTS.md").read_bytes()
+    (st.d / "AGENTS.md").write_bytes(("# 说明\n\n" + AGENTS_START + "\n旧一\n" + AGENTS_END + "\n\n"
+                                      + AGENTS_START + "\n旧二\n" + AGENTS_END + "\n").encode("utf-8"))
+    rows = doctor(st.d)[0]
+    ok(any(r[0] == "warn" and r[1] == ".openwikiignore" and "render --write" in r[2] for r in rows)
+       and any(r[0] == "warn" and r[1] == "openwiki/INSTRUCTIONS.md" and "render --write" in r[2] for r in rows)
+       and any(r[0] == "fail" and r[1] == "AGENTS.md 路由块" for r in rows),
+       "doctor: AGENTS.md 的路由块坏了，生成物的漂移提醒照报——接线的错不把它们的行吞掉，也不开一张 render 兑现不了的药方")
+    (st.d / "AGENTS.md").write_bytes(ag_ok)
     rows = doctor(st.d)[0]
     ok(any(r[0] == "warn" and r[1] == ".openwikiignore" and "render --write" in r[2] for r in rows)
        and any(r[0] == "warn" and r[1] == "openwiki/INSTRUCTIONS.md" for r in rows),
@@ -2875,13 +3741,61 @@ def _repo_owned(ok, st):
     ok(not any(r[1] in (".openwikiignore", "openwiki/INSTRUCTIONS.md") for r in doctor(st.d)[0]),
        "doctor: 重跑 render 之后不再提醒")
     # 只为看抬头去读生成物：不走带截断的读法——否则说明文件一超过 4KB，每次体检都往 stderr 喊「超过 0MB」
-    from .render import kw_owned as _kw_owned
+    from .render import kw_owned as _kw_owned, KW_HEADS
     big = st.d / "openwiki/INSTRUCTIONS.md"
     big.write_bytes(big.read_bytes() + b"\n" + b"x" * 5000)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        owned = _kw_owned(big, big.read_bytes().split(b"\n", 1)[0].decode("utf-8"))
+        owned = _kw_owned(big, (big.read_bytes().split(b"\n", 1)[0].decode("utf-8"),))
     ok(owned and not err.getvalue(), "render: 只为看抬头读生成物时不触发截断告警、不读整个文件")
+    # 盘上第一行与 kw 写过的抬头逐字全等（BOM、行尾空白不算）才归 kw：三个模板的第一行都得登记在 KW_HEADS 里
+    for rel, tpl in ((".openwikiignore", None), ("openwiki/INSTRUCTIONS.md", "openwiki-INSTRUCTIONS.md"),
+                     ("knowledge/README.md", "knowledge-README.md")):
+        head = KW_HEADS[rel][0] if tpl is None else (KW_HOME / "templates" / tpl).read_text(encoding="utf-8").split("\n", 1)[0]
+        ok(head in KW_HEADS[rel], "render: %s 模板的第一行登记在 KW_HEADS 里——模板抬头改了措辞，新写法要加进去、旧写法留着（%r）" % (rel, head))
+    big.write_bytes(b"\xef\xbb\xbf" + (KW_HEADS["openwiki/INSTRUCTIONS.md"][0] + "\r\n正文\r\n").encode("utf-8"))
+    ok(_kw_owned(big, KW_HEADS["openwiki/INSTRUCTIONS.md"]),
+       "render: 带 BOM、CRLF 的抬头也算 kw 写的（逐字比对前先去掉）")
+    # 旧版措辞的抬头：登记在 KW_HEADS 里就仍认得是 kw 的——重生成，存量仓库不静默失管
+    from . import render as render_mod
+    keep = render_mod.KW_HEADS["openwiki/INSTRUCTIONS.md"]
+    render_mod.KW_HEADS["openwiki/INSTRUCTIONS.md"] = keep + ("# OpenWiki 说明（旧版措辞）",)
+    big.write_bytes("# OpenWiki 说明（旧版措辞）\n正文\n".encode("utf-8"))
+    try:
+        rc, buf = _run(["render", "--write"], st.d)
+    finally:
+        render_mod.KW_HEADS["openwiki/INSTRUCTIONS.md"] = keep
+    ok(rc == 0 and "knowledge-wiki 生成" in big.read_text(encoding="utf-8"),
+       "render: 旧版措辞的 INSTRUCTIONS 抬头登记在 KW_HEADS 里就仍认得是 kw 的——重生成，存量仓库不静默失管")
+    big.write_bytes(("﻿" + KW_HEADS["openwiki/INSTRUCTIONS.md"][0] + "\n正文\n").encode("utf-8"))
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 0 and not big.read_bytes().startswith(b"\xef\xbb\xbf") and "knowledge-wiki 生成" in big.read_text(encoding="utf-8"),
+       "render: 被记事本重存加了 BOM 的生成物还是 kw 的——重生成，不像「归用户维护」那样静默跳过")
+    # 只改了第一行后半、或自己维护的文件恰好以同一抬头开头：不是 kw 写过的任何一种抬头——归用户，不覆盖
+    tuned = ("# OpenWiki 说明（knowledge-wiki 生成的定稿；OpenWiki 只读不改）（我们仓库补的一句）\n正文\n").encode("utf-8")
+    big.write_bytes(tuned)
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 0 and big.read_bytes() == tuned and "没动 1 个" in buf
+       and not any(r[1] == "openwiki/INSTRUCTIONS.md" for r in doctor(st.d)[0]),
+       "render: 只在第一行后半补了一句的 INSTRUCTIONS 归用户——前缀还在也不覆盖、不催（%s）" % buf.strip().split("\n")[-1])
+    mine = "# knowledge/ 目录说明（人工维护）\n自己写的目录\n"
+    (st.d / "knowledge/README.md").write_text(mine, encoding="utf-8")
+    rc, buf = _run(["render", "--write"], st.d)
+    ok(rc == 0 and (st.d / "knowledge/README.md").read_text(encoding="utf-8") == mine and "没动 2 个" in buf
+       and not any(r[1] == "knowledge/README.md" for r in doctor(st.d)[0]),
+       "render: 用户自己维护的 README 以同一抬头开头也归用户——不整份覆盖（%s）" % buf.strip().split("\n")[-1])
+    # 模板第一行没登记：重生成一次之后它就不在表里、被判成归用户——当场点名
+    render_mod.KW_HEADS["openwiki/INSTRUCTIONS.md"] = ("# OpenWiki 说明（别的措辞）",)
+    try:
+        rc, buf = _run(["render", "--write"], st.d)
+    finally:
+        render_mod.KW_HEADS["openwiki/INSTRUCTIONS.md"] = keep
+    ok(rc == 3 and "KW_HEADS" in buf and big.read_bytes() == tuned,
+       "render: 模板第一行没登记在 KW_HEADS 里就停、退出码 3——不写出一个下次就被判成「归用户」的文件（%s）" % buf.strip()[:120])
+    big.write_bytes((KW_HEADS["openwiki/INSTRUCTIONS.md"][0] + "\n正文\n").encode("utf-8"))     # 还原成 kw 的
+    (st.d / "knowledge/README.md").write_text(KW_HEADS["knowledge/README.md"][0] + "\n", encoding="utf-8")
+    _run(["render", "--write"], st.d)
+    _run(["render", "--write"], st.d)
     write_if_changed(st.d / CONFIG_NAME, cfg_text)                       # 配置还原，生成物跟着还原
     _run(["render", "--write"], st.d)
     (st.d / ".openwikiignore").write_text("# 我自己维护的忽略表\nkeep.me\n", encoding="utf-8")
@@ -2948,11 +3862,42 @@ def _repo_boot(ok, st):
             ok("@AGENTS.md" in with_cm.get("CLAUDE.md", ""),
                "render --claude-md: 冷启动的仓库没有 CLAUDE.md 时建一个只有 @AGENTS.md 指针的——"
                "不然 Claude Code 不会加载 AGENTS.md 的路由块（%s）" % with_cm.get("CLAUDE.md"))
+            ok("根目录 CLAUDE.md 里的约定与坑" in (with_cm.get("openwiki/INSTRUCTIONS.md") or ""),
+               "render --claude-md: 坑清单按「这一轮写完之后」算——CLAUDE.md 还没落盘也要列它，"
+               "首跑就稳定、doctor 不误报漂移（%s）" % [l for l in (with_cm.get("openwiki/INSTRUCTIONS.md") or "").split("\n")
+                                                     if "约定与坑" in l])
         ok("knowledge/entries/**" in ign and "knowledge/template/**" in ign and "knowledge/cards/缺卡清单.md" in ign
            and "knowledge/cards/evidence.json" in ign,
            "render: .openwikiignore 默认带上 kw 自己的确定性生成物（入口索引、模板、登记表、指纹、缺卡清单）——wiki.json 一条忽略项"
            "都没写时也写这个文件。不带的话 OpenWiki 每次更新都把上千页生成物当成「上次更新之后改过的路径」，永远不返回 noop（%s）"
            % ign.strip().split("\n")[-3:])
+        # language 写成 null：cfg.get 的默认值只在键缺失时生效，str(None) 会把字面量 None 写进说明
+        with _tmp("kw-selftest-lang-") as lang:
+            instr2 = dict(plan_render(lang, [], {"language": None, "stacks": [], "modules": [],
+                                                 "ignore_globs": [], "host": "none"})).get("openwiki/INSTRUCTIONS.md") or ""
+            ok("语言：zh-CN" in instr2 and "None" not in instr2,
+               "render: wiki.json 的 language 写成 null 也按 zh-CN 算——不把字面量 None 写进说明（%s）"
+               % [l for l in instr2.split("\n") if "语言" in l])
+        from .util import md_path
+        with _tmp("kw-selftest-walk-") as wt:
+            (wt / "knowledge").mkdir()
+            (wt / "knowledge/下单(旧版)-实现走查.md").write_text("> **是什么**：登录 | 老流程\n> **交付坐标**：docs/x.md\n", encoding="utf-8")
+            (wt / "knowledge/列表式.md").write_text("> - **是什么**：列表式抬头\n> - **交付坐标**：docs/y.md\n", encoding="utf-8")
+            (wt / "knowledge/.draft.md").write_text("> **是什么**：草稿\n", encoding="utf-8")
+            (wt / "knowledge/crlf.md").write_bytes("> **是什么**：Windows 里存的走查\r\n> **交付坐标**：`docs/z.md`\r\n".encode("utf-8"))
+            rd = dict(plan_render(wt, [], {"stacks": [], "modules": [], "ignore_globs": [],
+                                           "language": "zh-CN", "host": "none"}))["knowledge/README.md"]
+            row = next((l for l in rd.split("\n") if "crlf.md" in l), "")
+            ok(row == "| [crlf.md](crlf.md) | Windows 里存的走查 | docs/z.md |",
+               "render: CRLF 存的走查页——引用块里的值不带行尾的回车，单元格不多出一个反引号把表格行撑断（%r）" % row)
+            ok(".draft.md" not in rd, "render: knowledge/ 下的点号开头隐藏草稿不进 README 目录——pathlib 的 glob 不跳它们")
+            ok("列表式抬头" in rd and "> -" not in rd,
+               "render: 引用块里写成列表的「是什么」也取得出值——成员判断与剥前缀同一条正则，不把整行原文进表格")
+            ok("\\|" in rd and ("](%.60s" % md_path("下单(旧版)-实现走查.md")) in rd,
+               "render: 目录行的链接过 md_path、单元值里的 | 转义——空格括号处不断链、表格不被撑成五列")
+        from .render import _fill
+        ok(_fill("a {{x}} b", {"x": "1"}) == "a 1 b" and "未登记" in _err(_fill, "a {{y}} b", {"x": "1"}),
+           "render: 模板里有未登记的占位符当场点名——不静默替换成空串（残缺行过任何闸都不响）")
 
 
 def _repo_stale(ok, st):
@@ -2961,6 +3906,10 @@ def _repo_stale(ok, st):
     bad = "0" * 64
     claims = {"claims": [{"id": "c1", "evidence": [{"resource": "repo://README.md", "version": "repo-file-v1:sha256:" + good}]},
                          {"id": "c2", "evidence": [{"resource": "repo://svc/src/main/java/demo/api/PingService.java", "version": "repo-file-v1:sha256:" + bad}]}]}
+    (st.d / "openwiki/x").mkdir(parents=True, exist_ok=True)
+    overview = st.d / "openwiki/x/overview.md"      # claims 与页面成对：只有 claims、没有页面的样子留到后面单独验
+    overview_text = "---\ntitle: 总览\n---\n# 总览\n"
+    overview.write_text(overview_text, encoding="utf-8")
     (st.d / "openwiki/.claims/x").mkdir(parents=True, exist_ok=True)
     (st.d / "openwiki/.claims/x/overview.json").write_text(stable_json(claims), encoding="utf-8")
     pages, info = openwiki_stale(st.d)
@@ -2968,38 +3917,59 @@ def _repo_stale(ok, st):
     rc, buf = _run(["stale"], st.d)
     ok(rc == 1 and "x/overview.md" in buf, "stale: 有过期页时退出码 1")
 
-    # repo-lines-v1：OpenWiki 现在写的行段证据（真实仓库里占八成）。指纹 = 首行、末行、前后各 3 行上下文的哈希；
+    # repo-lines-v1：OpenWiki 现在写的行段证据（真实仓库里占八成）。指纹 = 整段原文的哈希，加行数、首末行、前后各至多 3 行上下文的哈希；
     # 只认整文件指纹的话这类证据全被跳过——改了被引用的代码，叙事层照样报「没有过期页」
-    def _h(block):
-        return hashlib.sha256("".join(x + "\n" for x in block).encode("utf-8")).hexdigest()
+    def _lines(data):                          # 照 OpenWiki resolver.js 的 splitSourceLines：每行连着自己的换行符，结尾的换行不多出一行
+        parts = data.decode("utf-8").split("\n")
+        return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+    def _h(block):                             # 它的 hashText(getLineRangeContent(…))：整段原文（连换行符）的 sha256
+        return hashlib.sha256("".join(block).encode("utf-8")).hexdigest()
 
     def _ver(ls, a, b):                         # 照 OpenWiki 的写法造一条指纹：行号 1 基、含首尾、base64 不补「=」
         meta = {"selectedLineCount": b - a + 1, "firstSelectedLineHash": _h([ls[a - 1]]),
                 "lastSelectedLineHash": _h([ls[b - 1]]), "precedingContextLineCount": min(3, a - 1),
-                "precedingContextHash": _h(ls[max(a - 4, 0):a - 1]), "followingContextLineCount": 3,
+                "precedingContextHash": _h(ls[max(a - 4, 0):a - 1]), "followingContextLineCount": len(ls[b:b + 3]),
                 "followingContextHash": _h(ls[b:b + 3])}
         for pad in range(4):                    # 多塞一个没人认的键，把载荷长度调到不是 4 的倍数：真仓库里近六成证据如此
             meta["x"] = " " * pad               # （用 Python 自己带补位的 b64encode 造夹具时是看不出来的：自检全绿、真仓库误报 188 条）
             b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii").rstrip("=")
             if len(b64) % 4:
                 break
-        return "repo-lines-v1:sha256:%s:%s" % (meta["firstSelectedLineHash"], b64)
+        return "repo-lines-v1:sha256:%s:%s" % (_h(ls[a - 1:b]), b64)      # 版本串里的哈希是整段原文的，不是首行的
 
     src = st.d / "svc/src/main/java/demo/api/PingService.java"
     src_bytes = src.read_bytes()
     res = "repo://svc/src/main/java/demo/api/PingService.java#L5-L7"
     cfile = st.d / "openwiki/.claims/x/overview.json"
 
-    def _stale_with(version):
-        cfile.write_text(stable_json({"claims": [{"id": "c3", "evidence": [{"resource": res, "version": version}]}]}),
+    def _stale_with(version, resource=res):
+        cfile.write_text(stable_json({"claims": [{"id": "c3", "evidence": [{"resource": resource, "version": version}]}]}),
                          encoding="utf-8")
         return openwiki_stale(st.d)[1]
 
-    ver = _ver(src_bytes.decode("utf-8").split("\n"), 5, 7)
+    ver = _ver(_lines(src_bytes), 5, 7)
     ok(len(ver.split(":", 3)[3]) % 4 != 0, "stale: 回归用的 repo-lines-v1 载荷不补「=」、长度不是 4 的倍数——照 OpenWiki 的真实写法")
     info = _stale_with(ver)
     ok(info["evidence"] == 1 and info["stale"] == 0 and info["unsupported"] == 0,
        "stale: repo-lines-v1 的行段证据计入比对，没改过是新鲜的")
+    block, meta64 = ver.split(":", 3)[2:]       # 版本串里的整段哈希与 base64 的元数据
+
+    def _rehash(h, b64=meta64):                 # 换掉整段哈希或元数据，其余照旧
+        return "repo-lines-v1:sha256:%s:%s" % (h, b64)
+
+    src.write_bytes(src_bytes.replace(b"@Service\n", b"@ServiceX\n"))      # 只改行段中间那行，首末行没动
+    ok(_stale_with(ver)["stale"] == 1, "stale: 行段中间的行改了、首末行没动——过期（版本串里的整段哈希对不上）")
+    ok(_stale_with(ver, res.replace("#L5-L7", "#L5-L8"))["stale"] == 1,
+       "stale: 元数据里的行数与资源里的 #L 跨度对不上（sidecar 被手改坏了）——过期")
+    ok(_stale_with(_rehash(("1" if block[0] == "0" else "0") + block[1:]))["stale"] == 1,
+       "stale: 版本串里的整段哈希坏了——过期")
+    src.write_bytes(src_bytes)                 # 换回原文：下面这条只看元数据解不解得开
+    m = json.loads(base64.b64decode(meta64 + "=" * (-len(meta64) % 4)))
+    m["x"] = "~" * 12
+    b64url = base64.urlsafe_b64encode(json.dumps(m).encode("utf-8")).decode("ascii").rstrip("=")
+    ok(("-" in b64url or "_" in b64url) and _stale_with(_rehash(block, b64url))["stale"] == 0,
+       "stale: 元数据是 base64url（OpenWiki 就这么写）——载荷里出现 - 或 _ 也解得开")
     src.write_bytes(src_bytes.replace(b"public class PingService {", b"public class PingServiceX {"))
     ok(_stale_with(ver)["stale"] == 1, "stale: 行段里的一行改了——过期")
     src.write_bytes(src_bytes)
@@ -3007,23 +3977,38 @@ def _repo_stale(ok, st):
     ok(_stale_with(ver)["stale"] == 0, "stale: 被引用的行段上方插了行、原文还在——不算过期")
     src.write_bytes(src_bytes.replace(b"public String pong() {", b"public String ping() {"))   # 只动了后面的上下文行
     ok(_stale_with(ver)["stale"] == 0, "stale: 只改了行段外面的上下文行——不算过期")
+    # 结尾的换行不多出一行（照 OpenWiki 的切法）；末行没有换行符时也不给它补——补了的话这种文件最后几行永远对不上
+    (st.d / "stale-tail").mkdir(parents=True, exist_ok=True)
+    tail, tail_res = st.d / "stale-tail/t.txt", "repo://stale-tail/t.txt"
+    tail.write_bytes(b"a\n\n")
+    tv = _ver(_lines(b"a\n\n"), 2, 2)          # 引的是末尾那个空行
+    ok(_stale_with(tv, tail_res + "#L2")["stale"] == 0, "stale: 引用末尾空行的证据，文件没改——新鲜")
+    tail.write_bytes(b"a\n")                   # 被引用的那个空行删掉了
+    ok(_stale_with(tv, tail_res + "#L2")["stale"] == 1,
+       "stale: 被引用的末尾空行删掉了——过期（split 多出的那个空元素不能顶替它）")
+    tail.write_bytes(b"a\nb")                  # 末行没有换行符
+    ok(_stale_with(_ver(_lines(b"a\nb"), 1, 2), tail_res + "#L1-L2")["stale"] == 0
+       and _stale_with(_ver(_lines(b"a\nb"), 2, 2), tail_res + "#L2")["stale"] == 0,
+       "stale: 行段落到没有换行符的末行——照原文算，不给它补换行")
+    shutil.rmtree(st.d / "stale-tail", ignore_errors=True)
     src.write_bytes(src_bytes)
     src.write_bytes(b"// moved\n" + src_bytes.replace(b"public String pong() {", b"public String ping() {")
                     .replace(b"/** \xe4\xb8\x9a\xe5\x8a\xa1\xe6\x9c\x8d\xe5\x8a\xa1\xe3\x80\x82 */", b"/** changed */"))
     ok(_stale_with(ver)["stale"] == 1, "stale: 行段挪了位置、内容也变了——过期")
-    payload = ver.split(":", 3)[3]           # 指纹里的元数据被手改坏了（计数字段不是整数、行数是负数）：算过期，不裸崩
+    # 指纹里的元数据被手改坏了（计数字段不是整数、行数是 0 或负数）：算过期，不裸崩
     bad_int = []
     for over in ({"selectedLineCount": "abc"}, {"precedingContextLineCount": "2.0"}, {"followingContextLineCount": [3]},
-                 {"selectedLineCount": -3}):
-        meta = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4)))
+                 {"selectedLineCount": -3}, {"selectedLineCount": 0}, {"selectedLineCount": "3"}, {"selectedLineCount": True},
+                 {"followingContextLineCount": 2.5}):
+        meta = json.loads(base64.b64decode(meta64 + "=" * (-len(meta64) % 4)))
         meta.update(over)
         try:
-            bad_int.append(_stale_with("repo-lines-v1:sha256:%s:%s" % (
-                meta["firstSelectedLineHash"], base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii").rstrip("=")))["stale"])
+            bad_int.append(_stale_with(_rehash(
+                block, base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii").rstrip("=")))["stale"])
         except (TypeError, ValueError) as e:
             bad_int.append("%s" % type(e).__name__)
-    ok(bad_int == [1, 1, 1, 1], "stale: 指纹元数据里的计数字段不是整数、行数是负数——算过期，不给裸堆栈；"
-       "负数行数会让负下标从文件尾取行、把已损坏的证据判成新鲜（%s）" % (bad_int,))
+    ok(bad_int == [1] * 8, "stale: 指纹元数据里的计数字段不是整数（字符串、布尔、小数）、行数是 0 或负数——算过期，不给裸堆栈；"
+       "负数行数会让负下标从文件尾取行、0 会被 or 吞掉，已损坏的证据可能被碰巧判成「新鲜」（%s）" % (bad_int,))
     src.write_bytes(src_bytes)
     src.rename(st.d / "svc/src/main/java/demo/api/PingService.java.bak")
     info = _stale_with(ver)
@@ -3031,9 +4016,90 @@ def _repo_stale(ok, st):
     (st.d / "svc/src/main/java/demo/api/PingService.java.bak").rename(src)
     info = _stale_with("repo-lines-v9:sha256:abc")
     rc, buf = _run(["stale"], st.d)
-    ok(info["evidence"] == 0 and info["unsupported"] == 1 and rc == 0 and "1 条" in buf and "没比对" in buf,
-       "stale: 指纹格式不认识的证据如实报出来（没比对），不悄悄跳过")
+    ok(info["evidence"] == 0 and info["unsupported"] == 1 and rc == 1 and "1 条" in buf and "没比对" in buf
+       and "退出码 1" in buf,
+       "stale: 指纹格式不认识的证据如实报出来（没比对），不悄悄跳过——有没比对过的就退出码 1，靠退出码判断的脚本"
+       "不会把它读成「叙事层不用动」")
+
+    def _shape(obj):                            # 写一份形状任意的 claims → 汇总；裸崩了给异常本身
+        cfile.write_text(stable_json(obj), encoding="utf-8")
+        try:
+            return openwiki_stale(st.d)[1]
+        except (TypeError, AttributeError, ValueError) as e:
+            return e
+
+    def _evidence_rows():
+        return [r for r in doctor(st.d)[0] if r[1] == "叙事层证据"]
+
+    broken = [_shape(o) for o in ({"claims": None}, {"claims": "c"}, {"claims": [2]}, [], {"claims": [{"evidence": None}]},
+                                  {"claims": [{"evidence": [1]}]})]
+    ok(all(isinstance(i, dict) and i.get("bad_claims") == ["x/overview.md"] for i in broken),
+       "stale: claims 形状坏了（claims / evidence 不是列表、条目不是对象、文件不是对象）——点名这一页没比对过，不裸崩；"
+       "裸崩的退出码 1 还与「有过期页」撞车（%s）"
+       % [i.get("bad_claims") if isinstance(i, dict) else type(i).__name__ for i in broken])
+    i = _shape({"claims": [{"id": "c3", "evidence": [{"resource": res, "version": ver}]}, 2]})
+    ok(i.get("evidence") == 1 and i.get("stale") == 0 and i.get("bad_claims") == ["x/overview.md"],
+       "stale: 坏条目旁边的好证据照比，这一页照样点名")
+    # 带 BOM 的 claims（Windows 编辑器一存就有）：以前解析失败被静默跳过，证据全过期也报「没有过期页」
+    cfile.write_bytes(b"\xef\xbb\xbf" + stable_json({"claims": [{"id": "c3", "evidence": [
+        {"resource": "repo://README.md", "version": "repo-file-v1:sha256:" + bad}]}]}).encode("utf-8"))
+    i = openwiki_stale(st.d)[1]
+    ok(i["evidence"] == 1 and i["stale"] == 1 and not i.get("bad_claims"), "stale: 带 BOM 的 claims 照样比对——不让整页证据没比过却算新鲜")
+    cfile.write_text("{not json", encoding="utf-8")
+    rc, buf = _run(["stale"], st.d)
+    rows = _evidence_rows()
+    ok(rc == 1 and "x/overview.md" in buf and "没比对" in buf and "没有过期页" not in buf
+       and _run(["stale", "--json"], st.d)[0] == 1
+       and json.loads(_run(["stale", "--json"], st.d)[1])["info"].get("bad_claims") == ["x/overview.md"]
+       and bool(rows) and rows[0][0] == "warn" and "读不了" in rows[0][2],
+       "stale / doctor: claims 读不了、不是 JSON——点名这一页没比对过（文本与 --json 都带），退出码 1，体检记 warn，不再说「叙事层不用动」")
+    cfile.write_text(stable_json(claims), encoding="utf-8")      # 换回好的 claims：下面这条只看目录读不了
+    locked = st.d / "openwiki/.claims/locked"
+    locked.mkdir(parents=True, exist_ok=True)
+    (locked / "gone.json").write_text(stable_json({"claims": []}), encoding="utf-8")
+    locked.chmod(0)
+    try:
+        try:
+            os.listdir(locked)
+            denied = False
+        except OSError:
+            denied = True
+        i = openwiki_stale(st.d)[1]
+    finally:
+        locked.chmod(0o755)
+    shutil.rmtree(locked, ignore_errors=True)
+    ok(not denied or i.get("bad_claims") == [".claims/locked/"],
+       "stale: .claims 下有读不了的目录（rglob 遇到会静默跳过）——照实点名，不让里面的页从清单里消失")
+    # 页面文件丢了、claims 还在：以前照样「没有过期页」退出 0
+    cfile.write_text(stable_json({"claims": [{"id": "c3", "evidence": [
+        {"resource": "repo://README.md", "version": "repo-file-v1:sha256:" + good}]}]}), encoding="utf-8")
+    overview.unlink()
+    rc, buf = _run(["stale"], st.d)
+    rows = _evidence_rows()
+    i = openwiki_stale(st.d)[1]
+    overview.write_text(overview_text, encoding="utf-8")
+    ok(i.get("lost_pages") == ["x/overview.md"] and rc == 1 and "x/overview.md（页面文件不在了）" in buf
+       and bool(rows) and rows[0][0] == "warn" and "页面文件不在了" in rows[0][2],
+       "stale / doctor: 页面文件丢了、claims 还在——点名并退出码 1，体检记 warn")
+    with _tmp("kw-selftest-out-") as t:         # 证据指向仓库外（../ 或 %2F 开头的绝对路径）：不读，单独报
+        outside = t / "outside.txt"
+        outside.write_bytes(b"outside\n")
+        oh = hashlib.sha256(b"outside\n").hexdigest()
+        i = _shape({"claims": [{"id": "c3", "evidence": [
+            {"resource": "repo://" + os.path.relpath(outside, st.d), "version": "repo-file-v1:sha256:" + oh},
+            {"resource": "repo://" + str(outside).replace("/", "%2F"), "version": "repo-file-v1:sha256:" + oh}]}]})
+        ok(i.get("evidence") == 0 and i.get("stale") == 0 and i.get("unsupported") == 2,
+           "stale: 指向仓库外的证据不比对、单独报——不然 sidecar 能拿 stale 探仓库外有没有某个文件")
     cfile.write_text(stable_json(claims), encoding="utf-8")
+    # .last-update.json 半截写盘（值是 null）：写「未知」，不打出字面「None」
+    (st.d / "openwiki/.last-update.json").write_text(stable_json({"updatedAt": None, "command": None, "status": None}),
+                                                     encoding="utf-8")
+    buf = _run(["stale"], st.d)[1]
+    rows = [r for r in doctor(st.d)[0] if r[1] == "OpenWiki"]
+    (st.d / "openwiki/.last-update.json").unlink()
+    ok("上次更新 未知，命令 未知，状态 未知" in buf and "None" not in buf
+       and bool(rows) and rows[0][0] == "ok" and "上次状态 未知" in rows[0][2],
+       "stale / doctor: .last-update.json 里的 null 写成「未知」——不打出字面「None」，也不算运行出错")
     LINE_CACHE.clear()
     # 上次更新之后改过的源文件：各页写定在同一个提交上时点名——写页的人才知道对着什么核
     run(["git", "-C", str(st.d), "add", "openwiki", "svc/src/main/java/demo/api/PingService.java"])
@@ -3052,6 +4118,19 @@ def _repo_stale(ok, st):
     ok(rc == 1 and "个源文件" in buf and "PingService.java" in buf
        and "对着现状核" in buf,
        "stale: 上次更新之后改过的源文件点名（不含 openwiki/、knowledge/）——证据没变也要知道对着什么核")
+    mf = st.d / "openwiki/.page-manifest.json"
+    mf_keep = mf.read_text(encoding="utf-8")
+    mf.write_text(stable_json({"schemaVersion": 1, "pages": {"x/overview.md": {"gitHead": "abcdef0" * 5, "pageVersion": "sha256:x"}}}),
+                   encoding="utf-8")
+    buf = _run(["stale"], st.d)[1]
+    ok("算不出" in buf and "个源文件" not in buf and "逐页对着现状核" in buf,
+       "stale: gitHead 像提交号、git 却认不出（浅克隆、提交被重写后回收、git 出错或超时）——点名「算不出」，不与「什么都没改」分不开")
+    mf.write_text(stable_json({"schemaVersion": 1, "pages": {"x/overview.md": {"gitHead": head, "pageVersion": "sha256:x"},
+                                                            "y/other.md": {"gitHead": "1234abcd" * 5}}}), encoding="utf-8")
+    buf = _run(["stale"], st.d)[1]
+    mf.write_text(mf_keep, encoding="utf-8")
+    ok("2 个不同的提交" in buf and "算不出" in buf and "个源文件" not in buf,
+       "stale: 各页写定在不同提交上——说一句算不出统一基线，不静默跳过")
     wiring = [c for c in changed_since(st.d, head) if c in ("AGENTS.md", "CLAUDE.md", ".gitignore", "Makefile")]
     ok(not wiring and any(c.endswith("PingService.java") for c in changed_since(st.d, head)),
        "stale: 接线文件（AGENTS.md、CLAUDE.md、.gitignore、Makefile）不算「改过的源文件」——引导流程里 "
@@ -3082,6 +4161,28 @@ def _repo_stale(ok, st):
         ok(changed_since(st.d, "--output=" + str(marker)) is None and not marker.exists()
            and changed_since(st.d, "HEAD") is None and changed_since(st.d, None) is None,
            "stale: gitHead 只认提交号——以 - 开头的内容不会被 git 当成选项（--output=路径 能写文件）")
+    with _tmp("kw-selftest-git-") as t:
+        ok(untracked_files(t) is None and changed_since(t, head) is None,
+           "stale: 列不出未跟踪文件时（这里不是 git 仓库；git 出错、超时同理）给 None——不与「没有未跟踪的文件」混为一谈")
+        weird, added = t / "weird\nname.txt", t / "new\none.txt"      # 文件名里有换行：git 不带 -z 时输出的是带引号的转义形式
+        weird.write_text("a\n", encoding="utf-8")
+        run(["git", "-C", str(t), "init", "-q"])
+        run(["git", "-C", str(t), "add", "-A"])
+        run(["git", "-C", str(t), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c"])
+        h = (run(["git", "-C", str(t), "rev-parse", "HEAD"]) or "").strip()
+        weird.write_text("b\n", encoding="utf-8")
+        added.write_text("c\n", encoding="utf-8")
+        got = changed_since(t, h)
+        ok(bool(h) and got == ["weird\nname.txt", "new\none.txt"] and untracked_files(t) == {"new\none.txt"},
+           "stale: 文件名里有换行的文件（改过的、未跟踪的）照原样点名——git 的输出按 NUL 切（%r）" % got)
+    with _tmp("kw-selftest-big-") as t:         # 整文件证据指到仓库里提交着的大文件：分块算，不整个读进内存
+        (t / "openwiki/.claims").mkdir(parents=True)
+        big = b"0123456789abcdef" * 200000
+        (t / "big.bin").write_bytes(big)
+        (t / "openwiki/.claims/p.json").write_text(stable_json({"claims": [{"id": "c", "evidence": [
+            {"resource": "repo://big.bin", "version": "repo-file-v1:sha256:" + hashlib.sha256(big).hexdigest()}]}]}),
+            encoding="utf-8")
+        ok(openwiki_stale(t)[1]["stale"] == 0, "stale: 整文件证据分块算哈希——跨过分块边界的大文件也算得对")
     ignored = st.d / "svc/src/main/java/demo/api/IgnoredHelper.java"
     ignored.write_text("class IgnoredHelper {}\n", encoding="utf-8")
     cfg_keep = (st.d / CONFIG_NAME).read_text(encoding="utf-8")
@@ -3278,8 +4379,9 @@ def _repo_cards(ok, st):
            "doctor: wiki.json / 入口索引 / 登记表 / 证据表读不了——各自那一行报失败并点名「读不了」，"
            "不说成「缺配置」「还没登记功能」，也不把卡都说成「待盖戳」")
         rd = [r for r in hurt("knowledge/README.md") if r[1] == "knowledge/README.md"]
-        ok(len(rd) == 1 and rd[0][0] == "warn" and "读不了" in rd[0][2],
-           "doctor: knowledge/README.md 读不了——漂移比对那一行照实说「读不了」、先修好它，不说它落后，也不裸崩（%s）" % (rd,))
+        ok(rd == [],
+           "doctor: knowledge/README.md 读不了——读不出抬头就视同归用户（与另两个生成物同一套规则）：不比对它、"
+           "不说它落后，也不裸崩（%s）" % (rd,))
     for bad in (b'{"files":[1]}', b"{}", b'{"files":"README.md"}'):
         shape = [r for r in hurt(TEMPLATE_DIR + "/manifest.json", bad) if r[1] == "代码模板 manifest"]
         ok(len(shape) == 1 and shape[0][0] == "fail" and "template --write" in shape[0][2],
@@ -3309,6 +4411,19 @@ def _repo_cards(ok, st):
        and not [r for r in doctor(st.d)[0] if r[1] == "knowledge/README.md"],
        "doctor: knowledge/ 下新写了一篇走查、没重跑 render——README 的目录落后于走查页时提醒（链接检查只抓得到被删的那一篇）；"
        "走查页与 README 对得上时不出现（%s）" % (behind,))
+    if _NON_ROOT:                                       # root 不受权限位约束，这项没法测
+        noacc = st.d / "knowledge/权限走查.md"
+        noacc.write_text("# 走查\n", encoding="utf-8")
+        _run(["render", "--write"], st.d)               # README 目录先带上它
+        noacc.chmod(0)
+        try:
+            rc, buf = _run(["render", "--write"], st.d)
+        finally:
+            noacc.chmod(0o644)                          # 读不了的走查页也要把文件留在能修的状态
+        ok(rc == 0 and "权限走查" in buf and "读不了" in buf,
+           "render: 读不了的走查页点名跳过，不在 README 目录里静默退化成「— | —」（rc=%s）" % rc)
+        noacc.unlink()
+        _run(["render", "--write"], st.d)               # 目录还原，别把「少了它」的状态留给后面的用例
     away = st.d / "openwiki.away"
     (st.d / "openwiki").rename(away)                      # 叙事层整个被删掉：路由块还在
     try:
@@ -3372,6 +4487,7 @@ def _repo_card_lifecycle(ok, st):
     ok("相对前缀" in out and "到仓库根是 `../../../..`、到 knowledge/ 根是 `../../..`" in out,
        "brief: 给出卡片到仓库根、到 knowledge/ 根的相对前缀——按卡片目录的层数数出来，不随启动目录或仓库所在的绝对路径变；"
        "往 knowledge/ 下写链接别少一级")
+    ok("十一节骨架" in out, "brief: 模板一行按十一节说——写卡的 agent 看到的节数要与引擎核的一致")
     reg_b = json.loads((st.d / CARDS_NAME).read_text(encoding="utf-8"))
     reg_b["features"].append({"id": "pf", "title": "契约", "entries": ["proto/demo/v1/demo.proto"]})
     (st.d / CARDS_NAME).write_text(stable_json(reg_b), encoding="utf-8")
@@ -3392,6 +4508,16 @@ def _repo_card_lifecycle(ok, st):
            and "超过" not in err.getvalue(),
            "brief: 文件头注释去掉收尾的 */、跳过 shebang；只为取一行注释的文件只读开头——"
            "超 4MB 也不打「行号不准」的告警（%s）" % notes)
+        (hn / "svc.proto").write_text('syntax = "proto3";\npackage demo;\n' + 'import "x.proto";\n' * 12
+                                      + "// 用户服务定义\nservice U {}\n", encoding="utf-8")
+        ok(head_note(hn, "svc.proto") == "用户服务定义",
+           "brief: 文件头注释的窗口数到 40 行——proto 开头 syntax/package/import 就占十几行，"
+           "说明排在 10 行之外也认得，不再把有说明说成没有（%r）" % head_note(hn, "svc.proto"))
+        (hn / "cut.txt").write_bytes(("-- " + "说" * 20000).encode("utf-8"))
+        from .util import read_text as _read
+        got = _read(hn / "cut.txt", cap=8192)
+        ok("�" not in got and got.endswith("说"),
+           "util: read_text 按 cap 切完把被刀口切断的末尾多字节字符整只丢掉——内容里不进 U+FFFD（尾 %r）" % got[-2:])
     reg_b["features"].pop()
     (st.d / CARDS_NAME).write_text(stable_json(reg_b), encoding="utf-8")
     flow = out.split("## 上游调用点")[-1].split("## 入口索引页")[0]
@@ -3427,7 +4553,7 @@ def _repo_card_lifecycle(ok, st):
             "界面经 `app/src/ipc.ts:L5-L5` 调过来。\n")
     card.write_text(head + "## 1. 功能全貌\n\n" + evid + "## 9. 关联\n\n略。\n", encoding="utf-8")
     rc, out = _run(["cards"], st.d)
-    ok(rc == 1 and "九节要齐全" in out and "第 2 节 接口" in out, "cards: 九节缺了 → 开头不对，点名缺哪节")
+    ok(rc == 1 and "各节要齐全" in out and "第 2 节 接口" in out, "cards: 节缺了 → 开头不对，点名缺哪节")
     # 证据链接指空的卡：待盖戳、说明里点名；--write 不给它盖戳——盖了，假指纹进了 evidence.json，下次就成了「过期」，
     # 还在人维护的问题清单里留了一行待补
     card.write_text(head + secs.replace("## 2. 接口\n\n本功能不涉及。",
@@ -3447,6 +4573,24 @@ def _repo_card_lifecycle(ok, st):
     ok(rc == 1 and "待盖戳 1" in out and "加 --write 盖戳" in out
        and not (st.d / EVIDENCE_NAME).exists() and not (st.d / FINDINGS_NAME).exists(),
        "cards: 刚写的卡是待盖戳，不落盘、退出码 1（没盖戳就不会在问题清单里留位）")
+    if _NON_ROOT:              # root 不受权限位约束，「只读」造不出来
+        (st.d / FINDINGS_NAME).write_text("| 旧 | 已填 |\n", encoding="utf-8")
+        (st.d / FINDINGS_NAME).chmod(0o444)
+        try:
+            try:
+                rc, out = _run(["cards", "--write"], st.d)
+            except OSError as e:          # 修之前：PermissionError 裸着冒出 main
+                rc, out = "!!" + type(e).__name__, str(e)
+        finally:
+            (st.d / FINDINGS_NAME).chmod(0o644)
+        rc2, out2 = _run(["cards"], st.d)
+        ok(rc == 3 and "写不了" in out and rc2 == 1 and "待盖戳 1" in out2
+           and "待补" not in (st.d / FINDINGS_NAME).read_text(encoding="utf-8"),
+           "cards --write: 问题清单只读——一句话、退出码 3，指纹没落盘，下一遍仍报「待盖戳」（rc=%s）。"
+           "修之前：裸栈崩，戳却已记下，下一遍退出码 0——这一批的记发现义务静默丢失" % rc)
+        if (st.d / EVIDENCE_NAME).exists():      # 修之前的引擎把指纹先落了盘
+            (st.d / EVIDENCE_NAME).unlink()
+        (st.d / FINDINGS_NAME).unlink()
     gbk = b"| a | \xce\xd2 |\n"                      # 人维护的流水存成了 GBK
     (st.d / FINDINGS_NAME).write_bytes(gbk)
     rc, out = _run(["cards", "--write"], st.d)
@@ -3477,6 +4621,85 @@ def _repo_card_lifecycle(ok, st):
         "| items | 取不到条目时界面没有提示 | 没接上 | app/src/ipc.ts:L5 | 新发现 |"), encoding="utf-8")
     rc, out = _run(["cards"], st.d)
     ok(rc == 0 and "问题清单待填" not in out, "cards: 发现记进问题清单之后才算完")
+    # ---- 老卡（加第 10、11 节之前写的，只有前九节）：盖过戳、没再动过 → 新鲜、退出码 0、说明列提醒，--write 不碰它；
+    # 动过一个字 → 开头不对；补上两节 → 待盖戳 → 重新盖戳后提醒消失
+    full = card.read_text(encoding="utf-8")
+    old9 = full.split("## 10. ")[0]
+    ev_keep, log_keep = (st.d / EVIDENCE_NAME).read_bytes(), (st.d / FINDINGS_NAME).read_text(encoding="utf-8")
+    evd = json.loads(ev_keep.decode("utf-8"))
+    evd["items"]["card"] = text_hash(old9)                     # 老引擎只核九节，照盖不误
+    card.write_text(old9, encoding="utf-8")
+    (st.d / EVIDENCE_NAME).write_text(stable_json(evd), encoding="utf-8")
+    LINE_CACHE.clear()
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 0 and "新鲜 1" in out and "老骨架 1 张" in out and "第 10 节 关联系统接口" in out and "开头不对" not in out,
+       "cards: 老卡（盖过戳、没再动过，只有前九节）→ 新鲜、退出码 0，说明列与合计行提醒补第 10、11 节——不拦（%s）"
+       % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    ok("老骨架" in _run(["resolve", "items"], st.d)[1]
+       and any(r[1] == "知识卡片" and r[0] == "warn" and "老骨架 1 张" in r[2] for r in doctor(st.d)[0]),
+       "resolve / doctor: 老卡也提醒——resolve 在状态后面带一句，体检的「知识卡片」行点数（提醒，不算失败）")
+    cmd_file = st.d / "app/src-tauri/src/commands.rs"
+    cmd_file.write_text(cmd_file.read_text(encoding="utf-8").replace(
+        "/// 取数：给界面的全部条目，取不到就给空的。", "// 新增的一行\n/// 取数：给界面的全部条目，取不到就给空的。"),
+        encoding="utf-8")
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 0 and "行号漂移 1 处" in out and "老骨架" in out,
+       "cards: 老卡的行号漂移——提醒与「--write 自动改」并排出现，提醒不盖掉漂移")
+    cmd_file.write_text(cmd_file.read_text(encoding="utf-8").replace("// 新增的一行\n", ""), encoding="utf-8")
+    LINE_CACHE.clear()
+    rc, outw = _run(["cards", "--write"], st.d)
+    ok(rc == 0 and "盖戳 0 张" in outw and card.read_text(encoding="utf-8") == old9
+       and (st.d / EVIDENCE_NAME).read_bytes() == stable_json(evd).encode("utf-8"),
+       "cards --write: 老卡不碰——不盖戳、不改卡、evidence.json 一个字节不动，退出码 0")
+    card.write_text(old9 + "\n", encoding="utf-8")                       # 盖戳之后动了一个字
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "开头不对 1" in out and "各节要齐全" in out and "第 10 节 关联系统接口" in out,
+       "cards: 老卡动过一个字 → 照新骨架，后两节报「开头不对」——改到哪张补哪张")
+    card.write_text(full, encoding="utf-8")                              # 补上第 10、11 节
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "待盖戳 1" in out and "老骨架" not in out and "开头不对" not in out, "cards: 老卡补上第 10、11 节 → 待盖戳，提醒消失")
+    rc, out = _run(["cards", "--write"], st.d)
+    rc2, out2 = _run(["cards"], st.d)
+    ok("盖戳 1 张" in out and rc == 1 and "留了待填的行" in out and rc2 == 1 and "新鲜 1" in out2
+       and "老骨架" not in out2 and "问题清单待填" in out2,
+       "cards --write: 补了节的老卡重新盖戳 → 新鲜、说明为空；重新盖戳照旧在问题清单多留一行待补（填了才退出码 0）")
+    card.write_text(full.replace("## 11. 中间件与应用场景\n\n本功能不涉及。\n", ""), encoding="utf-8")   # 新写的卡只缺第 11 节
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "开头不对 1" in out and "第 11 节 中间件与应用场景" in out and "第 10 节" not in out,
+       "cards: 新写的卡只缺第 11 节 → 开头不对，点名是哪一节（%s）" % next(
+           (l.strip() for l in out.split("\n") if l.strip().startswith("items")), out[-300:]))
+    # ---- evidence.json 丢了：九节的老卡证明不了自己盖过戳，全变「开头不对」，--write 也不给它们重盖；
+    #      显式加 --legacy 才按老骨架盖回去（盖完照常提醒补两节）
+    card.write_text(old9, encoding="utf-8")
+    (st.d / EVIDENCE_NAME).unlink()
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "开头不对 1" in out and "第 10 节 关联系统接口" in out,
+       "cards: evidence.json 丢了——九节的老卡变「开头不对」，退出码 1")
+    rc, outw = _run(["cards", "--write"], st.d)
+    ok(rc == 1 and "盖戳 0 张" in outw and not (st.d / EVIDENCE_NAME).exists(),
+       "cards --write: 不加 --legacy 不给缺后两节的卡盖戳——放宽到底的话，新卡漏了两节也盖得上")
+    rc, outw = _run(["cards", "--write", "--legacy"], st.d)
+    rc2, out2 = _run(["cards"], st.d)
+    ok("盖戳 1 张" in outw and "老骨架" in outw and rc2 == 1 and "新鲜 1" in out2 and "老骨架 1 张" in out2
+       and "开头不对" not in out2 and "问题清单待填" in out2
+       and "--legacy：这次盖了 1 张；其中缺后两节的九节卡是按老骨架盖的" in outw,
+       "cards --write --legacy: 九节的老卡按老骨架盖回戳——下一起仍是新鲜、带补两节的提醒；缺的卡照常留待补；"
+       "收尾行说的是「这次盖了几张、其中缺后两节的九节卡按老骨架盖的」——evidence.json 丢了时十一节的卡也一起重盖，"
+       "以前把这次盖的全说成缺后两节的（%s / %s）"
+       % (outw.strip().split("\n")[-3:], [l.strip() for l in out2.split("\n") if l.strip().startswith("items")]))
+    # ---- 后两节都在、只是排到第 9 节前面的卡：--legacy 只核前九节的顺序，盖得上；之后说明是「挪回顺序」，不是「缺后两节」
+    parts = re.split(r"(?m)^(?=## \d+\. )", full)                        # [抬头, 第 1 节, …, 第 11 节]
+    card.write_text("".join(parts[:9] + parts[10:] + parts[9:10]), encoding="utf-8")
+    _run(["cards", "--write", "--legacy"], st.d)
+    rc, out = _run(["cards"], st.d)
+    ok("新鲜 1" in out and "排到了" in out and "老骨架" not in out,
+       "cards: 后两节都在、只是排到第 9 节前面的盖过戳的卡——说明是「挪回顺序」，合计行不把它数成「老骨架 N 张——缺第 10、11 节」（%s）"
+       % [l.strip() for l in out.split("\n") if "骨架" in l or l.strip().startswith("items")])
+    card.write_text(full, encoding="utf-8")                              # 还原：别把「待补」与老骨架留给后面的用例
+    (st.d / EVIDENCE_NAME).write_bytes(ev_keep)
+    (st.d / FINDINGS_NAME).write_text(log_keep, encoding="utf-8")
+    LINE_CACHE.clear()
+    ok(_run(["cards"], st.d)[0] == 0, "cards: 还原之后回到盖戳、填完的状态")
     more = json.loads((st.d / CARDS_NAME).read_text(encoding="utf-8"))
     more["features"].append({"id": "items-more", "title": "还有一张没写", "entries": ["get_items"]})
     (st.d / CARDS_NAME).write_text(stable_json(more), encoding="utf-8")

@@ -19,6 +19,9 @@ from .resolve import cmd_resolve
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    reconfigure = getattr(sys.stdout, "reconfigure", None)   # 非 UTF-8 的输出流（Windows 中文系统的 GBK 管道）碰到编不了的字符换成 ?，
+    if reconfigure:                                          # 不 UnicodeEncodeError 裸栈；stderr 本来就是 backslashreplace
+        reconfigure(errors="replace")
     ap = argparse.ArgumentParser(prog="kw", description="knowledge-wiki 的确定性引擎")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("stack", help="识别技术栈与模块，提议扫描器与默认角色")
@@ -42,6 +45,8 @@ def main(argv=None):
     p.add_argument("--write", action="store_true",
                    help="没有登记表就落默认提议；否则给新卡记指纹、修行号漂移")
     p.add_argument("--brief", metavar="ID", help="打印这个功能的 brief")
+    p.add_argument("--legacy", action="store_true",
+                   help="只在 evidence.json 丢了之后用：缺第 10、11 节的九节老卡按老骨架对待，--write 给它们盖回戳")
     p.add_argument("--by", choices=("package", "route"), help="没有登记表时按规则分派一份草案：package = 模块 × 域，route = 路由的前两段")
     p.set_defaults(fn="cmd_cards")
     p = sub.add_parser("resolve", help="把用户点的功能对到登记表上：功能 id、入口名或标题里的词 → 功能、入口与卡片状态")

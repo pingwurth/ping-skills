@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shutil
 import sys
@@ -12,12 +13,13 @@ from urllib.parse import unquote
 
 from .codegraph import open_graph
 from .cards import cards_summary
-from .evidence import LABEL
+from .evidence import ADDED, LABEL, SCHEME, _external, _outside
 from .stale import openwiki_stale
-from .render import OWNED, agents_block, plan_render
+from .render import OWNED, agents_block, plan_render, unfenced_find
 from .stacks import _width, pad
 from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, IndexUnavailable,
-                   TEMPLATE_DIR, KwError, agents_pointer, detect_host, entry_groups, fence_state, gitignored, load_config, read_exact, read_text,
+                   TEMPLATE_DIR, KwError, agents_pointer, detect_host, entry_groups, fence_state, gitignored, load_config, open_fence,
+                   read_exact, read_text,
                    repo_files, repo_root, run, stable_json, to_lf, _strs,)
 
 
@@ -87,9 +89,15 @@ def check_links(root, rel_dirs):
                 continue
             for m in sorted(chain(LINK_RE.finditer(raw), IMG_LINK_RE.finditer(raw)), key=lambda m: m.start()):
                 url = m.group(1)
-                if re.match(r"^[a-z][a-z0-9+.\-]*:", url, re.I):
-                    continue                       # http: mailto: file:// 等外部链接不管
+                if _external(url):
+                    continue                       # 带 // 的外部地址不管（判法与证据解析同一个）
                 path, _, anchor = url.partition("#")
+                # 解码后的目标，相对仓库根的写法：越出仓库的不去探——探了就能拿一个页面探仓库外有没有某个文件
+                here = f.parent.relative_to(root).as_posix()
+                decoded = posixpath.normpath(posixpath.join(here, unquote(path))) if path else ""
+                if path and SCHEME.match(path) and not re.match(r"L\d", anchor) and (
+                        _outside(decoded) or not (root / decoded).is_file()):
+                    continue                       # 其余像协议开头的当外部地址（mailto: 这类）；带 #L 行号的是证据链接，归 evidence._refs 那条规矩
                 rel = f.relative_to(root).as_posix()
                 if path.startswith("/"):
                     out.append({"file": rel, "line": no, "url": url, "kind": "root-absolute",
@@ -97,9 +105,9 @@ def check_links(root, rel_dirs):
                     continue
                 if not path and not anchor:
                     continue
-                # 原样找得到就不解码：文件名里本来就带 %20 的
+                # 原样找得到就不解码：文件名里本来就带 %20 的（与 evidence.parse_refs 同一条规矩，卡片说新鲜、这里就不能说目标不存在）
                 target = (f.parent / path).resolve() if path else f
-                if path and not target.exists():                         # （与 evidence.parse_refs 同一条规矩，卡片说新鲜、这里就不能说目标不存在）
+                if path and not target.exists() and not _outside(decoded):
                     target = (f.parent / unquote(path)).resolve()
                 if path and not target.exists():
                     out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
@@ -197,12 +205,20 @@ def doctor(root, preflight=False, at=None):
     if (groups or pages) and not broken:      # 读坏了只留「再生成」一张药方：pages --write 对坏索引自己也进不去
         add("ok" if want == have else "warn", "入口索引",
             "%d 张" % len(pages) if want == have else "索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want), len(have)))
-    if cfg.exists() and not broken:         # kw 的两个生成物（抬头还在 kw 手里）跟着 wiki.json 与入口索引走：改了没重跑 render 就是漂移
-        try:                                 # 手改坏的配置这里不替 render 报错（它自己会报）：体检只管自己这几行
-            plan = dict(plan_render(root, [], load_config(root)))
+    if cfg.exists() and not broken:         # 三个生成物（第一行还是 kw 写的抬头）跟着 wiki.json、入口索引、走查页走：改了没重跑 render 就是漂移
+        try:                                 # 手改坏的配置由「knowledge/wiki.json」那一行报，这里不替它报
+            rcfg = load_config(root)
         except (KwError, AttributeError, IndexError, KeyError, TypeError, ValueError):
-            plan = {}
-        # README 是走查页的目录，plan_render 每次都重生成：走查页增删、改了开头的「是什么 / 交付坐标」之后没重跑 render 它就落后
+            rcfg = None
+        plan = {}
+        if rcfg is not None:
+            try:                             # 只算生成物（wiring=False）：AGENTS.md 的路由块坏了，不该把下面这几行一起吞掉
+                plan = dict(plan_render(root, [], rcfg, wiring=False))
+            except KwError as e:            # 模板第一行没登记这类：render 自己也停在这句话上，照实说
+                add("fail", "接线文件渲染", "%s；kw.py render --write 也会因此停下" % e)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                plan = {}
+        # README 是走查页的目录：走查页增删、改了开头的「是什么 / 交付坐标」之后没重跑 render 它就落后
         # （链接检查只抓得到被删的那一篇，新写的、改了抬头的抓不到）
         for rel in OWNED + ("knowledge/README.md",):
             p, new = Path(root) / rel, plan.get(rel)
@@ -266,7 +282,7 @@ def doctor(root, preflight=False, at=None):
             add("skip", "知识卡片",
                 "还没登记功能：kw.py cards 看默认提议；功能怎么切要用户点了头（引导流程的确认点 ③）再 --write 落盘")
         else:
-            total, counts, uncovered, wrong, unfilled, missing = cards
+            total, counts, uncovered, wrong, unfilled, missing, old = cards
             todo = ["%s %d" % (LABEL[k], counts[k]) for k in LABEL if k not in (
                 "fresh", "missing") and counts.get(k)]
             if uncovered:
@@ -286,16 +302,22 @@ def doctor(root, preflight=False, at=None):
             if missing:                                     # 缺卡不拦（体检只在 FAIL 时才非零），但要点名提醒
                 state += "；缺卡 %d 张（按需写）：%s" % (
                     len(missing), "、".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
-            add("warn" if todo or missing else "ok", "知识卡片", state)
+            if old:                                         # 加节之前写的老卡：新鲜，只缺后加的节——不拦，与缺卡同类提醒
+                state += "；老骨架 %d 张：缺%s，不拦，改到哪张补哪张" % (old, ADDED)
+            add("warn" if todo or missing or old else "ok", "知识卡片", state)
     pages, info = openwiki_stale(root)
     if info["exists"]:
-        status = info["last"].get("status", "")
+        status = info["last"].get("status") or ""      # 值是 null（半截写盘）与没这个键同样当「未知」，不打出字面的 None
         add("ok" if status not in ("interrupted", "failed") else "warn", "OpenWiki",
             "上次状态 %s" % (status or "未知") if status not in ("interrupted", "failed") else "上次运行是 %s：需要重跑更新" % status)
         state = [] if not info["stale"] else ["%d / %d 条证据已变：%d 页要重写" %
                                               (info["stale"], info["evidence"], sum(1 for p in pages if p["stale"]))]
         if info.get("unsupported"):
-            state.append("%d 条证据的指纹格式不认识（没比对）" % info["unsupported"])
+            state.append("%d 条证据没比对（指纹格式不认识，或指向仓库外）" % info["unsupported"])
+        if info.get("bad_claims"):
+            state.append("%d 处 claims 读不了或形状坏了（没比对）" % len(info["bad_claims"]))
+        if info.get("lost_pages"):
+            state.append("%d 页的页面文件不在了（claims 还在）" % len(info["lost_pages"]))
         add("ok" if not state else "warn", "叙事层证据",
             "没有过期页" if not state else "、".join(state))
     else:
@@ -318,27 +340,36 @@ def doctor(root, preflight=False, at=None):
     ag = texts.get("AGENTS.md", "")
     pos = -1
     if not (Path(root) / "AGENTS.md").exists() or "AGENTS.md" in texts:
-        pos = ag.find(AGENTS_START)
-        # 与 render 同一条判定：有 start、后面没 end，render 会拒绝写入
-        if pos >= 0 and ag.find(AGENTS_END, pos + len(AGENTS_START)) < 0:
+        pos = unfenced_find(ag, AGENTS_START)
+        # 与 render 同一条判定：有 start、后面没 end，render 会拒绝写入；标记只认围栏外的（围栏里的是示例）
+        if pos >= 0 and unfenced_find(ag, AGENTS_END, pos + len(AGENTS_START)) < 0:
             add("fail", "AGENTS.md 路由块",
                 "有 start 却没有 end 标记（被手改坏了）：render 会拒绝写入，先手工补上 end 标记")
         elif pos < 0:
-            add("warn" if cfg.exists() else "skip", "AGENTS.md 路由块",
-                "缺 knowledge-wiki 路由块：kw.py render --write" if cfg.exists() else "还没配置（先 kw.py stack --write），接线以后再查")
+            if open_fence(ag):              # 与 render 同一条判定：文件尾还开着围栏，真块被它吞了，render 拒绝写入——别开「缺路由块」这张兑现不了的药方
+                add("fail", "AGENTS.md 路由块",
+                    "文件尾还开着一个围栏（上方的 ``` 或 ~~~ 没闭合），认不出路由块的标记：render 会拒绝写入，先补上闭合的围栏")
+            else:
+                add("warn" if cfg.exists() else "skip", "AGENTS.md 路由块",
+                    "缺 knowledge-wiki 路由块：kw.py render --write" if cfg.exists() else "还没配置（先 kw.py stack --write），接线以后再查")
         else:
-            # 光有标记不够：合并过 knowledge-card 的旧仓库块里还路由到已删除的技能，标记齐全也照样 ok 就骗人了
-            end = ag.find(AGENTS_END, pos)
-            # 行尾先统一再比：CRLF 的 AGENTS.md 里块是 render 按 CRLF 写的，模板读出来是 LF——不统一的话永远「不一致」，render --write 又修不掉
-            cur = to_lf(ag[pos:end + len(AGENTS_END)])
-            try:
-                want = to_lf(agents_block(
-                    root, load_config(root) if cfg.exists() else {}))
-            except KwError:
-                want = None                      # 模板/配置读不了：这条留给别的检查项报，这里不说瞎话
-            add("ok" if want is None or cur.strip() == want.strip() else "warn", "AGENTS.md 路由块",
-                "" if want is None or cur.strip() == want.strip()
-                else "路由块内容与当前版本的模板不一致（技能升级过或手改过，可能还路由到旧入口）：kw.py render --write")
+            end = unfenced_find(ag, AGENTS_END, pos)
+            if unfenced_find(ag, AGENTS_START, end + len(AGENTS_END)) >= 0:
+                # 两段完整路由块（分支合并把两份接线拼到一起）：render 只换第一段、第二段一直活着——与坏标记同罪
+                add("fail", "AGENTS.md 路由块",
+                    "还有第二处 start 标记（两段路由块拼在一起）：render 会拒绝写入，先手工删掉旧的那段")
+            else:
+                # 光有标记不够：合并过 knowledge-card 的旧仓库块里还路由到已删除的技能，标记齐全也照样 ok 就骗人了
+                # 行尾先统一再比：CRLF 的 AGENTS.md 里块是 render 按 CRLF 写的，模板读出来是 LF——不统一的话永远「不一致」，render --write 又修不掉
+                cur = to_lf(ag[pos:end + len(AGENTS_END)])
+                try:
+                    want = to_lf(agents_block(
+                        root, load_config(root) if cfg.exists() else {}))
+                except KwError:
+                    want = None                      # 模板/配置读不了：这条留给别的检查项报，这里不说瞎话
+                add("ok" if want is None or cur.strip() == want.strip() else "warn", "AGENTS.md 路由块",
+                    "" if want is None or cur.strip() == want.strip()
+                    else "路由块内容与当前版本的模板不一致（技能升级过或手改过，可能还路由到旧入口）：kw.py render --write")
     # 接线悬空：路由块自己没毛病，它指向的层却不在（删过 knowledge/ 或 openwiki/ 的半成品仓库）——
     # 新会话照着 AGENTS.md 走会被指到空处，别的检查项只说得出「缺入口索引」，说不出这件事
     # openwiki/ 分两种：目录整个没了——render 写路由块时一定写出 openwiki/INSTRUCTIONS.md，所以这是之后被删的，看路由块就知道

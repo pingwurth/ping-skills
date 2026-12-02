@@ -65,7 +65,7 @@ codegraph init -y .                        # 已有 .codegraph/ 就跳过；看�
 
 ## 阶段 4 · 功能登记（确认点 ③）
 
-入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图）。这一阶段只切功能、落登记表；写卡按需，走 SKILL.md 的「写卡」。怎么切、登记表的写法、卡片的状态与保鲜见 [cards.md](cards.md)。
+入口索引是按文件分的；知识卡片按功能分——一个功能一张详细设计（接口、表、组件、主干流程图、关联系统接口、中间件与应用场景）。这一阶段只切功能、落登记表；写卡按需，走 SKILL.md 的「写卡」。怎么切、登记表的写法、卡片的状态与保鲜见 [cards.md](cards.md)。
 
 ```bash
 "$KW" cards --repo .              # 没有登记表：打印默认提议（第一档里一个索引页一个功能）
@@ -93,7 +93,7 @@ codegraph init -y .                        # 已有 .codegraph/ 就跳过；看�
 "$KW" render --repo .              # 逐文件出 diff
 ```
 
-会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 `AGENTS.md` 时：原先的入口小节还在就只补一行指针，首次接线在文末追加一小节）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个每次都按当前配置重生成；想自己维护前两个，把文件第一行的抬头改掉，`render` 就不再碰它）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标（`KW` 写成 `$(HOME)/…`，不写本机绝对路径）。仓库还没有 `CLAUDE.md` 的加 `--claude-md`：建一个只有 `@AGENTS.md` 指针的——Claude Code 只读 `CLAUDE.md`，没有它不会加载路由块。
+会动的东西：`AGENTS.md`（追加在文末的标记块里，原有内容不动）、`CLAUDE.md`（已有且没引用 `AGENTS.md` 时：原先的入口小节还在就只补一行指针，首次接线在文末追加一小节）、`.gitignore`（补两行）、`openwiki/INSTRUCTIONS.md`、`.openwikiignore`、`knowledge/README.md`（这三个的第一行还是 kw 写的抬头，就每次都按当前配置重生成；想自己维护哪个，把那个文件第一行的抬头改掉——哪怕只改后半句——`render` 就不再碰它）。仓库有 Makefile 且用户要，加 `--makefile` 带上 `wiki-*` 目标（`KW` 写成 `$(HOME)/…`，不写本机绝对路径）。仓库还没有 `CLAUDE.md` 的加 `--claude-md`：建一个只有 `@AGENTS.md` 指针的——Claude Code 只读 `CLAUDE.md`，没有它不会加载路由块。
 
 把 diff 给用户看，**停下等确认**，然后加 `--write`。
 

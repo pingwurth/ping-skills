@@ -16,7 +16,7 @@ from pathlib import Path
 from .brief import brief
 from .entries import module_slug
 from .scan import tag_of
-from .evidence import LABEL, apply_drift, evidence_of, heal_labels, inspect, load_evidence, stray_cards, text_hash
+from .evidence import ADDED, LABEL, apply_drift, evidence_of, heal_labels, inspect, load_evidence, stray_cards, text_hash
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
@@ -118,8 +118,15 @@ def card_path(feature_id, picked, declared=None):
 
 
 def tier_ids(root):
-    """wiki.json 里档的 id。没有配置、或配置手改坏了就当没给——档名还会按入口组实际归的档再核一遍。"""
-    return [t.get("id") for t in existing_config(root).get("tiers", [])]
+    """wiki.json 里档的 id。没有配置就当没给——档名还会按入口组实际归的档再核一遍。
+    配置在、手改坏了就抛 KwError：档名核不了，要把配置的锅报成配置，不能记成「登记表写错」算在 cards.json 头上
+    （cards 命令对同一个坏配置报的也是先修配置）。"""
+    if not (Path(root) / CONFIG_NAME).exists():
+        return []
+    cfg = existing_config(root)
+    if not cfg:
+        raise KwError("%s 坏了，功能声明的档没法核：先修配置（kw.py stack）" % CONFIG_NAME)
+    return [t.get("id") for t in cfg.get("tiers", [])]
 
 
 def check_registry(reg, groups, tiers=()):
@@ -127,7 +134,7 @@ def check_registry(reg, groups, tiers=()):
 
     features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）、wrong（这个功能上写错了什么）。
     tiers：wiki.json 里档的 id。功能声明的 tier 要是档的 id——拼错的档名会落出一个各处都不报的孤儿目录；
-    没给 tiers 时按入口组实际归的档核（体检与 resolve 不读配置，走的也是这条路，不能只有 cards 命令拦）。
+    没给 tiers 时按入口组实际归的档核（cards 命令给的是 wiki.json 里的档，体检与 resolve 给的是 tier_ids 算出来的）。
     problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、bad_want 顶层 tiers 拼错、uncovered 没归功能的入口。
     uncovered 只是待补，其余五类是写错了——写错了就不给 --write。"""
     index = entry_index(groups)
@@ -269,25 +276,23 @@ def entries_stale(reg, groups):
 
 
 def cards_summary(root, groups):
-    """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id)；
-    没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
+    """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id,
+    老骨架的卡数)；没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
     reg = load_registry(root)
     if reg is None:
         return None
-    if (Path(root) / CONFIG_NAME).exists() and not existing_config(root):
-        # wiki.json 坏了档名就核不了：把配置的锅报成配置，别记成「登记表写错」算在 cards.json 头上
-        raise KwError("%s 坏了，功能声明的档没法核：先修配置（kw.py stack）" % CONFIG_NAME)
-    features, problems = check_registry(reg, groups, tier_ids(root))
+    features, problems = check_registry(reg, groups, tier_ids(root))     # wiki.json 在但坏了：tier_ids 抛，报成配置的锅
     evidence = load_evidence(root)
-    counts, states, missing = {}, [], []
+    counts, states, missing, old = {}, [], [], 0
     for f in features:
-        state = inspect(root, f["card"], f["id"], evidence.get(f["id"]))[0]
+        state, _, _, note = inspect(root, f["card"], f["id"], evidence.get(f["id"]))
         states.append(state)
         counts[state] = counts.get(state, 0) + 1
         if state == "missing":
             missing.append(f["id"])
+        old += state == "fresh" and note.startswith("老骨架")   # 新鲜且说明以「老骨架」开头 = 缺后加的节：只提醒，与缺卡同类（新鲜的卡还会带「节排反了」的说明，不算）
     return (len(features), counts, len(problems["uncovered"]), sum(len(problems[k]) for k, _ in WRONG),
-            len(pending_findings(root, {f["id"] for f in features}, stamped_ids(features, states, evidence))), missing)
+            len(pending_findings(root, {f["id"] for f in features}, stamped_ids(features, states, evidence))), missing, old)
 
 
 def missing_rows(features):
@@ -527,7 +532,7 @@ def cmd_cards(args):
     evidence = load_evidence(root)
     rows, states = [], []
     for f in features:
-        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"])))
+        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"]), legacy=args.legacy))
         rows.append({"id": f["id"], "title": f["title"], "card": f["card"], "state": states[-1][0],
                      "drift": len(states[-1][2]), "note": states[-1][3]})
     ids = {f["id"] for f in features}
@@ -563,9 +568,13 @@ def cmd_cards(args):
         for r, f in zip(rows, features):
             if r["state"] == "missing" and r["id"] not in listed:
                 continue
-            note = r["note"] or ("行号漂移 %d 处，--write 自动改" % r["drift"] if r["drift"] else "")
+            # 老骨架的提醒与行号漂移并排：--write 会改这张卡，得让人看见
+            note = "；".join(x for x in (r["note"], "行号漂移 %d 处，--write 自动改" % r["drift"] if r["drift"] else "") if x)
             out.append("  %s %s %4d  %s" % (pad(r["id"], 30), pad(LABEL[r["state"]], 10), len(f["picked"]), note))
         out += ["", "  合计：" + "、".join("%s %d" % (LABEL[k], counts[k]) for k in LABEL if counts.get(k))]
+        old = sum(1 for r in rows if r["state"] == "fresh" and r["note"].startswith("老骨架"))
+        if old:                     # 加节之前写的卡：新鲜，只缺后加的节——提醒归提醒，退出码不动
+            out.append("  老骨架 %d 张——缺%s，不拦，改到哪张补哪张：重写或下次改这张卡时补上" % (old, ADDED))
         if missing:
             have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容逐字相同才是最新的：手改过登记表它就旧了
             if have == missing_page(missing_rows(missing)):
@@ -598,6 +607,8 @@ def cmd_cards(args):
     if unstamp:
         out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位%s" % (unstamp,
                    "；其中 %d 张链接指空（证据链接或入口索引页链接，见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
+    if args.legacy:                 # evidence.json 丢了之后的恢复：九节的老卡证明不了自己盖过戳，这次按老骨架对待
+        out.append("  --legacy：缺%s的九节卡这次按老骨架对待，盖得上戳（盖完照常提醒补两节）——只给这种恢复用" % ADDED)
     out.append("")
 
     if not args.write:
@@ -618,7 +629,11 @@ def cmd_cards(args):
         if state in ("unstamped", "fresh") and cur:
             read_exact(root / f["card"])        # 这一轮会写的卡先全部严格读一遍：中途坏一张会把已改的卡留成「卡已改、指纹还是旧的」半写状态
     stamped = repaired = healed = 0
-    fresh = []                                   # 这一批新写、刚盖上戳的卡：问题清单要给它们留位
+    # 先留位、后动卡：清单写不了（只读、文末围着栏）时到这里什么都还没改。放到盖戳之后的话，戳已记、待补的行没留，
+    # 下一遍 cards 就报「都填了」——这一批的记发现义务静默丢失；先改了别的卡再失败，还会留下「卡已改、指纹还是旧的」半写状态
+    fresh = [f["id"] for f, (state, cur, _, _) in zip(features, states) if state == "unstamped" and cur]
+    if fresh:
+        open_section(root, fresh)
     for f, (state, cur, drift, _) in zip(features, states):
         if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：链接指空（说明里点了名），不盖
             continue
@@ -639,17 +654,15 @@ def cmd_cards(args):
                 LINE_CACHE.clear()      # 与上面漂移分支同一个理由：后面的卡可能引用这张刚改过的卡
                 evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
                 healed += n
-        if state == "unstamped":
-            fresh.append(f["id"])
     # shortcut: 同一轮里后处理的卡改了先记卡引用的行段时，先记的指纹下一轮会误报 stale（模板规定关联节只写名字，低频），接受
     evidence = {k: v for k, v in evidence.items() if k in ids}
     if evidence or (root / EVIDENCE_NAME).exists():
         write_if_changed(root / EVIDENCE_NAME, stable_json(evidence))
-    if fresh:
-        open_section(root, fresh)
     out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s%s。" % (
         stamped, repaired, "；链接文字里的行号按锚点改齐 %d 处" % healed if healed else "",
         "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
+    if args.legacy and stamped:
+        out.append("--legacy：这次盖了 %d 张；其中缺后两节的九节卡是按老骨架盖的，下一遍起提醒补两节。" % stamped)
     had = (root / MISSING_NAME).exists()
     write_missing(root, missing_rows(missing))
     out.append("缺卡清单：%s。" % ("%d 张，记在 %s" % (len(missing), MISSING_NAME) if missing
