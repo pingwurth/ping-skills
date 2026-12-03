@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .codegraph import N, annotated_nodes, decorates_of
 from .routes import page_file, pages_json, resolve_import, route_table
-from .scan import _annot_block, annot_text, node_doc, resolve_route_handler
+from .scan import annot_block, annot_text, body_start, node_doc
 from .stacks import open_context, pad
 from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
     TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches,
@@ -277,7 +277,7 @@ def feign_triggers(root, iface, graph, consts):
     imports = JAVA_IMPORT_RX.findall(text)
     out = {}
     for m in graph.members(iface):
-        block = " ".join(_annot_block(file_lines(root, iface.path), m, lang_of(iface.path) or ""))
+        block = " ".join(annot_block(file_lines(root, iface.path), m, lang_of(iface.path) or ""))
         hit = MAPPING_RX.search(block)
         if not hit:
             continue
@@ -440,6 +440,23 @@ def _page_handler(root, graph, files, path, r=None, route=None, here=False, base
     if n is None and here:
         n = _page_node(graph, path)
     return _as_page(n) if n is not None else None
+
+
+def resolve_route_handler(root, graph, route):
+    """路由 → (处理函数, 是否注册在容器函数体内)。优先用索引的 route→方法边。
+
+    容器函数：路由那一行在处理函数的函数体开始之后——Python 看形参表收尾的冒号（装饰器、装饰器参数里的花括号都不算），
+    别的语言看函数体的 { 或 =>。路由没有列号，与函数体同一行的分不出先后，不算。
+    """
+    tid = graph.route_ref.get(route.id)
+    if tid and tid in graph.nodes and graph.nodes[tid].kind in FUNC_KINDS:
+        return graph.nodes[tid], False
+    enc = graph.enclosing(route.path, route.start, FUNC_KINDS)
+    if enc is None:
+        return None, False
+    lang = lang_of(enc.path)
+    body = body_start(file_lines(root, enc.path), enc, lang)
+    return enc, bool(body and route.start > body[1] + 1)
 
 
 def _route_tables(root, files, cfg, graph, registry):

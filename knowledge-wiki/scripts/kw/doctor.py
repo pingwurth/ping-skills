@@ -313,9 +313,11 @@ def doctor(root, preflight=False, at=None):
         state = [] if not info["stale"] else ["%d / %d 条证据已变：%d 页要重写" %
                                               (info["stale"], info["evidence"], sum(1 for p in pages if p["stale"]))]
         if info.get("unsupported"):
-            state.append("%d 条证据没比对（指纹格式不认识，或指向仓库外）" % info["unsupported"])
+            state.append("%d 条证据没比对（指纹格式不认识，或指向不允许的路径）" % info["unsupported"])
         if info.get("bad_claims"):
             state.append("%d 处 claims 读不了或形状坏了（没比对）" % len(info["bad_claims"]))
+        if info.get("missing_claims"):
+            state.append("%d 页缺少 claims 文件（没比对）" % len(info["missing_claims"]))
         if info.get("lost_pages"):
             state.append("%d 页的页面文件不在了（claims 还在）" % len(info["lost_pages"]))
         add("ok" if not state else "warn", "叙事层证据",

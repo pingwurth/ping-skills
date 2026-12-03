@@ -10,8 +10,10 @@ import posixpath
 import re
 import sqlite3
 from pathlib import Path
+from types import MappingProxyType
 
-from .util import CLASS_KINDS, FUNC_KINDS, IndexUnavailable, KwError, file_lines
+from .scan import decl_top
+from .util import CLASS_KINDS, FUNC_KINDS, READ_CAP, IndexUnavailable, cut_utf8, lang_of
 
 
 REQUIRED_COLUMNS = {
@@ -29,6 +31,21 @@ STRONG = 0.9
 # 只有 Java / Kotlin 的源文件会去核「被调方所在的类在本文件里提没提到」：它们用别的类必须导入或写全限定名，
 # 别的语言有全局、隐式导入与各种动态写法，核不了
 IMPORT_LANGS = ("java", "kotlin")
+# 按事件名 / 回调名盲连的启发式边不算结构分派（会连到压缩第三方库里的同名函数）
+_WEAK_SYNTH = frozenset({"callback", "event-emitter"})
+_EMPTY = MappingProxyType({})
+
+
+def _name_edge(name):
+    """名字两侧的边界 → 正则。ASCII 名字只把 ASCII 标识符字符算作名字字符：Python3 的 \\w 含汉字，//调用UserService处理 的两侧环视会失配；
+    名字本身带非 ASCII 字符的（中文标识符）仍按 \\w 算——不然它会在更长的汉字标识符里命中（获取用户 在 重新获取用户 里）。"""
+    name = re.escape(name)
+    return (r"(?<![A-Za-z0-9_$])%s(?![A-Za-z0-9_$])" if name.isascii() else r"\b%s\b") % name
+
+
+# Java / Kotlin 导入语句：支持通配（a.b.* / static a.b.C.*）、Kotlin 无分号写法与 as 别名。
+# 只认顶格的：缩进写的 import 多半在文本块、字符串里（说明文档的示例），不算导入
+_IMPORT_RE = re.compile(r"^import\s+(static\s+)?([\w.]+(?:\.\*)?)(?:\s+as\s+\w+)?\s*(?:;|//|/\*|$)", re.M)
 
 
 class N(object):
@@ -42,22 +59,26 @@ class N(object):
 
     @property
     def display(self):
-        """给人看的名字：Java 取「类::方法」，其它语言只有名字。"""
+        """给人看的名字：限定名带「外层::成员」（且外层不是文件路径，如 .vue）时取最后两段，否则取名字。"""
         parts = (self.qn or "").split("::")
         if len(parts) > 1 and "/" not in parts[-2]:      # .vue 组件的限定名是「文件路径::组件名」，不是「类::方法」
             return "::".join(parts[-2:])
         return self.name
 
-    def where(self):
-        return "%s:L%d-L%d" % (self.path, self.start, self.end)
-
     def has_doc(self):
         return bool(self.doc and self.doc.strip())
 
 
+def _loose_pkg(loose_dir, pkg):
+    """非标准目录布局（没有 java/ 或 kotlin/ 段）下包 pkg 里的类型：所在目录就是这条包路径（flat/com/b ↔ import com.b.*）。
+    loose_dir 按文件的完整目录建键，直接拿包路径去查，只在目录恰好等于包路径时才命中。"""
+    return [n for d, lst in loose_dir.items() if d == pkg or d.endswith("/" + pkg) for n in lst]
+
+
 class Graph(object):
-    # 不连索引的子类（自检的手写节点）没有这几样：给个空的兜底，连库的实例在 __init__ 里各建各的
-    calls_weak = callers_weak = dispatch = {}
+    # 不连索引的子类（自检的手写节点）用只读空表兜底，避免多个名字别名同一个可变 dict 互相污染
+    calls = callers = calls_weak = callers_weak = extends = route_ref = instantiates = files = meta = _EMPTY
+    _decorates = _by_annot = _EMPTY
     root = None
 
     def __init__(self, conn, root=None):
@@ -69,57 +90,109 @@ class Graph(object):
         self.callers = {}
         self.calls_weak = {}      # 按名字推断的：置信度不到 STRONG，或被调方所在的类在调用方文件里没出现过又隔着工程。不进调用链
         self.callers_weak = {}
-        self.dispatch = {}        # 索引器合成的「接口方法 → 实现方法」（provenance = heuristic）：可信，调用链靠它从接口走到实现
         self.extends = {}
         self.route_ref = {}
         self.instantiates = {}
         self.files = {}
         self.meta = {}
+        self._decorates = {}      # 节点 id → frozenset(注解简名)（合并 unresolved_refs 与 edges(decorates)）
+        self._by_annot = {}       # 注解简名 → [节点]（按路径/行号/名字排好序）
+        self._src = {}            # 路径 → 源文件文本（最多 READ_CAP 字节），读不了为 None
+        self._src_lines = {}      # 路径 → 拆分后的行列表（仅 enclosing 跨装饰器回退时按需建）
         self._type_names = {}     # 文件 → 里面的类型名
         self._mentioned = {}      # (文件, 名字) → 这个文件里有没有出现这个名字
         self._used = {}           # 文件 → 它用得到的类型名（含祖先）
         self._anc = {}            # 类型 id → 祖先类型的名字
-        self._by_name = self._pk = None   # 类型名 → 类型节点；包 → 包里的类型节点（第一次用到时建）
+        self._by_name = self._pk = self._loose_dir = None   # 类型索引（第一次用到时建）
         self._proj = {}           # 顶层目录 → 这个工程里的类型及其祖先的名字
+        self._has_meta = False    # edges 表有没有 metadata 列（老版本的索引没有：边上没有置信度可看）
         self._load()
 
     def _load(self):
-        cur = self.conn.cursor()
-        q = ("select id, kind, name, qualified_name, file_path, language, start_line, "
-             "end_line, signature, docstring, decorators from nodes")
-        for nid, kind, name, qn, path, lang, s, e, sig, doc, deco in cur.execute(q):
-            if kind == "import" or not path:
-                continue
-            n = N()
-            n.id, n.kind, n.name, n.qn, n.path, n.lang = nid, kind, name or "", qn or "", path, lang or ""
-            n.start, n.end = int(s or 0), int(e or 0)
-            n.sig, n.doc = sig or "", doc or ""
-            n.deco = _parse_deco(deco)
-            self.nodes[nid] = n
-            self.by_file.setdefault(path, []).append(n)
-        for lst in self.by_file.values():
-            lst.sort(key=lambda n: (n.start, n.end, n.id))
-        have = {c[1] for c in cur.execute('pragma table_info("edges")')}
-        extra = "".join(", " + c for c in ("metadata", "provenance") if c in have)   # 老版本的索引没有这两列
-        q = ("select source, target, kind" + extra + " from edges where kind in ('calls','extends','implements','instantiates') "
-             "or (kind = 'references' and source like 'route:%')")
-        pending = []       # calls 边先攒着：判可信要看继承关系（导入的类型的祖先），得等 extends / implements 边都读完
-        for row in cur.execute(q):
-            s, t, k = row[0], row[1], row[2]
-            if t not in self.nodes:
-                continue
-            if k == "references":                      # route→方法 的边：源是路由节点，可能没进 nodes
-                if s in self.nodes:
-                    self.route_ref[s] = t
-                continue
-            if s not in self.nodes:
-                continue    # 源被过滤（import / 空路径）的边留在这里，消费者按图索骥就是裸 KeyError
-            if k == "calls":
-                pending.append((s, t, row[3] if len(row) > 3 else None, row[4] if len(row) > 4 else None))
-            elif k == "instantiates":
-                self.instantiates.setdefault(t, set()).add(s)
-            elif k in ("extends", "implements"):
-                self.extends.setdefault(s, []).append(t)
+        # 全部查询放在同一个只读事务里，避免 codegraph sync 并发提交时读出节点/边/文件撕开的状态
+        started = not self.conn.in_transaction
+        if started:
+            self.conn.execute("BEGIN DEFERRED")
+        try:
+            cur = self.conn.cursor()
+            q = ("select id, kind, name, qualified_name, file_path, language, start_line, "
+                 "end_line, signature, docstring, decorators from nodes")
+            for nid, kind, name, qn, path, lang, s, e, sig, doc, deco in cur.execute(q):
+                if kind == "import" or not path:
+                    continue
+                n = N()
+                n.id, n.kind, n.name, n.qn, n.path, n.lang = nid, kind, name or "", qn or "", path, lang or ""
+                n.start, n.end = int(s or 0), int(e or 0)
+                n.sig, n.doc = sig or "", doc or ""
+                n.deco = _parse_deco(deco)
+                self.nodes[nid] = n
+                self.by_file.setdefault(path, []).append(n)
+            for lst in self.by_file.values():
+                lst.sort(key=lambda n: (n.start, n.end, n.id))
+            have = {c[1] for c in cur.execute('pragma table_info("edges")')}
+            cols = [c for c in ("metadata", "provenance") if c in have]          # 老版本的索引可能没有这两列或只有其中一列
+            extra = "".join(", " + c for c in cols)
+            mi = 3 + cols.index("metadata") if "metadata" in cols else -1
+            self._has_meta = mi >= 0
+            pi = 3 + cols.index("provenance") if "provenance" in cols else -1
+            q = ("select source, target, kind" + extra
+                 + " from edges where kind in ('calls','extends','implements','instantiates','decorates') "
+                 "or (kind = 'references' and source like 'route:%')")
+            pending = []       # calls 边先攒着：判可信要看继承关系（导入的类型的祖先），得等 extends / implements 边都读完
+            deco_by_node, by_annot = {}, {}
+            for row in cur.execute(q):
+                s, t, k = row[0], row[1], row[2]
+                if k == "decorates":                   # 解析成功的仓库自定义注解落在 edges(decorates) 里，与 unresolved_refs 互补
+                    if s in self.nodes:
+                        raw_meta = row[mi] if mi >= 0 else None
+                        ref = ""
+                        if raw_meta:
+                            try:
+                                md = json.loads(raw_meta)
+                            except ValueError:
+                                md = None
+                            if isinstance(md, dict) and isinstance(md.get("refName"), str):
+                                ref = md["refName"]
+                        if not ref and t in self.nodes:
+                            ref = self.nodes[t].name
+                        short = ref.rsplit(".", 1)[-1] if ref else ""
+                        if short:
+                            deco_by_node.setdefault(s, set()).add(short)
+                            by_annot.setdefault(short, set()).add(s)
+                    continue
+                if t not in self.nodes:
+                    continue
+                if k == "references":                  # route→方法 的边：源是路由节点，可能没进 nodes
+                    if s in self.nodes:
+                        self.route_ref[s] = t
+                    continue
+                if s not in self.nodes:
+                    continue    # 源被过滤（import / 空路径）的边留在这里，消费者按图索骥就是裸 KeyError
+                if k == "calls":
+                    pending.append((s, t, row[mi] if mi >= 0 else None, row[pi] if pi >= 0 else None))
+                elif k == "instantiates":
+                    self.instantiates.setdefault(t, set()).add(s)
+                elif k in ("extends", "implements"):
+                    lst = self.extends.setdefault(s, [])
+                    if t not in lst:
+                        lst.append(t)
+            for nid, ref in cur.execute(
+                    "select from_node_id, reference_name from unresolved_refs where reference_kind = 'decorates'"):
+                if nid in self.nodes and ref:
+                    short = ref.rsplit(".", 1)[-1]
+                    if short:
+                        deco_by_node.setdefault(nid, set()).add(short)
+                        by_annot.setdefault(short, set()).add(nid)
+            self._decorates = {nid: frozenset(s) for nid, s in deco_by_node.items()}
+            self._by_annot = {name: sorted((self.nodes[nid] for nid in nids), key=lambda n: (n.path, n.start, n.name))
+                              for name, nids in by_annot.items()}
+            for path, lang, gen in cur.execute("select path, language, generated from files"):
+                self.files[path] = (lang or "", bool(gen))
+            for k, v in cur.execute("select key, value from project_metadata"):
+                self.meta[k] = v
+        finally:
+            if started and self.conn.in_transaction:
+                self.conn.rollback()
         for s, t, meta, prov in pending:
             if self._trusted(self.nodes[s], self.nodes[t], meta, prov):
                 self.calls.setdefault(s, set()).add(t)
@@ -127,45 +200,65 @@ class Graph(object):
             else:
                 self.calls_weak.setdefault(s, set()).add(t)
                 self.callers_weak.setdefault(t, set()).add(s)
-        for path, lang, gen in cur.execute("select path, language, generated from files"):
-            self.files[path] = (lang or "", bool(gen))
-        for k, v in cur.execute("select key, value from project_metadata"):
-            self.meta[k] = v
 
     def _trusted(self, s, t, meta, prov):
         """这条 calls 边（s、t 是两头的节点）进不进调用链。"""
-        if prov == "heuristic":
-            self.dispatch.setdefault(s.id, set()).add(t.id)
-            return True                     # 索引器沿 extends / implements 合成的，不是按名字猜的；实现在别的文件里是常态
+        if t.kind == "route":               # 指向 route 伪节点的边（如 http-client）不是可调用符号，不进调用链
+            return False
+        # 老版本的索引没有 metadata 列：边上没有置信度可看。照老的规矩——讲得通就信，不然换上这版引擎，整个仓库的调用链一夜全空、退出码还是 0。
+        # heuristic 的分派边不归这条管：调用方文件里从来不会出现实现类的名字，按「讲得通」判必被拒——那就全进了弱层；
+        # 没有 metadata 也分不出按名盲连的（callback / event-emitter），只能都信
+        if meta is None and not self._has_meta and prov != "heuristic":
+            return self._plausible(s, t)
         try:
             m = json.loads(meta) if meta else {}
         except ValueError:
             m = {}
-        conf = m.get("confidence") if isinstance(m, dict) else None
-        return not (isinstance(conf, (int, float)) and conf < STRONG) and self._plausible(s, t)
+        m = m if isinstance(m, dict) else {}
+        if prov == "heuristic":
+            sb = m.get("synthesizedBy")
+            if sb in _WEAK_SYNTH:
+                return False                # 按事件名 / 回调名盲连的启发式边不算结构分派
+            if sb == "vue-handler" and s.path != t.path:
+                return False                # Vue 模板事件只该落到本文件的方法；跨文件多是 dialogVisible / emit 等全局撞名
+            return True                     # 索引器合成的结构分派（interface-impl / 同文件 vue-handler / jsx-render / store / mybatis / spring-event）
+        conf = m.get("confidence")
+        return isinstance(conf, (int, float)) and not isinstance(conf, bool) and conf >= STRONG and self._plausible(s, t)
+
+    def _source(self, path):
+        """静默读源文件前 READ_CAP 字节（不发与本用途无关的「行号不准」告警）；读不了（删了、没权限）返回 None。"""
+        if path not in self._src:
+            try:
+                with open(str(Path(self.root) / path), "rb") as fh:
+                    data = fh.read(READ_CAP + 1)        # 多读的 1 字节交给 cut_utf8 判断超没超上限
+            except OSError:
+                self._src[path] = None
+            else:
+                # 与 read_text 同一个截断口径：刀口落在多字节字符中间时整只丢掉末尾字符，file_lines 与这里看到的最后一个字符一致
+                self._src[path] = cut_utf8(data, READ_CAP).decode("utf-8", "replace")
+        return self._src[path]
 
     def _plausible(self, s, t):
         """被调方所在的类，在调用方的文件里讲不讲得通：同一个文件、同一个工程（顶层目录）里都讲得通；
         隔着工程就得在调用方的文件里提得到——导入的、同包的、自己声明的类型，连同它们各自的祖先（继承来的成员算）。
-        读不了文件时一律当讲得通。"""
+        读不了调用方文件时一律当讲得通。"""
         if self.root is None or s.lang not in IMPORT_LANGS or s.path == t.path:
             return True
         if s.path.split("/", 1)[0] == t.path.split("/", 1)[0]:
             return True
-        try:
-            # 索引里没有类型节点时：Java 的类名就是文件名；Kotlin 的顶层函数导入的是函数名（import a.b.foo）
-            cls = self.enclosing_class(t)
-            names = self._names_of(t.path) or {posixpath.basename(t.path).rsplit(".", 1)[0]}
-            if cls is None and t.lang == "kotlin":
-                names = names | {t.name}
-            if self._mentions(s.path, names):
-                return True
-            # 继承来的成员：被调方所在的类得是这个文件用得到的类型（导入的、同包的）的祖先，
-            # 或者是同一个工程里任何一个类型的祖先——接收方的类型常常是从泛型里推出来的（mapper.selectList(...) 的元素），文件里没写过它的名字
-            return cls is not None and (cls.name in self._uses(s.path)
-                                       or cls.name in self._project_types(s.path.split("/", 1)[0]))
-        except KwError:
+        if self._source(s.path) is None:
             return True
+        # 索引里没有类型节点时：Java 的类名就是文件名；Kotlin 的顶层函数导入的是函数名（import a.b.foo）
+        cls = self.enclosing_class(t)
+        names = self._names_of(t.path) or {posixpath.basename(t.path).rsplit(".", 1)[0]}
+        if cls is None and t.lang == "kotlin":
+            names = names | {t.name}
+        if self._mentions(s.path, names):
+            return True
+        # 继承来的成员：被调方所在的类得是这个文件用得到的类型（导入的、同包的）的祖先，
+        # 或者是同一个工程里任何一个类型的祖先——接收方的类型常常是从泛型里推出来的（mapper.selectList(...) 的元素），文件里没写过它的名字
+        return cls is not None and (cls.name in self._uses(s.path)
+                                   or cls.name in self._project_types(s.path.split("/", 1)[0]))
 
     def _names_of(self, path):
         names = self._type_names.get(path)
@@ -179,17 +272,18 @@ class Graph(object):
             key = (path, name)
             if key not in hit:
                 if text is None:
-                    text = "\n".join(file_lines(self.root, path))
-                hit[key] = re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(name), text) is not None
+                    text = self._source(path) or ""
+                hit[key] = re.search(_name_edge(name), text) is not None
             if hit[key]:
                 return True
         return False
 
     @staticmethod
     def _pkg_of(path):
-        """Java / Kotlin 源文件的包（按目录算）：src/{main,test}/java/<包路径>/X.java。"""
-        m = re.search(r"/(?:java|kotlin)/(.+)/[^/]+\.\w+$", path)
-        return m.group(1) if m else ""
+        """Java / Kotlin 源文件的包（按目录算）：src/{main,test}/java/<包路径>/X.java → '包路径'；
+        默认包（直接在 java/ 或 kotlin/ 下）返回 ''；不在 java/ 或 kotlin/ 源树下返回 None。"""
+        m = re.search(r"(?:^|/)(?:java|kotlin)/(?:(.+)/)?[^/]+\.\w+$", path)
+        return (m.group(1) or "") if m else None
 
     def _ancestors(self, cls):
         """cls 的全部祖先类型（extends / implements，一路到顶）的名字。"""
@@ -207,32 +301,59 @@ class Graph(object):
         return got
 
     def _class_index(self):
-        """(类型名 → 类型节点, 包 → 包里的类型节点)。第一次用到时把索引里的类型节点扫一遍建起来。"""
+        """(类型名 → 类型节点, 包 → 包里的类型节点, 非标准布局目录 → 类型节点)。第一次用到时把索引里的类型节点扫一遍建起来。"""
         if self._by_name is None:
-            by, pk = {}, {}
+            by, pk, loose = {}, {}, {}
             for n in self.nodes.values():
                 if n.kind in CLASS_KINDS:
                     by.setdefault(n.name, []).append(n)
-                    pk.setdefault(self._pkg_of(n.path), []).append(n)
-            self._by_name, self._pk = by, pk
-        return self._by_name, self._pk
+                    pkg = self._pkg_of(n.path)
+                    if pkg is not None:
+                        pk.setdefault(pkg, []).append(n)
+                    elif n.lang in IMPORT_LANGS:
+                        loose.setdefault(posixpath.dirname(n.path), []).append(n)
+            self._by_name, self._pk, self._loose_dir = by, pk, loose
+        return self._by_name, self._pk, self._loose_dir
 
     def _uses(self, path):
-        """path 这个文件用得到的类型名：导入的（普通、静态、通配）、同一个包里的、文件里声明的，连同它们各自的祖先。"""
+        """path 这个文件用得到的类型名：导入的（普通、静态、通配；含 Kotlin 无分号写法）、同一个包里的、文件里声明的，连同它们各自的祖先。"""
         got = self._used.get(path)
         if got is None:
-            by, pk = self._class_index()
+            by, pk, loose_dir = self._class_index()
+
+            def pick(pkg_parts, name):
+                pkg = "/".join(pkg_parts)
+                hit = [n for n in pk.get(pkg, ()) if n.name == name]
+                if hit:
+                    return hit
+                # 非标准目录布局（没有 java/ 或 kotlin/ 段，如平铺测试仓 b/Bean.java）：只在无包信息的同类语言节点里兜底，
+                # 不拉进明确属于别的包的同名类（跨模块 Item 撞名）
+                cand = [n for n in by.get(name, ()) if n.lang in IMPORT_LANGS and self._pkg_of(n.path) is None]
+                if pkg and cand:
+                    pre = pkg + "/"
+                    exact = [n for n in cand if n.path.startswith(pre) or ("/" + pre) in n.path]
+                    if exact:
+                        return exact
+                return cand
+
             nodes = [n for n in self.by_file.get(path, ()) if n.kind in CLASS_KINDS]
-            for m in re.finditer(r"^import\s+(static\s+)?([\w.]+)\s*;", "\n".join(file_lines(self.root, path)), re.M):
+            for m in _IMPORT_RE.finditer(self._source(path) or ""):
                 parts = m.group(2).split(".")
                 if parts[-1] == "*":                      # a.b.* 是包 a.b 里的类；static a.b.C.* 是类 C 的成员
-                    nodes += pk.get("/".join(parts[:-1]), []) + (by.get(parts[-2], []) if len(parts) > 1 else [])
+                    pkg = "/".join(parts[:-1])
+                    nodes += pk.get(pkg, []) or _loose_pkg(loose_dir, pkg)
+                    if len(parts) > 1:
+                        nodes += pick(parts[:-2], parts[-2])
                 elif m.group(1):                          # static a.b.C.member：导入的是 C 的成员
-                    nodes += by.get(parts[-2], []) if len(parts) > 1 else []
+                    if len(parts) > 1:
+                        nodes += pick(parts[:-2], parts[-2])
                 else:
-                    nodes += by.get(parts[-1], []) + (by.get(parts[-2], []) if len(parts) > 1 else [])   # a.b.C 或嵌套类型 a.b.Outer.Inner
+                    nodes += pick(parts[:-1], parts[-1])  # a.b.C
+                    if len(parts) > 1:
+                        nodes += pick(parts[:-2], parts[-2])  # 嵌套类型 a.b.Outer.Inner → Outer 及其祖先
             mine = self._pkg_of(path)
-            nodes += pk.get(mine, []) if mine else []     # 同一个包里的类型不用导入
+            if mine is not None:
+                nodes += pk.get(mine, [])                 # 同一个包里的类型不用导入（含默认包 ""）
             names = set()
             for n in nodes:
                 names.add(n.name)
@@ -244,7 +365,7 @@ class Graph(object):
         """顶层目录 top 这个工程里的全部类型，连同它们各自的祖先的名字。"""
         got = self._proj.get(top)
         if got is None:
-            by, _ = self._class_index()
+            by, _, _ = self._class_index()
             names = set()
             for lst in by.values():
                 for n in lst:
@@ -254,16 +375,8 @@ class Graph(object):
             got = self._proj[top] = frozenset(names)
         return got
 
-    def callees(self, nid):
-        """nid 指向的全部调用边，可信的与按名字推断的都在：找路由的处理函数这类宁多勿漏的地方用。"""
-        sure = self.calls.get(nid, ())
-        return list(sure) + [t for t in self.calls_weak.get(nid, ()) if t not in sure]
-
     def is_generated(self, path):
         return self.files.get(path, ("", False))[1]
-
-    def file_nodes(self, path):
-        return self.by_file.get(path, [])
 
     def enclosing(self, path, line, kinds):
         best = None
@@ -271,6 +384,20 @@ class Graph(object):
             if n.kind in kinds and n.start <= line <= n.end:
                 if best is None or (n.end - n.start) < (best.end - best.start):
                     best = n
+        if best is None and self.root is not None:
+            # 索引对 Python 等语言不把装饰器行算进函数跨度（Java 算）：紧邻下方的同类节点若其声明块覆盖该行，也算它
+            src = self._source(path)
+            if src is not None:
+                lines = self._src_lines.get(path)
+                if lines is None:
+                    lines = self._src_lines[path] = src.split("\n")
+                lang = lang_of(path) or ""
+                for n in self.by_file.get(path, ()):
+                    if n.kind in kinds and n.start > line:
+                        # 节点自己也落在读进来的那一段之外（文件超过读入上限被截断）：截断的文本答不了它的声明块从哪开始，不猜
+                        if n.start <= len(lines) and decl_top(lines, n, lang or n.lang) + 1 <= line:
+                            return n
+                        break
         return best
 
     def enclosing_class(self, n):
@@ -283,14 +410,11 @@ class Graph(object):
 
     def members(self, cls):
         """类的直接成员函数（不含嵌在别的函数里的，也不含嵌套类、匿名类里的——它们按行范围落在类里，却不是这个类的成员）。"""
-        out = []
-        for m in self.by_file.get(cls.path, ()):
-            if m.kind not in FUNC_KINDS or not (cls.start <= m.start and m.end <= cls.end):
-                continue
-            inner = self.enclosing(m.path, m.start, FUNC_KINDS)
-            if inner is m and self.enclosing_class(m) is cls:
-                out.append(m)
-        return out
+        funcs = [f for f in self.by_file.get(cls.path, ())
+                 if f.kind in FUNC_KINDS and cls.start <= f.start and f.end <= cls.end]
+        return [m for m in funcs if self.enclosing_class(m) is cls
+                and not any(f is not m and f.start <= m.start and m.end <= f.end
+                            and (f.start, f.end) != (m.start, m.end) for f in funcs)]
 
     def closure(self, seeds, depth):
         """沿 calls 边可达的符号 → {id: 最浅深度}。"""
@@ -309,13 +433,53 @@ class Graph(object):
         return seen
 
 
+def _split_top(s):
+    """按顶层逗号切分（括号、方括号、花括号、引号里的逗号不切）。"""
+    out, buf, depth, quote, i = [], [], 0, "", 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            buf.append(c)
+            if c == "\\" and i + 1 < len(s):
+                i += 1
+                buf.append(s[i])
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+            buf.append(c)
+        elif c in "([{":
+            depth += 1
+            buf.append(c)
+        elif c in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(c)
+        elif c == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                out.append(item)
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    item = "".join(buf).strip()
+    if item:
+        out.append(item)
+    return out
+
+
 def _parse_deco(raw):
     if not raw:
         return []
     try:
         v = json.loads(raw)
     except ValueError:
-        v = [x.strip() for x in raw.strip("[]").split(",") if x.strip()]
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        return _split_top(s)
+    if isinstance(v, str):
+        return [v] if v.strip() else []
     return [str(x) for x in v] if isinstance(v, list) else []
 
 
@@ -340,43 +504,32 @@ def open_graph(root):
                 raise IndexUnavailable("CodeGraph 索引表 %s 缺列 %s（版本不兼容，需兜底正则）"
                                        % (t, sorted(cols - have)))
         return Graph(conn, root)        # _load 的查询也在守护之内：codegraph sync 正写库时这里会是 database is locked
-    except sqlite3.Error as e:
+    except IndexUnavailable:
+        conn.close()
+        raise
+    except (sqlite3.Error, ValueError, TypeError) as e:
         conn.close()
         raise IndexUnavailable("读 CodeGraph 索引失败：%s" % e)
 
 
 def annotated_nodes(graph, names):
-    """按注解找符号：Java/Kotlin 的注解在 unresolved_refs(decorates) 里，返回 {注解: [节点]}。"""
+    """按注解找符号：合并 unresolved_refs(decorates) 与解析成功的 edges(decorates)，名字按最后一段归一，返回 {简名: [节点]}。"""
+    if graph is None:
+        return {}
     out = {}
-    names = list(names)
-    if not names:
-        return out
-    q = ("select from_node_id, reference_name from unresolved_refs "
-         "where reference_kind = 'decorates' and reference_name in (%s)" % ",".join("?" * len(names)))
-    try:
-        rows = list(graph.conn.execute(q, names))
-    except sqlite3.Error:
-        rows = []
-    for nid, ref in rows:
-        if nid in graph.nodes:
-            out.setdefault(ref, []).append(graph.nodes[nid])
-    for lst in out.values():
-        lst.sort(key=lambda n: (n.path, n.start, n.name))
+    for raw in names:
+        if not raw:
+            continue
+        short = raw.rsplit(".", 1)[-1]
+        lst = graph._by_annot.get(short)
+        if lst:
+            out[short] = list(lst)
     return out
 
 
 def decorates_of(graph):
-    """{节点 id: {注解名}}：unresolved_refs(decorates) 的反向表（Java 的注解、Python 的装饰器），名字取最后一段。
-    没有索引连接（自检的手写节点）或读不了时是空的。"""
-    if graph is None or graph.conn is None:
+    """{节点 id: frozenset(注解简名)}：合并 unresolved_refs(decorates) 与 edges(decorates) 的反向表（Java 注解、Python 装饰器）。
+    没有索引连接（自检的手写节点）时是空的。"""
+    if graph is None:
         return {}
-    try:
-        rows = graph.conn.execute("select from_node_id, reference_name from unresolved_refs "
-                                  "where reference_kind = 'decorates'").fetchall()
-    except sqlite3.Error:
-        return {}
-    out = {}
-    for nid, ref in rows:
-        if ref:
-            out.setdefault(nid, set()).add(ref.rsplit(".", 1)[-1])
-    return out
+    return dict(graph._decorates)

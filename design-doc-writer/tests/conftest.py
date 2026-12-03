@@ -69,14 +69,14 @@ def grilling(dd, booted):
 # ---------- 跨文件共享的低层工具 ----------
 
 
-def read_ledger(repo: Path) -> dict:
-    return json.loads(
-        (repo / ".agent" / "design-doc-writer" / "ledger.json").read_text(encoding="utf-8"))
+def read_ledger(repo: Path, feature: str | None = None) -> dict:
+    return json.loads(_dd.ledger_path(repo, feature).read_text(encoding="utf-8"))
 
 
-def write_ledger(repo: Path, data: dict) -> None:
-    (repo / ".agent" / "design-doc-writer" / "ledger.json").write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+def write_ledger(repo: Path, data: dict, feature: str | None = None) -> None:
+    p = _dd.ledger_path(repo, feature)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def write_doc(repo: Path, text: str, analysis: bool = True) -> Path:
@@ -86,6 +86,13 @@ def write_doc(repo: Path, text: str, analysis: bool = True) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8")
     return p
+
+
+def enter_design_doc(dd) -> None:
+    """full 模式进入 design-doc 的最短合法路径（analysis 须已 confirmed）：
+    经 design-grilling；零新增设计问题时带 --reason 留痕放行。"""
+    assert dd("phase", "design-grilling")[0] == 0
+    assert dd("phase", "design-doc", "--reason", "测试：无新增设计问题")[0] == 0
 
 
 def make_analysis(status: str = "Draft", deferred: list[str] | None = None,

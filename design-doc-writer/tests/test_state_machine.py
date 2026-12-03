@@ -158,9 +158,12 @@ def test_phase_happy_chain(dd, grilling):
     assert dd("phase", "analysis-doc")[0] == 0
 
 
-def test_phase_design_doc_blocked_until_analysis_confirmed(dd, grilling):
+def test_phase_design_blocked_until_analysis_confirmed(dd, grilling):
     dd("phase", "analysis-doc")
+    # analysis-doc 不再直通 design-doc；design-grilling 同样要求 analysis 已 confirmed
     code, out = dd("phase", "design-doc")
+    assert code == 2 and "非法阶段转移" in out
+    code, out = dd("phase", "design-grilling")
     assert code == 2 and "confirmed" in out
 
 

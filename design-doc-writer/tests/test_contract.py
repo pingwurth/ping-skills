@@ -179,7 +179,8 @@ def test_e2_gbk_doc_fails_gracefully(dd, grilling):
 
 
 def test_e2_gbk_ledger_reports_corruption(dd, booted):
-    lp = booted / ".agent" / "design-doc-writer" / "ledger.json"
+    import dd as ddmod
+    lp = ddmod.ledger_path(booted)
     lp.write_bytes('{"phase": "intake"}'.encode("gbk") + b'"\x90\x87}')
     code, out = dd("status")
     assert code == 2 and "损坏" in out

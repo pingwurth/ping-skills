@@ -14,15 +14,17 @@ grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档�
 
 ## 设计决策
 
-- **单一 ledger.json 而非多文件**：问题/决策/阶段/文档状态强关联，单文件原子写最简单可恢复；ADR 与文档是用户交付物独立成文件，台账只存分配路径不存文件真值（存在性由 check 看盘）。
-- **enabled 而非 required**：章节清单用 enabled 开关（manifest 可翻转），门禁只校验启用章节——项目形态差异（有无 UI/缓存/灰度）靠开关表达，不靠多套模板。
+- **按 feature 隔离台账（向后兼容旧 `ledger.json`）**：新台账存 `<repo>/.agent/design-doc-writer/features/<slug>.json`，`active` 记录当前活跃特性，支持 `--feature <slug>` 全局切换；同一特性重复 `init` 仍进入恢复模式绝不重置，不同特性独立隔离不互相锁死；存量单文件 `ledger.json` 无需迁移仍可无缝读写。
+- **enabled 而非 required**：章节清单用 enabled 开关（manifest 可翻转），门禁只校验启用章节——项目形态差异（有无 UI/缓存/灰度）靠开关表达，不靠多套模板；小特性另提供 `--mode single` 轻量单文档模式（跳过 `analysis-doc`，只交付 `design.md`）。
 - **H2 精确标题匹配**：章节完整性门禁以 `MANIFEST_DEFAULTS` 常量为单一事实源 + `test_templates.py` 断言模板文件同步，双保险防漂移；不用 HTML 注释标记（不污染用户文档）。
-- **design 确认零 open 零 deferred（严格）**：延期问题要么答掉、要么裁剪进 IN/OUT（范围也是决策）。详细设计里藏未决决策是"谎言工厂"——写下的每个行为都没有隐藏分支。
-- **frontier 动态计算、round 只是快照**：q-add 时记结构深度（排序展示用）；frontier 每次实时按 status 算（重答/延期会改变可问集合但 round 不变）。SKILL.md 已注明两者语义差异。
-- **mermaid 只做围栏配平 + 类型白名单 + 复杂度 WARN**：stdlib 无 mermaid 解析器；语法级校验接 mmdc 留待后续（非 stdlib 排除首版）。
-- **kb.primary 是默认建议不是强制**：偏好序 codegraph>repowise>pwiki>wiki>graphify-out 只是缺省，SKILL.md 明示 LLM 可按问题性质改用任一可用源。
-- **增量修订模式未实现但未堵死**：ledger.version、history 事件流、docs.status（可扩 stale）、questions（可扩 superseded_by）均为扩展点；首版只支持全新编写。
-- **命名/码值规范走 references 与调研面而非门禁**：markdown 表格里的标识符无法与目标库惯例可靠机械比对，误报会侵蚀门禁可信度，故 check 不校验命名，三件套代替——references/coding-standards.md 基线（write-time 指引 + SKILL.md 硬约束 9）、kb-scan 规范文档探测/登记（kb.standards_docs 入台账可断点续跑，手动项重扫保留；不参与 primary 评选——规范是通读型输入不是检索引擎）、question-dimensions 把命名惯例定性为"先查的事实"。
+- **design 确认零 open 零 deferred（严格）**：延期问题要么答掉（`q-answer --answer`），要么裁剪掉（`q-answer --drop --reason` 归档进 IN/OUT，不再阻塞下游与门禁）。详细设计里藏未决决策是"谎言工厂"——写下的每个行为都没有隐藏分支。
+- **frontier 动态计算、round 只是快照**：q-add 时记结构深度（排序展示用）；frontier 每次实时按 status 算（`answered`/`dropped` 均视为前置已决，重答/延期/裁剪会改变可问集合但 round 不变）。单轮超过 6 题给分批软提示（不强截）。
+- **单一围栏解析 + 轻量代码堆砌 WARN**：`_parse_fences` 统一支撑围栏配平、标题/状态行隔离、顶层 mermaid 提取与非 mermaid 超长代码块 WARN（>15 行提醒硬约束 5）；外层 ```` ````markdown ```` 内嵌套的示例围栏不再误判；stdlib 无 mermaid 语法解析器，mmdc 仍留待后续。
+- **kb.primary 是默认建议不是强制**：偏好序 `codegraph > repowise > knowledge-wiki > openwiki > pwiki > wiki > graphify` 只是缺省，SKILL.md 明示 LLM 可按问题性质改用任一可用源。
+- **显式审计 `reopen` 通道**：`phase` 仍不可直接离开 `done`、`manifest` 仍锁定已确认文档，但经 `dd.py reopen --reason` 可显式解除锁定、原子回写文档状态行为 `Draft`（重开 `analysis` 时连锁降级已确认的 `design` 保持不变量），打通评审打回修订与回流改清单两个闭环。
+- **命名/码值规范走 references 与调研面而非门禁**：markdown 表格里的标识符无法与目标库惯例可靠机械比对，误报会侵蚀门禁可信度，故 check 不校验命名，三件套代替——references/coding-standards.md 基线（write-time 指引 + SKILL.md 硬约束 9）、kb-scan 规范文档探测（覆盖 repo 根、`docs/` 及 `docs/` 非隐藏直接子目录，排除 `design`/`adr` 产出目录）与 `--standards` 登记（kb.standards_docs 入台账可断点续跑，手动项重扫保留；不参与 primary 评选）、question-dimensions 把命名惯例定性为"先查的事实"。
+- **脚本级双阶段拷问（`design-grilling` + 防空过 `--reason`）**：`full` 模式在 `analysis-doc` 确认后强制进入 `design-grilling`，专门压测架构/接口/DB/缓存/非功能/并发边界（`stage=design`），`analysis-doc` 不再直通 `design-doc`；若逐维度自查确无新增设计问题，须向用户确认后通过 `dd.py phase design-doc --reason` 审计留痕放行（防空过）；`run_checks` 对 `design` 同样校验 `phase in (design-doc, done)` 堵死跳过 `design-grilling` 直走 `confirm` 的后门，同时兼容旧台账已在 `design-doc` 的存量场景；`--mode single` 保持单轮 `grilling → design-doc`。
+- **`grill-with-docs` 缺失纪律内化与 `CONTEXT.md` 只读基线**：把 `domain-modeling` 四大主动拷问动作（术语挑刺 / 模糊词收紧 / 具象场景压测 / 代码现实对质）、`grilling` 动态扩树与非阻塞查事实、以及 `ADR-FORMAT.md` 七类标尺内化进契约文档；`kb-scan` 自动探测根 `CONTEXT.md` / `CONTEXT-MAP.md`（含解析仓库内相对 `.md` 链接）并支持 `--context` 手动登记，存入 `kb.context_docs` 作为只读挑刺基线；拍板术语仍落盘到 `requirements-analysis.md`「术语表」，严守硬约束 1 不改目标库根目录文件。
 
 ## 已知边界
 

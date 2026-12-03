@@ -64,7 +64,7 @@ knowledge/template/
 
 ## 角色是数据
 
-- 各栈的默认角色在登记表 `stacks/<栈>.json` 的 `roles` 里；仓库自己的叫法写进 `knowledge/wiki.json` 的 `roles`（带 `stack`）：`id` 相同的覆盖默认角色，其余排在该栈默认角色后面。
+- 各栈的默认角色在登记表 `stacks/<栈>.json` 的 `roles` 里；仓库自己的叫法写进 `knowledge/wiki.json` 的 `roles`（带 `stack`）：`id` 相同的覆盖默认角色，其余排在该栈默认角色后面。角色只认 `id` / `display` / `stack` / `match` / `overlap` / `kind` 六个键，别的键会报错；自己的两条角色 `id` 相同也报错（要改默认角色，就只留改的那一条）。
 - **用户点名某文件/目录要模板**：在 `wiki.json` 的 `roles` 里加一条纯 `glob` 角色（`stack` 挑一个认识这种语言的栈），重跑 `kw.py template --write`。纯 `glob` 角色不受「语言的扩展名要在所在模块认出的栈里」的限制——所在模块没认出栈也一样认。栈还没登记的语言先补 `stacks/*.json`；SQL、Protobuf 这类语言登记表认得、模板引擎还没有登记器，栈认出来了也出不了模板——报告里单列「出不了模板的源文件」，不用管。
 - **点名的文件已有角色**（已有模板）：`kw.py template` 会点名重叠（文件、它现在归哪个角色；控制台与 README 里都有），停下问用户**覆盖**还是**共存**——覆盖在角色上写 `"overlap": "preempt"`（点名的先认，文件离开原角色），共存写 `"overlap": "coexist"`（两份模板并存，原角色的同类统计不变）；没写 overlap 时文件照归原角色，重叠只报不抢。
 - 角色的形状与六种认法（任一条成立就算，列表顺序就是优先级）：
@@ -76,16 +76,16 @@ knowledge/template/
 
   | 认法 | 依据 |
   |---|---|
-  | `annotations` | 顶层类型上的注解（Java / Kotlin） |
+  | `annotations` | 顶层类型上的注解（Java / Kotlin；写简单名，带 `@` 或包名也认） |
   | `extends` | 顶层类型 extends / implements 的名字（正则） |
-  | `suffix` | 顶层类型名（正则） |
-  | `decl` | 顶层类型的声明形式：class / record / interface / enum |
+  | `suffix` | 顶层类型名以它结尾（正则：`VO`、`VO$`、`.*VO$` 都行） |
+  | `decl` | 顶层类型的声明形式：class / record / interface / enum / object |
   | `glob` | 文件路径 |
-  | `entry_kind` | 这个文件有哪种入口（读 `entries.json`） |
+  | `entry_kind` | 这个文件有哪种入口（读 `entries.json`；种类是登记表各栈的 `entries`、引擎按 `page_file_glob` 生成的 `page_file`、或 `wiki.json` 的 `extra_entries` 里有的） |
 
 - 只有 Java / Kotlin 扫顶层类型（CodeGraph 不给 Java 的 record 建类型节点，所以靠一次很轻的源码扫描）。TS、Go、Python、Rust 的角色靠路径和入口种类认。
 - 只看顶层类型：嵌在类里面的类型跟着外层走（写在 Service 里的 Command、Result 算 Service 角色）。
-- 测试、生成物、被忽略的路径不参与。语言不属于所在模块认出的栈的文件只记个数（多半是还没登记的栈），不算「没归角色」。登记表认得、引擎还没有登记器的语言（`.sql`、`.proto`）另记一栏，也不算。
+- 测试、生成物、被忽略的路径不参与。语言不属于所在模块认出的栈的文件只记个数（多半是还没登记的栈），不算「没归角色」——`kw.py stack` 的报告里也有这一行「没参与的文件」。登记表认得、引擎还没有登记器的语言（`.sql`、`.proto`）另记一栏，也不算。
 
 ## 模板长什么样
 
@@ -142,9 +142,10 @@ public $TYPE$<Map<String, String>> $METHOD_NAME$($PARAMS$) {
 
 - **放在哪、命名、类型**：目录几个里几个、类型名后缀、class / record / interface / enum；
 - **类注解、继承/实现**：每个几个里几个；
-- **注入**（Java）：构造参数的类型名归类（`*Service`、`@Value`），只出现一次的并成「其它 N 项」；
-- **函数注解、字段注解、参数注解、返回类型**：出现次数；Rust 的属性记成 `#[tauri::command]`；
+- **注入**（Java）：构造参数的类型名归类（`*Service`、`*DAO`、`@Value`），只出现一次的并成「其它 N 项」；
+- **函数注解、字段注解、参数注解、返回类型**：出现次数；Rust 的属性记成 `#[tauri::command]`；Lombok 生成的 getter / setter 源码里没有，不计；
 - **入口方法**：靠入口种类认的角色（路由文件、页面），列 GET / POST 的分布；
+- **导入来源、导出形式、调用的封装**（JS / TS / Vue 的角色）：各数有几个文件（`vue`、`@/utils/request`、`request`、`axios`……），注释里的不算；
 - **代表里没有的写法**：同类的别的文件用过、代表文件没用上的，带出现次数和一个出处。
 
 模板不带编译能力，也不该被编译：`.tmpl` 后缀就是为了这个。

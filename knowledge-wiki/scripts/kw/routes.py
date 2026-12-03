@@ -15,15 +15,14 @@ import posixpath
 import re
 from pathlib import Path
 
+from .scan import RE_AFTER, RE_WORDS
 from .util import read_text
 
 
 ID = re.compile(r"[\w$]+")
 
-# 这些记号后面的 / 开的是正则字面量，不是除号
-_BEFORE_RE = ("(", ",", "=", ":", "[", "!", "&", "|", "?", "{", ";",
-              "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "case", "do", "else",
-              "yield", "await")
+# 这些记号或关键字后面的 / 开的是正则字面量，不是除号（表在 scan.py，与词法共用）
+_BEFORE_RE = tuple(sorted(RE_AFTER)) + tuple(sorted(RE_WORDS))
 
 PAGE_EXTS = (".vue", ".nvue", ".ts", ".tsx", ".js", ".jsx", ".mjs")
 
@@ -32,7 +31,7 @@ def tokens(lines):
     """JS/TS 的记号流 → [(行号 0 基, 记号)]。标识符、字符串字面量（连引号）、单字符符号；跳过注释与正则字面量。"""
     text = "\n".join(lines)
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
-    i, n, prev, prev2 = 0, len(text), "", ""      # prev2 是再前一个记号：`=>` 的最后一个记号是 >，得回头看它前面是不是 =
+    i, n, prev, prev2 = 0, len(text), None, None   # prev 开头是 None；prev2 是再前一个记号：`=>` 的最后一个记号是 >，得回头看它前面是不是 =
     while i < n:
         c = text[i]
         if c.isspace():
@@ -57,7 +56,7 @@ def tokens(lines):
             while j < n and (text[j].isalnum() or text[j] in "_$"):
                 j += 1
             tok, i = text[i:j], j
-        elif c == "/" and (prev in _BEFORE_RE or (prev == ">" and prev2 == "=")):
+        elif c == "/" and (prev is None or prev in _BEFORE_RE or (prev == ">" and prev2 == "=")) and not (prev in RE_WORDS and prev2 == "."):
             j, cls = i + 1, False
             while j < n:
                 if text[j] == "\\":

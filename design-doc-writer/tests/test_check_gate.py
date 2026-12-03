@@ -1,7 +1,7 @@
 """check 门禁：每个检查项至少一正一反。"""
 from __future__ import annotations
 
-from conftest import make_analysis, make_design, read_ledger, write_doc, write_ledger
+from conftest import enter_design_doc, make_analysis, make_design, read_ledger, write_doc, write_ledger
 
 
 def answer_all(dd, *answers):
@@ -159,7 +159,7 @@ def confirmed_analysis(dd, grilling):
     answer_all(dd, ("Q001", "最小集"), ("Q002", "异步"))
     write_doc(grilling, make_analysis())
     assert dd("confirm", "--doc", "analysis", "--because", "用户：分析没问题")[0] == 0
-    assert dd("phase", "design-doc")[0] == 0
+    enter_design_doc(dd)
 
 
 def test_design_prereq_requires_confirmed_analysis_and_zero_deferred(dd, grilling):
@@ -168,14 +168,15 @@ def test_design_prereq_requires_confirmed_analysis_and_zero_deferred(dd, grillin
     write_doc(grilling, make_design())
     code, out = dd("check", "--doc", "design")
     assert code == 1 and "design-prereq" in out
-    # 确认 analysis 后，把 Q001 改延期 → 零 deferred 破坏 → FAIL
+    # 确认 analysis 并处于 design-doc 后，把 Q001 改延期 → 零 deferred 破坏 → FAIL
     led = read_ledger(grilling)
     led["docs"]["analysis"]["status"] = "confirmed"
+    led["phase"] = "design-doc"
     led["questions"][0]["status"] = "deferred"
     write_ledger(grilling, led)
     write_doc(grilling, make_design())
     code, out = dd("check", "--doc", "design")
-    assert code == 1 and "design-prereq" in out
+    assert code == 1 and "design-prereq" in out and "deferred=1" in out
 
 
 def test_design_deferred_marker_zero_tolerance(dd, grilling):

@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.7"
+KW_VERSION = "0.3.11"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -70,6 +70,9 @@ FUNC_KINDS = frozenset(["method", "function"])
 CLASS_KINDS = frozenset(["class", "struct", "interface", "enum", "trait", "impl"])
 
 
+VAR_KINDS = frozenset(["field", "variable", "constant", "property"])
+
+
 # 永远不进"代码全集"的目录：本技能与其它工具的产物。
 BUILTIN_IGNORE = [
     ".codegraph/**", "graphify-out/**", ".repowise/**",
@@ -104,14 +107,16 @@ EXT_LANG = {
 TEST_GLOBS = [
     "**/src/test/**", "**/src/it/**", "**/src/integrationTest/**", "**/tests/**",
     "**/test/**", "**/__tests__/**", "**/spec/**", "**/*_test.go", "**/*.test.ts",
-    "**/*.test.tsx", "**/*.spec.ts", "**/test_*.py", "**/*_test.py", "**/conftest.py",
+    "**/*.test.tsx", "**/*.spec.ts", "**/*.spec.tsx", "**/*.spec.js", "**/*.test.js", "**/*.test.jsx", "**/test_*.py",
+    "**/*_test.py", "**/conftest.py",
     "**/*Test.java", "**/*Tests.java", "**/*IT.java", "**/*Test.kt", "**/*Test.scala",
 ]
 
 # 测试用例本身不算基础设施（哪怕它放在 infrastructure/ 下面）；测试夹具才算。
 TEST_CASE_GLOBS = [
     "**/*Test.java", "**/*Tests.java", "**/*IT.java", "**/*Test.kt", "**/*.test.ts",
-    "**/*.test.tsx", "**/*.spec.ts", "**/*_test.go", "**/test_*.py", "**/*_test.py", "**/tests.rs",
+    "**/*.test.tsx", "**/*.spec.ts", "**/*.spec.tsx", "**/*.spec.js", "**/*_test.go",
+    "**/test_*.py", "**/*_test.py", "**/tests.rs",
 ]
 
 
@@ -135,10 +140,13 @@ class IndexUnavailable(KwError):
 
 @lru_cache(maxsize=None)
 def glob_regex(pattern):
-    """把路径 glob 编译成正则。`**` 跨目录，`*` 不跨；不含 `/` 的模式按文件名匹配。"""
+    """把路径 glob 编译成正则。`**` 跨目录，`*` 不跨，`?`/`[...]` 照 gitignore 的方言；
+    不含 `/` 的模式按文件名匹配（前导 `/` 是根锚定——路径都是仓库相对的，剥掉后按整条路径匹配）。"""
     p = pattern.replace("\\", "/").strip()
     if p.startswith("./"):
         p = p[2:]
+    anchored = p.startswith("/")          # 照 gitignore 习惯写 /dist/** 的：剥掉 / 就对上相对路径，别静默不生效
+    p = p.lstrip("/")
     dir_only = p.endswith("/")
     p = p.rstrip("/")
     out = []
@@ -157,28 +165,47 @@ def glob_regex(pattern):
             out.append("[^/]*")
             i += 1
             continue
+        if c == "?":
+            out.append("[^/]")
+            i += 1
+            continue
+        if c == "[":
+            j = i + 1
+            neg = p[j:j + 1] in ("!", "^")
+            j += 1 if neg else 0
+            if p[j:j + 1] == "]":          # 紧跟的 ] 是字符本身（fnmatch 口径），[]a] 匹配 ] 或 a
+                j += 1
+            k = p.find("]", j)
+            if k != -1:                    # 没闭合的 [ 是字面量（fnmatch 口径）
+                inner = p[i + (2 if neg else 1):k].replace("\\", "\\\\").replace("]", "\\]")
+                out.append("[" + ("^" if neg else "") + inner + "]")
+                i = k + 1
+                continue
         out.append(re.escape(c))
         i += 1
     body = "".join(out)
-    if "/" not in p:
+    if "/" not in p and not anchored:
         body = "(?:.*/)?" + body
     if dir_only:
         body = body + "(?:/.*)?"
-    return re.compile("^" + body + "$")
+    try:
+        return re.compile("^" + body + "$")
+    except re.error as e:              # `[...]` 的内容是原样拼进去的：倒序的范围（[z-a]、[9-0]）编译不过——点名是哪条 glob，不当裸栈崩掉整个命令
+        raise KwError("glob 写得不对（%s）：%s" % (pattern, e))
 
 
 def matches(path, patterns):
     return any(glob_regex(p).match(path) for p in patterns)
 
 
-def run(cmd, cwd=None, timeout=120):
+def run(cmd, cwd=None, timeout=120, errors="replace"):
     """跑一条外部命令，成功返回 stdout 文本，失败返回 None。不抛异常。"""
     try:
         p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
-    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+    return p.stdout.decode("utf-8", errors) if p.returncode == 0 else None
 
 
 def repo_root(repo):
@@ -224,6 +251,20 @@ def _size(n):
     return "%dB" % n
 
 
+def cut_utf8(data, cap):
+    """读进来的字节按上限截断（read 多读的 1 字节用来判断超没超）：不超过上限的原样返回。
+    刀口落在多字节字符中间时整只丢掉末尾字符，不让 replace 塞个 U+FFFD 进内容。按上限读源文件的都走这里（read_text、Graph._source）。"""
+    if len(data) <= cap:
+        return data
+    data = data[:cap]
+    j = len(data) - 1
+    while j >= 0 and (data[j] & 0xC0) == 0x80:
+        j -= 1
+    if j >= 0 and data[j] & 0x80 and len(data) - j < 2 + (data[j] >= 0xE0) + (data[j] >= 0xF0):
+        data = data[:j]
+    return data
+
+
 def read_text(path, cap=None):
     """整个文件读成文本。cap 缺省用默认上限并在超限时提醒（行号、行段指纹对 4MB 之后的内容全是错的）；
     显式给 cap 的调用方本来就只要开头（认生成标记、认栈、看卡片抬头、全文搜索），文件比上限长是常态，静默截断。"""
@@ -238,13 +279,7 @@ def read_text(path, cap=None):
         if warn:
             sys.stderr.write("kw: %s 超过 %s，只按前 %s 算——后面的行号与行段指纹不准\n"
                              % (path, _size(READ_CAP), _size(READ_CAP)))
-        # 刀口落在多字节字符中间时整只丢掉末尾字符，不让 replace 塞个 U+FFFD 进内容
-        data = data[:cap]
-        j = len(data) - 1
-        while j >= 0 and (data[j] & 0xC0) == 0x80:
-            j -= 1
-        if j >= 0 and data[j] & 0x80 and len(data) - j < 2 + (data[j] >= 0xE0) + (data[j] >= 0xF0):
-            data = data[:j]
+        data = cut_utf8(data, cap)
     return data.decode("utf-8", "replace")
 
 
@@ -375,11 +410,15 @@ def load_config(root):
     if "tiers" in cfg:
         if not isinstance(cfg["tiers"], list):
             bad("tiers", "列表（每项是 {\"id\", \"display\", \"match\"}）")
+        seen = set()
         for i, t in enumerate(cfg["tiers"]):
             if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t.get("id"):
                 # id 是必写的键：漏了它 tier_of 会归进兜底的 "misc"、tier_ids 却算出 None，两边的目录对不上
                 raise KwError("%s 的 tiers 第 %d 项要是对象（如 {\"id\": \"frontend\", \"display\": \"前端\", \"match\": [\"ui\", \"ui/**\"]}），"
                               "现在是 %s" % (CONFIG_NAME, i + 1, shown(t)))
+            if t["id"] in seen:             # 重复的 id 让两档静默合成一个：display 后写覆盖前写，第二档的意图无声丢失
+                raise KwError("%s 的 tiers 第 %d 项的 id（%s）与前面的档重复：两条合成一档，改成不同的 id" % (CONFIG_NAME, i + 1, t["id"]))
+            seen.add(t["id"])
             if isinstance(t.get("match"), str):        # 写成单个 glob 也认：与 ignore_globs、登记表里的 glob 同一口径
                 t["match"] = [t["match"]]
             # match 缺了、空了都拦：这样的档永远匹配不上，入口静默全归兜底档（把 match 写成 paths 是前车之鉴）
@@ -405,11 +444,12 @@ def entry_groups(root):
 
 
 def call_depth(cfg):
-    """调用链深度（wiki.json 的 call_depth，默认 3）。手改成非数字就给一句话，别让 pages / brief 裸崩。"""
-    try:
-        return int(cfg.get("call_depth", 3))
-    except (TypeError, ValueError):
+    """调用链深度（wiki.json 的 call_depth，默认 3）。手改成不是整数（字符串、小数、true）就给一句话，
+    别让 pages / brief 裸崩，也别 int() 一转静默截断（2.9 变 2、true 变 1）。"""
+    v = cfg.get("call_depth", 3)
+    if not isinstance(v, int) or isinstance(v, bool):
         raise KwError("%s 里 call_depth 要是整数（如 3），现在是 %r" % (CONFIG_NAME, cfg.get("call_depth")))
+    return v
 
 
 # entries.json 里每个入口组、每条入口都得有的键与类型（cmd_entries 写的就是这些）。下游各命令都是直接下标取，
@@ -527,8 +567,8 @@ def gitignored(root, entry):
         s = s.strip()
         s = s[3:] if s.startswith("**/") else s
         s = s.strip("/")
-        while s.endswith("/**"):            # 结尾的 /**、/**/ 逐个剥掉
-            s = s[:-3]
+        while s.endswith("/**") or s.endswith("/*"):   # 结尾的 /**、/**/、/* 逐个剥掉（目录语义下 dir/* 与 dir/** 等价）
+            s = s[:-3] if s.endswith("/**") else s[:-2]
         return s.strip("/")
 
     p = Path(root) / ".gitignore"

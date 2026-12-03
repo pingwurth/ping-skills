@@ -52,8 +52,8 @@ def upstream(root, files, cfg, graph, names, own, cap=8, scope=None, routes=(), 
     seeds = seeds or {}
     if not names and not routes and not seeds:
         return {}, {}, {}
-    # 名字边界用索引层同款 lookaround（codegraph.py）：\b 对 $helper、#parse 这类名字左边界永远不成立
-    rx = re.compile(r"(?<![\w$])(?:%s)(?![\w$])" % "|".join(re.escape(n) for n in names)) if names else None
+    # 名字边界用索引层同款 ASCII 环视（codegraph.py）：\b 对 $helper、#parse 左边界不成立，\w 含汉字让 //调用UserService处理 失配
+    rx = re.compile(r"(?<![A-Za-z0-9_$])(?:%s)(?![A-Za-z0-9_$])" % "|".join(re.escape(n) for n in names)) if names else None
     # 占位符路由（/user/{id}、/user/:id、${…}）在前端文件里只有具体路径或拼接串，搜字面量永远搜不到：改搜第一个
     # 占位符前的静态前缀。长短混排时短串会遮蔽长串（/update 吞掉 /update-password 的调用行）：长前缀排前。
     # 右边界只给不以 / 结尾的前缀（/update 不吞 /update-password）——前缀以 / 结尾时后面跟的就是具体编号，

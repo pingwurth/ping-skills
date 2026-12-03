@@ -32,17 +32,25 @@ from utils import next_step, setup_logging
 SKILL_NAME = "design-doc-writer"
 LEDGER_VERSION = 1
 ARTIFACT_DIR = ".agent/design-doc-writer"
-LEDGER_NAME = "ledger.json"
+LEDGER_NAME = "ledger.json"  # 旧单台账兼容路径
+FEATURES_DIR = "features"    # 多特性台账目录：<ARTIFACT_DIR>/features/<slug>.json
+ACTIVE_NAME = "active"       # 当前活跃特性指针
 LOG_NAME = "dd.log"
 
-PHASES = ["intake", "analyzing", "grilling", "analysis-doc", "design-doc", "done"]
+FEATURE_RE = re.compile(r"^[A-Za-z0-9_\-一-龥]+$")
+MODES = ("full", "single")
+STAGES = ("requirements", "design")
+FRONTIER_SOFT_LIMIT = 6      # 单轮建议提问软上限（超限提示分批，不强截）
+
+PHASES = ["intake", "analyzing", "grilling", "analysis-doc", "design-grilling", "design-doc", "done"]
 # 合法阶段边（done 只能经 finish 进入，不在此表）
 PHASE_EDGES = {
     "intake": {"analyzing"},
     "analyzing": {"grilling"},
     "grilling": {"analysis-doc", "analyzing"},
-    "analysis-doc": {"design-doc", "grilling"},
-    "design-doc": {"grilling"},
+    "analysis-doc": {"design-grilling", "grilling"},
+    "design-grilling": {"design-doc", "grilling"},
+    "design-doc": {"design-grilling", "grilling"},
     "done": set(),
 }
 
@@ -84,23 +92,31 @@ SHAPE_PRESETS = {
 KB_SOURCES = [
     ("codegraph", ".codegraph", "codegraph MCP：codegraph_explore 一次拿到相关符号源码+调用路径"),
     ("repowise", ".repowise", "repowise MCP：search_codebase / get_answer / get_context"),
+    ("knowledge-wiki", "knowledge", "knowledge-wiki：读 AGENTS.md 路由，查 knowledge/entries/ 入口索引、knowledge/template/ 代码模板、knowledge/cards/ 知识卡"),
+    ("openwiki", "openwiki", "openwiki MCP 可用时 openwiki_search / openwiki_read；否则直接读 openwiki/ 下 markdown"),
     ("pwiki", ".pwiki", "pwiki：用 pwiki 技能检索（wiki.db / published wiki）；无检索入口时直接读发布目录 markdown"),
     ("wiki", ".wiki", "openwiki MCP 可用时 openwiki_search / openwiki_read；否则直接读目录内 markdown"),
     ("graphify", "graphify-out", "graphify：图查询（god nodes / query / path）"),
 ]
 
-# 规范文档探测：repo 根与 docs 根下的 .md，命中文件名特征即列为规范文档。
-# 它是通读型输入而非检索引擎——不参与 primary 评选；命名/码值以它优先于
-# references/coding-standards.md 的缺省基线（“部署手册”等运维文档不含
+# 规范文档探测：repo 根、docs 根及其非隐藏直接子目录（排除 design/adr 产出目录）下的 .md，
+# 命中文件名特征即列为规范文档。它是通读型输入而非检索引擎——不参与 primary 评选；
+# 命名/码值以它优先于 references/coding-standards.md 的缺省基线（“部署手册”等运维文档不含
 # 开发规范语素，刻意不命中）
 STANDARDS_NAME_RE = re.compile(r"规范|标准|规约|开发手册|convention|standard|style[-_]?guide", re.I)
 STANDARDS_EXACT_NAMES = {"contributing.md"}
+STANDARDS_SKIP_SUBDIRS = {"design", "adr", "adrs"}
+
+# 领域术语表探测（只读基线，不修改目标库根目录 CONTEXT.md；不参与 primary 评选）
+CONTEXT_FILENAMES = ("CONTEXT.md", "CONTEXT-MAP.md")
+CONTEXT_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+\.md)\)")
 
 MERMAID_ALLOWED = {"flowchart", "graph", "sequencediagram", "classdiagram",
                    "statediagram", "erdiagram"}  # 图型首词小写并剥 `-v2` 等版本后缀后比对
 MERMAID_ALIAS = {"graph": "flowchart"}  # 归一化报告用
-MAX_NODES = 15   # 单图复杂度 WARN 阈值（与 references/mermaid-uml.md 一致）
+MAX_NODES = 15       # 单图复杂度 WARN 阈值（与 references/mermaid-uml.md 一致）
 MAX_EDGES = 25
+MAX_CODE_LINES = 15  # 非 mermaid 代码块行数 WARN 阈值（硬约束 5：文档不堆砌代码，伪代码 ≤10 行）
 
 # 占位符禁词与配套匹配模式（按下标对齐）：词边界防误伤——
 # “等待定时”“/TODOS” 等正常文本不命中（待定/TODO/TBD/FIXME 带边界；待补充/
@@ -154,12 +170,93 @@ def artifact_dir(repo: Path) -> Path:
     return repo / ARTIFACT_DIR
 
 
-def ledger_path(repo: Path) -> Path:
+def legacy_ledger_path(repo: Path) -> Path:
     return artifact_dir(repo) / LEDGER_NAME
+
+
+def feature_ledger_path(repo: Path, feature: str) -> Path:
+    if not FEATURE_RE.fullmatch(feature):
+        raise DDError(f"--feature 非法：{feature!r}（只允许字母/数字/_/-/中文，不含空格与斜杠）",
+                      next_="换一个合法 slug 重试")
+    return artifact_dir(repo) / FEATURES_DIR / f"{feature}.json"
+
+
+def active_file_path(repo: Path) -> Path:
+    return artifact_dir(repo) / ACTIVE_NAME
+
+
+def read_active_feature(repo: Path) -> str | None:
+    p = active_file_path(repo)
+    if not p.is_file():
+        return None
+    try:
+        val = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return val or None
+
+
+def write_active_feature(repo: Path, feature: str) -> None:
+    d = artifact_dir(repo)
+    d.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(active_file_path(repo), feature + "\n")
+
+
+def _legacy_feature_name(repo: Path) -> str | None:
+    lp = legacy_ledger_path(repo)
+    if not lp.is_file():
+        return None
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8"))
+        feat = (data.get("project") or {}).get("feature")
+        return feat if isinstance(feat, str) and feat else None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def list_feature_ledgers(repo: Path) -> list[tuple[str, Path]]:
+    """列出目标库下全部特性台账 (feature_slug, path)，稳定排序（含旧 ledger.json 兼容）。"""
+    found: dict[str, Path] = {}
+    fdir = artifact_dir(repo) / FEATURES_DIR
+    if fdir.is_dir():
+        for p in sorted(fdir.iterdir()):
+            if p.is_file() and p.suffix == ".json" and FEATURE_RE.fullmatch(p.stem):
+                found[p.stem] = p
+    leg = legacy_ledger_path(repo)
+    if leg.is_file():
+        lfeat = _legacy_feature_name(repo)
+        if lfeat and lfeat not in found:
+            found[lfeat] = leg
+    return sorted(found.items(), key=lambda x: x[0])
+
+
+def ledger_path(repo: Path, feature: str | None = None) -> Path:
+    """解析目标台账路径（支持多特性隔离与旧 ledger.json 向后兼容）。"""
+    if feature is not None:
+        fp = feature_ledger_path(repo, feature)
+        if fp.is_file():
+            return fp
+        if _legacy_feature_name(repo) == feature:
+            return legacy_ledger_path(repo)
+        return fp
+    active = read_active_feature(repo)
+    if active is not None:
+        return ledger_path(repo, active)
+    leg = legacy_ledger_path(repo)
+    if leg.is_file():
+        return leg
+    existing = list_feature_ledgers(repo)
+    if len(existing) == 1:
+        return existing[0][1]
+    return leg
 
 
 def default_log_path(repo: Path) -> Path:
     return artifact_dir(repo) / LOG_NAME
+
+
+def is_single_mode(ledger: dict) -> bool:
+    return ledger.get("mode", "full") == "single"
 
 
 def validate_ledger(data: object) -> list[str]:
@@ -177,6 +274,8 @@ def validate_ledger(data: object) -> list[str]:
         errs.append(f"version 应为 {LEDGER_VERSION}，实际 {data.get('version')!r}")
     if data.get("phase") not in PHASES:
         errs.append(f"phase 非法：{data.get('phase')!r}")
+    if "mode" in data and data.get("mode") not in MODES:
+        errs.append(f"mode 非法：{data.get('mode')!r}（合法：{'|'.join(MODES)}）")
     proj = data.get("project")
     if not isinstance(proj, dict) or not isinstance(proj.get("feature"), str) or not proj.get("feature"):
         errs.append("project.feature 缺失或非非空字符串")
@@ -191,10 +290,12 @@ def validate_ledger(data: object) -> list[str]:
             for k in ("id", "title", "status"):
                 if not isinstance(q.get(k), str) or not q.get(k):
                     errs.append(f"questions[{i}].{k} 缺失")
-            if q.get("status") not in ("open", "answered", "deferred"):
+            if q.get("status") not in ("open", "answered", "deferred", "dropped"):
                 errs.append(f"questions[{i}].status 非法：{q.get('status')!r}")
             if q.get("dimension") not in DIMENSIONS:
                 errs.append(f"questions[{i}].dimension 非法：{q.get('dimension')!r}")
+            if "stage" in q and q["stage"] not in STAGES:
+                errs.append(f"questions[{i}].stage 非法：{q['stage']!r}（合法：{'|'.join(STAGES)}）")
             if "round" in q and not isinstance(q["round"], int):
                 errs.append(f"questions[{i}].round 非法：{q['round']!r}")
             deps = q.get("depends_on", [])
@@ -232,14 +333,15 @@ def validate_ledger(data: object) -> list[str]:
             or not isinstance(kb.get("openwiki_mcp"), bool)
             or not (kb.get("primary") is None or isinstance(kb.get("primary"), str))):
         errs.append("kb 非法（须含 detected 列表 / openwiki_mcp 布尔 / primary 字符串或 null）")
-    # standards_docs 可缺省（init 未填/旧台账）；存在则须为 path/source 对象列表
-    std = kb.get("standards_docs") if isinstance(kb, dict) else None
-    if std is not None and (
-            not isinstance(std, list)
-            or any(not isinstance(e, dict)
-                   or not isinstance(e.get("path"), str) or not e.get("path")
-                   or e.get("source") not in ("auto", "manual") for e in std)):
-        errs.append("kb.standards_docs 非法（须为含 path/source 的对象列表）")
+    # standards_docs / context_docs 可缺省（init 未填/旧台账）；存在则须为 path/source 对象列表
+    for kb_key in ("standards_docs", "context_docs"):
+        entries = kb.get(kb_key) if isinstance(kb, dict) else None
+        if entries is not None and (
+                not isinstance(entries, list)
+                or any(not isinstance(e, dict)
+                       or not isinstance(e.get("path"), str) or not e.get("path")
+                       or e.get("source") not in ("auto", "manual") for e in entries)):
+            errs.append(f"kb.{kb_key} 非法（须为含 path/source 的对象列表）")
     if not isinstance(data.get("adrs_dir"), str) or not data.get("adrs_dir"):
         errs.append("adrs_dir 缺失")
     hist = data.get("history")
@@ -252,13 +354,18 @@ def validate_ledger(data: object) -> list[str]:
     return errs
 
 
-def load_ledger(repo: Path) -> dict:
-    p = ledger_path(repo)
+def load_ledger(repo: Path, feature: str | None = None) -> dict:
+    p = ledger_path(repo, feature)
     if not p.is_file():
-        raise DDError(
-            f"台账不存在：{p}（先在目标库 init）",
-            next_="收集需求/知识库/代码库信息后执行 dd.py init --feature <slug>",
-        )
+        hint = (f"台账不存在：{p}（先在目标库 init）" if feature is None
+                else f"特性 {feature!r} 的台账不存在：{p}")
+        others = list_feature_ledgers(repo)
+        if others:
+            names = "、".join(f for f, _ in others)
+            nxt = f"已有特性：{names}（传 --feature <slug> 指定，或 dd.py init --feature <slug> 新建）"
+        else:
+            nxt = "收集需求/知识库/代码库信息后执行 dd.py init --feature <slug>"
+        raise DDError(hint, next_=nxt)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -271,19 +378,19 @@ def load_ledger(repo: Path) -> dict:
     return data
 
 
-def save_ledger(repo: Path, ledger: dict) -> None:
+def save_ledger(repo: Path, ledger: dict, path: Path | None = None) -> None:
     """原子写：同目录临时文件 + fsync + os.replace；失败清理临时文件。"""
     ledger["project"]["updated_at"] = now_iso()
-    d = artifact_dir(repo)
-    d.mkdir(parents=True, exist_ok=True)
-    tmp = d / f"{LEDGER_NAME}.tmp-{os.getpid()}"
+    target = path or ledger_path(repo, ledger["project"]["feature"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f"{target.name}.tmp-{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(ledger, f, ensure_ascii=False, indent=2)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, ledger_path(repo))
+        os.replace(tmp, target)
     except BaseException:
         try:
             tmp.unlink(missing_ok=True)
@@ -363,8 +470,8 @@ def next_adr_number(repo: Path, ledger: dict) -> int:
 def compute_frontier(questions: list[dict]):
     """返回 (frontier, blocked)。
 
-    frontier：status==open 且全部依赖 answered 的问题（按 round、id 排序）。
-    blocked ：open 且存在未 answered 依赖的 (问题, [未 answered 依赖])。
+    frontier：status==open 且全部依赖已决（answered 或 dropped）的问题（按 round、id 排序）。
+    blocked ：open 且存在未决（open 或 deferred）依赖的 (问题, [未决依赖])。
     """
     by_id = {q["id"]: q for q in questions}
     frontier: list[dict] = []
@@ -373,15 +480,16 @@ def compute_frontier(questions: list[dict]):
         if q["status"] != "open":
             continue
         deps = [by_id[d] for d in q.get("depends_on", []) if d in by_id]
-        if all(d["status"] == "answered" for d in deps):
+        pending = [d for d in deps if d["status"] not in ("answered", "dropped")]
+        if not pending:
             frontier.append(q)
         else:
-            blocked.append((q, [d for d in deps if d["status"] != "answered"]))
+            blocked.append((q, pending))
     return frontier, blocked
 
 
 def question_stats(ledger: dict) -> dict:
-    stats = {"total": 0, "answered": 0, "open": 0, "deferred": 0, "adr": 0}
+    stats = {"total": 0, "answered": 0, "open": 0, "deferred": 0, "dropped": 0, "adr": 0}
     for q in ledger["questions"]:
         stats["total"] += 1
         stats[q["status"]] += 1
@@ -400,29 +508,50 @@ class Item:
         self.level, self.code, self.msg, self.hint = level, code, msg, hint
 
 
-def _fence_states(lines: list[str]) -> list[bool]:
-    """逐行判定是否处于 ``` 围栏内（CommonMark 近似：闭合围栏须 ≥ 开启长度且无 info 串）。
+def _parse_fences(lines: list[str]) -> tuple[list[bool], list[tuple[str, list[str], int]], bool]:
+    """单一真相的 CommonMark 近似围栏解析器。
 
-    开/闭围栏行本身也记 True——标题、状态行等结构判定对它们一律不适用。
-    引用模板骨架（```markdown / ````markdown 围栏）中的内容不参与任何门禁判定。
+    返回 (states, blocks, unclosed)：
+    - states  : 逐行是否处于围栏内（开/闭围栏行记 True，标题/状态行等不匹配）；
+    - blocks  : 顶层围栏块列表 (lang_lower, content_lines, start_line_1based)，
+                外层围栏（如 ````markdown）内嵌套的 ```mermaid 属于外层块正文，
+                不再被误当真实图或误判围栏不配平；悬开块以已读行一并纳入；
+    - unclosed: 是否存在未闭合的顶层围栏。
     """
     states: list[bool] = []
-    marker_len = 0  # 0 = 不在围栏内；否则为开启围栏的反引号数
-    for line in lines:
+    blocks: list[tuple[str, list[str], int]] = []
+    marker_len = 0
+    cur_lang = ""
+    cur_lines: list[str] = []
+    cur_start = 0
+    for idx, line in enumerate(lines, 1):
         s = line.strip()
         m = re.match(r"^(`{3,})(.*)$", s)
         if marker_len == 0:
             if m:
                 states.append(True)
                 marker_len = len(m.group(1))
+                info = m.group(2).strip()
+                cur_lang = info.split()[0].lower() if info else ""
+                cur_lines = []
+                cur_start = idx
             else:
                 states.append(False)
         elif m and len(m.group(1)) >= marker_len and not m.group(2).strip():
             states.append(True)
+            blocks.append((cur_lang, cur_lines, cur_start))
             marker_len = 0
         else:
             states.append(True)
-    return states
+            cur_lines.append(line)
+    unclosed = marker_len > 0
+    if unclosed:
+        blocks.append((cur_lang, cur_lines, cur_start))
+    return states, blocks, unclosed
+
+
+def _fence_states(lines: list[str]) -> list[bool]:
+    return _parse_fences(lines)[0]
 
 
 def _find_status_line(lines: list[str], states: list[bool]) -> int | None:
@@ -433,34 +562,10 @@ def _find_status_line(lines: list[str], states: list[bool]) -> int | None:
     return None
 
 
-_FENCE_OPEN_RE = re.compile(r"^(`{3,})\s*(\S*)")
-
-
 def _mermaid_blocks(text: str) -> list[list[str]]:
-    """提取 mermaid 围栏块的内容行；悬开块以已读行返回。
-
-    围栏开启识别 info 串（不区分大小写、容忍 ``` 后空格），闭合须为
-    不短于开启长度的纯反引号行——```Mermaid / ``` mermaid / 四反引号
-    围栏不再被静默跳过。
-    """
-    blocks: list[list[str]] = []
-    cur: list[str] | None = None
-    marker = ""
-    for line in text.splitlines():
-        s = line.strip()
-        if cur is None:
-            m = _FENCE_OPEN_RE.match(s)
-            if m and m.group(2).lower() == "mermaid":
-                marker = m.group(1)
-                cur = []
-        elif s.startswith(marker) and re.fullmatch(r"`{3,}", s):
-            blocks.append(cur)
-            cur = None
-        else:
-            cur.append(line)
-    if cur is not None:
-        blocks.append(cur)
-    return blocks
+    """提取顶层 mermaid 围栏块的内容行（复用 _parse_fences）。"""
+    _, blocks, _ = _parse_fences(text.splitlines())
+    return [blines for lang, blines, _ in blocks if lang == "mermaid"]
 
 
 def _mermaid_type(block: list[str]) -> str | None:
@@ -529,7 +634,7 @@ def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False
         items.append(Item("FAIL", "doc-read", f"文档读取失败（须 UTF-8）：{e}"))
         return items, set()
     lines = text.splitlines()
-    states = _fence_states(lines)
+    states, blocks, unclosed = _parse_fences(lines)
 
     # ① 章节完整性（H2 精确标题，且非空；围栏内的标题不算——引用的模板骨架不是正文）
     headings = {}
@@ -538,7 +643,7 @@ def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False
             continue
         m = re.match(r"^##\s+(.+?)\s*$", line)
         if m:
-            headings[m.group(1)] = i
+            headings.setdefault(m.group(1), i)
     sec_items: list[Item] = []
     n_enabled = 0
     for s in ledger["manifest"]["sections"]:
@@ -563,33 +668,40 @@ def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False
     # 每个门都给结论：全过时发 PASS（SKILL.md 阶段 4 的逐项 PASS/FAIL/WARN）
     items.extend(sec_items or [Item("PASS", "sections-ok", f"启用章节全部齐全非空（{n_enabled} 项）")])
 
-    # ② mermaid 围栏配平
-    fences = sum(1 for l in lines if l.strip().startswith("```"))
-    if fences % 2 != 0:
+    # ② 代码围栏配平（与 _parse_fences 同口径：CommonMark 长度匹配，嵌套围栏不误报）
+    if unclosed:
         items.append(Item("FAIL", "fence-imbalance",
-                          f"代码围栏不配平（``` 共 {fences} 个）", "补齐缺失的闭合围栏"))
+                          f"存在未闭合的代码围栏（起始行 L{blocks[-1][2]}）", "补齐缺失的闭合围栏"))
     else:
-        items.append(Item("PASS", "fence-ok", f"代码围栏配平（{fences} 个 ``` 行）"))
+        items.append(Item("PASS", "fence-ok", f"代码围栏配平（{len(blocks)} 个代码块）"))
 
-    # ③④ 图类型白名单 + 复杂度
+    # ③④ 图类型白名单 + 复杂度（仅检顶层 mermaid 块）+ 非 mermaid 超长代码块 WARN（硬约束 5）
     mermaid_n = 0
     mm_items: list[Item] = []
-    for bi, block in enumerate(_mermaid_blocks(text), 1):
+    for lang, block, start_line in blocks:
+        if lang != "mermaid":
+            if len(block) > MAX_CODE_LINES:
+                items.append(Item(
+                    "WARN", "code-block-long",
+                    f"第 L{start_line} 行起的代码块（{lang or '无语言标注'}）共 {len(block)} 行，超过 {MAX_CODE_LINES} 行上限",
+                    "硬约束 5：文档不堆砌代码；接口用表格+一行签名，DB 用表结构+erDiagram，伪代码 ≤10 行",
+                ))
+            continue
         mermaid_n += 1
         t = _mermaid_type(block)
         if t is None:
-            mm_items.append(Item("FAIL", "mermaid-empty", f"第 {bi} 张 mermaid 图为空"))
+            mm_items.append(Item("FAIL", "mermaid-empty", f"第 {mermaid_n} 张 mermaid 图为空"))
             continue
         if t not in MERMAID_ALLOWED:
             mm_items.append(Item("FAIL", "mermaid-type",
-                                 f"第 {bi} 张图类型 `{t}` 不在白名单（flowchart/sequenceDiagram/classDiagram/stateDiagram/erDiagram）",
+                                 f"第 {mermaid_n} 张图类型 `{t}` 不在白名单（flowchart/sequenceDiagram/classDiagram/stateDiagram/erDiagram）",
                                  "逻辑设计不用 mindmap/gantt/pie 等，按 references/mermaid-uml.md 改型"))
             continue
         shown = MERMAID_ALIAS.get(t, t)
         nodes, edges = _complexity(block, t)
         if nodes > MAX_NODES or edges > MAX_EDGES:
             mm_items.append(Item("WARN", "mermaid-complex",
-                                 f"第 {bi} 张图（{shown}）粗估 {nodes} 节点/{edges} 边，超上限 {MAX_NODES}/{MAX_EDGES}",
+                                 f"第 {mermaid_n} 张图（{shown}）粗估 {nodes} 节点/{edges} 边，超上限 {MAX_NODES}/{MAX_EDGES}",
                                  "拆分为多张图，每图只回答一个问题"))
     items.extend(mm_items)
     if mermaid_n and not any(i.level == "FAIL" for i in mm_items):
@@ -668,14 +780,18 @@ def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False
 
 def run_checks(repo: Path, ledger: dict, which: str,
                confirm_doc: str | None = None) -> tuple[list[Item], bool]:
-    """跑门禁。which: analysis|design|all（design 含 analysis 复检——确认后
-    劣化的分析文档必须挡住 design 确认与 finish）。返回 (items, has_fail)。
+    """跑门禁。which: analysis|design|all（full 模式下 design 含 analysis 复检——确认后
+    劣化的分析文档必须挡住 design 确认与 finish；single 模式只检 design）。返回 (items, has_fail)。
 
     confirm_doc：正在 confirm 的文档键——该文档的 ⑦ 状态行检查放宽为
     「存在即可」（confirm 会强制同步），其余文档仍严格对账。
     """
     items: list[Item] = []
-    docs = ["analysis", "design"] if which in ("all", "design") else [which]
+    single = is_single_mode(ledger)
+    if single:
+        docs = ["design"]
+    else:
+        docs = ["analysis", "design"] if which in ("all", "design") else [which]
     stats = question_stats(ledger)
 
     refs_union: set[str] = set()
@@ -688,27 +804,35 @@ def run_checks(repo: Path, ledger: dict, which: str,
             if stats["open"] > 0:
                 items.append(Item("FAIL", "open-questions",
                                   f"台账还有 {stats['open']} 个 open 问题",
-                                  "frontier 清零（全部 q-answer 或 --defer）后才能确认分析文档"))
+                                  "frontier 清零（全部 q-answer / --defer / --drop）后才能确认分析文档"))
             else:
                 items.append(Item("PASS", "open-ok", "台账 open 问题已清零"))
         if dk == "design":
             prereq_ok = True
-            if ledger["docs"]["analysis"]["status"] != "confirmed":
+            if not single and ledger["docs"]["analysis"]["status"] != "confirmed":
                 items.append(Item("FAIL", "design-prereq",
                                   "分析文档尚未 confirmed",
-                                  "先 check+confirm analysis，再 phase design-doc"))
+                                  "先 check+confirm analysis，再 phase design-grilling 完成设计拷问后 phase design-doc"))
+                prereq_ok = False
+            if not single and ledger["phase"] not in ("design-doc", "done"):
+                # 堵死后门：不经 phase design-doc（防空过守卫所在）直接 confirm 设计文档
+                items.append(Item("FAIL", "design-grilling",
+                                  f"设计文档门禁要求 phase 为 design-doc（当前 {ledger['phase']}）",
+                                  "设计拷问完成并经用户确认后 dd.py phase design-doc（零新增设计问题带 --reason）"))
                 prereq_ok = False
             if stats["open"] > 0 or stats["deferred"] > 0:
                 items.append(Item("FAIL", "design-prereq",
                                   f"设计确认要求台账零 open 零 deferred（当前 open={stats['open']} deferred={stats['deferred']}）",
-                                  "延期问题要么答掉，要么裁剪进范围（更新 IN/OUT）"))
+                                  "延期问题要么答掉（q-answer），要么裁剪掉（q-answer --drop --reason）"))
                 prereq_ok = False
             if prereq_ok:
-                items.append(Item("PASS", "prereq-ok",
-                                  "前置满足：analysis 已确认、台账零 open 零 deferred"))
+                ok_msg = ("前置满足：单文档模式、台账零 open 零 deferred" if single
+                          else "前置满足：analysis 已确认、台账零 open 零 deferred")
+                items.append(Item("PASS", "prereq-ok", ok_msg))
 
     # 未被检文档的 ADR 引用并入（全局对账 c 的口径是「任何决策表」）
-    for dk in ("analysis", "design"):
+    active_doc_keys = ("design",) if single else ("analysis", "design")
+    for dk in active_doc_keys:
         if dk in docs:
             continue
         p = repo / ledger["docs"][dk]["path"]
@@ -765,9 +889,16 @@ def _detect_docs_root(repo: Path) -> str:
 
 
 def detect_standards_docs(repo: Path) -> list[str]:
-    """根目录与 docs 根下按文件名特征探测规范文档（repo 相对 posix 路径，稳定排序）。"""
+    """根目录、docs 根及 docs 下非隐藏直接子目录（排除 design/adr）中按文件名特征探测规范文档。"""
+    docs_root = repo / _detect_docs_root(repo)
+    scan_dirs: list[Path] = [repo, docs_root]
+    if docs_root.is_dir():
+        for sub in sorted(docs_root.iterdir()):
+            if (sub.is_dir() and not sub.name.startswith(".")
+                    and sub.name.lower() not in STANDARDS_SKIP_SUBDIRS):
+                scan_dirs.append(sub)
     hits: list[str] = []
-    for d in (repo, repo / _detect_docs_root(repo)):
+    for d in scan_dirs:
         if not d.is_dir():
             continue
         for p in sorted(d.iterdir()):
@@ -775,7 +906,25 @@ def detect_standards_docs(repo: Path) -> list[str]:
                 continue
             if p.name.lower() in STANDARDS_EXACT_NAMES or STANDARDS_NAME_RE.search(p.stem):
                 hits.append(p.relative_to(repo).as_posix())
-    return hits
+    return sorted(dict.fromkeys(hits))
+
+
+def detect_context_docs(repo: Path) -> list[str]:
+    """领域术语表（只读基线）：根 CONTEXT.md / CONTEXT-MAP.md，及 MAP 里指向仓库内现存 .md 的相对链接
+    （越出仓库的链接不登记——登记了就能拿它探仓库外有没有某个文件）。"""
+    hits = [name for name in CONTEXT_FILENAMES if (repo / name).is_file()]
+    context_map = repo / "CONTEXT-MAP.md"
+    if context_map.is_file():
+        try:
+            links = CONTEXT_LINK_RE.findall(context_map.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            links = []
+        for raw in links:
+            target = (repo / raw.strip()).resolve()
+            # shortcut: 链接不做百分号解码，CONTEXT-MAP 里带空格的路径写不进来时用 kb-scan --context 手动登记
+            if target.is_file() and target.is_relative_to(repo.resolve()):
+                hits.append(target.relative_to(repo.resolve()).as_posix())
+    return sorted(dict.fromkeys(hits))
 
 
 def _agent_ignored(repo: Path) -> bool:
@@ -796,57 +945,77 @@ def _agent_ignored(repo: Path) -> bool:
 
 def _brief_status(ledger: dict) -> str:
     stats = question_stats(ledger)
-    return (f"phase: {ledger['phase']}  feature: {ledger['project']['feature']}  "
+    drop_s = f" / dropped {stats['dropped']}" if stats["dropped"] else ""
+    mode_s = "  mode: single" if is_single_mode(ledger) else ""
+    doc_s = (f"文档 design={ledger['docs']['design']['status']}" if is_single_mode(ledger)
+             else f"文档 analysis={ledger['docs']['analysis']['status']} design={ledger['docs']['design']['status']}")
+    return (f"phase: {ledger['phase']}  feature: {ledger['project']['feature']}{mode_s}  "
             f"问题 {stats['total']}：answered {stats['answered']} / open {stats['open']} / "
-            f"deferred {stats['deferred']}  文档 analysis={ledger['docs']['analysis']['status']} "
-            f"design={ledger['docs']['design']['status']}")
+            f"deferred {stats['deferred']}{drop_s}  {doc_s}")
 
 
 def _print_overview(ledger: dict, stats: dict) -> None:
     """frontier 与 status 共用的台账概要头（单一实现，防两个恢复入口各说各话）。"""
-    print(f"== design-doc-writer 台账 ==  phase: {ledger['phase']}  feature: {ledger['project']['feature']}")
+    mode_s = "  mode: single" if is_single_mode(ledger) else ""
+    drop_s = f" / dropped {stats['dropped']}" if stats["dropped"] else ""
+    print(f"== design-doc-writer 台账 ==  phase: {ledger['phase']}  feature: {ledger['project']['feature']}{mode_s}")
     print(f"问题 {stats['total']}：answered {stats['answered']} / open {stats['open']} / "
-          f"deferred {stats['deferred']}   ADR 已分配 {stats['adr']}")
+          f"deferred {stats['deferred']}{drop_s}   ADR 已分配 {stats['adr']}")
 
 
 PHASE_GUIDE = {
     "intake": "输入已收集则 dd.py phase analyzing 进入分析阶段，随后 dd.py kb-scan",
     "analyzing": "dd.py kb-scan 后按 primary 知识库做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add",
-    "grilling": "dd.py frontier 取本轮问题，按 grilling 格式一轮全问（编号+推荐答案+---），用户答复后逐条 dd.py q-answer",
+    "grilling": "dd.py frontier 取本轮问题，按 grilling 格式一轮全问（建议每轮 3~6 题；编号+推荐答案+---），用户答复后 dd.py q-answer（支持 --batch）",
     "analysis-doc": "按 references/doc-templates.md 写需求分析文档（状态: Draft），dd.py check --doc analysis 迭代到 PASS，用户明确确认后 dd.py confirm --doc analysis --because \"<原话摘要>\"",
+    "design-grilling": "对照 references/question-dimensions.md 的设计拷问维度 dd.py q-add 设计问题，dd.py frontier 取本轮问题按 grilling 格式提问，用户答复后 dd.py q-answer；frontier 清零并经用户确认后 dd.py phase design-doc（零设计问题时带 --reason）",
     "design-doc": "按模板写详细设计文档（接口表格化、复杂逻辑 mermaid、TDD 用例表；命名与码值遵循 references/coding-standards.md，目标库规范优先），dd.py check --doc design 迭代到 PASS",
-    "done": "流程已完成：向用户逐文件汇报两份文档、ADR 清单与台账位置",
+    "done": "流程已完成：向用户逐文件汇报产出路径与状态（如需评审后修订请 dd.py reopen --reason \"<原因>\"）",
 }
 
 
+def _phase_guide(ledger: dict) -> str:
+    return PHASE_GUIDE[ledger["phase"]]
+
+
+def _arg_feature(args) -> str | None:
+    return getattr(args, "feature", None)
+
+
 def cmd_init(args, repo: Path) -> tuple[int, str]:
-    if not re.fullmatch(r"[A-Za-z0-9_\-一-龥]+", args.feature):
-        raise DDError(f"--feature 非法：{args.feature!r}（只允许字母/数字/_/-/中文，不含空格与斜杠）",
+    feat = _arg_feature(args)
+    if not feat:
+        raise DDError("init 须提供 --feature <slug>", next_="执行 dd.py init --feature <slug>")
+    if not FEATURE_RE.fullmatch(feat):
+        raise DDError(f"--feature 非法：{feat!r}（只允许字母/数字/_/-/中文，不含空格与斜杠）",
                       next_="换一个合法 slug 重新 init")
-    lp = ledger_path(repo)
+    lp = ledger_path(repo, feat)
     if lp.is_file():
-        ledger = load_ledger(repo)
+        ledger = load_ledger(repo, feat)
+        write_active_feature(repo, feat)
         print("== 台账已存在（恢复模式，绝不重置） ==")
         print(_brief_status(ledger))
         print(f"台账：{lp}")
-        return EXIT_OK, PHASE_GUIDE[ledger["phase"]]
+        return EXIT_OK, _phase_guide(ledger)
 
     root = _detect_docs_root(repo)
-    analysis = args.analysis_doc or f"{root}/design/{args.feature}/requirements-analysis.md"
-    design = args.design_doc or f"{root}/design/{args.feature}/design.md"
+    analysis = args.analysis_doc or f"{root}/design/{feat}/requirements-analysis.md"
+    design = args.design_doc or f"{root}/design/{feat}/design.md"
     adrs_dir = args.adrs_dir or f"{root}/adr"
+    mode = args.mode
 
     preset = SHAPE_PRESETS[args.shape]
     sections = []
     for doc, sid, title, default in MANIFEST_DEFAULTS:
-        sections.append({"doc": doc, "id": sid, "title": title,
-                         "enabled": bool(preset.get(sid, default))})
-    reason = f"shape={args.shape} 预置（可用 dd.py manifest --enable/--disable 调整）"
+        enabled = False if (mode == "single" and doc == "analysis") else bool(preset.get(sid, default))
+        sections.append({"doc": doc, "id": sid, "title": title, "enabled": enabled})
+    reason = f"shape={args.shape} mode={mode} 预置（可用 dd.py manifest --enable/--disable 调整）"
     # 台账只存会被读回的字段：时间戳/缘由走 history[]（审计一致，无只写冗余）
     ledger = {
         "version": LEDGER_VERSION,
         "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
-        "project": {"feature": args.feature, "updated_at": now_iso()},
+        "mode": mode,
+        "project": {"feature": feat, "updated_at": now_iso()},
         "phase": "intake",
         "kb": {"detected": [], "openwiki_mcp": False, "primary": None},
         "questions": [],
@@ -858,22 +1027,44 @@ def cmd_init(args, repo: Path) -> tuple[int, str]:
         "adrs_dir": adrs_dir,
         "history": [],
     }
-    add_history(ledger, "init", f"feature={args.feature} shape={args.shape}")
-    save_ledger(repo, ledger)
+    add_history(ledger, "init", f"feature={feat} shape={args.shape} mode={mode}")
+    target = feature_ledger_path(repo, feat)
+    save_ledger(repo, ledger, path=target)
+    write_active_feature(repo, feat)
 
-    print(f"== init 完成 ==  feature: {args.feature}  shape: {args.shape}")
-    print(f"分析文档（建议路径）：{analysis}")
+    print(f"== init 完成 ==  feature: {feat}  shape: {args.shape}  mode: {mode}")
+    if mode == "full":
+        print(f"分析文档（建议路径）：{analysis}")
     print(f"设计文档（建议路径）：{design}")
     print(f"ADR 目录：{adrs_dir}")
-    print(f"台账：{lp}")
+    print(f"台账：{target}")
     if not _agent_ignored(repo):
         print("提醒：.agent/ 尚未被 .gitignore 覆盖，建议添加（台账与日志不随仓库提交）")
     return EXIT_OK, ("dd.py phase analyzing 进入分析阶段，随后 dd.py kb-scan 探测知识库"
                      "（有 openwiki MCP 时加 --openwiki）")
 
 
+def _manual_entries(repo: Path, ledger: dict, kb_key: str, paths: list[str] | None, flag: str) -> list[str]:
+    """kb.<kb_key> 的手动登记项：既有手动项 + 本次 flag 新增（相对路径按目标库根解析）。"""
+    manual = [e["path"] for e in (ledger["kb"].get(kb_key) or [])
+              if e.get("source") == "manual" and e.get("path")]
+    for p in paths or []:
+        cand = Path(p)
+        if not cand.is_file():
+            cand = repo / p
+        if not cand.is_file():
+            raise DDError(f"{flag} 文件不存在：{p}（相对路径按目标库根解析）",
+                          next_="确认路径后重试（可多次传以登记多个）")
+        rp = cand.resolve()
+        rel = rp.relative_to(repo).as_posix() if rp.is_relative_to(repo) else str(p)
+        if rel not in manual:
+            manual.append(rel)
+    return manual
+
+
 def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    feat = _arg_feature(args)
+    ledger = load_ledger(repo, feat)
     detected = []
     primary = None
     for kind, dirname, guide in KB_SOURCES:
@@ -884,31 +1075,23 @@ def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
                              "usable": usable})
         if usable and primary is None:
             primary = kind
-    # 规范文档 = 自动探测 + 手动登记合并（--standards 本次新增；重扫保留既有手动项）
-    manual = [e["path"] for e in (ledger["kb"].get("standards_docs") or [])
-              if e.get("source") == "manual" and e.get("path")]
-    for p in args.standards or []:
-        cand = Path(p)
-        if not cand.is_file():
-            cand = repo / p
-        if not cand.is_file():
-            raise DDError(f"--standards 文件不存在：{p}（相对路径按目标库根解析）",
-                          next_="确认规范文档路径后重试（可多次传以登记多份）")
-        rp = cand.resolve()
-        rel = rp.relative_to(repo).as_posix() if rp.is_relative_to(repo) else str(p)
-        if rel not in manual:
-            manual.append(rel)
-    auto = detect_standards_docs(repo)
-    std_docs = ([{"path": p, "source": "auto"} for p in auto]
-                + [{"path": p, "source": "manual"} for p in manual])
+    # 规范文档 / 领域术语表 = 自动探测 + 手动登记合并（本次新增；重扫保留既有手动项）
+    std_manual = _manual_entries(repo, ledger, "standards_docs", args.standards, "--standards")
+    ctx_manual = _manual_entries(repo, ledger, "context_docs", args.context, "--context")
+    std_docs = ([{"path": p, "source": "auto"} for p in detect_standards_docs(repo)]
+                + [{"path": p, "source": "manual"} for p in std_manual])
+    ctx_docs = ([{"path": p, "source": "auto"} for p in detect_context_docs(repo)]
+                + [{"path": p, "source": "manual"} for p in ctx_manual])
     ledger["kb"] = {
         "detected": detected,
         "openwiki_mcp": bool(args.openwiki),
         "primary": primary,
         "standards_docs": std_docs,
+        "context_docs": ctx_docs,
     }
     add_history(ledger, "kb-scan", f"primary={primary} openwiki={bool(args.openwiki)}"
-                + (f" standards={len(std_docs)}" if std_docs else ""))
+                + (f" standards={len(std_docs)}" if std_docs else "")
+                + (f" context={len(ctx_docs)}" if ctx_docs else ""))
     save_ledger(repo, ledger)
 
     print("== kb-scan ==")
@@ -920,7 +1103,8 @@ def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
             if d["usable"]:
                 print(f"      检索：{guides[d['kind']]}")
     else:
-        print("  未探测到任何知识库目录（.codegraph/.repowise/.pwiki/.wiki/graphify-out）")
+        dirs = "/".join(dn for _, dn, _ in KB_SOURCES)
+        print(f"  未探测到任何知识库目录（{dirs}）")
     if args.openwiki:
         print("  [openwiki] MCP 自报可用：openwiki_search / openwiki_read")
     if std_docs:
@@ -931,11 +1115,21 @@ def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
     else:
         print("规范文档：未探测到（团队有开发规范/SQL 规约时问用户路径，"
               "dd.py kb-scan --standards <路径> 登记，可多次）")
+    if ctx_docs:
+        print(f"领域术语表（{len(ctx_docs)}）：拷问前先通读，用户用词与既有定义冲突时当场挑明；"
+              "本技能只读不改它，拍板术语落需求分析文档的术语表")
+        for e in ctx_docs:
+            print(f"  [{e['source']}] {e['path']}")
+    else:
+        print("领域术语表：未探测到 CONTEXT.md / CONTEXT-MAP.md"
+              "（目标库另有术语表时 dd.py kb-scan --context <路径> 登记，可多次）")
     print(f"primary：{primary or '（无 → 降级直接读码）'}（默认建议，可按问题性质改用任一可用源）")
     nxt = ("按 primary 做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add"
            if primary else "直接读码做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add")
     if std_docs:
         nxt += "；规范文档先通读，命名与码值按 references/coding-standards.md（规范文档优先）"
+    if ctx_docs:
+        nxt += "；术语表先通读，拷问时对照既有定义挑刺"
     return EXIT_OK, nxt
 
 
@@ -959,9 +1153,15 @@ def _add_one_question(ledger: dict, spec: dict) -> str:
     deps = list(dict.fromkeys(deps_raw))
     if qid in deps:
         raise DDError("问题不能依赖自身")
+    # stage 记问题属于哪一轮拷问（防空过守卫据此判断设计拷问是否真做过）；缺省按当前阶段推
+    stage = spec.get("stage") or ("design" if ledger["phase"] in ("design-grilling", "design-doc") else "requirements")
+    if stage not in STAGES:
+        raise DDError(f"stage 非法：{stage!r}（合法：{'|'.join(STAGES)}）",
+                      next_="修正 stage 后重试（需求拷问的问题填 requirements，设计拷问的填 design）")
     q = {
         "id": qid,
         "round": 1 + max([by_id[d]["round"] for d in deps], default=0),
+        "stage": stage,
         "dimension": dim,
         "title": spec["title"],
         "body": spec["body"],
@@ -990,13 +1190,13 @@ def _assert_acyclic(ledger: dict) -> None:
 
 
 def cmd_q_add(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
     if ledger["phase"] == "intake":
         # 指引必须可直接执行：kb-scan 不改阶段，只有 phase 命令能解锁 intake
         raise DDError("phase=intake，先完成输入收集（kb-scan 与事实调研）再提问",
                       next_="先 dd.py phase analyzing 进入分析阶段，再 dd.py kb-scan 做事实调研")
     if ledger["phase"] == "done":
-        raise DDError("phase=done 已终态", next_="流程已完成；如需修订请开启新特性")
+        raise DDError("phase=done 已终态", next_="流程已完成；如需修订请先 dd.py reopen --reason \"<原因>\"，或 init 新特性")
     auto = False
     if ledger["phase"] == "analyzing":
         ledger["phase"] = "grilling"
@@ -1007,9 +1207,9 @@ def cmd_q_add(args, repo: Path) -> tuple[int, str]:
     if args.batch:
         # 组合守卫：混传即报错，不再静默丢弃单问题参数
         if any([args.dimension, args.title, args.body, args.recommendation,
-                args.depends_on, args.facts]):
+                args.depends_on, args.facts, args.stage]):
             raise DDError("--batch 与单问题参数（--dimension/--title/--body/"
-                          "--recommendation/--depends-on/--facts）互斥",
+                          "--recommendation/--depends-on/--facts/--stage）互斥",
                           next_="批量走 questions.json；单条提问去掉 --batch")
         try:
             batch = json.loads(Path(args.batch).read_text(encoding="utf-8"))
@@ -1022,7 +1222,7 @@ def cmd_q_add(args, repo: Path) -> tuple[int, str]:
     else:
         spec = {"dimension": args.dimension, "title": args.title, "body": args.body,
                 "recommendation": args.recommendation, "depends_on": args.depends_on,
-                "facts": args.facts}
+                "facts": args.facts, "stage": args.stage}
         ids.append(_add_one_question(ledger, spec))
     _assert_acyclic(ledger)  # 整批一次（含手编台账等异常输入的兜底）
     add_history(ledger, "q-add", "、".join(ids) + (f"（共 {len(ids)} 条）" if len(ids) > 1 else ""))
@@ -1031,78 +1231,151 @@ def cmd_q_add(args, repo: Path) -> tuple[int, str]:
     return EXIT_OK, "继续 q-add 直到问题识别完毕，然后 dd.py frontier 取本轮问题"
 
 
+def _apply_one_answer(repo: Path, ledger: dict, spec: dict) -> tuple[str, str | None]:
+    """将单条答复/延期/裁剪应用到内存中的 ledger，返回 (输出摘要, 新分配 ADR 路径或 None)。"""
+    if not isinstance(spec, dict):
+        raise DDError("回答项须为 JSON 对象", next_="检查 answers.json 数组元素格式")
+    qid = spec.get("id")
+    if not isinstance(qid, str) or not qid.strip():
+        raise DDError("缺少问题 id", next_="每项须提供有效 id（如 Q001）")
+    qid = qid.strip()
+
+    answer = spec.get("answer")
+    defer = bool(spec.get("defer"))
+    drop = bool(spec.get("drop"))
+    reason = spec.get("reason")
+    adr = bool(spec.get("adr"))
+    adr_slug = spec.get("adr_slug")
+    no_adr = bool(spec.get("no_adr"))
+
+    chosen = sum(1 for x in (bool(answer), defer, drop) if x)
+    if chosen == 0:
+        raise DDError(f"{qid} 须提供 --answer <决策>、--defer --reason <原因> 或 --drop --reason <原因>")
+    if chosen > 1:
+        raise DDError(f"{qid}：--answer / --defer / --drop 三者互斥")
+    if (defer or drop) and (not isinstance(reason, str) or not reason.strip()):
+        flag = "--defer" if defer else "--drop"
+        raise DDError(f"{qid}：{flag} 须同时给 --reason")
+    if adr and not answer:
+        raise DDError(f"{qid}：--adr 只能搭配 --answer（先有决策才有 ADR）")
+    if no_adr and not answer:
+        raise DDError(f"{qid}：--no-adr 只能搭配 --answer（--defer/--drop 会自动清除 ADR 分配）")
+    if adr and no_adr:
+        raise DDError(f"{qid}：--adr 与 --no-adr 互斥")
+    if reason and not (defer or drop):
+        raise DDError(f"{qid}：--reason 仅搭配 --defer 或 --drop（作答的依据写在决策文本里）")
+    if adr_slug and not adr:
+        raise DDError(f"{qid}：--adr-slug 仅搭配 --adr")
+
+    q = q_by_id(ledger).get(qid)
+    if q is None:
+        raise DDError(f"问题不存在：{qid}", next_="dd.py status 查看台账中的问题 id")
+
+    if defer or drop:
+        target_status = "deferred" if defer else "dropped"
+        verb = "延期" if defer else "裁剪"
+        repeat = q["status"] == target_status
+        adr_cleared = bool((q.get("adr") or {}).get("needed"))
+        q["status"] = target_status
+        q["answer"] = None
+        q["answered_at"] = None
+        if adr_cleared:
+            q["adr"] = None  # 决策撤回/裁剪：ADR 分配随之清除
+        reason_s = reason.strip()
+        add_history(ledger, "q-answer",
+                    f"{qid} {verb}{'（重新' + verb + '）' if repeat else ''}：{reason_s}"
+                    + ("；清除过期 ADR 分配" if adr_cleared else ""))
+        summary = (f"{qid} → {target_status}（{reason_s}）"
+                   + ("；已清除 ADR 分配" if adr_cleared else ""))
+        return summary, None
+
+    if not isinstance(answer, str) or not answer.strip():
+        raise DDError(f"{qid}：--answer 须为非空字符串")
+    re_answer = q["status"] == "answered"
+    adr_note = ""
+    assigned_adr: str | None = None
+    if no_adr:
+        if q.get("adr"):
+            q["adr"] = None  # 决策不再需要 ADR：清除分配，防过期路径造成永久 adr-file FAIL
+            adr_note = "  已清除 ADR 分配"
+    elif adr:
+        if not isinstance(adr_slug, str) or not re.fullmatch(r"[a-z0-9\-]+", adr_slug):
+            raise DDError(f"{qid}：--adr-slug 须为小写 ascii（[a-z0-9-]）",
+                          next_="例如 async-export-job")
+        n = next_adr_number(repo, ledger)
+        adr_path = f"{ledger['adrs_dir']}/{n:04d}-{adr_slug}.md"
+        q["adr"] = {"needed": True, "path": adr_path}
+        adr_note = f"  ADR 分配：{adr_path}"
+        assigned_adr = adr_path
+    q["status"] = "answered"
+    q["answer"] = answer
+    q["answered_at"] = now_iso()
+    add_history(ledger, "q-answer",
+                f"{qid} {'重答' if re_answer else '决策'}：{answer}"
+                + (f"  adr={q['adr']['path']}" if q.get("adr") else ""))
+    summary = f"{qid} → answered（{'重答，' if re_answer else ''}{answer}）{adr_note}"
+    return summary, assigned_adr
+
+
 def cmd_q_answer(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
     if ledger["phase"] in ("intake", "analyzing"):
         raise DDError(f"phase={ledger['phase']}，问题作答发生在 grilling 及之后",
                       next_="先 q-add 识别问题进入 grilling")
     if ledger["phase"] == "done":
-        raise DDError("phase=done 已终态")
-    if not args.answer and not args.defer:
-        raise DDError("须提供 --answer <决策> 或 --defer --reason <原因>")
-    if args.answer and args.defer:
-        raise DDError("--answer 与 --defer 互斥")
-    if args.defer and not args.reason:
-        raise DDError("--defer 须同时给 --reason")
-    if args.adr and not args.answer:
-        raise DDError("--adr 只能搭配 --answer（先有决策才有 ADR）")
-    if args.adr and args.no_adr:
-        raise DDError("--adr 与 --no-adr 互斥")
-    if args.reason and not args.defer:
-        raise DDError("--reason 仅搭配 --defer（作答的依据写在决策文本里）")
-    if args.adr_slug and not args.adr:
-        raise DDError("--adr-slug 仅搭配 --adr")
+        raise DDError("phase=done 已终态",
+                      next_="如需修订请先 dd.py reopen --reason \"<原因>\"")
 
-    q = q_by_id(ledger).get(args.id)
-    if q is None:
-        raise DDError(f"问题不存在：{args.id}", next_="dd.py status 查看台账中的问题 id")
-
-    if args.defer:
-        re_defer = q["status"] == "deferred"
-        adr_cleared = bool((q.get("adr") or {}).get("needed"))
-        q["status"] = "deferred"
-        q["answer"] = None
-        q["answered_at"] = None
-        if adr_cleared:
-            q["adr"] = None  # 决策撤回待定：ADR 分配随之清除，重答时可重新分配
-        add_history(ledger, "q-answer",
-                    f"{args.id} 延期{'（重新延期）' if re_defer else ''}：{args.reason}"
-                    + ("；清除过期 ADR 分配" if adr_cleared else ""))
+    if args.batch:
+        if any([args.id, args.answer, args.defer, args.drop, args.reason,
+                args.adr, args.adr_slug, args.no_adr]):
+            raise DDError("--batch 与单问题参数（id/--answer/--defer/--drop/--reason/--adr/--adr-slug/--no-adr）互斥",
+                          next_="批量走 answers.json；单条作答去掉 --batch")
+        try:
+            batch = json.loads(Path(args.batch).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise DDError(f"--batch 文件读取失败（须 UTF-8）：{e}",
+                          next_="检查 answers.json 路径与格式（非空 JSON 对象数组）") from e
+        if not isinstance(batch, list) or not batch:
+            raise DDError("--batch 须为非空 JSON 数组", next_="检查 answers.json 格式")
+        summaries: list[str] = []
+        assigned_adrs: list[str] = []
+        for spec in batch:
+            s, ap = _apply_one_answer(repo, ledger, spec)
+            summaries.append(s)
+            if ap:
+                assigned_adrs.append(ap)
         save_ledger(repo, ledger)
-        print(f"== q-answer ==  {args.id} → deferred（{args.reason}）"
-              + ("；已清除 ADR 分配" if adr_cleared else ""))
-        return EXIT_OK, "继续 dd.py frontier；延期问题会阻塞其下游，分析文档需 [延期:Qxxx] 标注"
+        print(f"== q-answer（批量 {len(summaries)} 条）==")
+        for s in summaries:
+            print(f"  {s}")
+        if assigned_adrs:
+            return EXIT_OK, (f"立即按 references/doc-templates.md 的 ADR 模板写 {'、'.join(assigned_adrs)}（一段即可），"
+                             "再继续 dd.py frontier")
+        return EXIT_OK, "继续处理 frontier：dd.py frontier"
 
-    re_answer = q["status"] == "answered"
-    adr_note = ""
-    if args.no_adr:
-        if q.get("adr"):
-            q["adr"] = None  # 决策不再需要 ADR：清除分配，防过期路径造成永久 adr-file FAIL
-            adr_note = "  已清除 ADR 分配"
-    elif args.adr:
-        if not re.fullmatch(r"[a-z0-9\-]+", args.adr_slug or ""):
-            raise DDError("--adr-slug 须为小写 ascii（[a-z0-9-]）",
-                          next_="例如 async-export-job")
-        n = next_adr_number(repo, ledger)
-        adr_path = f"{ledger['adrs_dir']}/{n:04d}-{args.adr_slug}.md"
-        q["adr"] = {"needed": True, "path": adr_path}
-        adr_note = f"  ADR 分配：{adr_path}"
-    q["status"] = "answered"
-    q["answer"] = args.answer
-    q["answered_at"] = now_iso()
-    add_history(ledger, "q-answer",
-                f"{args.id} {'重答' if re_answer else '决策'}：{args.answer}"
-                + (f"  adr={q['adr']['path']}" if q.get("adr") else ""))
+    if not args.id:
+        raise DDError("须提供问题 id 或 --batch <answers.json>",
+                      next_="dd.py q-answer Q001 --answer \"<决策>\" 或 dd.py q-answer --batch answers.json")
+    spec = {
+        "id": args.id, "answer": args.answer, "defer": args.defer, "drop": args.drop,
+        "reason": args.reason, "adr": args.adr, "adr_slug": args.adr_slug, "no_adr": args.no_adr,
+    }
+    summary, assigned_adr = _apply_one_answer(repo, ledger, spec)
     save_ledger(repo, ledger)
-    print(f"== q-answer ==  {args.id} → answered（{'重答，' if re_answer else ''}{args.answer}）{adr_note}")
-    if args.adr:
-        return EXIT_OK, (f"立即按 references/doc-templates.md 的 ADR 模板写 {q['adr']['path']}（一段即可），"
+    print(f"== q-answer ==  {summary}")
+    if args.defer:
+        return EXIT_OK, "继续 dd.py frontier；延期问题会阻塞其下游，分析文档需 [延期:Qxxx] 标注"
+    if args.drop:
+        return EXIT_OK, "已裁剪问题（不再阻塞下游与门禁）；继续 dd.py frontier"
+    if assigned_adr:
+        return EXIT_OK, (f"立即按 references/doc-templates.md 的 ADR 模板写 {assigned_adr}（一段即可），"
                          "再继续 dd.py frontier")
     return EXIT_OK, "继续处理 frontier：dd.py frontier"
 
 
 def cmd_frontier(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
     stats = question_stats(ledger)
     frontier, blocked = compute_frontier(ledger["questions"])
     _print_overview(ledger, stats)
@@ -1112,55 +1385,101 @@ def cmd_frontier(args, repo: Path) -> tuple[int, str]:
             print(f"  {q['id']} [{q['dimension']}] {q['title']}")
             if q.get("facts"):  # q-add --facts 记录的自查事实，提问时要用
                 print(f"      事实：{q['facts']}")
+        if len(frontier) > FRONTIER_SOFT_LIMIT:
+            print(f"提示：当前可问 {len(frontier)} 题，建议每轮控制在 3~{FRONTIER_SOFT_LIMIT} 题按维度分批提问，避免一次抛题过多")
     if blocked:
         print(f"被阻塞（{len(blocked)}）：" + "、".join(
             f"{q['id']}（等 {'、'.join(d['id'] + ('延期中' if d['status'] == 'deferred' else '') for d in deps)}）"
             for q, deps in blocked))
     if frontier:
-        return EXIT_FLOW, (f"把上述 {len(frontier)} 题按 grilling 格式一轮全问（❓ {frontier[0]['id']} - **标题**: 题干 + ➡️ 推荐答案，"
-                           "题间 --- 分隔），用户答复后逐条 dd.py q-answer")
+        return EXIT_FLOW, (f"把上述 {len(frontier)} 题按 grilling 格式提问（超 {FRONTIER_SOFT_LIMIT} 题建议分批每轮 3~{FRONTIER_SOFT_LIMIT} 题；"
+                           f"❓ {frontier[0]['id']} - **标题**: 题干 + ➡️ 推荐答案，题间 --- 分隔），用户答复后 dd.py q-answer（多题可用 --batch）")
     if blocked:
         return EXIT_FLOW, ("无新问题可问但有被阻塞问题：请用户处理被延期依赖（q-answer 答掉或维持延期），"
-                           "或裁剪掉下游问题")
+                           "或裁剪掉下游问题（dd.py q-answer <QID> --drop --reason \"<原因>\"）")
     # compute_frontier 把每个 open 问题划入 frontier 或 blocked，此处必然清零
     # 阶段感知的收尾指引：给出的 phase 指令必须本身合法（PHASE_EDGES 可达）
     cur = ledger["phase"]
+    if cur == "design-grilling":
+        has_design = any(q.get("stage") == "design" for q in ledger["questions"])
+        tail = "" if has_design else "（台账里没有设计阶段问题，进入时须带 --reason \"<已逐维度核查且用户确认的摘要>\"）"
+        return EXIT_OK, ("frontier 已清零：向用户复述完整设计理解求 shared-understanding 确认，"
+                         f"确认后 dd.py phase design-doc{tail}")
+    target_doc_phase = "design-doc" if is_single_mode(ledger) else "analysis-doc"
     if cur == "grilling":
-        return EXIT_OK, ("frontier 已清零：向用户复述完整理解求 shared-understanding 确认，"
-                         "确认后 dd.py phase analysis-doc")
+        return EXIT_OK, (f"frontier 已清零：向用户复述完整理解求 shared-understanding 确认，"
+                         f"确认后 dd.py phase {target_doc_phase}")
     if cur == "analyzing":
-        return EXIT_OK, ("frontier 已清零：向用户复述完整理解求确认，随后依次 "
-                         "dd.py phase grilling、dd.py phase analysis-doc"
-                         "（analyzing 不能直达 analysis-doc，需经 grilling）")
+        return EXIT_OK, (f"frontier 已清零：向用户复述完整理解求确认，随后依次 "
+                         f"dd.py phase grilling、dd.py phase {target_doc_phase}"
+                         f"（analyzing 不能直达 {target_doc_phase}，需经 grilling）")
     return EXIT_OK, (f"frontier 已清零；当前阶段 {cur} 无需再取轮，"
                      "按 dd.py status 的 next_step 推进")
 
 
 def cmd_phase(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
     cur, tgt = ledger["phase"], args.name
+    single = is_single_mode(ledger)
     if tgt not in PHASES:
         raise DDError(f"未知阶段：{tgt!r}（合法：{'|'.join(PHASES)}）")
+    if single and tgt == "analysis-doc":
+        raise DDError("单文档模式（mode=single）无 analysis-doc 阶段",
+                      next_="直接 dd.py phase design-doc 进入详细设计编写")
+    if single and tgt == "design-grilling":
+        raise DDError("单文档模式（mode=single）无独立的设计拷问阶段",
+                      next_="设计问题在 grilling 阶段一并问完，随后 dd.py phase design-doc")
     if tgt == cur:
         print(f"== phase ==  已在 {cur}（no-op）")
-        return EXIT_OK, PHASE_GUIDE[cur]
-    if tgt not in PHASE_EDGES[cur]:
+        return EXIT_OK, _phase_guide(ledger)
+    allowed = set(PHASE_EDGES[cur])
+    if single and cur == "grilling":
+        allowed.add("design-doc")
+    if tgt not in allowed:
+        if cur == "done":
+            raise DDError(f"非法阶段转移：{cur} → {tgt}（done 为终态）",
+                          next_="如需修订已定稿文档，请执行 dd.py reopen --reason \"<原因>\"")
         raise DDError(f"非法阶段转移：{cur} → {tgt}",
-                      next_="合法边：intake→analyzing→grilling→analysis-doc→design-doc；回流边 →grilling/→analyzing；done 只经 finish")
-    if tgt == "design-doc" and ledger["docs"]["analysis"]["status"] != "confirmed":
-        raise DDError("分析文档尚未 confirmed，不能进入 design-doc",
+                      next_="合法边：intake→analyzing→grilling→analysis-doc→design-grilling→design-doc"
+                            "（单文档模式 grilling→design-doc）；回流边 →grilling/→analyzing；done 只经 finish")
+    if (tgt in ("design-grilling", "design-doc") and not single
+            and ledger["docs"]["analysis"]["status"] != "confirmed"):
+        raise DDError(f"分析文档尚未 confirmed，不能进入 {tgt}",
                       next_="先 dd.py check --doc analysis 到 PASS，用户确认后 dd.py confirm --doc analysis")
+    reason = (args.reason or "").strip()
+    if reason and not (not single and cur == "design-grilling" and tgt == "design-doc"):
+        raise DDError("--reason 仅用于 full 模式从 design-grilling 进入 design-doc（无新增设计问题时记录跳过理由）",
+                      next_="去掉 --reason 后重试")
+    if tgt == "design-doc" and not single:
+        stats = question_stats(ledger)
+        if stats["open"] > 0 or stats["deferred"] > 0:
+            raise DDError(
+                f"进入 design-doc 前须清零 open 与 deferred 问题（当前 open={stats['open']} deferred={stats['deferred']}）",
+                next_="先 dd.py frontier / q-answer 答掉或 --drop 裁剪后再进入 design-doc")
+        if any(q.get("stage") == "design" for q in ledger["questions"]):
+            if reason:  # 设计拷问已做过：不留「跳过」审计，免得台账看起来像被绕过
+                raise DDError("台账已有设计阶段问题（stage=design），设计拷问已做过，无需 --reason",
+                              next_="去掉 --reason 后重试 dd.py phase design-doc")
+        else:
+            # 防空过：设计拷问要么真问过，要么显式留痕说明为什么不用问
+            if not reason:
+                raise DDError("设计拷问没有识别出任何设计阶段问题（stage=design），不能直接进入 design-doc",
+                              next_="对照 references/question-dimensions.md 的「设计拷问」维度 dd.py q-add 设计问题；"
+                                    "确无新增设计问题时 dd.py phase design-doc --reason \"<已逐维度核查且用户确认无新增设计问题的摘要>\"")
+            add_history(ledger, "design-grilling-skip", f"reason={reason}")
     ledger["phase"] = tgt
     add_history(ledger, "phase", f"{cur}→{tgt}")
     save_ledger(repo, ledger)
     print(f"== phase ==  {cur} → {tgt}")
-    return EXIT_OK, PHASE_GUIDE[tgt]
+    return EXIT_OK, _phase_guide(ledger)
 
 
 def cmd_manifest(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
+    single = is_single_mode(ledger)
     if ledger["phase"] == "done":
-        raise DDError("phase=done 已终态，manifest 不可再改", next_="流程已完成；如需修订请开启新特性")
+        raise DDError("phase=done 已终态，manifest 不可再改",
+                      next_="如需修订请先 dd.py reopen --reason \"<原因>\"")
     if not args.enable and not args.disable:
         raise DDError("须提供 --enable <ids> 和/或 --disable <ids>", next_="例如 --enable cache,release")
     confirmed_docs = {dk for dk in ("analysis", "design") if ledger["docs"][dk]["status"] == "confirmed"}
@@ -1173,12 +1492,15 @@ def cmd_manifest(args, repo: Path) -> tuple[int, str]:
                 raise DDError(f"未知章节 id：{sid!r}（合法集合见 dd.py MANIFEST_DEFAULTS / SKILL.md 命令速查）")
             for s in ledger["manifest"]["sections"]:
                 if s["id"] == sid:
+                    if single and s["doc"] == "analysis":
+                        raise DDError(f"单文档模式无分析文档，不可调整章节 {sid}",
+                                      next_="仅调整 design 文档的章节 id")
                     if s["doc"] in confirmed_docs:
                         # 已确认文档的章节清单锁定：启用/停用都会使确认时的门禁
                         # 与文档现状脱节（停用削弱依据，启用引入未写章节）
                         raise DDError(
                             f"章节 {sid} 属于已 confirmed 的 {s['doc']} 文档，清单已锁定",
-                            next_="如确需调整：dd.py phase grilling 回流修订文档后重走确认流程")
+                            next_=f"如确需调整：先 dd.py reopen --doc {s['doc']} --reason \"<原因>\" 解除锁定后再改清单并重走确认")
                     if s["enabled"] != want:
                         s["enabled"] = want
                         changed.append(f"{sid}→{'on' if want else 'off'}")
@@ -1200,11 +1522,13 @@ def cmd_manifest(args, repo: Path) -> tuple[int, str]:
 
 
 def cmd_status(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    feat = _arg_feature(args)
+    ledger = load_ledger(repo, feat)
     stats = question_stats(ledger)
     frontier, blocked = compute_frontier(ledger["questions"])
     _print_overview(ledger, stats)
-    for dk in ("analysis", "design"):
+    doc_keys = ("design",) if is_single_mode(ledger) else ("analysis", "design")
+    for dk in doc_keys:
         d = ledger["docs"][dk]
         extra = f"  confirmed_at={d['confirmed_at']}" if d["status"] == "confirmed" else ""
         print(f"  [{dk}] {d['status']:<9} {d['path']}{extra}")
@@ -1230,17 +1554,39 @@ def cmd_status(args, repo: Path) -> tuple[int, str]:
     if std_docs:
         print("规范文档：" + "、".join(e["path"] for e in std_docs)
               + "（命名/码值以它们为准）")
+    ctx_docs = kb.get("context_docs") or []
+    if ctx_docs:
+        print("领域术语表：" + "、".join(e["path"] for e in ctx_docs)
+              + "（拷问期对照挑刺，只读不改）")
     for h in ledger["history"][-5:]:
         print(f"  · {h['at']} {h['event']} {h['detail']}")
-    print(f"台账：{ledger_path(repo)}")
-    return EXIT_OK, PHASE_GUIDE[ledger["phase"]]
+    cur_feat = ledger["project"]["feature"]
+    others = [(f, p) for f, p in list_feature_ledgers(repo) if f != cur_feat]
+    if others:
+        tags = []
+        for f, p in others:
+            try:
+                ph = json.loads(p.read_text(encoding="utf-8")).get("phase", "?")
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                ph = "损坏"
+            tags.append(f"{f}({ph})")
+        print(f"其他特性（{len(others)}）：{'、'.join(tags)}（传 --feature <slug> 切换查看/操作）")
+    print(f"台账：{ledger_path(repo, feat or cur_feat)}")
+    return EXIT_OK, _phase_guide(ledger)
 
 
 def cmd_check(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
+    single = is_single_mode(ledger)
     which = args.doc
+    if single and which == "analysis":
+        raise DDError("单文档模式（mode=single）无需求分析文档",
+                      next_="执行 dd.py check --doc design")
     if which is None:
-        which = "all" if ledger["phase"] in ("design-doc", "done") else "analysis"
+        if single:
+            which = "design"
+        else:
+            which = "all" if ledger["phase"] in ("design-doc", "done") else "analysis"
         print(f"（未指定 --doc，按 phase={ledger['phase']} 推断为 {which}）")
     items, has_fail = run_checks(repo, ledger, which)
     print(f"== check（{which}） ==")
@@ -1260,18 +1606,46 @@ def cmd_check(args, repo: Path) -> tuple[int, str]:
                      "确认后 dd.py confirm --doc design --because \"<用户确认原话摘要>\"，随后 dd.py finish")
 
 
+def _sync_doc_status_line(doc_file: Path, target_value: str, require_line: bool) -> None:
+    """原子同步文档围栏外状态行（Confirmed / Draft）；失败抛 DDError。"""
+    try:
+        raw = doc_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise DDError(f"状态行同步失败，操作中止（台账未变更）：{e}",
+                      next_="修复文档读取问题后重试") from e
+    lines = raw.splitlines()
+    idx = _find_status_line(lines, _fence_states(lines))
+    if idx is None:
+        if require_line:
+            raise DDError("门禁已过但文档中找不到围栏外状态行（门禁与同步不一致，这是 bug 请回报）")
+        return
+    want = f"状态: {target_value}"
+    if lines[idx] != want:
+        lines[idx] = want
+        try:
+            _atomic_write_text(doc_file, "\n".join(lines) + ("\n" if raw.endswith("\n") else ""))
+        except OSError as e:
+            raise DDError(f"状态行同步失败，操作中止（台账未变更）：{e}",
+                          next_="修复文档写入权限/磁盘问题后重试") from e
+
+
 def cmd_confirm(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
+    ledger = load_ledger(repo, _arg_feature(args))
+    single = is_single_mode(ledger)
     if not args.because or not args.because.strip():
         raise DDError("--because 必填（记录用户确认原话摘要，审计留痕）")
     doc = args.doc
     if doc not in ("analysis", "design"):
         raise DDError("--doc 只能是 analysis 或 design")
+    if single and doc == "analysis":
+        raise DDError("单文档模式（mode=single）无需求分析文档",
+                      next_="确认设计文档请执行 dd.py confirm --doc design --because \"<原话摘要>\"")
     if ledger["phase"] == "intake":
         raise DDError("phase=intake：访谈流程尚未开始（分析与提问轮次不可跳过）",
                       next_="dd.py phase analyzing 进入分析阶段，kb-scan + q-add 识别问题")
     if ledger["phase"] == "done":
-        raise DDError("phase=done 已终态", next_="流程已完成；如需修订请开启新特性")
+        raise DDError("phase=done 已终态",
+                      next_="流程已完成；如需修订请先 dd.py reopen --reason \"<原因>\"")
     items, has_fail = run_checks(repo, ledger, doc, confirm_doc=doc)
     if has_fail:
         print(f"== confirm（{doc}）==  门禁未过，文档保持 draft ==")
@@ -1283,23 +1657,7 @@ def cmd_confirm(args, repo: Path) -> tuple[int, str]:
     # 先同步文档状态行（围栏外逐行替换，保结构；原子写），成功后才改台账。
     # 崩溃窗口（文档已改/台账未存）由重跑 confirm 自愈：confirm 门禁对被确认
     # 文档只要求状态行存在，漂移在同步时被覆盖。同步失败 → 确认中止，台账不动。
-    doc_file = repo / d["path"]
-    try:
-        raw = doc_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        raise DDError(f"状态行同步失败，确认中止（台账未变更）：{e}",
-                      next_="修复文档读取问题后重试 dd.py confirm") from e
-    lines = raw.splitlines()
-    idx = _find_status_line(lines, _fence_states(lines))
-    if idx is None:
-        raise DDError("门禁已过但文档中找不到围栏外状态行（门禁与同步不一致，这是 bug 请回报）")
-    if lines[idx] != "状态: Confirmed":
-        lines[idx] = "状态: Confirmed"
-        try:
-            _atomic_write_text(doc_file, "\n".join(lines) + ("\n" if raw.endswith("\n") else ""))
-        except OSError as e:
-            raise DDError(f"状态行同步失败，确认中止（台账未变更）：{e}",
-                          next_="修复文档写入权限/磁盘问题后重试 dd.py confirm") from e
+    _sync_doc_status_line(repo / d["path"], "Confirmed", require_line=True)
 
     d["status"] = "confirmed"
     d["confirmed_at"] = now_iso()
@@ -1318,39 +1676,105 @@ def cmd_confirm(args, repo: Path) -> tuple[int, str]:
     save_ledger(repo, ledger)
     print(f"== confirm ==  {doc} → confirmed（because: {args.because.strip()}；状态行已同步为 Confirmed）")
     if doc == "analysis":
-        return EXIT_OK, "dd.py phase design-doc 进入详细设计编写"
+        return EXIT_OK, "dd.py phase design-grilling 进入详细设计前拷问"
     return EXIT_OK, "dd.py finish 收尾并输出交付摘要"
 
 
+def cmd_reopen(args, repo: Path) -> tuple[int, str]:
+    """显式审计重开：解除已确认文档或 done 终态的锁定，并将状态行回写为 Draft。"""
+    ledger = load_ledger(repo, _arg_feature(args))
+    single = is_single_mode(ledger)
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise DDError("--reason 必填（记录重开修订的理由，供审计）")
+    if ledger["phase"] == "intake":
+        raise DDError("phase=intake 尚未开始，无需 reopen",
+                      next_="dd.py phase analyzing 进入分析阶段")
+
+    target_doc = args.doc
+    if single and target_doc == "analysis":
+        raise DDError("单文档模式（mode=single）无需求分析文档",
+                      next_="重开设计文档请执行 dd.py reopen --doc design --reason \"<原因>\"")
+    if target_doc is None:
+        if single:
+            target_doc = "design"
+        elif ledger["docs"]["design"]["status"] == "confirmed" or ledger["phase"] == "done":
+            target_doc = "design"
+        elif ledger["docs"]["analysis"]["status"] == "confirmed":
+            target_doc = "analysis"
+        else:
+            raise DDError("当前无已确认文档且未进入终态，无需 reopen",
+                          next_="直接修改文档或 dd.py status 查看当前阶段")
+
+    if ledger["docs"][target_doc]["status"] != "confirmed" and ledger["phase"] != "done":
+        raise DDError(f"{target_doc} 当前已是 draft 且未进入终态，可直接修订",
+                      next_="直接修改文档、调整 manifest 或 dd.py phase grilling 补问")
+
+    # 保持不变量：重开 analysis 时，若 design 已 confirmed 则一并降回 draft
+    to_draft = [target_doc]
+    if target_doc == "analysis" and ledger["docs"]["design"]["status"] == "confirmed":
+        to_draft.append("design")
+
+    # 先同步文档状态行回 Draft，失败则中止且台账不动
+    for dk in to_draft:
+        p = repo / ledger["docs"][dk]["path"]
+        if p.is_file():
+            _sync_doc_status_line(p, "Draft", require_line=False)
+
+    old_phase = ledger["phase"]
+    for dk in to_draft:
+        d = ledger["docs"][dk]
+        d["status"] = "draft"
+        d["confirmed_at"] = None
+        d["because"] = None
+
+    if target_doc == "analysis":
+        if ledger["phase"] in ("design-grilling", "design-doc", "done"):
+            ledger["phase"] = "grilling"
+    else:
+        if ledger["phase"] == "done":
+            ledger["phase"] = "design-doc"
+
+    add_history(ledger, "reopen",
+                f"docs={','.join(to_draft)} phase={old_phase}→{ledger['phase']} reason={reason}")
+    save_ledger(repo, ledger)
+    print(f"== reopen ==  {'、'.join(to_draft)} → draft  phase: {old_phase} → {ledger['phase']}（reason: {reason}）")
+    return EXIT_OK, ("已解除锁定（状态行已回写为 Draft）：可调整 manifest / 补问 / 修订文档后重走 check+confirm")
+
+
 def cmd_finish(args, repo: Path) -> tuple[int, str]:
-    ledger = load_ledger(repo)
-    missing = [dk for dk in ("analysis", "design") if ledger["docs"][dk]["status"] != "confirmed"]
+    ledger = load_ledger(repo, _arg_feature(args))
+    single = is_single_mode(ledger)
+    req_docs = ("design",) if single else ("analysis", "design")
+    missing = [dk for dk in req_docs if ledger["docs"][dk]["status"] != "confirmed"]
     if missing:
-        print("== finish ==  未完成双确认：" + "、".join(missing))
+        print("== finish ==  未完成确认：" + "、".join(missing))
         return EXIT_FLOW, ("先完成 " + "、".join(missing) + " 的 check+confirm（用户明确确认后）")
     # 终态前重跑全量门禁：confirm 之后仍可能 q-add / --defer（design-doc 阶段
     # 合法），不能把 open/deferred 问题或劣化文档封进 phase=done（此后无解）
-    items, has_fail = run_checks(repo, ledger, "all")
+    items, has_fail = run_checks(repo, ledger, "design" if single else "all")
     if has_fail:
         print("== finish ==  门禁未过，未进入终态：")
         render_items(items)
+        back_phase = "grilling" if single else "design-grilling"
         return EXIT_FLOW, ("修复上述 FAIL 后重试 dd.py finish；新增/延期问题经 "
-                           "dd.py phase grilling 回流处理，答完增量更新文档")
+                           f"dd.py phase {back_phase} 回流处理，答完增量更新文档")
     if ledger["phase"] != "done":
         ledger["phase"] = "done"
         add_history(ledger, "phase", "→done（finish）")
         save_ledger(repo, ledger)
     stats = question_stats(ledger)
     print("== finish ==  交付摘要")
-    for dk in ("analysis", "design"):
+    for dk in req_docs:
         d = ledger["docs"][dk]
         print(f"  [{dk}] Confirmed  {d['path']}")
     adrs = [q["adr"]["path"] for q in ledger["questions"] if (q.get("adr") or {}).get("path")]
     for a in adrs:
         mark = "存在" if (repo / a).is_file() else "缺失！"
         print(f"  [adr] {mark}  {a}")
-    print(f"  问题 {stats['total']}：answered {stats['answered']} / deferred {stats['deferred']}")
-    print(f"  台账：{ledger_path(repo)}（在 .agent/ 下，不随仓库提交）")
+    drop_s = f" / dropped {stats['dropped']}" if stats["dropped"] else ""
+    print(f"  问题 {stats['total']}：answered {stats['answered']} / deferred {stats['deferred']}{drop_s}")
+    print(f"  台账：{ledger_path(repo, ledger['project']['feature'])}（在 .agent/ 下，不随仓库提交）")
     return EXIT_OK, "向用户逐文件汇报以上产出路径与状态，流程结束"
 
 
@@ -1361,25 +1785,30 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--repo", default=argparse.SUPPRESS, help="目标库根目录（默认 CWD）")
     common.add_argument("--log", default=argparse.SUPPRESS, help="日志文件（默认 <repo>/.agent/design-doc-writer/dd.log）")
+    common.add_argument("--feature", default=argparse.SUPPRESS, help="特性 slug（多特性隔离，默认当前活跃特性）")
 
     p = argparse.ArgumentParser(prog="dd.py", description="design-doc-writer 台账/门禁 CLI（退出码：0 完成/1 流转信号/2 异常）")
     p.add_argument("--repo", default=".", help="目标库根目录（默认 CWD；子命令前后均可传）")
     p.add_argument("--log", default=None, help="日志文件（默认 <repo>/.agent/design-doc-writer/dd.log）")
+    p.add_argument("--feature", default=None, help="特性 slug（多特性隔离，默认当前活跃特性；子命令前后均可传）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("init", parents=[common], help="建台账（已存在则恢复模式）")
-    s.add_argument("--feature", required=True, help="特性 slug（用于文档目录命名）")
+    s = sub.add_parser("init", parents=[common], help="建台账（同特性已存在则恢复模式，异特性独立隔离）")
     s.add_argument("--shape", choices=list(SHAPE_PRESETS), default="api",
                    help="项目形态，预置章节清单（默认 api）")
+    s.add_argument("--mode", choices=list(MODES), default="full",
+                   help="文档模式：full=需求分析+详细设计（默认），single=轻量单文档（仅详细设计）")
     s.add_argument("--analysis-doc", default=None, help="分析文档路径（默认 <docs>/design/<feature>/requirements-analysis.md）")
     s.add_argument("--design-doc", default=None, help="设计文档路径（默认 <docs>/design/<feature>/design.md）")
     s.add_argument("--adrs-dir", default=None, help="ADR 目录（默认 <docs>/adr）")
     s.set_defaults(func=cmd_init)
 
-    s = sub.add_parser("kb-scan", parents=[common], help="探测目标库知识库与规范文档")
+    s = sub.add_parser("kb-scan", parents=[common], help="探测目标库知识库、规范文档与领域术语表")
     s.add_argument("--openwiki", action="store_true", help="环境有 openwiki MCP 时自报")
     s.add_argument("--standards", action="append", default=None, metavar="PATH",
                    help="登记规范文档路径（可多次；相对路径按目标库根解析，重扫保留手动项）")
+    s.add_argument("--context", action="append", default=None, metavar="PATH",
+                   help="登记领域术语表路径（如 CONTEXT.md；可多次，相对路径按目标库根解析，重扫保留手动项）")
     s.set_defaults(func=cmd_kb_scan)
 
     s = sub.add_parser("q-add", parents=[common], help="追加问题（LLM 判断，脚本记账）")
@@ -1389,18 +1818,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--recommendation", default=None, help="推荐答案（每题必附）")
     s.add_argument("--depends-on", default=None, help="依赖的问题 id，逗号分隔")
     s.add_argument("--facts", default=None, help="自查所得事实（非问用户）")
+    s.add_argument("--stage", choices=list(STAGES), default=None,
+                   help="问题所属拷问阶段（requirements|design；默认按当前 phase 自动推断）")
     s.add_argument("--batch", default=None, help="批量 JSON 文件（对象数组，按依赖顺序）")
     s.set_defaults(func=cmd_q_add)
 
-    s = sub.add_parser("q-answer", parents=[common], help="记录用户决策或延期")
-    s.add_argument("id", help="问题 id（Qxxx）")
+    s = sub.add_parser("q-answer", parents=[common], help="记录用户决策、延期或裁剪（支持 --batch 批量）")
+    s.add_argument("id", nargs="?", default=None, help="问题 id（Qxxx；使用 --batch 时不传）")
     s.add_argument("--answer", default=None, help="用户决策文本")
     s.add_argument("--defer", action="store_true", help="延期该问题（清除已有 ADR 分配）")
-    s.add_argument("--reason", default=None, help="延期原因（--defer 必填）")
+    s.add_argument("--drop", action="store_true", help="裁剪该问题（移出范围，不再阻塞下游与门禁，清除已有 ADR 分配）")
+    s.add_argument("--reason", default=None, help="延期/裁剪原因（--defer / --drop 必填）")
     s.add_argument("--adr", action="store_true", help="该决策过 ADR 三重门，分配 ADR 文件路径")
     s.add_argument("--adr-slug", default=None, help="ADR 文件名 slug（小写 ascii）")
     s.add_argument("--no-adr", action="store_true",
                    help="清除该问题已有的 ADR 分配（决策不再需要 ADR；与 --adr 互斥）")
+    s.add_argument("--batch", default=None, help="批量回答 JSON 文件（对象数组，原子提交）")
     s.set_defaults(func=cmd_q_answer)
 
     s = sub.add_parser("frontier", parents=[common], help="计算本轮可问问题（exit 1=还有待办）")
@@ -1408,6 +1841,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("phase", parents=[common], help="阶段转移（合法边校验）")
     s.add_argument("name", help="目标阶段")
+    s.add_argument("--reason", default=None,
+                   help="跳过设计拷问理由（仅 full 模式 design-grilling→design-doc 且零新增设计问题时使用）")
     s.set_defaults(func=cmd_phase)
 
     s = sub.add_parser("manifest", parents=[common], help="裁剪设计文档章节清单")
@@ -1429,7 +1864,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--because", required=True, help="用户确认原话摘要（审计留痕）")
     s.set_defaults(func=cmd_confirm)
 
-    s = sub.add_parser("finish", parents=[common], help="终态：双确认校验+交付摘要")
+    s = sub.add_parser("reopen", parents=[common], help="审计重开：解除已确认文档或 done 终态锁定并回写 Draft")
+    s.add_argument("--doc", choices=("analysis", "design"), default=None,
+                   help="目标文档（默认优先重开 design，否则 analysis；重开 analysis 连锁降级已确认的 design）")
+    s.add_argument("--reason", required=True, help="重开修订理由（审计留痕）")
+    s.set_defaults(func=cmd_reopen)
+
+    s = sub.add_parser("finish", parents=[common], help="终态：确认校验+交付摘要")
     s.set_defaults(func=cmd_finish)
     return p
 
@@ -1443,9 +1884,14 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = Path(getattr(args, "repo", ".")).resolve()
     log = Path(getattr(args, "log", None) or default_log_path(repo))
+    feat = _arg_feature(args)
     # 阶段 0 只读探测：无台账的 status 不创建 .agent/ 目录树（--log 显式指定除外）
+    try:
+        probe_has_ledger = ledger_path(repo, feat).is_file()
+    except DDError:
+        probe_has_ledger = False
     probe_only = (args.cmd == "status" and getattr(args, "log", None) is None
-                  and not ledger_path(repo).is_file())
+                  and not probe_has_ledger)
 
     code: int
     nxt: str

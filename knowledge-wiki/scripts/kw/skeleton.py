@@ -9,16 +9,15 @@ from __future__ import annotations
 import copy
 import re
 
-from .roles import marks_of, record_decls
-from .scan import code_chars, decl_top, indent_of, last_closed_pair, match_brace
-from .util import CLASS_KINDS, FUNC_KINDS, file_lines
+from .roles import head_end, marks_of, record_decls
+from .scan import body_start, code_chars, decl_top, generated_member, in_file, indent_of, last_closed_pair, lex, match_brace
+from .util import CLASS_KINDS, FUNC_KINDS, VAR_KINDS, file_lines
 
 
 TOP_N = 3                                   # 每种声明最多登记几条
 
 # 声明的三类，也是输出顺序：先类型，再变量，后函数
 CATEGORIES = (("type", "类型"), ("var", "变量"), ("func", "函数"))
-VAR_KINDS = frozenset(["field", "variable", "constant", "property"])
 TYPE_KINDS = CLASS_KINDS | frozenset(["type_alias", "record", "object"])
 NAME_PH = {"type": "$TYPE_NAME$", "var": "$FIELD_NAME$", "func": "$METHOD_NAME$"}
 PH_NAME, PH_TYPE, PH_PARAMS, PH_VALUE, PH_END = "$NAME$", "$TYPE$", "$PARAMS$", "$VALUE$", "$END$"
@@ -57,6 +56,9 @@ async suspend inline open operator override external export declare readonly con
 """.split())
 
 _IDENT = re.compile(r"[A-Za-z_]\w*")
+def _kt_name(s, name, lang):
+    """Kotlin 的反引号名字（`enter-quit`）：记号与索引里的名字带不带反引号都对得上。"""
+    return lang == "kotlin" and len(s) > 2 and s[0] == s[-1] == "`" and s[1:-1] == name.strip("`")
 
 
 def comment_prefix(lang):
@@ -69,86 +71,6 @@ def _c(lang, text):
 
 
 # ---------------------------------------------------------------- 词法
-
-
-def _string_end(text, i, py):
-    """text[i] 是引号：字符串字面量结束的位置（不含）；不成其为字符串返回 i。单双引号的到行尾没闭合就算没有。"""
-    q, n = text[i], len(text)
-    if py and text.startswith(q * 3, i):
-        j = text.find(q * 3, i + 3)
-        return n if j < 0 else j + 3
-    j = i + 1
-    while j < n and text[j] != q and text[j] != "\n":
-        j += 2 if text[j] == "\\" else 1
-    return j + 1 if j < n and text[j] == q else i
-
-
-def lex(text, lang):
-    """文本 → 记号流 [(种类, 文本)]：w 空白、c 注释、s 字符串、n 数字、i 标识符、p 标点（一个字符一个）。
-
-    Python 的 # 是注释、// 是整除；Rust 的 'a 是生命周期、r"…" / r#"…"# 是原始串。
-    """
-    out, i, n = [], 0, len(text)
-    py, rs = lang == "python", lang == "rust"
-    while i < n:
-        c = text[i]
-        if c.isspace():
-            j = i + 1
-            while j < n and text[j].isspace():
-                j += 1
-            out.append(("w", text[i:j]))
-            i = j
-        elif text.startswith("//", i) and not py or (py and c == "#"):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-            out.append(("c", text[i:j]))
-            i = j
-        elif text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            out.append(("c", text[i:j]))
-            i = j
-        elif rs and re.match(r"[rb]#*\"", text[i:i + 8]):
-            h = re.match(r"[rb]#*\"", text[i:i + 8]).group(0)[1:-1]
-            j = text.find("\"" + h, i + len(h) + 2)
-            j = n if j < 0 else j + 1 + len(h)
-            out.append(("s", text[i:j]))
-            i = j
-        elif c in "\"'":
-            m = re.match(r"'[A-Za-z_]\w*(?![\w'])", text[i:]) if rs else None
-            if m:                                   # Rust 的生命周期
-                out.append(("p", "'"))
-                out.append(("i", m.group(0)[1:]))
-                i += len(m.group(0))
-                continue
-            j = _string_end(text, i, py)
-            if j <= i:                              # 落单的引号不是字符串
-                out.append(("p", c))
-                i += 1
-                continue
-            out.append(("s", text[i:j]))
-            i = j
-        elif c == "`" and not py:                   # JS 的模板串、Go 的原始串
-            j = text.find("`", i + 1)
-            j = n if j < 0 else j + 1
-            out.append(("s", text[i:j]))
-            i = j
-        elif c.isalpha() or c in "_$":
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in "_$"):
-                j += 1
-            out.append(("i", text[i:j]))
-            i = j
-        elif c.isdigit():
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in "_."):
-                j += 1
-            out.append(("n", text[i:j]))
-            i = j
-        else:
-            out.append(("p", c))
-            i += 1
-    return out
 
 
 def tokenize(text, lang):
@@ -183,12 +105,6 @@ def category(n):
     if n.kind in VAR_KINDS:
         return "var"
     return "type" if n.kind in TYPE_KINDS else None
-
-
-def _generated(lines, n):
-    """注解处理器生成的成员（Lombok 的 @Data：equals、hashCode、getter、setter）：索引给它们建了节点，
-    但源码里没有——节点只占一行，而那一行是字段或类的声明，没有参数表。只对函数节点判：单行的字段长得一样。"""
-    return n.start == n.end and 0 < n.start <= len(lines) and "(" not in lines[n.start - 1]
 
 
 _RUST_ATTRS = re.compile(r"\s*((?:#\[[^\]]*\]\s*)*)")
@@ -278,29 +194,27 @@ def _same_line_nested(lines, n, m, lang):
     return bool(mt and pair[1] < mt.start() < pair[3])
 
 
-def in_file(n, lines):
-    """节点的行范围落在文件里。没落的（伸到文件外面）是索引过期，或文件被截断、只读了前半截：登记与共识统计都不认。"""
-    return 0 < n.start <= n.end <= len(lines)
-
-
 def file_decls(root, path, graph, lang, deco=None):
-    """一个文件里能登记的声明 → ([(节点, 类别, 写法键, 是否嵌在函数里)], 注解处理器生成的成员数)。按源码顺序。
+    """一个文件里能登记的声明 → ([(节点, 类别, 写法键, 是否嵌在函数里)], 注解处理器生成的成员数)。
+    索引节点按源码顺序；record / object 是补登记的，拼在后面（role_decls 的排序键里带行号，实际输出仍有序）。
 
-    不登记：行范围伸到文件外面的（索引过期）、名字不是普通标识符的（匿名类）、嵌在函数里的变量和类型
-    （函数嵌在函数里的只是排后面；与函数同行开始的按列判，见 _same_line_nested）、Rust 内联测试模块里的。
+    不登记：行范围伸到文件外面的（索引过期）、名字不是普通标识符的（匿名类；Kotlin 的 `反引号名字` 除外）、
+    嵌在函数里的变量和类型（函数嵌在函数里的只是排后面；与函数同行开始的按列判，见 _same_line_nested）、
+    Rust 内联测试模块里的。
     deco 是 decorates_of 的结果：没有索引连接（自检的手写节点）时注解集合是空的。
     """
     lines = file_lines(root, path)
     nodes = [n for n in graph.by_file.get(path, ()) if in_file(n, lines)]
     tests = _rust_test_modules(lines) if lang == "rust" else []
-    extra = record_decls(lines, {n.name for n in nodes if n.kind in CLASS_KINDS}) if lang in ("java", "kotlin") else []
-    funcs = [n for n in nodes if n.kind in FUNC_KINDS and not _generated(lines, n)]     # 判断「嵌在函数里」只看有源码的函数
+    extra = record_decls(lines, {n.name for n in nodes if n.kind in TYPE_KINDS}, path) if lang in ("java", "kotlin") else []
+    funcs = [n for n in nodes if n.kind in FUNC_KINDS and not generated_member(lines, n)]     # 判断「嵌在函数里」只看有源码的函数
     generated, out = 0, []
     for n in nodes + extra:
         cat = category(n)
-        if cat is None or not _IDENT.fullmatch(n.name or ""):
+        nm = n.name or ""
+        if cat is None or not (_IDENT.fullmatch(nm) or _kt_name(nm, nm, lang)):
             continue
-        if cat == "func" and _generated(lines, n):
+        if cat == "func" and generated_member(lines, n):
             generated += 1
             continue
         if any(a <= n.start - 1 <= b for a, b in tests):   # 单行的测试模块首尾同行：里面的函数与它同一行
@@ -314,26 +228,6 @@ def file_decls(root, path, graph, lang, deco=None):
 
 
 # ---------------------------------------------------------------- 一条声明 → 占位符写法
-
-
-_CLOSERS = re.compile(r"^[\]\}),;\[\s]*$")      # 函数体之后只剩收括号、逗号、分号：`}, []);` 这类包在外层调用里的也算
-
-
-def _brace_body_edit(lines, node, lang):
-    """→ ("block", 开行,开列,闭行,闭列) | ("arrow", 行,列) | None（无函数体的声明）。"""
-    pair = last_closed_pair(lines, node.start, node.end, lang)
-    # 索引给的方法节点有时连带外层对象的收尾（`},`）：函数体之后只剩收括号的，函数体仍是最后闭合的那一对
-    if pair and (pair[2] == node.end - 1 or all(_CLOSERS.match(x) for x in lines[pair[2] + 1:node.end])):
-        return ("block",) + pair
-    depth = 0
-    for li, col, c in code_chars(lines, node.start - 1, node.end - 1, lang):
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == "=" and depth == 0 and lines[li][col:col + 2] == "=>":
-            return ("arrow", li, col)
-    return None
 
 
 def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=False):
@@ -419,25 +313,26 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                 struct += 1                # 名字与括号之间的 = : , ；（Kotlin 的父类列表）：之后那组括号不是参数表
             if s == "<" and named and not (depth or args or attr) and prev >= 0 and (toks[prev][0] in ("i", "q") or toks[prev][1] == ">"):
                 angle += 1                # 名字之后紧跟标识符的 < 开的是泛型：<T = string> 里的 = 与逗号都不算数
-            elif s == ">" and angle and toks[prev][1] != "=":
-                angle -= 1
+            elif s == ">" and angle and toks[prev][1] not in ("=", "-"):
+                angle -= 1                # => 与 -> 的 > 不关泛型（FnOnce(T) -> U 这类上界）
             if s in "([{":
                 depth += 1
                 if chain == 2 and s == "(":
                     args, args_d = 1, depth
                 if lang == "rust" and s == "[" and out and out[-1] in ("#", "!"):
                     attr += 1
-                if s == "(" and named and not args and (
-                        x == p_open or (mode == "var" and x in arrows)
-                        or (p_open < 0 and not had_params and depth == 1 and (mode == "func" or (params and not struct)))):
+                if s == "(" and named and not args and (x == p_open or not angle and (
+                        (mode == "var" and x in arrows)
+                        or (p_open < 0 and not had_params and depth == 1 and (mode == "func" or (params and not struct))))):
+                    # 泛型 <…> 里的括号组不是参数表（FnOnce(T) 这类上界）；箭头头 p_open 不会开在泛型里
                     skip = skip_d = 1
                     inner = False
                     had_params = True         # 参数表只收一次：Go 的多值返回 (int, error) 也是名字后的一组括号
                     out.append(s)
                     prev = x
                     continue
-                if mode == "type" and named and s == "{" and depth == 1 and not attr:
-                    out.append(s)              # 类型的成员：到 { 为止
+                if mode in ("type", "var") and named and s == "{" and depth == 1 and not attr:
+                    out.append(s)              # 类型 / 带类体枚举常量的成员：到 { 为止
                     break
             elif s in ")]}":
                 depth -= 1
@@ -475,7 +370,7 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                         out.append(PH_VALUE)    # A.B 接着上一个 $VALUE$：限定名整段只记一个
                 elif k == "q":
                     out.append(PH_TYPE)
-                elif not named and depth == 0 and s == name:
+                elif not named and depth == 0 and (s == name or _kt_name(s, name, lang)):
                     out.append(name_ph)
                     named = 1
                 elif re.fullmatch(r"[A-Z][A-Z0-9]?", s) or s in builtin or s[0].islower():
@@ -502,7 +397,7 @@ def _own_span(raw, name, lang):
     收尾：; 是自己的，算进来；, ) ] } 是别人的，不算；这一行没收尾给空串（声明续到下一行）。
     shortcut: 比较运算符两侧不留空格（a<b、x=<y）会被当成泛型、后面的逗号不当分界；声明头里不这么写，真遇到再按语言列关键字
     """
-    cs = [(col, c) for _, col, c in code_chars([raw], 0, 0, lang, hash_comment=lang == "python")]
+    cs = [(col, c) for _, col, c in code_chars([raw], 0, 0, lang)]
     word = lambda ch: ch.isalnum() or ch in "_$"
     # 紧跟在标识符、嵌套的 >、显式类型实参的 `.`（MapUtil.<String, DbType>builder()）、TS 箭头函数的 `=`（= <T,>(…)）后面的 < 开的是泛型
     generic = lambda ch: bool(ch) and (word(ch) or ch in ".=>")
@@ -535,8 +430,8 @@ def _own_span(raw, name, lang):
             marks.append((depth, col + 1))
         elif c == "<" and generic(prev):
             angle += 1
-        elif c == ">" and angle and prev != "=":
-            angle -= 1
+        elif c == ">" and angle and prev not in ("=", "-"):
+            angle -= 1                      # => 与 -> 的 > 不关泛型（Kotlin 的 <T : () -> Unit, R>）
     if not found:
         return None
     own, at, marks = min(found)
@@ -548,7 +443,7 @@ def _own_span(raw, name, lang):
         own_body = c == "}" and deps[idx] == own + 1     # 成员自己函数体的收括号（单行类里几个方法）：这一段的结尾
         if c == "<" and generic(cs[idx - 1][1]):
             angle += 1
-        elif c == ">" and angle and cs[idx - 1][1] != "=":
+        elif c == ">" and angle and cs[idx - 1][1] not in ("=", "-"):
             angle -= 1
         elif idx > at + len(name) - 1 and (own_body
                                            or (deps[idx] == own and (c == ";" or (c in ",)]}" and not (c == "," and angle))))):
@@ -586,7 +481,7 @@ def decl_text(lines, n, lang, stem):
     tail, whole = _tail(lines[n.end - 1]), "\n".join(lines[top:n.end])
     ed = None
     if cat == "func" and lang != "python":
-        ed = _brace_body_edit(lines, n, lang)
+        ed = body_start(lines, n, lang)
         if ed and ed[0] == "block":
             text = "\n".join(lines[top:ed[1]] + [lines[ed[1]][:ed[2] + 1]])
         elif ed:                                # 表达式体的箭头函数：=> 表达式
@@ -598,22 +493,14 @@ def decl_text(lines, n, lang, stem):
         else:
             text = whole
     elif cat == "func":                         # python：头到参数表收尾的冒号
-        depth, hdr = 0, None
-        for l2, col, c in code_chars(lines, n.start - 1, n.end - 1, "python", hash_comment=True):
-            if c in "([{":
-                depth += 1
-            elif c in ")]}":
-                depth -= 1
-            elif c == ":" and depth == 0:
-                hdr = (l2, col)          # 同一行后面可能就是函数体（def f(): return …）：只取到冒号
-                break
-        if hdr is None:
+        colon = body_start(lines, n, "python")  # 同一行后面可能就是函数体（def f(): return …）：只取到冒号
+        if colon is None:
             return None
-        text = "\n".join(lines[top:hdr[0]] + [lines[hdr[0]][:hdr[1] + 1]])
+        text = "\n".join(lines[top:colon[1]] + [lines[colon[1]][:colon[2] + 1]])
     else:
         text = whole
         if cat == "type" and lang != "python" and n.kind in CLASS_KINDS:
-            ed = _brace_body_edit(lines, n, lang)
+            ed = body_start(lines, n, lang)
             if ed and ed[0] == "block":
                 text = "\n".join(lines[top:ed[1]] + [lines[ed[1]][:ed[2] + 1]])
     if cat == "func":
@@ -628,14 +515,21 @@ def decl_text(lines, n, lang, stem):
     t = t.strip()
     if ed and ed[0] == "block" and not t.endswith("{"):
         return None                             # 声明头没取完整（括号没配平）：宁可不登记
+    pend = 0
+    if ed and ed[0] == "block":
+        # 箭头函数返回对象字面量 () => ({…})：签名段里没闭合的 ( 补在 } 之后；函数体之后不只剩收括号的
+        # （useCallback(…, []) 这类外层调用还带别的实参）照旧不补——那些尾字符本来就不进模板
+        after = (lines[ed[3]][ed[4] + 1:] + "\n" + "\n".join(lines[ed[3] + 1:n.end])).strip()
+        if re.fullmatch(r"[);\s]*", after):
+            pend = max(0, min(after.count(")"), t.count("(") - t.count(")")))
     if ed and ed[0] == "arrow":
         t += " => " + PH_END
     head = t + (tail if t.endswith((PH_END, PH_VALUE)) else "")
     body = None
     if ed and ed[0] == "block" and ed[1] == ed[3]:
-        head += " " + PH_END + " }"            # 体与签名在同一行
+        head += " " + PH_END + " }" + ")" * pend     # 体与签名在同一行
     elif head.endswith("{"):
-        body = [PH_END, "}"]
+        body = [PH_END, "}" + ")" * pend + (tail if cat == "var" and tail in ",;" else "")]
     elif lang == "python" and head.endswith(":"):
         body = [PH_END]
     ls = [l for l in (re.sub(r"(?<=\S)[ \t]{2,}", " ", l).rstrip() for l in head.split("\n")) if l.strip()]
@@ -655,24 +549,38 @@ def decl_text(lines, n, lang, stem):
 
 
 def parse_notes(text):
-    """NOTES.md → (生效区 {键: [行]}, 草稿区 {键: [行]})。键 = `### 路径::符号`；只有标题、没有正文的键不登记。"""
+    """NOTES.md → (生效区 {键: [行]}, 草稿区 {键: [行]})。键 = `### 路径::符号`；只有标题、没有正文的键不登记。
+    结构只有两种，都不要求前面空行——人改 NOTES.md 时漏个空行是常事：引擎自己的节头（`## 生效区` / `## 草稿区`）、
+    带 :: 的条目头（`### 路径::符号`、`### 模块::角色`）。节头被并进正文的话，草稿区的补注就进了生效区、渲染到模板上。
+    别的 # 开头的行一律是正文（粘进来的标题也是）；不带 :: 的 `###` 标题、别的二级标题只在空行（或紧跟标题）之后才算结构。
+    紧跟正文的别的二级标题往后再看一行：下一个非空行是带 :: 的条目头、别的二级节头，或者已经是文件尾，它就是漏了空行的节头
+    （旧版 NOTES 的归档一节漏了空行，归档的补注不能就这样进生效区）；后面是别的正文，它就是粘进来的标题。"""
     active, draft, section, key, bucket = {}, {}, None, None, None
-    for raw in text.split("\n"):
-        if raw.startswith("## "):
-            title = raw[3:].strip()
-            section = "active" if title.startswith("生效区") else "draft" if title.startswith("草稿区") else None
+    prev = "start"                  # 上一行是空行、结构还是正文：决定不带 :: 的 ### 与别的二级标题算不算结构
+    rows = text.split("\n")
+    for i, raw in enumerate(rows):
+        head_like = raw.startswith("#") and prev != "text"
+        title = raw[3:].strip() if raw.startswith("## ") else ""
+        is_section = title.startswith(("生效区", "草稿区"))
+        is_key = raw.startswith("### ") and (head_like or "::" in raw)
+        if title and not head_like:
+            nxt = next((r for r in rows[i + 1:] if r.strip()), "")
+            head_like = not nxt or nxt.startswith("## ") or (nxt.startswith("### ") and "::" in nxt)
+        if is_section:
+            section = "active" if title.startswith("生效区") else "draft"
             key = bucket = None
-            continue
-        if raw.startswith("### "):          # 必须排在下面的"以 # 开头就跳过"前面，否则条目全被跳掉
-            if not section:
-                continue
-            key = raw[4:].strip().strip("`")
-            bucket = (active if section == "active" else draft).setdefault(key, [])
-            continue
-        if raw.startswith("#") or not section:
-            continue
-        if bucket is not None:
+        elif is_key:
+            if section:
+                key = raw[4:].strip().strip("`")
+                bucket = (active if section == "active" else draft).setdefault(key, [])
+        elif title and head_like:                # 别的二级标题（旧版 NOTES 的其它节）：换节，之后的条目不往里记
+            section = key = bucket = None
+        elif not section:
+            pass                    # 节外（文件头的标题与说明）：不记
+        elif bucket is not None:
             bucket.append(raw.rstrip())
+        structure = is_section or is_key or bool(title and head_like)
+        prev = "blank" if not raw.strip() else "head" if structure else "text"     # 只记住真正的结构：正文里的 # 行不算
     for d in (active, draft):
         for k in list(d):
             while d[k] and not d[k][-1]:
@@ -682,11 +590,15 @@ def parse_notes(text):
     return active, draft
 
 
-def _note_of(n, notes, graph):
-    """这条声明上的补注 → (键, [行])；没有给 (None, [])。自己的键优先，其次所在类的键（写类名则对全类生效）。"""
+def _note_of(n, notes, graph, extra=()):
+    """这条声明上的补注 → (键, [行])；没有给 (None, [])。自己的键优先，其次所在类的键（写类名则对全类生效）。
+    extra：[(类型节点, 类体末行)]——record / object 不在索引里，enclosing_class 找不到，按登记出来的类体范围兜底。"""
     if n.key in notes:
         return n.key, notes[n.key]
     cls = graph.enclosing_class(n) if n.kind in FUNC_KINDS or n.kind in VAR_KINDS else None
+    if cls is None:
+        fits = [(e - t.start, t) for t, e in extra if t is not n and t.start < n.start <= e]
+        cls = min(fits, key=lambda p: p[0])[1] if fits else None       # 只比距离：距离相同（花括号不配平的两个范围有重叠）时不去比节点对象
     if cls is not None and cls.key in notes:
         return cls.key, notes[cls.key]
     return None, []
@@ -698,6 +610,13 @@ def role_decls(lines, decls, lang, graph, notes, score, stem):
     排序：与文件同名的主声明最前 → 这种写法在同类文件里出现得多（score）的在前 → 公有 / 导出的在前 → 源码顺序；
     嵌在函数里的函数排在后面。写法相同的只留第一条，每类最多 TOP_N 条。
     """
+    extra = []                     # record / object 的节点范围只到声明头的 {：按配对的 } 算出类体范围给补注兜底
+    for t, tc, _, _ in decls:
+        hit = head_end(lines, t.start - 1) if tc == "type" and t.kind in ("record", "object") else None
+        if hit and lines[hit[0]][hit[1]] == "{":      # 类体是顶层的那个 {：头部行上注解里也有花括号时（@Format({1, 2})），不能取这一行的第一个
+            close = match_brace(lines, hit[0], hit[1], len(lines) - 1, lang)
+            if close:
+                extra.append((t, close[0] + 1))
     out, used, kept = [], set(), {}
     for cat, label in CATEGORIES:
         cands = [d for d in decls if d[1] == cat]
@@ -720,7 +639,7 @@ def role_decls(lines, decls, lang, graph, notes, score, stem):
         kept[cat] = (len(picked), len(cands))
         out += ["", _c(lang, "── %s：登记 %d 条（代表文件里共 %d 个） ──" % (label, len(picked), len(cands)))]
         for n, text in picked:
-            k, note = _note_of(n, notes, graph)
+            k, note = _note_of(n, notes, graph, extra)
             if note:
                 used.add(k)
                 out += ["", _c(lang, "[补注]（%s）" % k)] + [_c(lang, t) for t in note]

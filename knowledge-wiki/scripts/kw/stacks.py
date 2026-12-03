@@ -112,6 +112,11 @@ def load_registry(only=None):
             _norm_globs(d, d["id"])
             _norm_rules(d)
             _norm_lists(d, "stacks/%s.json" % d["id"], ("imports", "languages"))
+            exts = d.get("entry_exts")
+            if not isinstance(exts, list) or not exts or not all(isinstance(e, str) and e for e in exts):
+                # 少了这个键，认出这个栈的模块里所有文件都成了「没参与」，提示语却指向「还没登记的栈」
+                raise KwError("stacks/%s.json 的 entry_exts 要是扩展名列表（如 [\".java\", \".kt\"]），现在是 %s" % (
+                    d["id"], json.dumps(exts, ensure_ascii=False)[:120]))
             n_route = 0
             for ed in d.get("entries", []) if isinstance(d.get("entries"), list) else []:
                 if isinstance(ed, dict):
@@ -357,22 +362,29 @@ def cmd_stack(args):
     # 角色：代码模板按「模块 × 角色」各出一份。这里是登记表默认角色在各模块的命中数；
     # 靠入口种类认的角色（路由文件、页面）要等有了入口索引才看得出，不在这里
     roles = old_raw.get("roles") if isinstance(old_raw.get("roles"), list) else []   # 仓库自己的角色也算进命中数；按 existing_raw 取，与落盘同一口径
-    rcfg = {"modules": mods, "roles": roles}
+    extra = old_raw.get("extra_entries") if isinstance(old_raw.get("extra_entries"), list) else []   # 仓库自己登记的入口种类：角色按 entry_kind 认时要看，与 template 读同一份
+    rcfg = {"modules": mods, "roles": roles, "extra_entries": extra}
     try:
         role_map, bad_roles = load_roles(rcfg, registry), []
     except KwError:
         # 一条坏角色不能挡住整个报告——stack 是修复的入口。逐条读：坏的点名，好的照算
-        good, bad_roles = [], []
+        good, bad_roles, first = [], [], {}
         for i, raw in enumerate(roles):
             try:
-                load_roles({"roles": [raw]}, registry)
+                load_roles({"roles": [raw], "extra_entries": extra}, registry)
             except KwError as e:
                 bad_roles.append("第 %d 条：%s" % (i + 1, e))
             else:
+                rid = raw.get("id")
+                if rid in first:         # 两条用户角色 id 相同：整表读会报错，这里留先出现的、后一条点名，不然它又把报告挡回去
+                    bad_roles.append("第 %d 条：%s 的 roles 里角色 %s 写了两遍（与第 %d 条 id 相同）：要改默认角色就只留改的那一条，"
+                                     "另一种角色换一个 id" % (i + 1, CONFIG_NAME, rid, first[rid]))
+                    continue
+                first[rid] = i + 1
                 good.append(raw)
-        rcfg = {"modules": mods, "roles": good}
+        rcfg = {"modules": mods, "roles": good, "extra_entries": extra}
         role_map = load_roles(rcfg, registry)
-    members, unroled, _, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
+    members, unroled, skipped, _ = assign_roles(root, files, rcfg, role_map, stack_exts(registry), set(files), {})
     hits = [{"module": m, "role": v["role"]["id"], "files": len(v["files"])} for (m, _), v in sorted(members.items())]
     result = {
         "kw_version": KW_VERSION,
@@ -382,6 +394,7 @@ def cmd_stack(args):
         "roles": {s["id"]: [r["id"] for r in role_map.get(s["id"], [])] for s in found},
         "role_hits": hits,
         "unroled": {m: {d: len(fs) for d, fs in sorted(ds.items())} for m, ds in sorted(unroled.items())},
+        "skipped": {m: dict(sorted(c.items())) for m, c in sorted(skipped.items())},
         "bad_roles": bad_roles,
         "generated_dirs": generated,
         "generator_output": gen_out,
@@ -410,6 +423,7 @@ def _bad_role_lines(bad_roles):
 def _report(root, files, res, registry, old_raw, user, by_stack, bad_roles):
     """空跑的确认报告（--write 只报结果，不出这份）。res 是 --json 输出的那份数据。→ 报告行"""
     found, mods, hits, unroled = res["stacks"], res["modules"], res["role_hits"], res["unroled"]
+    skipped = res.get("skipped") or {}     # 旧版的 --json 结果里没有这个键
     ts_js, no_code, rest = (res["unknown_modules"][k] for k in ("ts_js", "no_code", "rest"))
     generated, gen_out = res["generated_dirs"], res["generator_output"]
     local = [d + "/**" for d in LOCAL_INDEX_DIRS]
@@ -485,6 +499,10 @@ def _report(root, files, res, registry, old_raw, user, by_stack, bad_roles):
         out.append("    最多的几处：%s（完整列表看 kw.py template 的空跑报告）"
                    % "、".join("%s %s %d" % (m.rsplit("/", 1)[-1], "/".join(d.split("/")[-2:]) or ".", n)
                                for m, d, n in dirs[:8]))
+    if skipped:                  # 确认栈正是在这一步：语言不属于所在模块的栈的文件，不能等到 template 阶段才报
+        out.append("  没参与的文件 %d 个（语言不属于所在模块认出的栈，多半是还没登记的栈）：%s。" % (
+            sum(sum(d.values()) for d in skipped.values()),
+            "、".join("%s %d（%s）" % (m, sum(d.values()), " ".join(sorted(d))) for m, d in sorted(skipped.items()))))
     out.append("")
     out.append("待确认：")
     out.append("  1. 技术栈与模块对不对？没识别到的栈要补登记表。")

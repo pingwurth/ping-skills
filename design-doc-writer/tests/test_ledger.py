@@ -42,11 +42,13 @@ def test_init_rejects_bad_feature(dd, repo):
 
 
 def test_init_resume_never_resets(dd, repo):
+    import dd as ddmod
     dd("init", "--feature", "order-export")
-    before = (repo / ".agent" / "design-doc-writer" / "ledger.json").read_text(encoding="utf-8")
-    code, out = dd("init", "--feature", "another-feature")  # 不同 feature 也不重置
+    lp = ddmod.ledger_path(repo, "order-export")
+    before = lp.read_text(encoding="utf-8")
+    code, out = dd("init", "--feature", "order-export")  # 同 feature 重复 init 不重置
     assert code == 0
-    after = (repo / ".agent" / "design-doc-writer" / "ledger.json").read_text(encoding="utf-8")
+    after = lp.read_text(encoding="utf-8")
     assert before == after
     assert "恢复模式" in out
 
@@ -67,7 +69,8 @@ def test_status_without_ledger_exit2(dd, repo):
 
 
 def test_corrupt_ledger_exit2(dd, booted):
-    (booted / ".agent" / "design-doc-writer" / "ledger.json").write_text("{oops", encoding="utf-8")
+    import dd as ddmod
+    ddmod.ledger_path(booted).write_text("{oops", encoding="utf-8")
     code, out = dd("status")
     assert code == 2
     assert "损坏" in out
@@ -93,7 +96,7 @@ def test_atomic_write_survives_serialize_error(booted, monkeypatch):
     """序列化抛异常时原文件完好、无 .tmp 残留。"""
     import dd as ddmod  # noqa: N813 — scripts/dd.py
 
-    lp = booted / ".agent" / "design-doc-writer" / "ledger.json"
+    lp = ddmod.ledger_path(booted)
     before = lp.read_text(encoding="utf-8")
     ledger = ddmod.load_ledger(booted)
     ledger["phase"] = "analyzing"
@@ -105,7 +108,7 @@ def test_atomic_write_survives_serialize_error(booted, monkeypatch):
     with pytest.raises(RuntimeError):
         ddmod.save_ledger(booted, ledger)
     assert lp.read_text(encoding="utf-8") == before
-    assert not list((lp.parent).glob("ledger.json.tmp-*"))
+    assert not list((lp.parent).glob(f"{lp.name}.tmp-*"))
 
 
 def test_imports_are_stdlib_only():

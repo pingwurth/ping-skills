@@ -1,7 +1,7 @@
 """CLI 契约：退出码 / next_step 末行 / --log / kb-scan / 全局参数位置。"""
 from __future__ import annotations
 
-from conftest import make_analysis, make_design, read_ledger, write_doc
+from conftest import enter_design_doc, make_analysis, make_design, read_ledger, write_doc
 
 
 def test_every_subcommand_prints_next_step_last_line(dd, grilling, tmp_path):
@@ -30,7 +30,7 @@ def test_every_subcommand_prints_next_step_last_line(dd, grilling, tmp_path):
         code, out = dd(*step)
         assert code == 0, (step, out)
         assert out.rstrip().splitlines()[-1].startswith("next_step: ")
-    dd("phase", "design-doc")
+    enter_design_doc(dd)  # design-grilling → design-doc（零新增设计问题，--reason 留痕）
     write_doc(grilling, make_design(), analysis=False)
     for step in (("check", "--doc", "design"),
                  ("confirm", "--doc", "design", "--because", "ok"),

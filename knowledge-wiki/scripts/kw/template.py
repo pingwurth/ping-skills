@@ -90,7 +90,7 @@ def scan_file(root, path, graph, deco, cache):
                 big = os.path.getsize(os.path.join(root, path)) > READ_CAP
             except OSError:          # 文件读不了（工作区里删了、没权限）：read_text 当它是空的，这里也不把它算成超上限
                 big = False
-            out = [n.key for n in graph.by_file.get(path, ()) if not in_file(n, lines)]
+            out = list(dict.fromkeys(n.key for n in graph.by_file.get(path, ()) if not in_file(n, lines)))
             cache[path] = file_decls(root, path, graph, lang, deco) + (([], out) if big else (out, []))
     return cache[path]
 
@@ -131,7 +131,7 @@ def build_template(root, files, cfg, graph, groups, registry):
         root_as = "_" + root_as
     for (module, rid), m in sorted(members.items()):
         role, fs = m["role"], m["files"]
-        rep = pick_representative(root, fs, graph)
+        rep = pick_representative(root, fs, graph, deco)
         lang, lines = lang_of(rep), file_lines(root, rep)
         key, fset = "%s::%s" % (module, rid), set(fs)
         decls = scan_file(root, rep, graph, deco, cache)[0]

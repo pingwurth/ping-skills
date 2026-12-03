@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 
-from conftest import make_analysis, make_design, read_ledger, write_doc
+from conftest import enter_design_doc, make_analysis, make_design, read_ledger, write_doc
 
 
 def answer_all(dd, *answers):
@@ -116,7 +116,7 @@ def test_a6_design_check_rechecks_degraded_analysis(dd, grilling):
     answer_all(dd, ("Q001", "x"), ("Q002", "y"))
     write_doc(grilling, make_analysis())
     assert dd("confirm", "--doc", "analysis", "--because", "ok")[0] == 0
-    assert dd("phase", "design-doc")[0] == 0
+    enter_design_doc(dd)
     # 确认后劣化：删「术语表」标题 + 残留未决标记（阶段 3 允许的增量编辑路径）
     degraded = make_analysis().replace("## 术语表\n\n内容：术语表的实质内容。", "## 其他\n\nx")
     degraded = degraded.replace("内容：术语表的实质内容。", "")
@@ -134,7 +134,7 @@ def test_a7_manifest_locked_after_done_and_confirmed_doc(dd, grilling):
     answer_all(dd, ("Q001", "x"), ("Q002", "y"))
     write_doc(grilling, make_analysis())
     assert dd("confirm", "--doc", "analysis", "--because", "ok")[0] == 0
-    assert dd("phase", "design-doc")[0] == 0
+    enter_design_doc(dd)
     # analysis 已 confirmed：其章节清单锁定（停用=削弱依据，启用=引入未写章节）
     assert dd("manifest", "--disable", "glossary", "--reason", "裁")[0] == 2
     assert dd("manifest", "--enable", "background", "--reason", "加")[0] == 2
@@ -153,7 +153,7 @@ def test_a8_finish_reruns_checks_blocks_deferred_trapped_in_done(dd, grilling):
     answer_all(dd, ("Q001", "x"), ("Q002", "y"))
     write_doc(grilling, make_analysis())
     assert dd("confirm", "--doc", "analysis", "--because", "ok")[0] == 0
-    assert dd("phase", "design-doc")[0] == 0
+    enter_design_doc(dd)
     write_doc(grilling, make_design(), analysis=False)
     assert dd("confirm", "--doc", "design", "--because", "ok")[0] == 0
     # confirm 之后 design-doc 阶段仍可 q-add/--defer → finish 必须拦下

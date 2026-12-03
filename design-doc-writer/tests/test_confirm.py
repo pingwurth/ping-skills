@@ -1,7 +1,7 @@
 """confirm：门禁前置 / Draft→Confirmed / 状态行同步 / 双确认链。"""
 from __future__ import annotations
 
-from conftest import make_analysis, make_design, read_ledger, write_doc
+from conftest import enter_design_doc, make_analysis, make_design, read_ledger, write_doc
 
 
 def test_confirm_rejected_when_gate_fails(dd, grilling):
@@ -45,7 +45,7 @@ def test_full_chain_confirm_design_then_finish(dd, grilling):
     assert dd("q-answer", "Q002", "--answer", "异步")[0] == 0
     write_doc(grilling, make_analysis())
     assert dd("confirm", "--doc", "analysis", "--because", "a1")[0] == 0
-    assert dd("phase", "design-doc")[0] == 0
+    enter_design_doc(dd)
     write_doc(grilling, make_design(), analysis=False)
     assert dd("confirm", "--doc", "design", "--because", "d1")[0] == 0
     code, out = dd("finish")
