@@ -94,7 +94,7 @@ def test_missing_fields_exit2(dd, booted):
 
 def test_atomic_write_survives_serialize_error(booted, monkeypatch):
     """序列化抛异常时原文件完好、无 .tmp 残留。"""
-    import dd as ddmod  # noqa: N813 — scripts/dd.py
+    import dd.ledger as ddmod  # save_ledger 与它的 json 落盘都在台账层
 
     lp = ddmod.ledger_path(booted)
     before = lp.read_text(encoding="utf-8")
@@ -112,16 +112,19 @@ def test_atomic_write_survives_serialize_error(booted, monkeypatch):
 
 
 def test_imports_are_stdlib_only():
-    """纯 stdlib 约束：AST 解析 dd.py 与 utils.py 的顶层 import，全部落在 stdlib。
+    """纯 stdlib 约束：AST 解析入口、dd/ 包各模块与 utils.py 的顶层 import，全部落在 stdlib。
 
     utils 是本技能 scripts/ 下的兄弟模块（镜像 sensors-analyze 的同名助手面），
-    属白名单；第三方依赖一律不引入。
+    dd 是引擎自己的包；两者属白名单，第三方依赖一律不引入。
     """
     import ast
 
     import dd as ddmod  # noqa: N813
-    local = {"utils"}
-    for mod_file in (Path(ddmod.__file__), Path(ddmod.__file__).parent / "utils.py"):
+    pkg = Path(ddmod.__file__).parent
+    local = {"utils", "dd"}
+    files = [pkg.parent / "dd.py", pkg.parent / "utils.py", *sorted(pkg.glob("*.py"))]
+    assert len(files) >= 6  # 入口 + utils + 包里至少 4 个模块
+    for mod_file in files:
         src = mod_file.read_text(encoding="utf-8")
         mods: set[str] = set()
         for node in ast.walk(ast.parse(src)):
@@ -131,3 +134,14 @@ def test_imports_are_stdlib_only():
                 mods.add(node.module.split(".")[0])
         nonstd = {m for m in mods if m not in set(sys.stdlib_module_names)} - local
         assert not nonstd, f"{mod_file.name} 非 stdlib 依赖：{nonstd}"
+
+
+def test_engine_is_split_into_package_behind_thin_entry():
+    """引擎按职责拆在 dd/ 包里，入口 dd.py 只负责导入与退出码透传；单个模块别再长回单文件。"""
+    import dd as ddmod
+
+    pkg = Path(ddmod.__file__).parent
+    entry = (pkg.parent / "dd.py").read_text(encoding="utf-8")
+    assert "def cmd_" not in entry and len(entry.splitlines()) < 40
+    sizes = {f.name: len(f.read_text(encoding="utf-8").splitlines()) for f in pkg.glob("*.py")}
+    assert max(sizes.values()) <= 700, sizes

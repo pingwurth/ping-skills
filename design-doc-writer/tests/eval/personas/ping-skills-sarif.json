@@ -1,0 +1,4 @@
+[
+  {"match": "邮件", "answer": "不做邮件"},
+  {"match": "IDE|插件", "answer": "本期只管 CI 上传，IDE 不做"}
+]

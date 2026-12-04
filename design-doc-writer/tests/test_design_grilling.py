@@ -17,7 +17,7 @@ def _confirm_analysis(dd, grilling):
     write_doc(grilling, make_analysis())
     code, out = dd("confirm", "--doc", "analysis", "--because", "ok")
     assert code == 0, out
-    assert "phase design-grilling" in out  # next_step 指向设计拷问，不再直奔 design-doc
+    assert "已进入 design-grilling" in out and read_ledger(grilling)["phase"] == "design-grilling"  # 确认后自动进入设计拷问，不再直奔 design-doc
 
 
 # ---------- 1. 设计拷问：stage 自动归属 + 正常放行 ----------
@@ -228,11 +228,13 @@ def test_ledger_context_docs_and_stage_are_validated(dd, grilling):
 
 def test_contract_docs_wire_design_grilling_and_domain_modeling():
     skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("design-grilling", "--context", "--stage requirements|design",
-               "phase design-doc --reason", "动态扩树", "领域建模四动作", "只读不改目标库"):
+    for kw in ("design-grilling", "--context", "phase design-doc --reason",
+               "动态扩树", "领域建模四动作", "只读不改目标库"):
         assert kw in skill, f"SKILL.md 缺 {kw}"
-    m = re.search(r"dd\.py phase <([^>]+)>", skill)
-    assert m and m.group(1).split("|") == ddmod.PHASES, "SKILL.md 阶段枚举与 dd.py PHASES 漂移"
+    cli = (SKILL_ROOT / "references" / "cli.md").read_text(encoding="utf-8")   # 参数速查在 cli.md
+    assert "--stage requirements|design" in cli
+    m = re.search(r"dd\.py phase <([^>]+)>", cli)
+    assert m and m.group(1).split("|") == ddmod.PHASES, "cli.md 阶段枚举与 dd.py PHASES 漂移"
     dims = (SKILL_ROOT / "references" / "question-dimensions.md").read_text(encoding="utf-8")
     for kw in ("设计拷问", "domain-modeling", "对照术语表挑刺", "收紧模糊词",
                "具象场景压测", "代码现实交叉核对", "静态问卷"):

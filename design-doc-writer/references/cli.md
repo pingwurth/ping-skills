@@ -1,0 +1,57 @@
+# 命令行参考（`scripts/dd.py`）
+
+SKILL.md 只留流程与纪律；全部子命令、参数和机器可读输出都在这里。每个子命令跑完，stdout 末行的 `next_step` 就是下一条该执行的命令，所以通常不需要背参数。
+
+## 子命令速查
+
+```bash
+dd.py init --feature <slug> [--shape web|api|backend|library] [--mode full|single] [--analysis-doc p] [--design-doc p] [--adrs-dir p]
+dd.py kb-scan [--openwiki] [--standards <路径>] [--context <路径>]
+dd.py q-add --dimension <d> --title <t> --body <b> --recommendation <r> [--depends-on Q001] [--facts <t>] [--stage requirements|design] [--batch questions.json]
+dd.py q-answer <QID> --answer "<决策>" [--adr --adr-slug <ascii>|--no-adr] | <QID> --defer --reason "<原因>" | <QID> --drop --reason "<原因>" | --batch answers.json
+dd.py frontier                       # 单独查看用：exit 1 = 还有待办；拷问阶段 q-add / q-answer 已自带 frontier
+dd.py phase <intake|analyzing|grilling|analysis-doc|design-grilling|design-doc|done> [--reason "<无新增设计问题理由>"]
+dd.py manifest --enable ui,cache --reason "<t>" | --disable release --reason "<t>"   # --reason 每次必填
+dd.py status                         # 中断恢复入口（多特性时列出其他特性）
+dd.py check [--doc analysis|design|all] [--json]
+dd.py confirm --doc <analysis|design> --because "<用户确认原话摘要>"
+dd.py reopen [--doc analysis|design] --reason "<原因>"   # 审计重开已确认文档或 done 终态
+dd.py finish
+# 全局参数：--repo <path>（默认 CWD）、--feature <slug>（默认当前活跃特性）、--log <path>；子命令前后均可传
+```
+
+- `init`：建台账；同特性已存在则进入恢复模式绝不重置；文档路径须在目标库内且为 `.md`。
+- `kb-scan`：探测知识库、规范文档、术语表；`--standards` / `--context` 登记的路径相对目标库根解析，重扫保留手动项。
+- `q-add`：`--batch` 接文件路径或 `-`（stdin）；批次条目带 `id` 表示修订该 open 问题（编号不变）。
+- `q-answer`：`--answer` / `--defer --reason` / `--drop --reason` 三选一；`--adr --adr-slug` 分配 ADR（重答沿用原编号）；`--no-adr` 清除分配。
+- `frontier`：拷问阶段 `q-add` / `q-answer` 已自带一行 frontier，一般只在单独查看时用。
+- `phase`：`--reason` 只用于 full 模式 `design-grilling → design-doc` 且零新增设计问题时；已有设计问题时再传会被拒。
+- `manifest`：`--reason` 每次必填；已 confirmed 文档的章节清单锁定，要改先 `reopen`。
+- `check` / `confirm`：`confirm` 自带门禁（FAIL 逐项打印），复核修订稿时不必先跑 `check`。`confirm --doc analysis` 成功后直接进入设计拷问（design-grilling）；从设计阶段 `reopen` 回来的则回到原阶段。
+- `q-add` / `q-answer`：拷问阶段收尾会自带一行 frontier 与下一步，一般不必再单独跑 `frontier`。
+- `reopen`：省略 `--doc` 时优先重开 design，否则 analysis；重开 analysis 连锁降级已确认的 design；从设计阶段重开的，analysis 重新 confirm 后自动回到原阶段。
+
+## 退出码（全部子命令一致）
+
+
+| 退出码 | 含义 | 处置 |
+|---|---|---|
+| 0 | 完成 / 门禁全 PASS | 按 next_step 推进 |
+| 1 | **正常流转信号，非失败**（frontier 有待办 / check 有 FAIL / confirm 被拒 / finish 未双确认） | 按 next_step 修复后重试 |
+| 2 | 执行异常（参数错 / 台账缺失或损坏 / 非法状态流转 / IO 错误） | 读错误信息修正；台账问题只能用子命令修复 |
+
+
+## 机器可读输出（`--json`）
+
+任何子命令加 `--json`，stdout 就是一个 JSON 对象，人类可读文本不再直接打印：
+
+| 字段 | 说明 |
+|---|---|
+| `cmd` / `exit` | 子命令名与退出码（含义同上表） |
+| `next_step` | 下一步指令（与不带 `--json` 时末行相同） |
+| `human` | 人类可读摘要原文 |
+| `feature` / `phase` / `mode` / `docs` / `questions` | 台账快照；台账读不了（不存在、损坏）时省略 |
+| `frontier` / `blocked` | 最近一次 frontier 计算：可问问题与被阻塞问题（等谁） |
+| `items` | 最近一次门禁结果：每项 `level`（PASS / FAIL / WARN）、`code`、`doc`（analysis / design / null）、`msg`、`hint` |
+
+记录在案的例外：**argparse 参数错误**（拼错 flag / 缺失必填参数）发生在 `--json` 生效前——usage 打印到 stderr、stdout 为空、exit 2，不会有信封。

@@ -1,12 +1,18 @@
-"""模板一致性：references/doc-templates.md 的 H2 与 dd.py MANIFEST_DEFAULTS 同文，防漂移。"""
+"""模板一致性：references/doc-templates.md 的 H2 与 dd.py MANIFEST_DEFAULTS 同文，防漂移；
+骨架与完整范例（references/example.md）原样过得了自己的门禁。"""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
+import pytest
+
 import dd as ddmod
+from conftest import write_doc
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "references" / "doc-templates.md"
+EXAMPLE = TEMPLATES.parent / "example.md"
 
 _SKELETON_RE = re.compile(r"^````markdown\n(.*?)^````$\n", re.M | re.S)
 _H2_RE = re.compile(r"^##\s+(.+?)\s*$")
@@ -77,9 +83,101 @@ def test_dimensions_enumeration_stable():
 def test_placeholder_words_absent_in_templates():
     """模板自身不含占位符禁词（避免 LLM 照抄进文档触发门禁）。
 
-    例外 `……`：模板骨架刻意用省略号标记「落笔时必须替换」的位置——
-    门禁同样禁 `……`（doc-templates.md 的承诺由此兑现），照抄会被 FAIL。
+    例外是骨架刻意留的「落笔时必须替换」位：`……`、H1 的 `<特性名>`、H3 的 `<子域 N：…>`——
+    门禁同样禁它们（doc-templates.md 的承诺由此兑现），照抄会被 FAIL。
     """
     text = TEMPLATES.read_text(encoding="utf-8")
-    hits = [p for p in ddmod.PLACEHOLDERS if p != "……" and p in text]
+    deliberate = ("……", "<特性名>", "<子域 N")
+    hits = [p for p in ddmod.PLACEHOLDERS if p not in deliberate and p in text]
     assert not hits, f"模板含占位符禁词，会被照抄：{hits}"
+    for p in deliberate:
+        assert p.rstrip(" N") in text, f"骨架应保留刻意占位 {p}"
+
+
+def _boot_single_with_adr(dd, shape: str = "api") -> None:
+    """single 模式进到 design-doc：Q001 挂 ADR-0001，Q002 是设计问题（骨架索引里的两行）。"""
+    assert dd("init", "--feature", "tpl", "--shape", shape, "--mode", "single")[0] == 0
+    assert dd("phase", "analyzing")[0] == 0
+    assert dd("q-add", "--dimension", "scope", "--title", "范围？", "--body", "b",
+              "--recommendation", "最小")[0] == 0
+    assert dd("q-add", "--dimension", "data-model", "--title", "独立建表？", "--body", "b",
+              "--recommendation", "独立", "--stage", "design")[0] == 0
+    assert dd("q-answer", "Q001", "--answer", "最小", "--adr", "--adr-slug", "async-export")[0] == 0
+    assert dd("q-answer", "Q002", "--answer", "独立")[0] == 0
+    assert dd("phase", "design-doc")[0] == 0
+
+
+@pytest.mark.parametrize("shape", ["web", "api", "backend", "library"])
+def test_design_skeleton_passes_its_own_gate(dd, repo, shape):
+    """doc-templates.md 的设计骨架原样就是一份合法文档：任何 shape 下都零 FAIL、零 WARN。
+    只做骨架自己声明的替换——H1 的 `<特性名>` 与 H3 的 `<子域 N：如 …>`。
+    改骨架的示例行（比如动了网络调用清单）而没同步图，这里会先红。"""
+    skeleton = next(b for b in _SKELETON_RE.findall(TEMPLATES.read_text(encoding="utf-8"))
+                    if "详细设计" in b.splitlines()[0])
+    skeleton = re.sub(r"### <子域 \d：如 (.+)>", r"### \1", skeleton).replace("<特性名>", "订单导出")
+    _boot_single_with_adr(dd, shape)
+    (repo / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "adr" / "0001-async-export.md").write_text("# 导出走异步任务\n\n一段说明。\n",
+                                                                 encoding="utf-8")
+    write_doc(repo, skeleton, analysis=False)
+    code, out = dd("check", "--doc", "design")
+    assert code == 0, out
+    assert "[WARN]" not in out, out
+
+
+def test_example_docs_pass_gates_end_to_end(dd, repo, tmp_path):
+    """references/example.md 的两份文档 + ADR 走完 full 模式全流程：零 FAIL、零 WARN。"""
+    analysis_doc, design_doc, adr_doc = _SKELETON_RE.findall(EXAMPLE.read_text(encoding="utf-8"))
+    qs = tmp_path / "questions.json"
+    qs.write_text(json.dumps([
+        {"dimension": "technical", "title": "同步导出还是异步任务", "body": "b", "recommendation": "异步任务"},
+        {"dimension": "scope", "title": "本期支持哪些格式", "body": "b", "recommendation": "仅 CSV"},
+        {"dimension": "scope", "title": "Excel / PDF 要不要做", "body": "b", "recommendation": "裁出本期"},
+        {"dimension": "edge", "title": "导出文件保留多久", "body": "b", "recommendation": "24 小时"},
+        {"dimension": "technical", "title": "任务领取复用 JobRunner 还是新队列", "body": "b",
+         "recommendation": "复用", "stage": "design"},
+        {"dimension": "data-model", "title": "任务表独立还是复用通用任务表", "body": "b",
+         "recommendation": "独立建表", "stage": "design"},
+    ], ensure_ascii=False), encoding="utf-8")
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps(
+        [{"id": "Q001", "answer": "异步任务", "adr": True, "adr_slug": "async-export"}]
+        + [{"id": f"Q00{i}", "answer": "按推荐"} for i in range(2, 7)]), encoding="utf-8")
+    assert dd("init", "--feature", "order-export", "--shape", "api")[0] == 0
+    assert dd("phase", "analyzing")[0] == 0
+    assert dd("q-add", "--batch", qs)[0] == 0
+    assert dd("q-answer", "--batch", answers)[0] == 0
+    (repo / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "adr" / "0001-async-export.md").write_text(adr_doc, encoding="utf-8")
+    assert dd("phase", "analysis-doc")[0] == 0
+    write_doc(repo, analysis_doc)
+    code, out = dd("check", "--doc", "analysis")
+    assert code == 0 and "[WARN]" not in out, out
+    assert dd("confirm", "--doc", "analysis", "--because", "ok")[0] == 0
+    assert dd("phase", "design-grilling")[0] == 0
+    assert dd("phase", "design-doc")[0] == 0
+    write_doc(repo, design_doc, analysis=False)
+    code, out = dd("check", "--doc", "all")
+    assert code == 0 and "[WARN]" not in out, out
+    assert dd("confirm", "--doc", "design", "--because", "ok")[0] == 0
+    assert dd("finish")[0] == 0
+
+
+def test_every_gate_code_is_documented_in_quick_reference():
+    """脚本里出现的每个门禁码都要在 doc-templates.md 的「check 门禁码速查」里有解释（防两处漂移）。"""
+    import ast
+
+    pkg = Path(ddmod.__file__).parent
+    codes: set[str] = set()
+    for mod in pkg.glob("*.py"):
+        for node in ast.walk(ast.parse(mod.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Item"
+                    and node.args and len(node.args) >= 2):
+                level, code = node.args[0], node.args[1]   # 只锁 FAIL / WARN；PASS 码是给结论用的
+                if (isinstance(level, ast.Constant) and level.value in ("FAIL", "WARN")
+                        and isinstance(code, ast.Constant)):
+                    codes.add(code.value)
+    assert len(codes) >= 25
+    table = TEMPLATES.read_text(encoding="utf-8").split("## check 门禁码速查", 1)[1]
+    for code in sorted(codes):
+        assert f"`{code}`" in table, f"门禁码 {code} 没写进速查表"

@@ -4,10 +4,10 @@ from __future__ import annotations
 from conftest import enter_design_doc, make_analysis, make_design, read_ledger, write_doc
 
 
-def test_confirm_rejected_when_gate_fails(dd, grilling):
-    code, out = dd("confirm", "--doc", "analysis", "--because", "用户说好")
-    assert code == 1  # 文档不存在/问题未清 → 门禁未过
-    assert "保持 draft" in out
+def test_confirm_rejected_when_gate_fails(dd_json, grilling):
+    env = dd_json("confirm", "--doc", "analysis", "--because", "用户说好")
+    assert env["exit"] == 1  # 文档不存在/问题未清 → 门禁未过
+    assert any(i["level"] == "FAIL" for i in env["items"])
     led = read_ledger(grilling)
     assert led["docs"]["analysis"]["status"] == "draft"
 

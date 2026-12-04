@@ -29,7 +29,7 @@ def test_d1_log_path_is_directory_exits_2(dd, booted):
 
 def test_d1_readonly_agent_dir_exits_2(dd, booted):
     logfile = booted / ".agent" / "design-doc-writer" / "dd.log"
-    logfile.chmod(0o444)  # 目录可写没用：重建 mode="w" 日志需要文件本身可写
+    logfile.chmod(0o444)  # 目录可写没用：追加 mode="a" 日志同样需要文件本身可写
     try:
         code, out = dd("status")
         assert code == 2 and "日志" in out
@@ -202,8 +202,8 @@ def test_e4_gitignore_equivalent_patterns(dd, tmp_path):
 # ---------- E5：命令速查的 --enable 形态带 --reason（照抄不再 exit 2） ----------
 
 def test_e5_quickref_enable_carries_reason(booted):
-    skill = Path(DD).parent.parent / "SKILL.md"
-    line = [l for l in skill.read_text(encoding="utf-8").splitlines()
+    cli = Path(DD).parent.parent / "references" / "cli.md"   # 命令速查在 cli.md（SKILL.md 只留流程）
+    line = [l for l in cli.read_text(encoding="utf-8").splitlines()
             if "dd.py manifest --enable" in l][0]
     assert "--reason" in line
     # 照抄速查的 --enable 形态可执行

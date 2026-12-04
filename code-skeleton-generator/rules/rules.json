@@ -1,0 +1,205 @@
+{
+  "version": 1,
+  "_comment": "编码规矩的单一事实源：每条规矩 = 原则 + 硬指标 + 工具规则。references/coding-rules.md 的人读表格与本文件逐条对账（tests/test_contract.py）。项目覆盖文件只写要改的键，例如 {\"rules\": {\"SRP-1\": {\"max\": 50}, \"DIP-3\": {\"enabled\": true}}, \"java\": {\"persistence_packages\": [\"..dal..\"]}, \"ts\": {\"view_globs\": [\"src/pages/**\"]}}。",
+  "exts": {
+    "java": [".java"],
+    "kotlin": [".kt", ".kts"],
+    "ts": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"]
+  },
+  "profiles": {
+    "skeleton": "骨架期（sk.py check）：全部规矩，外加 SKEL 骨架形态规矩",
+    "impl": "实现期（sk.py rules --profile impl）：填完逻辑后复查，不带 SKEL"
+  },
+  "rules": [
+    {
+      "id": "SRP-1", "principle": "单一职责", "name": "函数行数",
+      "metric": "函数 ≤ {max} 行（不计空行、注释）", "source": "阿里规约【推荐】",
+      "stages": ["impl"], "max": 80,
+      "java": {"checkstyle": "MethodLength", "props": {"countEmpty": false}},
+      "ts": {"eslint": "max-lines-per-function", "opts": {"skipBlankLines": true, "skipComments": true, "IIFEs": true}}
+    },
+    {
+      "id": "SRP-2", "principle": "单一职责", "name": "圈复杂度",
+      "metric": "圈复杂度 ≤ {max}", "source": "Checkstyle / PMD 默认值",
+      "stages": ["impl"], "max": 10,
+      "java": {"checkstyle": "CyclomaticComplexity"},
+      "ts": {"eslint": "complexity"}
+    },
+    {
+      "id": "SRP-3", "principle": "单一职责", "name": "嵌套深度",
+      "metric": "嵌套 ≤ {max} 层（if / for / try 各算）", "source": "阿里规约【强制】if/else if/else 不超过 3 层",
+      "stages": ["impl"], "max": 3,
+      "java": {"checkstyle": ["NestedIfDepth", "NestedForDepth", "NestedTryDepth"]},
+      "ts": {"eslint": "max-depth"}
+    },
+    {
+      "id": "SRP-4", "principle": "单一职责", "name": "参数个数",
+      "metric": "参数 ≤ {max} 个", "source": "阿里手册无此数字，取团队常见值（Sonar 默认 7）",
+      "stages": ["skeleton", "impl"], "max": 5,
+      "java": {"checkstyle": "ParameterNumber"},
+      "ts": {"eslint": "max-params"}
+    },
+    {
+      "id": "SRP-5", "principle": "单一职责", "name": "文件行数",
+      "metric": "文件 ≤ {max} 行", "source": "SonarSource S104 默认值",
+      "stages": ["skeleton", "impl"], "max": 750,
+      "java": {"checkstyle": "FileLength", "parent": "Checker"},
+      "ts": {"eslint": "max-lines", "opts": {}}
+    },
+    {
+      "id": "SRP-6", "principle": "单一职责", "name": "方法数",
+      "metric": "类与接口的方法数 ≤ {max}（接口隔离随它一起管）", "source": "SonarSource S1448 默认值",
+      "stages": ["skeleton", "impl"], "max": 35,
+      "java": {"checkstyle": "MatchXpath",
+               "query": "//CLASS_DEF/OBJBLOCK[count(METHOD_DEF) > {{max}}] | //INTERFACE_DEF/OBJBLOCK[count(METHOD_DEF) > {{max}}] | //RECORD_DEF/OBJBLOCK[count(METHOD_DEF) > {{max}}] | //ENUM_DEF/OBJBLOCK[count(METHOD_DEF) > {{max}}]",
+               "message": "SRP-6：类或接口的方法数超过 {max}，按职责拆分"},
+      "ts": null
+    },
+    {
+      "id": "SRP-7", "principle": "单一职责", "name": "类的扇出",
+      "metric": "类依赖的类型数 ≤ {max}", "source": "Checkstyle ClassFanOutComplexity 默认值",
+      "stages": ["skeleton", "impl"], "max": 20,
+      "java": {"checkstyle": "ClassFanOutComplexity"},
+      "ts": null
+    },
+    {
+      "id": "SRP-8", "principle": "单一职责", "name": "包间无环",
+      "metric": "计划内的包之间无循环依赖", "source": "ArchUnit 惯例",
+      "stages": ["skeleton", "impl"],
+      "java": {"archunit": "SRP-8"},
+      "ts": null
+    },
+    {
+      "id": "OCP-1", "principle": "开闭原则", "name": "类型分支",
+      "metric": "一个方法里 instanceof 分支 < {max}（代理指标：改用多态 / 策略）", "source": "代理指标：开闭原则没有直接的静态检查",
+      "stages": ["impl"], "max": 3,
+      "java": {"checkstyle": "MatchXpath",
+               "query": "//METHOD_DEF[count(.//LITERAL_INSTANCEOF) >= {{max}}]",
+               "message": "OCP-1：一个方法里有 {max} 处及以上 instanceof，按类型分支应收敛到多态"},
+      "ts": null
+    },
+    {
+      "id": "OCP-2", "principle": "开闭原则", "name": "只做加法",
+      "metric": "改既有文件必须逐个登记理由，并经用户批准计划", "source": "流程关卡（sk.py plan）",
+      "stages": ["skeleton"],
+      "java": null, "ts": null, "tool": "process"
+    },
+    {
+      "id": "DIP-1", "principle": "依赖倒置", "name": "分层方向",
+      "metric": "controller 不依赖数据访问层；其他类不依赖 controller。TS：视图 / 组件 / store 不直接 import axios、不反向依赖视图层；api 层不反向依赖视图与 store",
+      "source": "Spring 分层惯例；注解名、包名、目录均可配",
+      "stages": ["skeleton", "impl"],
+      "java": {"archunit": "DIP-1"},
+      "ts": {"eslint": "no-restricted-imports"}
+    },
+    {
+      "id": "DIP-2", "principle": "依赖倒置", "name": "面向接口",
+      "metric": "不依赖以 Impl 结尾的具体实现类（自身代理除外）；@Service 类必须实现接口",
+      "source": "面向接口编程；后缀与注解可配",
+      "stages": ["skeleton", "impl"],
+      "java": {"archunit": "DIP-2"},
+      "ts": null
+    },
+    {
+      "id": "DIP-3", "principle": "依赖倒置", "name": "字段注入",
+      "metric": "不用字段注入（@Autowired / @Inject / @Resource 标在字段上）", "source": "项目可选，默认关：芋道这类仓库的惯例就是字段注入",
+      "stages": ["impl"], "enabled": false,
+      "java": {"archunit": "DIP-3"},
+      "ts": null
+    },
+    {
+      "id": "BASE-1", "principle": "阿里强制项", "name": "命名",
+      "metric": "类 / 方法 / 常量 / 包 / 成员 / 参数按阿里规约命名", "source": "阿里规约【强制】命名风格",
+      "stages": ["skeleton", "impl"],
+      "java": {"checkstyle": ["TypeName", "MethodName", "ConstantName", "PackageName", "MemberName", "ParameterName", "LocalVariableName"]},
+      "ts": {"eslint": "@typescript-eslint/naming-convention",
+             "opts": [
+               {"selector": "variable", "format": ["camelCase", "PascalCase", "UPPER_CASE"], "leadingUnderscore": "allow"},
+               {"selector": "function", "format": ["camelCase", "PascalCase"]},
+               {"selector": "parameter", "format": ["camelCase"], "leadingUnderscore": "allow"},
+               {"selector": "typeLike", "format": ["PascalCase"]}
+             ]}
+    },
+    {
+      "id": "BASE-2", "principle": "阿里强制项", "name": "魔法值",
+      "metric": "不出现魔法值（注解里的数字、字段初值豁免；-1 / 0 / 1 / 2 豁免）", "source": "阿里规约【强制】不允许任何魔法值",
+      "stages": ["impl"],
+      "java": {"checkstyle": "MagicNumber", "props": {"ignoreAnnotation": true, "ignoreFieldDeclaration": true}},
+      "ts": null
+    },
+    {
+      "id": "BASE-3", "principle": "阿里强制项", "name": "import 卫生",
+      "metric": "无未使用的 import、无 * 通配 import", "source": "通用",
+      "stages": ["skeleton", "impl"],
+      "java": {"checkstyle": ["UnusedImports", "AvoidStarImport"], "skeleton_severity": "warn"},
+      "ts": {"eslint": "@typescript-eslint/no-unused-vars", "opts": {"argsIgnorePattern": "^_"}, "skeleton_severity": "warn"}
+    },
+    {
+      "id": "BASE-4", "principle": "阿里强制项", "name": "Javadoc",
+      "metric": "类与公共方法有 Javadoc", "source": "阿里规约【强制】类、类属性、类方法的注释使用 Javadoc 规范",
+      "stages": ["skeleton", "impl"],
+      "java": {"checkstyle": ["MissingJavadocType", {"name": "MissingJavadocMethod", "props": {"tokens": "METHOD_DEF"}}]},
+      "ts": null
+    },
+    {
+      "id": "BASE-5", "principle": "阿里强制项", "name": "标准输出",
+      "metric": "不直接用 System.out / System.err 打印", "source": "阿里规约【强制】",
+      "stages": ["impl"],
+      "java": {"archunit": "BASE-5"},
+      "ts": null
+    },
+    {
+      "id": "SKEL-1", "principle": "骨架形态", "name": "一条 TODO",
+      "metric": "有方法体的方法恰好一条 // TODO，写清主干逻辑", "source": "本技能",
+      "stages": ["skeleton"],
+      "java": {"checkstyle": "MatchXpath",
+               "query": "//METHOD_DEF[SLIST and count(SLIST//SINGLE_LINE_COMMENT/COMMENT_CONTENT[contains(@text,\"TODO\")]) - count(SLIST//LAMBDA//SINGLE_LINE_COMMENT/COMMENT_CONTENT[contains(@text,\"TODO\")]) - count(SLIST//OBJBLOCK//SINGLE_LINE_COMMENT/COMMENT_CONTENT[contains(@text,\"TODO\")]) != 1]",
+               "message": "SKEL-1：方法体里要恰好一条 // TODO，写清本函数的主干逻辑（块注释 /* TODO */ 不算）"},
+      "ts": {"eslint": "skeleton/todo-in-body"}
+    },
+    {
+      "id": "SKEL-2", "principle": "骨架形态", "name": "只写桩",
+      "metric": "方法体语句 ≤ {max} 条（TODO + 桩），超出只提醒", "source": "本技能",
+      "stages": ["skeleton"], "max": 2,
+      "java": {"checkstyle": "MatchXpath", "severity": "warning",
+               "query": "//METHOD_DEF[SLIST and count(SLIST/*[not(self::SINGLE_LINE_COMMENT or self::BLOCK_COMMENT_BEGIN or self::SEMI or self::LCURLY or self::RCURLY)]) > {{max}}]",
+               "message": "SKEL-2：方法体超过 {max} 条语句，骨架阶段疑似写了实现"},
+      "ts": {"eslint": "skeleton/stub-only", "skeleton_severity": "warn"}
+    }
+  ],
+  "java": {
+    "controller_annotations": ["org.springframework.web.bind.annotation.RestController", "org.springframework.web.bind.annotation.Controller"],
+    "service_annotations": ["org.springframework.stereotype.Service"],
+    "persistence_packages": ["..dal..", "..mapper..", "..dao..", "..repository..", "..persistence.."],
+    "persistence_annotations": ["org.apache.ibatis.annotations.Mapper", "org.springframework.stereotype.Repository"],
+    "impl_suffix": "Impl"
+  },
+  "ts": {
+    "view_globs": ["src/views/**", "src/pages/**", "src/components/**", "src/store/**", "src/stores/**", "src/composables/**", "src/hooks/**"],
+    "view_banned_imports": ["axios", "*/views/**", "*/pages/**"],
+    "api_globs": ["src/api/**", "src/http/**"],
+    "api_banned_imports": ["*/views/**", "*/pages/**", "*/components/**", "*/store/**", "*/stores/**"]
+  },
+  "tools": {
+    "checkstyle": {
+      "artifact": "com.puppycrawl.tools:checkstyle:13.7.0:jar:all",
+      "file": "checkstyle-13.7.0-all.jar",
+      "sha256": "747ab9c718d601b93a89947eb69e17693e522631ba323cfed4453b30be630b78",
+      "sibling_dirs": ["../sensitive-log-review/scripts/checkstyle", "~/.agents/skills/sensitive-log-review/scripts/checkstyle", "~/.claude/skills/sensitive-log-review/scripts/checkstyle"]
+    },
+    "archunit": {
+      "artifact": "com.tngtech.archunit:archunit:1.5.1",
+      "file": "archunit-1.5.1.jar",
+      "sha256": "a4dbfc51c90005ad6ac9967672a7efb43aa6928287a57238b28e60e0a75c5c6f",
+      "m2": "com/tngtech/archunit/archunit/1.5.1/archunit-1.5.1.jar"
+    },
+    "slf4j": {
+      "artifact": "org.slf4j:slf4j-api:2.0.19",
+      "file": "slf4j-api-2.0.19.jar",
+      "sha256": "e91ff6d720609e7a194ffe758c3ed5c84e798617ae07b0a0f6a4fe229741b4bb",
+      "m2": "org/slf4j/slf4j-api/2.0.19/slf4j-api-2.0.19.jar"
+    },
+    "maven_dependency_plugin": "org.apache.maven.plugins:maven-dependency-plugin:3.8.1",
+    "node_manifest": "ts/package.json"
+  }
+}

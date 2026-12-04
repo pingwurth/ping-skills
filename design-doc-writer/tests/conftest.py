@@ -35,12 +35,23 @@ def repo(tmp_path):
 @pytest.fixture()
 def dd(repo):
     """子进程运行 dd.py（隔离 stdout/退出码/日志全局态），返回 (code, stdout)。"""
-    def _run(*args, cwd=None):
+    def _run(*args, cwd=None, input=None):
         p = subprocess.run(
             [sys.executable, str(DD), *[str(a) for a in args]],
-            cwd=str(cwd or repo), capture_output=True, text=True,
+            cwd=str(cwd or repo), capture_output=True, text=True, input=input,
         )
         return p.returncode, p.stdout
+    return _run
+
+
+@pytest.fixture()
+def dd_json(dd):
+    """跑 dd.py --json 并解析信封；顺带断言 stdout 是合法 JSON、exit 字段与退出码一致。"""
+    def _run(*args, input=None):
+        code, out = dd(*args, "--json", input=input)
+        envelope = json.loads(out)
+        assert envelope["exit"] == code and out.strip().startswith("{")
+        return envelope
     return _run
 
 
@@ -96,10 +107,14 @@ def enter_design_doc(dd) -> None:
 
 
 def make_analysis(status: str = "Draft", deferred: list[str] | None = None,
-                  adr_refs: list[str] | None = None, extra: str = "") -> str:
-    """一份能过门禁的需求分析文档（六节非空 + 状态行）。"""
+                  adr_refs: list[str] | None = None, extra: str = "",
+                  decided: tuple[str, ...] = ("Q001", "Q002")) -> str:
+    """一份能过门禁的需求分析文档（六节非空 + 状态行）。
+
+    decided：决策表里登记的已答问题（decision-coverage 对账；台账里只有一条问题时传 ("Q001",)）。
+    """
     body = "\n\n".join(f"## {h}\n\n内容：{h}的实质内容。" for h in ANALYSIS_H2S)
-    tail = ""
+    tail = "\n\n" + "\n".join(f"| {q} | 问题 | 决策 | 依据 | — |" for q in decided)
     if deferred:
         tail += "\n\n" + "\n".join(f"- [延期:{q}] 影响面说明" for q in deferred)
     if adr_refs:
@@ -132,7 +147,9 @@ def make_design(status: str = "Draft", extra: str = "") -> str:
                 "```"
             )
         else:
-            parts.append(f"## {h}\n\n内容：{h}的实质内容。")
+            # 决策与 ADR 索引带一行 Q001：single 模式下已答问题全要对账到设计文档
+            row = "\n\n| — | 范围 | Q001 |" if h == "决策与 ADR 索引" else ""
+            parts.append(f"## {h}\n\n内容：{h}的实质内容。{row}")
     body = "\n\n".join(parts)
     mermaid = ("\n```mermaid\nflowchart TD\n    A[开始] --> B[结束]\n```\n")
     return f"# 特性 详细设计\n\n状态: {status}\n\n{body}\n{mermaid}\n{extra}"

@@ -1,0 +1,330 @@
+{
+  "version": 1,
+  "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
+  "mode": "single",
+  "project": {
+    "feature": "sensitive-log-sarif",
+    "updated_at": "2026-12-04T18:05:20+08:00"
+  },
+  "phase": "done",
+  "kb": {
+    "detected": [],
+    "openwiki_mcp": false,
+    "primary": null,
+    "standards_docs": [
+      {
+        "path": "AGENTS.md",
+        "source": "manual"
+      }
+    ],
+    "context_docs": []
+  },
+  "questions": [
+    {
+      "id": "Q001",
+      "status": "answered",
+      "answer": "A 全部类别进 SARIF：告警面与 HTML 报告一致（violation/low/tostring/tostring_sensitive/sensitive/unqualified/miss_comments/analyze 共 8 类），低置信 low 降级为 note 不拦截，CI 侧可按 level 过滤；--fail-on 门禁口径不变。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:08+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "SARIF 收录哪些发现类别？",
+      "body": "现有 8 个门禁计数键（violation/low/tostring/tostring_sensitive/sensitive/unqualified/miss_comments/analyze）对应 9 类发现产物，HTML 报告全部展示。SARIF 的收录范围决定 GitHub Code Scanning 的告警面。选项：A 全部类别（低置信降级为 note）；B 仅默认门禁项 violation+sensitive；C 自定义子集。事实：产物行格式均含 {path}#{line}，可定位到行（analyze 为 {file}#{field} ... (line N)，[LLM] 行除外）。",
+      "recommendation": "推荐 A 全部类别：告警面与 HTML 报告一致，低置信作 note 不拦截，CI 侧可按 level 过滤；门禁口径不变。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q002",
+      "status": "answered",
+      "answer": "默认生成：新增步骤9 无条件输出 SARIF，文件为输出目录下 sensitive-log-review.sarif，沿用 -o/--run-id/SLR_OUTPUT_DIR 目录解析；文件名常量集中在 common/paths.py。不加 --sarif 开关，退出码与门禁行为不变。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:08+08:00",
+      "adr": null,
+      "dimension": "ops",
+      "title": "SARIF 默认生成还是 --sarif 显式开启？",
+      "body": "HTML 报告在步骤8无条件生成。SARIF 可以默认生成（新增步骤9，输出目录内 sensitive-log-review.sarif，沿用 -o/--run-id/SLR_OUTPUT_DIR 解析），或加 --sarif 开关按需生成。默认生成对既有用户只是多一个小文件，退出码与门禁行为不变；显式开启则 CI 必须记得传参。",
+      "recommendation": "推荐默认生成：CI 零配置拿到文件，无行为副作用；文件名沿用既有产物命名惯例（common/paths.py 集中定义）。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q003",
+      "status": "answered",
+      "answer": "A 与 HTML 报告一致：SARIF 写盘失败计入 critical_errors，main.py 以退出码 2 结束。CI 拿不到结构化结果应显式失败，不允许静默丢失上传。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:08+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "SARIF 写盘失败按什么语义处理？",
+      "body": "HTML 写失败计入 critical_errors，main.py 以退出码 2 结束。SARIF 写失败（磁盘满/权限）可选：A 与 HTML 一致计入执行错误 exit 2；B 尽力而为仅 stderr 告警，不影响退出码。CI 依赖该文件上传 Code Scanning，静默失败会让上传步骤报错或漏报。",
+      "recommendation": "推荐 A 与 HTML 一致 exit 2：CI 拿不到结构化结果应显式失败，而不是静默丢失上传。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q004",
+      "status": "answered",
+      "answer": "交付边界＝SARIF 生成逻辑（main.py 新步骤 + common 模块）+ pytest 用例 + sensitive-log-review 的 SKILL.md/README 同步（含 GitHub codeql-action/upload-sarif 用法示例片段）。不新增 .github/workflows 文件，不改其它技能，不改退出码契约与 --fail-on 语义。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:08+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "本期交付边界是否含文档同步与测试，不含 workflow 文件？",
+      "body": "候选边界：SARIF 生成逻辑（main.py 新步骤或 common 模块）+ pytest 用例 + sensitive-log-review 的 SKILL.md/README 同步（含 GitHub codeql-action/upload-sarif 用法示例片段）。不在仓库新增 .github/workflows 文件，不改其它技能，不改退出码契约与 --fail-on 语义。AGENTS.md 要求 README/SKILL.md 与脚本行为保持同步。",
+      "recommendation": "推荐按此边界：文档同步是仓库既有要求；workflow 示例以文档片段给出即可，落仓库 workflow 属使用方仓库的事。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q005",
+      "status": "answered",
+      "answer": "A 每发现类别一条规则（SLR001…SLR008）+ 三档 level：高置信门禁类 violation/sensitive/tostring_sensitive/analyze → error；规范类 tostring/unqualified/miss_comments → warning；低置信 low → note。tag 细节保留在 message 文本中。ruleId 为对外告警身份契约，上线后不随词典增删变化；落 ADR。（用户：按推荐，含 ADR 建议）",
+      "answered_at": "2026-12-04T17:59:30+08:00",
+      "adr": {
+        "needed": true,
+        "path": "docs/adr/0001-sarif-rule-id-scheme.md"
+      },
+      "dimension": "api",
+      "title": "ruleId 粒度与 level 映射怎么定？",
+      "body": "SARIF 每条发现需要 ruleId 与 level（error/warning/note）。选项：A 每发现类别一条规则（如 SLR001 日志违规 … SLR008），level 按类别分级——高置信门禁类（violation/sensitive/tostring_sensitive/analyze）error，规范类（tostring/unqualified/miss_comments）warning，低置信 low 为 note；B 按命中 tag 细分规则（SENSITIVE:cardno 等），规则数随词典膨胀且不稳定。",
+      "recommendation": "推荐 A 每类别一规则 + 三档 level：规则集稳定，词典增删不影响 ruleId，CI 可按 level 过滤与设告警策略。",
+      "depends_on": [
+        "Q001"
+      ],
+      "round": 2,
+      "stage": "design",
+      "facts": null
+    },
+    {
+      "id": "Q006",
+      "status": "answered",
+      "answer": "[LLM] 行不进 SARIF（与门禁口径一致且无行号可定位）；无法被 parse_list_line 解析的行跳过不生成 result；failed-files.list 的失败文件写为 invocations[].toolExecutionNotifications（level=warning），不作为代码发现。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:30+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "[LLM] 行、无法解析行、失败文件如何处置？",
+      "body": "三个特殊输入：1) analyze-sensitize.result 末尾可能有 7b LLM 复核追加的 [LLM] 行（格式 [LLM] {file}#{field}: ...，无行号，门禁统计已排除）；2) 个别产物行可能无法被 parse_list_line 解析；3) failed-files.list 记录读取/解析失败的文件（{步骤}\\t{路径}\\t{原因}）。需要决定各自是否/如何进 SARIF。",
+      "recommendation": "推荐：[LLM] 行不进 SARIF（与门禁口径一致且无行号可定位）；无法解析的行跳过不生成 result；失败文件写为 SARIF 执行通知（invocations.toolExecutionNotifications，warning），不作为代码发现。",
+      "depends_on": [
+        "Q001"
+      ],
+      "round": 2,
+      "stage": "design",
+      "facts": null
+    },
+    {
+      "id": "Q007",
+      "status": "answered",
+      "answer": "加 partialFingerprints：每条 result 携带 ruleId + 仓库相对路径 + 命中行内容 的哈希，容忍行号漂移，保证 GitHub Code Scanning 跨 commit 告警跟踪稳定。（用户：按推荐）",
+      "answered_at": "2026-12-04T17:59:08+08:00",
+      "adr": null,
+      "dimension": "technical",
+      "title": "要不要加 partialFingerprints 支持跨 commit 告警跟踪？",
+      "body": "GitHub Code Scanning 用指纹跨 commit 匹配告警；缺省时按 ruleId+路径+行号匹配，代码行号漂移会导致旧告警关闭、新告警重开。可在每条 result 加 partialFingerprints（如 ruleId+仓库相对路径+行内容 的哈希），实现仅几行。",
+      "recommendation": "推荐加：行内容哈希容忍行号漂移，告警跟踪稳定，成本极低。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": null
+    }
+  ],
+  "docs": {
+    "analysis": {
+      "path": "docs/design/sensitive-log-sarif/requirements-analysis.md",
+      "status": "draft",
+      "confirmed_at": null,
+      "because": null
+    },
+    "design": {
+      "path": "docs/design/sensitive-log-sarif/design.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T18:05:18+08:00",
+      "because": "用户确认：确认，你的理解没问题，继续。",
+      "sha256": "3c601485948b4776d179c7c31c1d982f12d8ea2edfd7a86ae6d8bcec0b4c04f9"
+    }
+  },
+  "manifest": {
+    "sections": [
+      {
+        "doc": "analysis",
+        "id": "background",
+        "title": "背景与目标",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "scope",
+        "title": "范围：IN 与 OUT",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "findings",
+        "title": "现状与事实调研",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "glossary",
+        "title": "术语表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "decisions",
+        "title": "决策表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "open-questions",
+        "title": "未决与延期",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "overview",
+        "title": "功能概述",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "ui",
+        "title": "UI 与页面交互",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "core-logic",
+        "title": "核心逻辑说明",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "api",
+        "title": "接口设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "db",
+        "title": "数据库设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "cache",
+        "title": "缓存设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "nonfunc",
+        "title": "非功能性设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "release",
+        "title": "灰度与回滚",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "tdd",
+        "title": "TDD 测试用例",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "adr-index",
+        "title": "决策与 ADR 索引",
+        "enabled": true
+      }
+    ],
+    "reason": "shape=library mode=single 预置（可用 dd.py manifest --enable/--disable 调整）"
+  },
+  "adrs_dir": "docs/adr",
+  "history": [
+    {
+      "at": "2026-12-04T17:56:26+08:00",
+      "event": "init",
+      "detail": "feature=sensitive-log-sarif shape=library mode=single"
+    },
+    {
+      "at": "2026-12-04T17:56:26+08:00",
+      "event": "kb-scan",
+      "detail": "primary=None openwiki=False standards=1"
+    },
+    {
+      "at": "2026-12-04T17:56:26+08:00",
+      "event": "phase",
+      "detail": "intake→analyzing"
+    },
+    {
+      "at": "2026-12-04T17:57:22+08:00",
+      "event": "phase",
+      "detail": "analyzing→grilling（q-add 自动推进）"
+    },
+    {
+      "at": "2026-12-04T17:57:22+08:00",
+      "event": "q-add",
+      "detail": "Q001、Q002、Q003、Q004、Q005、Q006、Q007（共 7 条）"
+    },
+    {
+      "at": "2026-12-04T17:59:08+08:00",
+      "event": "q-answer",
+      "detail": "Q001 决策：A 全部类别进 SARIF：告警面与 HTML 报告一致（violation/low/tostring/tostring_sensitive/sensitive/unqualified/miss_comments/analyze 共 8 类），低置信 low 降级为 note 不拦截，CI 侧可按 level 过滤；--fail-on 门禁口径不变。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T17:59:08+08:00",
+      "event": "q-answer",
+      "detail": "Q002 决策：默认生成：新增步骤9 无条件输出 SARIF，文件为输出目录下 sensitive-log-review.sarif，沿用 -o/--run-id/SLR_OUTPUT_DIR 目录解析；文件名常量集中在 common/paths.py。不加 --sarif 开关，退出码与门禁行为不变。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T17:59:08+08:00",
+      "event": "q-answer",
+      "detail": "Q003 决策：A 与 HTML 报告一致：SARIF 写盘失败计入 critical_errors，main.py 以退出码 2 结束。CI 拿不到结构化结果应显式失败，不允许静默丢失上传。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T17:59:08+08:00",
+      "event": "q-answer",
+      "detail": "Q004 决策：交付边界＝SARIF 生成逻辑（main.py 新步骤 + common 模块）+ pytest 用例 + sensitive-log-review 的 SKILL.md/README 同步（含 GitHub codeql-action/upload-sarif 用法示例片段）。不新增 .github/workflows 文件，不改其它技能，不改退出码契约与 --fail-on 语义。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T17:59:08+08:00",
+      "event": "q-answer",
+      "detail": "Q007 决策：加 partialFingerprints：每条 result 携带 ruleId + 仓库相对路径 + 命中行内容 的哈希，容忍行号漂移，保证 GitHub Code Scanning 跨 commit 告警跟踪稳定。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T17:59:30+08:00",
+      "event": "q-answer",
+      "detail": "Q005 决策：A 每发现类别一条规则（SLR001…SLR008）+ 三档 level：高置信门禁类 violation/sensitive/tostring_sensitive/analyze → error；规范类 tostring/unqualified/miss_comments → warning；低置信 low → note。tag 细节保留在 message 文本中。ruleId 为对外告警身份契约，上线后不随词典增删变化；落 ADR。（用户：按推荐，含 ADR 建议）  adr=docs/adr/0001-sarif-rule-id-scheme.md"
+    },
+    {
+      "at": "2026-12-04T17:59:30+08:00",
+      "event": "q-answer",
+      "detail": "Q006 决策：[LLM] 行不进 SARIF（与门禁口径一致且无行号可定位）；无法被 parse_list_line 解析的行跳过不生成 result；failed-files.list 的失败文件写为 invocations[].toolExecutionNotifications（level=warning），不作为代码发现。（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T18:00:09+08:00",
+      "event": "phase",
+      "detail": "grilling→design-doc"
+    },
+    {
+      "at": "2026-12-04T18:05:18+08:00",
+      "event": "confirm",
+      "detail": "design because=用户确认：确认，你的理解没问题，继续。"
+    },
+    {
+      "at": "2026-12-04T18:05:20+08:00",
+      "event": "phase",
+      "detail": "→done（finish）"
+    }
+  ]
+}

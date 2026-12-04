@@ -1,0 +1,512 @@
+{
+  "version": 1,
+  "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
+  "mode": "full",
+  "project": {
+    "feature": "member-point-record-export",
+    "updated_at": "2026-12-04T18:05:04+08:00"
+  },
+  "phase": "done",
+  "kb": {
+    "detected": [],
+    "openwiki_mcp": false,
+    "primary": null,
+    "standards_docs": [],
+    "context_docs": []
+  },
+  "questions": [
+    {
+      "id": "Q001",
+      "status": "answered",
+      "answer": "与列表一致，共 8 列：用户编号、昵称、业务类型（字典翻译成中文）、积分标题、积分描述、变动积分、变动后积分、发生时间",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "导出 Excel 包含哪些列？",
+      "body": "列表页现有字段：用户编号、昵称、业务类型（字典 member_point_biz_type，共 8 个码值 1/2/11/12/13/21/22/23）、积分标题、积分描述、变动积分（正获得负消耗）、变动后积分、发生时间（create_time）。导出列是否与列表列保持一致？",
+      "recommendation": "与列表一致，共 8 列：用户编号、昵称、业务类型（字典翻译成中文）、积分标题、积分描述、变动积分、变动后积分、发生时间",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "MemberPointRecordRespVO 现有字段即上述 8 个；仓库 Excel 列惯例为 @ExcelProperty + DictConvert 字典翻译（参照 system UserRespVO）"
+    },
+    {
+      "id": "Q002",
+      "status": "answered",
+      "answer": "导出与列表共用一套查询条件（新增 createTime 时间范围 + 现有 userId/nickname/bizType/title），列表页同步加时间范围筛选；会员编号保持单值，多值本期不做",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "导出筛选条件是否扩展为与列表查询一致？",
+      "body": "需求原文只提「时间范围 + 会员编号」。管理端分页现有筛选：昵称(nickname，实际按用户集合过滤)、用户编号(userId)、业务类型(bizType)、积分标题(title)，均无时间范围。选项 A：导出条件 = 时间范围 + 会员编号 + 上述全部（与列表共用同一套 ReqVO）；B：严格按需求只做时间范围 + 会员编号。另：列表页是否同步补时间范围筛选？会员编号是单值还是支持多值？",
+      "recommendation": "A：导出与列表共用一套查询条件（新增 createTime 时间范围 + 现有 userId/nickname/bizType/title），列表页同步加时间范围筛选；会员编号保持单值，对齐现有 userId 筛选，多值本期不做",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "MemberPointRecordPageReqVO 现有 nickname/userId/bizType/title 四个筛选且无时间范围；App 端查询已有 createTime between 先例"
+    },
+    {
+      "id": "Q003",
+      "status": "answered",
+      "answer": "独立「导出任务」列表页（历史记录、状态、失败原因、重新下载、删除）；积分明细页「导出」按钮提交任务后提示去任务页查看",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "是否需要独立的「导出任务列表」页面？",
+      "body": "几十万行生成需分钟级，用户提交后需要进度与下载入口。方案 A：独立「导出任务」列表页（历史记录、状态、失败原因、重新下载、删除）；方案 B：仅在积分明细页内嵌当前任务状态提示条，不做历史。",
+      "recommendation": "A：独立导出任务列表页；积分明细页「导出」按钮提交任务后提示去任务页查看。运营多人使用、任务可重复下载是核心诉求，历史记录本身也是审计凭据",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "仓库无任何异步导出先例（jmreport 的 exportJob 权限串属第三方报表插件，不相关）；现有导出全部为同步 /export-excel"
+    },
+    {
+      "id": "Q004",
+      "status": "answered",
+      "answer": "不引入新中间件：member-server 进程内专用线程池执行 + 任务表落库；服务重启导致的挂起任务由超时兜底转失败、支持重新发起",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "technical",
+      "title": "异步执行机制是否允许引入新中间件？",
+      "body": "候选：A) member-server 进程内专用线程池执行（无新中间件）；B) RocketMQ 异步消息驱动（MQ starter 在依赖树但 member 模块未配置任何 producer/consumer，需补 broker 配置与运维）；C) xxl-job 任务调度（member-server 现无 job starter 依赖）。量级评估：几十万行、分钟级耗时、低频操作。",
+      "recommendation": "A：不引入新中间件，member-server 内专用线程池执行 + 任务表落库。此量级与频率进程内完全够用，架构与运维改动最小；服务重启导致的 RUNNING 挂起任务由超时兜底转失败、支持重新发起",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "member-server pom 无 yudao-spring-boot-starter-job 依赖；有 starter-mq 依赖但 application.yaml 未配置 rocketmq；YudaoAsyncAutoConfiguration（TTL 装饰线程池）在 job starter 中，若走线程池需自带 ThreadPoolTaskExecutor Bean"
+    },
+    {
+      "id": "Q005",
+      "status": "answered",
+      "answer": "单用户存在未完成（待执行/执行中）任务时拒绝再提交并提示；无进行中任务时重复条件允许新建。服务端校验为准，前端按钮置灰只是辅助",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "同一用户重复提交导出任务怎么处理？",
+      "body": "场景：连点导出按钮；任务进行中再提交相同条件；两个运营同时导出相同大条件。选项 A：完全相同条件且进行中 → 幂等返回已有任务；B：总是新建任务；C：单用户同时最多 1 个进行中任务，超出直接拒绝；A+C 组合。",
+      "recommendation": "A+C 组合：单用户存在未完成（待执行/执行中）任务时拒绝再提交并提示；不含进行中任务时重复条件也允许新建（时间范围数据在变，幂等复用旧任务反而给错数据）。服务端校验为准，前端按钮置灰只是辅助",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q006",
+      "status": "answered",
+      "answer": "设上限 50 万行：提交时先 count 校验、超限直接报错提示缩小时间范围；生成全程分批游标查询 + 流式写 Excel，不整表载入内存",
+      "answered_at": "2026-12-04T16:20:03+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "是否设置单次导出行数上限？",
+      "body": "积分记录持续增长，不设上限的导出最终会到百万行级（xlsx 单 sheet 上限 1,048,576 行），内存与文件体积不可控。是否设硬上限（如 50 万行），超限提交时直接报错提示缩小条件？",
+      "recommendation": "设上限 50 万行：提交时先 count 校验、超限直接报错提示缩小时间范围；生成全程分批游标查询 + 流式写 Excel，不整表载入内存",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "Excel 框架为 Apache Fesod（EasyExcel 分支），支持分批 doWrite 流式写入；现有 ExcelUtils 仅有写 HttpServletResponse 的方法，需扩展写文件/输出流版本"
+    },
+    {
+      "id": "Q007",
+      "status": "answered",
+      "answer": "时间范围必填（create_time 起止都必传），其余条件可选",
+      "answered_at": "2026-12-04T16:22:26+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "导出时时间范围是否必填？",
+      "body": "需求原文「按时间范围、会员编号导出」。若时间范围可选且其他条件全空，等于全表导出（有 50 万行上限兜底，但慢查询与文件体积不可控）。选项 A：时间范围必填（create_time 起止都必传）；B：可选（对齐列表查询的宽松语义）。",
+      "recommendation": "A：时间范围必填。强制缩小扫描范围、保证走 create_time 索引、数据量可预期；会员编号等其余条件保持可选",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "member_point_record 查询现按 id 倒序分页；生产库无该表时间索引的既有事实（仓库内只有 H2 测试建表脚本），create_time 索引需随本特性补"
+    },
+    {
+      "id": "Q008",
+      "status": "answered",
+      "answer": "接受 infra 公开 URL 下载（路径不可枚举即事实上的访问凭证），任务列表仅对有权限者展示 URL；不新增下载链路，合规收紧时再升级为 member 鉴权代理下载",
+      "answered_at": "2026-12-04T16:22:26+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "导出文件的下载访问控制接受哪种方案？",
+      "body": "导出文件含用户编号、昵称与积分数据，属内部运营数据。事实：infra 文件服务下载接口 GET /admin-api/infra/file/{configId}/get/** 为 @PermitAll 公开，路径含毫秒时间戳+5位随机数后缀（不可枚举）。选项 A：直接用 infra 返回的公开 URL 下载（与仓库既有文件惯例一致，知道 URL 才能访问）；B：member-server 提供鉴权下载接口，校验登录+权限+租户后 302 重定向到文件 URL。",
+      "recommendation": "A：接受 infra 公开 URL（不可枚举即事实上的访问凭证），任务列表仅对有权限者展示 URL；不新增下载链路。若后续合规要求收紧再升级 B",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "FileController 下载接口 @PermitAll @TenantIgnore；FileServiceImpl.generateUploadPath 生成 date+name+timestamp+random 后缀路径"
+    },
+    {
+      "id": "Q009",
+      "status": "answered",
+      "answer": "文件与任务记录统一保留 30 天：到期任务标记「已过期」不可再下载，文件由清理任务物理删除；清理机制实现方式留到设计阶段",
+      "answered_at": "2026-12-04T16:22:26+08:00",
+      "adr": null,
+      "dimension": "nonfunc",
+      "title": "导出文件与任务记录保留多久？",
+      "body": "文件落在 infra 文件存储（S3/本地/DB 等 FileClient），任务记录在 member 任务表。保留期由谁定：永久保留会让存储与任务列表无限膨胀。到期后任务记录标记「已过期」，文件删除。",
+      "recommendation": "统一保留 30 天：到期后任务不可再下载（标记已过期），文件由清理任务物理删除；到期清理实现方式（定时任务）留到设计阶段定",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "member-server 无 job starter 依赖，清理机制选型属设计阶段问题"
+    },
+    {
+      "id": "Q010",
+      "status": "answered",
+      "answer": "本期不做任务取消；失败任务「重新发起」= 以原条件复制新建任务，不做原地重跑",
+      "answered_at": "2026-12-04T16:22:26+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "进行中的导出任务支持「取消」吗？失败后如何重新发起？",
+      "body": "任务执行分钟级。取消功能需要线程中断 + 半成品文件清理 + 状态机增加 CANCELED，成本不小。失败任务（异常/超时转失败）需要「重新发起」入口：以原条件新建任务 vs 原任务重置重跑。",
+      "recommendation": "本期不做取消（分钟级任务等其自然完成/失败即可）；失败任务「重新发起」= 以原条件复制新建任务（实现最简单，历史可追溯），不做原地重跑",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q011",
+      "status": "answered",
+      "answer": "任务表 member_point_export_task 用 conditions JSON 列存提交时条件 VO 原文 + 冗余 create_time_begin/create_time_end 两列（清理与列表展示用）；回显与重新发起直接反序列化，条件演进不动表结构",
+      "answered_at": "2026-12-04T16:29:04+08:00",
+      "adr": null,
+      "dimension": "data-model",
+      "title": "任务表怎么存导出条件：JSON 快照还是逐列？",
+      "body": "导出条件含 createTime 起（必填）、createTime 止（必填）、userId、nickname、bizType、title 共 7 个值。选项 A：任务表一列 conditions（JSON 字符串，存提交时的条件 VO 原文），回显/重新发起直接反序列化；B：7 个业务列逐列落库，SQL 可查可索引。表名拟用 member_point_export_task（member_ 前缀 + snake_case 对齐仓库惯例）。",
+      "recommendation": "A：conditions JSON 列 + 冗余 create_time_begin/create_time_end 两列（清理与列表展示要用）。条件结构演进不动表结构，重新发起就是复制 JSON；运营不会用 SQL 查任务条件",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "仓库 member 模块表名统一 member_ 前缀 snake_case（member_user、member_point_record）；audit 列为 creator/create_time/updater/update_time/deleted/tenant_id（BaseDO + KeySequence 惯例）"
+    },
+    {
+      "id": "Q012",
+      "status": "answered",
+      "answer": "member-server 先流式写本地临时文件，读回 byte[] 经 FileApi(Feign) 上传，完成后删临时文件；ExcelUtils 补写 OutputStream 的重载放 starter-excel。不动 FileApi 公共契约；文件到百 MB 量级时再升级流式上传接口",
+      "answered_at": "2026-12-04T16:29:04+08:00",
+      "adr": {
+        "needed": true,
+        "path": "docs/adr/0001-export-file-feign-byte-array.md"
+      },
+      "dimension": "technical",
+      "title": "大文件生成与上传 infra 的链路怎么走？",
+      "body": "50 万行 xlsx 估计 20-60MB。FileApi（Feign RPC）只有 createFile(byte[]) 签名，走 JSON base64，两端内存峰值约文件体积 2-3 倍；服务间 Feign 直连不经网关。选项 A：member-server 先流式写本地临时文件，读回 byte[] 经 FileApi 上传，完成后删临时文件（内存峰值可控为一次 byte[]，改动最小）；B：扩展 FileApi 增加流式/multipart 上传接口（更优但要动 infra 公共契约与 Feign 编码器）；C：直接内存 byte[] 生成再上传（最简但两份大数组）。另：ExcelUtils 只有写 HttpServletResponse 的方法，无论选哪个都要补一个写 OutputStream 的重载（放 starter-excel，属自然扩展）。",
+      "recommendation": "A：本地临时文件 + byte[] 经 FileApi 上传。内网、低频（日均在个位数~两位数任务量）、单文件几十 MB，Feign base64 的瞬时内存与耗时可接受；不动公共 RPC 契约。B 留作文件到百 MB 量级时的升级路径",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "FileApi.createFile(byte[] content, name, directory, type) 返回访问 URL（FileCreateReqDTO.content 为 byte[]）；ExcelUtils 现只有 write(response,...) 与 read(...)，无写文件/输出流版本"
+    },
+    {
+      "id": "Q013",
+      "status": "answered",
+      "answer": "3 个接口：POST /member/point/record/export 创建、GET /member/point/export-task/page 分页（行内带条件/状态/进度/文件URL）、DELETE /member/point/export-task/delete 删除；重新发起不加接口，前端拿任务行条件 JSON 重新调创建；详情接口不需要；下载前端直接用 fileUrl 触达 infra。权限码 point:record:export / point:export-task:query / point:export-task:delete",
+      "answered_at": "2026-12-04T16:29:04+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "接口清单：重新发起要不要独立接口？",
+      "body": "候选接口：1) POST /member/point/record/export 创建任务（复用列表查询条件 + 时间范围必填校验）；2) GET /member/point/export-task/page 任务分页（行内带条件、状态、进度、文件 URL）；3) DELETE /member/point/export-task/delete 删除任务记录。重新发起的两种做法：a) 独立 re-create 接口（服务端复制原任务条件）；b) 不加接口，前端拿任务行的条件 JSON 调 1) 重新提交。权限码沿用模块惯例 point:record:export（创建）+ point:export-task:query / point:export-task:delete。",
+      "recommendation": "3 个接口 + 方案 b：前端从任务行取条件重新调创建接口，服务端不加专门接口。详情接口也不需要（page 行数据已全量）。下载不走 member：前端直接用行内 fileUrl 触达 infra 文件服务",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "member 模块权限串无模块前缀（现有点:record:query 挂在 /member/point/record/page 上）；仓库惯例控制器路径 kebab/资源名 + 操作动词，PageParam 分页"
+    },
+    {
+      "id": "Q014",
+      "status": "answered",
+      "answer": "挂起阈值 30 分钟（更新时间超 30 分钟且状态非终态即转 FAILED，原因「服务重启或执行超时」）；member-server 加 yudao-spring-boot-starter-job 依赖 + @XxlJob 每日凌晨一次清理（挂起转失败、到期标已过期、物理删文件）",
+      "answered_at": "2026-12-04T16:29:04+08:00",
+      "adr": null,
+      "dimension": "ops",
+      "title": "RUNNING 挂起任务的超时判定与清理节奏？",
+      "body": "member-server 重启会丢掉线程池里执行中的任务，任务表残留 RUNNING。需要超时兜底转 FAILED（可重新发起）。清理维度两个：1) 挂起超时阈值：正常 50 万行几分钟内完成，阈值定多久（建议 30 分钟）；2) 30 天保留清理 + 挂起扫描的实现：加 yudao-spring-boot-starter-job 依赖写 @XxlJob handler（仓库惯例，member application.yaml 已有 xxl-job executor 配置段）vs Spring @Scheduled（无需控制台注册但仓库无先例）。清理频率建议每天凌晨一次。",
+      "recommendation": "挂起阈值 30 分钟（更新时间超过 30 分钟且状态 RUNNING/PENDING 即判挂起转 FAILED，原因写「服务重启或执行超时」）；加 job starter 依赖 + @XxlJob 每日凌晨一次清理（删过期文件、标已过期、挂起转失败），对齐 system/infra/pay 等模块惯例",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "system-server TokenCleanJob 等 @XxlJob 先例；10+ 个模块 pom 已依赖 starter-job；member application.yaml 已有 xxl.job.executor 配置但 pom 无依赖（模板残留，正好补齐）"
+    },
+    {
+      "id": "Q015",
+      "status": "answered",
+      "answer": "任务表存 total_count 与 exported_count，执行中每批（5000 行）更新一次；前端任务列表轮询 5s 展示「执行中 45%（225,000/500,000）」；终态显示总行数与文件大小",
+      "answered_at": "2026-12-04T16:29:04+08:00",
+      "adr": null,
+      "dimension": "ui",
+      "title": "任务进度怎么展示：百分比还是只有状态？",
+      "body": "创建时已知总行数（count），执行中每写一批（如 5000 行）可更新任务表 progress 字段。前端任务列表轮询（5-10s）展示。选项 A：状态 + 进度百分比 + 已导出行数；B：仅状态（待执行/执行中/成功/失败/已过期）。A 多一个字段与每批一次 update，体验明显更好。",
+      "recommendation": "A：任务表存 total_count 与 exported_count，执行中每批更新一次，前端列表轮询 5s 展示「执行中 45%（225,000/500,000）」；终态显示总行数与文件大小",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "仓库前端轮询先例：AI 模块生图/音乐任务为列表轮询状态刷新（无 websocket 强依赖）；member-server 未依赖 websocket starter"
+    }
+  ],
+  "docs": {
+    "analysis": {
+      "path": "docs/design/member-point-record-export/requirements-analysis.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T16:24:15+08:00",
+      "because": "用户确认：需求分析文档无误，继续",
+      "sha256": "3340cf98d85e6257d17b7840e2fb2269be2528a76dbdb39b47066ee8b119cddd"
+    },
+    "design": {
+      "path": "docs/design/member-point-record-export/design.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T18:05:01+08:00",
+      "because": "用户确认：详细设计文档按推荐确认",
+      "sha256": "f423b3178a08df331e170d3876a582bd5b26ed0d000275d423ce91df53fd2017"
+    }
+  },
+  "manifest": {
+    "sections": [
+      {
+        "doc": "analysis",
+        "id": "background",
+        "title": "背景与目标",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "scope",
+        "title": "范围：IN 与 OUT",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "findings",
+        "title": "现状与事实调研",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "glossary",
+        "title": "术语表",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "decisions",
+        "title": "决策表",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "open-questions",
+        "title": "未决与延期",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "overview",
+        "title": "功能概述",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "ui",
+        "title": "UI 与页面交互",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "core-logic",
+        "title": "核心逻辑说明",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "api",
+        "title": "接口设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "db",
+        "title": "数据库设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "cache",
+        "title": "缓存设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "nonfunc",
+        "title": "非功能性设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "release",
+        "title": "灰度与回滚",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "tdd",
+        "title": "TDD 测试用例",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "adr-index",
+        "title": "决策与 ADR 索引",
+        "enabled": true
+      }
+    ],
+    "reason": "无缓存层：任务进度以任务表为准，前端轮询5s读频率低，不引入缓存中间件"
+  },
+  "adrs_dir": "docs/adr",
+  "history": [
+    {
+      "at": "2026-12-04T16:18:17+08:00",
+      "event": "init",
+      "detail": "feature=member-point-record-export shape=web mode=full"
+    },
+    {
+      "at": "2026-12-04T16:18:20+08:00",
+      "event": "phase",
+      "detail": "intake→analyzing"
+    },
+    {
+      "at": "2026-12-04T16:18:20+08:00",
+      "event": "kb-scan",
+      "detail": "primary=None openwiki=False"
+    },
+    {
+      "at": "2026-12-04T16:19:40+08:00",
+      "event": "phase",
+      "detail": "analyzing→grilling（q-add 自动推进）"
+    },
+    {
+      "at": "2026-12-04T16:19:40+08:00",
+      "event": "q-add",
+      "detail": "Q001、Q002、Q003、Q004、Q005、Q006（共 6 条）"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q001 决策：与列表一致，共 8 列：用户编号、昵称、业务类型（字典翻译成中文）、积分标题、积分描述、变动积分、变动后积分、发生时间"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q002 决策：导出与列表共用一套查询条件（新增 createTime 时间范围 + 现有 userId/nickname/bizType/title），列表页同步加时间范围筛选；会员编号保持单值，多值本期不做"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q003 决策：独立「导出任务」列表页（历史记录、状态、失败原因、重新下载、删除）；积分明细页「导出」按钮提交任务后提示去任务页查看"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q004 决策：不引入新中间件：member-server 进程内专用线程池执行 + 任务表落库；服务重启导致的挂起任务由超时兜底转失败、支持重新发起"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q005 决策：单用户存在未完成（待执行/执行中）任务时拒绝再提交并提示；无进行中任务时重复条件允许新建。服务端校验为准，前端按钮置灰只是辅助"
+    },
+    {
+      "at": "2026-12-04T16:20:03+08:00",
+      "event": "q-answer",
+      "detail": "Q006 决策：设上限 50 万行：提交时先 count 校验、超限直接报错提示缩小时间范围；生成全程分批游标查询 + 流式写 Excel，不整表载入内存"
+    },
+    {
+      "at": "2026-12-04T16:21:58+08:00",
+      "event": "q-add",
+      "detail": "Q007、Q008、Q009、Q010（共 4 条）"
+    },
+    {
+      "at": "2026-12-04T16:22:26+08:00",
+      "event": "q-answer",
+      "detail": "Q007 决策：时间范围必填（create_time 起止都必传），其余条件可选"
+    },
+    {
+      "at": "2026-12-04T16:22:26+08:00",
+      "event": "q-answer",
+      "detail": "Q008 决策：接受 infra 公开 URL 下载（路径不可枚举即事实上的访问凭证），任务列表仅对有权限者展示 URL；不新增下载链路，合规收紧时再升级为 member 鉴权代理下载"
+    },
+    {
+      "at": "2026-12-04T16:22:26+08:00",
+      "event": "q-answer",
+      "detail": "Q009 决策：文件与任务记录统一保留 30 天：到期任务标记「已过期」不可再下载，文件由清理任务物理删除；清理机制实现方式留到设计阶段"
+    },
+    {
+      "at": "2026-12-04T16:22:26+08:00",
+      "event": "q-answer",
+      "detail": "Q010 决策：本期不做任务取消；失败任务「重新发起」= 以原条件复制新建任务，不做原地重跑"
+    },
+    {
+      "at": "2026-12-04T16:22:55+08:00",
+      "event": "phase",
+      "detail": "grilling→analysis-doc"
+    },
+    {
+      "at": "2026-12-04T16:24:15+08:00",
+      "event": "phase",
+      "detail": "→design-grilling（confirm 自动推进）"
+    },
+    {
+      "at": "2026-12-04T16:24:15+08:00",
+      "event": "confirm",
+      "detail": "analysis because=用户确认：需求分析文档无误，继续"
+    },
+    {
+      "at": "2026-12-04T16:27:30+08:00",
+      "event": "q-add",
+      "detail": "Q011、Q012、Q013、Q014、Q015（共 5 条）"
+    },
+    {
+      "at": "2026-12-04T16:29:04+08:00",
+      "event": "q-answer",
+      "detail": "Q011 决策：任务表 member_point_export_task 用 conditions JSON 列存提交时条件 VO 原文 + 冗余 create_time_begin/create_time_end 两列（清理与列表展示用）；回显与重新发起直接反序列化，条件演进不动表结构"
+    },
+    {
+      "at": "2026-12-04T16:29:04+08:00",
+      "event": "q-answer",
+      "detail": "Q012 决策：member-server 先流式写本地临时文件，读回 byte[] 经 FileApi(Feign) 上传，完成后删临时文件；ExcelUtils 补写 OutputStream 的重载放 starter-excel。不动 FileApi 公共契约；文件到百 MB 量级时再升级流式上传接口  adr=docs/adr/0001-export-file-feign-byte-array.md"
+    },
+    {
+      "at": "2026-12-04T16:29:04+08:00",
+      "event": "q-answer",
+      "detail": "Q013 决策：3 个接口：POST /member/point/record/export 创建、GET /member/point/export-task/page 分页（行内带条件/状态/进度/文件URL）、DELETE /member/point/export-task/delete 删除；重新发起不加接口，前端拿任务行条件 JSON 重新调创建；详情接口不需要；下载前端直接用 fileUrl 触达 infra。权限码 point:record:export / point:export-task:query / point:export-task:delete"
+    },
+    {
+      "at": "2026-12-04T16:29:04+08:00",
+      "event": "q-answer",
+      "detail": "Q014 决策：挂起阈值 30 分钟（更新时间超 30 分钟且状态非终态即转 FAILED，原因「服务重启或执行超时」）；member-server 加 yudao-spring-boot-starter-job 依赖 + @XxlJob 每日凌晨一次清理（挂起转失败、到期标已过期、物理删文件）"
+    },
+    {
+      "at": "2026-12-04T16:29:04+08:00",
+      "event": "q-answer",
+      "detail": "Q015 决策：任务表存 total_count 与 exported_count，执行中每批（5000 行）更新一次；前端任务列表轮询 5s 展示「执行中 45%（225,000/500,000）」；终态显示总行数与文件大小"
+    },
+    {
+      "at": "2026-12-04T16:29:25+08:00",
+      "event": "phase",
+      "detail": "design-grilling→design-doc"
+    },
+    {
+      "at": "2026-12-04T16:32:06+08:00",
+      "event": "manifest",
+      "detail": "cache→off  reason=无缓存层：任务进度以任务表为准，前端轮询5s读频率低，不引入缓存中间件"
+    },
+    {
+      "at": "2026-12-04T18:05:01+08:00",
+      "event": "confirm",
+      "detail": "design because=用户确认：详细设计文档按推荐确认"
+    },
+    {
+      "at": "2026-12-04T18:05:04+08:00",
+      "event": "phase",
+      "detail": "→done（finish）"
+    }
+  ]
+}

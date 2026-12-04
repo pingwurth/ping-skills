@@ -282,7 +282,7 @@ def test_c2_adrs_dir_year_fragment_not_confused(dd, repo, tmp_path):
        "--repo", str(repo), cwd=tmp_path)
     write_adr(repo, "docs/2024-adr/0001-async.md")
     from conftest import write_doc as _wd
-    _wd(repo, make_analysis(adr_refs=[("Q001", "ADR-0001")]))
+    _wd(repo, make_analysis(adr_refs=[("Q001", "ADR-0001")], decided=("Q001",)))
     code, out = dd("check", "--doc", "analysis", "--repo", str(repo), cwd=tmp_path)
     assert code == 0, out
 

@@ -1,0 +1,481 @@
+{
+  "version": 1,
+  "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
+  "mode": "full",
+  "project": {
+    "feature": "member-point-record-export",
+    "updated_at": "2026-12-04T18:13:46+08:00"
+  },
+  "phase": "done",
+  "kb": {
+    "detected": [],
+    "openwiki_mcp": false,
+    "primary": null,
+    "standards_docs": [],
+    "context_docs": []
+  },
+  "questions": [
+    {
+      "id": "Q001",
+      "status": "answered",
+      "answer": "按推荐 A：导出复用分页页全部筛选（nickname/userId/bizType/title）并新增时间范围，导出结果与列表所见一致。",
+      "answered_at": "2026-12-04T18:02:02+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "导出筛选条件口径：复用分页页全部筛选 + 新增时间范围，还是只要时间范围 + 会员编号？",
+      "body": "需求原文只提「按时间范围、会员编号」导出。现状：管理后台积分明细分页接口已有 nickname（昵称模糊）、userId（会员编号）、bizType（业务类型）、title（标题模糊）四个筛选，但没有时间范围筛选。选项 A：导出复用分页页全部筛选并新增时间范围，导出结果与列表所见一致；选项 B：导出只支持时间范围 + 会员编号两个条件，口径与列表页不同。",
+      "recommendation": "推荐 A：与列表页同口径、所见即所得，复用现有 ReqVO 字段改动最小。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "MemberPointRecordPageReqVO 仅 nickname/userId/bizType/title，无 createTime；App 侧 AppMemberPointRecordPageReqVO 已有 LocalDateTime[] createTime 的 betweenIfPresent 写法可参照；admin Mapper selectPage 无 createTime 过滤。"
+    },
+    {
+      "id": "Q002",
+      "status": "answered",
+      "answer": "按推荐 A：分页接口与导出共用同一套筛选（含时间范围），列表页同步补齐时间范围筛选。",
+      "answered_at": "2026-12-04T18:02:14+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "时间范围筛选要不要同步补到现有分页列表页/接口？",
+      "body": "若导出支持时间范围而列表页不支持，用户在列表看到的数据与导出筛选口径不一致，也无法先预览再导出。选项 A：分页接口与导出共用同一套筛选（含时间范围），列表页同步补齐；选项 B：只给导出加时间范围，列表页不动。",
+      "recommendation": "推荐 A：Mapper 加一个 betweenIfPresent(createTime) 即可，列表与导出同口径，用户可先预览再导出。",
+      "depends_on": [
+        "Q001"
+      ],
+      "round": 2,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q003",
+      "status": "answered",
+      "answer": "按推荐：时间范围必填，单次导出最大跨度 1 年。",
+      "answered_at": "2026-12-04T18:02:02+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "时间范围是否必填？最大跨度限制多少？",
+      "body": "几十万行是预期上限，但若不限制筛选，用户可提交无时间边界的全量导出，行数不可控（表无时间索引时还会全表扫描）。需要拍板：时间范围是否必填、单次导出允许的最大时间跨度（如 31 天 / 92 天 / 1 年 / 不限制）。",
+      "recommendation": "推荐必填且最大跨度 1 年：满足按年对账场景，同时给数据量一个可预期的上界；跨度更小会挡住年度导出诉求。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q004",
+      "status": "answered",
+      "answer": "按推荐 A：导出任务仅创建人可见、可下载。",
+      "answered_at": "2026-12-04T18:02:02+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "导出任务的可见范围：仅创建人可见，还是有权限者可见全部？",
+      "body": "生成后的 Excel 含会员昵称、积分变动等业务数据。任务列表与下载入口的权限边界需要拍板：A）每个管理员只能看到/下载自己创建的导出任务；B）凡有导出权限的管理员可见全部任务（便于交接/代查）。",
+      "recommendation": "推荐 A（仅创建人可见）：权限边界最简单，避免越权下载他人导出文件；管理侧无共享诉求时不引入 B 的复杂性。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q005",
+      "status": "answered",
+      "answer": "按推荐：本期实现范围 = 本仓后端接口 + 异步导出能力；设计文档包含前端页面/交互设计说明，前端代码由外部 admin-vue3 仓库另行实现。",
+      "answered_at": "2026-12-04T18:02:02+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "交付边界：本仓只做后端，前端交互仅写设计说明？",
+      "body": "本仓库 yudao-ui/ 下 5 个前端目录均只有 README 占位，实际管理后台前端（admin-vue3，Vue3 + element-plus）在外部独立仓库。本需求的「后台下载」页面改动无法在本仓落地。需确认：本期实现范围 = 本仓后端接口 + 异步导出能力，设计文档中包含前端页面/交互设计说明，前端代码由外部仓库另行实现。",
+      "recommendation": "推荐是：本仓后端闭环，文档给出前端交互契约（按钮、任务列表、下载），外部前端仓照此实现。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "yudao-ui/admin-vue3 等目录仅 README.md 占位，指向前端独立仓库；本仓无任何积分明细 vue 页面。"
+    },
+    {
+      "id": "Q006",
+      "status": "answered",
+      "answer": "按推荐：内部运营低频使用，每天 ≤ 20 次、单次上界 100 万行、提交后 10 分钟内可下载；不建专门高并发导出集群。",
+      "answered_at": "2026-12-04T18:02:02+08:00",
+      "adr": null,
+      "dimension": "goal",
+      "title": "使用频率与量级预期：每天大约多少次导出、单次最多多少行？",
+      "body": "需求说「数据量可能到几十万行」。异步任务的并发上限、文件存储容量、清理周期都取决于频率与量级。请给出量级预期：使用者是内部运营/财务？每天导出次数大约多少（个位数 / 几十次 / 上百次）？单次导出行数上界按多少设计（50 万 / 100 万）？成功标准是什么（如：提交后 X 分钟内可下载）？",
+      "recommendation": "推荐按内部运营低频使用设计：每天 ≤ 20 次、单次上界 100 万行、提交后 10 分钟内可下载；无需为高并发导出建专门集群。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q007",
+      "status": "answered",
+      "answer": "按推荐 A：异步执行走 Redis Stream，member 写 AbstractRedisStreamMessageListener 消费导出消息，复用 mq starter 的消费组、手动 ack 与 pending 重投，零新增依赖。",
+      "answered_at": "2026-12-04T18:07:45+08:00",
+      "adr": {
+        "needed": true,
+        "path": "docs/adr/0001-async-export-redis-stream.md"
+      },
+      "dimension": "technical",
+      "title": "异步执行机制选哪个：Redis Stream 消费、@Async 线程池，还是 XXL-Job 轮询任务表？",
+      "body": "三个可行选项：A）Redis Stream：member 已依赖 mq starter，写一个 AbstractRedisStreamMessageListener 即可消费，自动配置自带消费组、手动 ack、pending 超 5 分钟重投（进程重启不丢任务）与 @EnableScheduling，零新增依赖；B）@Async 线程池：需给 member 加 starter-job 依赖，进程重启会丢内存中任务，须再加定时扫描兜底；C）XXL-Job 轮询任务表：需加 starter-job 且依赖 xxl-admin 调度配置，任务领取有轮询间隔延迟。",
+      "recommendation": "推荐 A（Redis Stream）：零新增依赖、自带重投兜底，是 member 现状下改动最小且可靠性最好的路径。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "mq starter 的 YudaoRedisMQConsumerAutoConfiguration 类上 @EnableScheduling，RedisPendingMessageResendJob @Scheduled 每分钟重投 pending 超 5 分钟消息（Redisson 抢锁）；mq starter 不依赖 starter-job；member-server pom 已依赖 mq starter；YudaoAsyncAutoConfiguration 在 starter-job，member 未依赖；全仓跨服务 Spring Event 先例（MemberUserProducer→promotion 消费者）微服务拆分后失效，不可模仿。"
+    },
+    {
+      "id": "Q008",
+      "status": "answered",
+      "answer": "按推荐：导出任务在 member 模块独立建表 member_point_export_task，不做 infra 通用导出中心；表结构遵循 BaseDO 审计列与 tenant_id 惯例。",
+      "answered_at": "2026-12-04T18:09:35+08:00",
+      "adr": null,
+      "dimension": "data-model",
+      "title": "导出任务表归属：member 模块专表，还是 infra 通用导出中心？",
+      "body": "A）member 专表（如 member_point_export_task，遵循 member_ 前缀惯例），任务与积分导出业务同模块，谁写谁读边界清晰；B）infra 建通用导出任务表 + 导出中心，各模块注册导出类型复用——本期只有积分导出一个场景，通用化是提前抽象。",
+      "recommendation": "推荐 A（member 专表）：本期仅一个导出场景，不做跨模块通用抽象；将来第二个导出场景出现再评估抽通用。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "全仓无 ExportTask/导出中心先例；member 表均 member_ 前缀（member_user、member_point_record 等）；DO 惯例 extends BaseDO + 租户拦截器注入 tenant_id。"
+    },
+    {
+      "id": "Q009",
+      "status": "answered",
+      "answer": "按推荐 B：单文件导出，给 FileApi 新增 octet-stream 流式上传 RPC，infra 侧委托已有流式 createFile(InputStream, size, ...)；不做分卷。",
+      "answered_at": "2026-12-04T18:07:45+08:00",
+      "adr": {
+        "needed": true,
+        "path": "docs/adr/0002-export-file-stream-upload.md"
+      },
+      "dimension": "technical",
+      "title": "大文件上传通道：分卷多文件走现有 FileApi，还是单文件 + 给 FileApi 新增流式上传 RPC？",
+      "body": "100 万行 xlsx 估算 30–60MB。现有 FileApi.createFile 是 JSON body（byte[] 经 base64 膨胀约 33%），两侧内存峰值达文件体积数倍，且 Feign 默认读超时（约 60s）有超限风险。选项 A：每 20 万行分卷一个 xlsx（约 10MB/卷），逐卷走现有 createFile，任务存多个文件 URL，前端逐个下载——infra 零改动，但多文件 UX 与分卷逻辑；选项 B：给 FileApi 新增 octet-stream 上传 RPC（name/directory/type 走 query 参数，body 为原始字节），infra 侧委托已有的流式 createFile(InputStream, size, ...)——单文件、内存峰值约等于文件体积，代价是 infra-api/infra-server 各加一个薄方法。",
+      "recommendation": "推荐 B：单文件符合「导出一份 Excel」的预期，infra 已有流式落存储实现、只补 RPC 薄层；避免分卷带来的多文件数据模型与前端复杂度。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "FileApi 现仅 createFile(byte[] JSON)/presignGetUrl；FileService 已有流式 createFile(InputStream,long,name,directory,type)（FileServiceImpl 边读边写存储、不全量进内存）；presignPutUrl 仅 S3 后端支持且需前端直传后另登记 FileDO；Feign/OkHttp 全仓无超时自定义配置；RPC 服务间直连不经网关（网关 10MB codec 限制不适用）；本地临时文件惯例 FileUtils.createTempFile()（yudao-common）。"
+    },
+    {
+      "id": "Q010",
+      "status": "answered",
+      "answer": "按推荐：下载走 member 侧接口，校验任务归属创建人与状态后，调 FileApi.presignGetUrl 签发短时效下载地址（presignGetUrlQuietly 语义，非 S3 存储回退原 URL 直链）；不直接暴露 infra 的 PermitAll 下载口作为鉴权入口。",
+      "answered_at": "2026-12-04T18:09:35+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "下载通道：member 校验后重定向短时效文件 URL，还是 member 代理文件流？",
+      "body": "Q004 已定任务仅创建人可见可下载，而 infra 的文件 GET 端点是 @PermitAll（URL 含日期+时间戳+随机数，不可枚举）。选项 A：member 下载接口校验创建人与任务状态后，调 FileApi.presignGetUrl(url, 短时效) 返回/302 重定向——S3 私有桶得短时效签名 URL，非 S3 后端经 presignGetUrlQuietly 回退原 URL；选项 B：member 代理文件流（服务端取内容再写响应）——需给 FileApi 新增取内容 RPC，且文件字节再过一遍 member 内存与带宽。",
+      "recommendation": "推荐 A：复用现有 presignGetUrl RPC，零 infra 改动；越权防线在 member 下载接口（校验创建人），文件 URL 本身不可枚举。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "FileApi.presignGetUrl(url, expirationSeconds) 与 presignGetUrlQuietly（失败回退原 url）已存在；FileApi 无 getFileContent RPC；infra FileController GET /{configId}/get/** 为 @PermitAll @TenantIgnore 流式下载。"
+    },
+    {
+      "id": "Q011",
+      "status": "answered",
+      "answer": "按推荐照单全收：每用户最多 1 个进行中（PENDING/RUNNING）任务，重复提交报错；执行失败置 FAILED 终态不自动重试，由用户重新发起；RUNNING 超 30 分钟由 @Scheduled 兜底扫描置 FAILED；消费端以状态 CAS 幂等，仅 PENDING 可领取。",
+      "answered_at": "2026-12-04T18:10:18+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "并发/重复提交/失败语义：每用户进行中任务上限、失败是否自动重试、卡死任务怎么兜底？",
+      "body": "需要拍板一组运行边界：1）同一用户进行中（PENDING/RUNNING）任务数上限（建议 1，重复提交直接报错提示等待）；2）执行失败（DB/上传异常）置 FAILED 终态、不自动重试，由用户重新发起（低频场景自动重试收益小）；3）RUNNING 超过阈值（建议 30 分钟）由定时兜底扫描置 FAILED，防止进程崩溃后任务永久卡死；4）消息重投可能重复消费，消费端以任务状态 CAS 保证幂等（仅 PENDING 可领取）。",
+      "recommendation": "推荐照单全收：每用户 1 个进行中任务、失败不自动重试、30 分钟超时兜底、状态 CAS 幂等——低频场景下最简单的完整闭环。",
+      "depends_on": [
+        "Q007"
+      ],
+      "round": 2,
+      "stage": "design",
+      "facts": "Redis Stream 手动 ack + pending 超 5 分钟重投意味着长任务（>5 分钟）执行中可能被重投，消费端必须幂等；member 经 mq starter 已具备 @Scheduled 能力，兜底扫描无需 XXL-Job。"
+    },
+    {
+      "id": "Q012",
+      "status": "answered",
+      "answer": "按推荐：导出文件保留 7 天；定时清理任务将过期任务置 EXPIRED 并调新增的 FileApi.deleteFile RPC（按 URL 定位）物理删除文件与 infra_file 记录。",
+      "answered_at": "2026-12-04T18:10:18+08:00",
+      "adr": null,
+      "dimension": "ops",
+      "title": "导出文件保留多久？过期后物理删除还是仅禁止下载？",
+      "body": "文件含会员业务数据且占存储（ worst case 每天 20 次 × 60MB ≈ 1.2GB/天）。需拍板：保留期（建议 7 天）；过期处理——A）定时清理任务把任务置 EXPIRED（禁止下载）并调新增的 FileApi.deleteFile RPC 物理删除文件与 infra_file 记录；B）仅置 EXPIRED 禁下载，物理文件留待 infra 文件管理人工清理（存储持续增长）。选 A 需给 FileApi 补删除 RPC（infra FileService.deleteFile 已有，按 URL 定位需补查询）。",
+      "recommendation": "推荐保留 7 天 + A（物理删除）：与上传 RPC 同批补一个删除薄层，避免存储无限增长；7 天覆盖运营下载与转发窗口。",
+      "depends_on": [
+        "Q007"
+      ],
+      "round": 2,
+      "stage": "design",
+      "facts": "FileApi 无 deleteFile RPC；FileService.deleteFile(Long id) 已有（校验路径合法性后删存储器与 FileDO）；FileMapper 无按 URL 查询方法；infra AccessLogCleanJob 保留 14 天先例。"
+    },
+    {
+      "id": "Q013",
+      "status": "answered",
+      "answer": "按推荐：积分记录页顶部加「导出」按钮，点击弹出「导出任务」弹窗（含新建导出表单与本人任务列表），弹窗打开期间每 5 秒轮询任务状态，DONE 后行内出现下载按钮；前端在外部 admin-vue3 仓库照本文档契约实现。",
+      "answered_at": "2026-12-04T18:09:35+08:00",
+      "adr": null,
+      "dimension": "ui",
+      "title": "前端导出入口与任务列表形态：积分记录页内弹窗，还是独立导出中心页面？",
+      "body": "前端在外部 admin-vue3 仓库实现，本文档给交互契约。选项 A：积分记录页加「导出」按钮（带当前筛选条件发起）+「导出任务」弹窗（任务列表：状态/创建时间/失败原因/下载按钮，弹窗打开期间每 5 秒轮询）；选项 B：独立菜单「导出中心」页面——多一个路由与权限页，低频场景偏重。",
+      "recommendation": "推荐 A（页内弹窗）：导出与筛选同页闭环、所见即所得，不新增菜单；轮询仅在弹窗打开时进行，低频场景负担可忽略。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "design",
+      "facts": "外部前端为 Vue3 + element-plus；本仓无积分页面代码；现有列表页筛选即 Q001/Q002 确定的共用筛选。"
+    }
+  ],
+  "docs": {
+    "analysis": {
+      "path": "docs/design/member-point-record-export/requirements-analysis.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T18:03:44+08:00",
+      "because": "用户原话：确认，你的理解没问题，继续。（对需求分析文档审阅确认）",
+      "sha256": "0cafa3a775a87fa5705f10a5083ae72ba18d62b61354ad4216b3683798d75dd3"
+    },
+    "design": {
+      "path": "docs/design/member-point-record-export/design.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T18:13:46+08:00",
+      "because": "确认，你的理解没问题，继续。",
+      "sha256": "268f8c5b5b70b8b921213da85238d7b947f41bb617e8ce41a8f1e1bb63b1a42f"
+    }
+  },
+  "manifest": {
+    "sections": [
+      {
+        "doc": "analysis",
+        "id": "background",
+        "title": "背景与目标",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "scope",
+        "title": "范围：IN 与 OUT",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "findings",
+        "title": "现状与事实调研",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "glossary",
+        "title": "术语表",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "decisions",
+        "title": "决策表",
+        "enabled": true
+      },
+      {
+        "doc": "analysis",
+        "id": "open-questions",
+        "title": "未决与延期",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "overview",
+        "title": "功能概述",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "ui",
+        "title": "UI 与页面交互",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "core-logic",
+        "title": "核心逻辑说明",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "api",
+        "title": "接口设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "db",
+        "title": "数据库设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "cache",
+        "title": "缓存设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "nonfunc",
+        "title": "非功能性设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "release",
+        "title": "灰度与回滚",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "tdd",
+        "title": "TDD 测试用例",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "adr-index",
+        "title": "决策与 ADR 索引",
+        "enabled": true
+      }
+    ],
+    "reason": "Q005 确定文档需包含前端页面/交互设计说明（外部 admin-vue3 仓库照此实现），Q013 为 ui 决策"
+  },
+  "adrs_dir": "docs/adr",
+  "history": [
+    {
+      "at": "2026-12-04T17:55:21+08:00",
+      "event": "init",
+      "detail": "feature=member-point-record-export shape=backend mode=full"
+    },
+    {
+      "at": "2026-12-04T17:55:21+08:00",
+      "event": "kb-scan",
+      "detail": "primary=None openwiki=False"
+    },
+    {
+      "at": "2026-12-04T17:55:33+08:00",
+      "event": "phase",
+      "detail": "intake→analyzing"
+    },
+    {
+      "at": "2026-12-04T18:01:39+08:00",
+      "event": "phase",
+      "detail": "analyzing→grilling（q-add 自动推进）"
+    },
+    {
+      "at": "2026-12-04T18:01:39+08:00",
+      "event": "q-add",
+      "detail": "Q001、Q002、Q003、Q004、Q005、Q006（共 6 条）"
+    },
+    {
+      "at": "2026-12-04T18:02:02+08:00",
+      "event": "q-answer",
+      "detail": "Q001 决策：按推荐 A：导出复用分页页全部筛选（nickname/userId/bizType/title）并新增时间范围，导出结果与列表所见一致。"
+    },
+    {
+      "at": "2026-12-04T18:02:02+08:00",
+      "event": "q-answer",
+      "detail": "Q003 决策：按推荐：时间范围必填，单次导出最大跨度 1 年。"
+    },
+    {
+      "at": "2026-12-04T18:02:02+08:00",
+      "event": "q-answer",
+      "detail": "Q004 决策：按推荐 A：导出任务仅创建人可见、可下载。"
+    },
+    {
+      "at": "2026-12-04T18:02:02+08:00",
+      "event": "q-answer",
+      "detail": "Q005 决策：按推荐：本期实现范围 = 本仓后端接口 + 异步导出能力；设计文档包含前端页面/交互设计说明，前端代码由外部 admin-vue3 仓库另行实现。"
+    },
+    {
+      "at": "2026-12-04T18:02:02+08:00",
+      "event": "q-answer",
+      "detail": "Q006 决策：按推荐：内部运营低频使用，每天 ≤ 20 次、单次上界 100 万行、提交后 10 分钟内可下载；不建专门高并发导出集群。"
+    },
+    {
+      "at": "2026-12-04T18:02:14+08:00",
+      "event": "q-answer",
+      "detail": "Q002 决策：按推荐 A：分页接口与导出共用同一套筛选（含时间范围），列表页同步补齐时间范围筛选。"
+    },
+    {
+      "at": "2026-12-04T18:02:28+08:00",
+      "event": "phase",
+      "detail": "grilling→analysis-doc"
+    },
+    {
+      "at": "2026-12-04T18:03:44+08:00",
+      "event": "phase",
+      "detail": "→design-grilling（confirm 自动推进）"
+    },
+    {
+      "at": "2026-12-04T18:03:44+08:00",
+      "event": "confirm",
+      "detail": "analysis because=用户原话：确认，你的理解没问题，继续。（对需求分析文档审阅确认）"
+    },
+    {
+      "at": "2026-12-04T18:07:19+08:00",
+      "event": "q-add",
+      "detail": "Q007、Q008、Q009、Q010、Q011、Q012、Q013（共 7 条）"
+    },
+    {
+      "at": "2026-12-04T18:07:19+08:00",
+      "event": "manifest",
+      "detail": "cache→off  reason=无缓存层：任务状态以任务表为准，低频轮询直接查库，不引入进度缓存"
+    },
+    {
+      "at": "2026-12-04T18:07:22+08:00",
+      "event": "manifest",
+      "detail": "ui→on  reason=Q005 确定文档需包含前端页面/交互设计说明（外部 admin-vue3 仓库照此实现），Q013 为 ui 决策"
+    },
+    {
+      "at": "2026-12-04T18:07:45+08:00",
+      "event": "q-answer",
+      "detail": "Q007 决策：按推荐 A：异步执行走 Redis Stream，member 写 AbstractRedisStreamMessageListener 消费导出消息，复用 mq starter 的消费组、手动 ack 与 pending 重投，零新增依赖。  adr=docs/adr/0001-async-export-redis-stream.md"
+    },
+    {
+      "at": "2026-12-04T18:07:45+08:00",
+      "event": "q-answer",
+      "detail": "Q009 决策：按推荐 B：单文件导出，给 FileApi 新增 octet-stream 流式上传 RPC，infra 侧委托已有流式 createFile(InputStream, size, ...)；不做分卷。  adr=docs/adr/0002-export-file-stream-upload.md"
+    },
+    {
+      "at": "2026-12-04T18:09:35+08:00",
+      "event": "q-answer",
+      "detail": "Q008 决策：按推荐：导出任务在 member 模块独立建表 member_point_export_task，不做 infra 通用导出中心；表结构遵循 BaseDO 审计列与 tenant_id 惯例。"
+    },
+    {
+      "at": "2026-12-04T18:09:35+08:00",
+      "event": "q-answer",
+      "detail": "Q010 决策：按推荐：下载走 member 侧接口，校验任务归属创建人与状态后，调 FileApi.presignGetUrl 签发短时效下载地址（presignGetUrlQuietly 语义，非 S3 存储回退原 URL 直链）；不直接暴露 infra 的 PermitAll 下载口作为鉴权入口。"
+    },
+    {
+      "at": "2026-12-04T18:09:35+08:00",
+      "event": "q-answer",
+      "detail": "Q013 决策：按推荐：积分记录页顶部加「导出」按钮，点击弹出「导出任务」弹窗（含新建导出表单与本人任务列表），弹窗打开期间每 5 秒轮询任务状态，DONE 后行内出现下载按钮；前端在外部 admin-vue3 仓库照本文档契约实现。"
+    },
+    {
+      "at": "2026-12-04T18:10:18+08:00",
+      "event": "q-answer",
+      "detail": "Q011 决策：按推荐照单全收：每用户最多 1 个进行中（PENDING/RUNNING）任务，重复提交报错；执行失败置 FAILED 终态不自动重试，由用户重新发起；RUNNING 超 30 分钟由 @Scheduled 兜底扫描置 FAILED；消费端以状态 CAS 幂等，仅 PENDING 可领取。"
+    },
+    {
+      "at": "2026-12-04T18:10:18+08:00",
+      "event": "q-answer",
+      "detail": "Q012 决策：按推荐：导出文件保留 7 天；定时清理任务将过期任务置 EXPIRED 并调新增的 FileApi.deleteFile RPC（按 URL 定位）物理删除文件与 infra_file 记录。"
+    },
+    {
+      "at": "2026-12-04T18:10:36+08:00",
+      "event": "phase",
+      "detail": "design-grilling→design-doc"
+    },
+    {
+      "at": "2026-12-04T18:13:46+08:00",
+      "event": "confirm",
+      "detail": "design because=确认，你的理解没问题，继续。"
+    },
+    {
+      "at": "2026-12-04T18:13:46+08:00",
+      "event": "phase",
+      "detail": "→done（finish）"
+    }
+  ]
+}

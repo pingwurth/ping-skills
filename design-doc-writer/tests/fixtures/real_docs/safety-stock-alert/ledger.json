@@ -1,0 +1,363 @@
+{
+  "version": 1,
+  "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
+  "mode": "single",
+  "project": {
+    "feature": "safety-stock-alert",
+    "updated_at": "2026-12-04T14:43:21+08:00"
+  },
+  "phase": "done",
+  "kb": {
+    "detected": [],
+    "openwiki_mcp": false,
+    "primary": null,
+    "standards_docs": [
+      {
+        "path": "docs/开发规范.md",
+        "source": "auto"
+      },
+      {
+        "path": "docs/开发规范.md",
+        "source": "manual"
+      }
+    ],
+    "context_docs": [
+      {
+        "path": "CONTEXT.md",
+        "source": "auto"
+      },
+      {
+        "path": "CONTEXT.md",
+        "source": "manual"
+      }
+    ]
+  },
+  "questions": [
+    {
+      "id": "Q001",
+      "status": "answered",
+      "answer": "本期不做任何通知（用户原话：本期不做任何通知，能在命令行查、能导出 CSV 就行）。范围收窄为：命令行列出低于安全库存的 SKU + CSV 报表导出。通知（webhook/邮件）裁出本期，后续需要时另起特性。",
+      "answered_at": "2026-12-04T14:38:42+08:00",
+      "adr": null,
+      "dimension": "scope",
+      "title": "低于安全库存时如何\"通知到人\"？",
+      "body": "用户原话是\"最好还能通知到人\"——可选需求。仓库是纯标准库 CLI（README 明确），无邮件/IM 基础设施。选项：a) 本期裁剪，只做命令行列出 + CSV 导出，通知留待下期；b) 通用 Webhook 通知：alerts 命令发现低库存时向配置的 URL POST 一条 JSON 摘要（复用 urllib 调报价接口的既有模式），未配置 URL 则静默跳过；c) 邮件通知：纯标准库可实现 SMTP，但要账号、端口、开关一整套配置，配置面与该工具体量不匹配。",
+      "recommendation": "b：一个 webhook 即可接企业微信/Slack/钉钉任意一家，纯标准库可实现，零配置时零干扰；c 的配置负担与体量不匹配，a 则留了个没有交付路径的口子。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "README 写明\"小型库存管理库，纯标准库\"；pricing.py 用 urllib.request 调外部报价接口（带 timeout 配置），是仓库里唯一的外呼模式。"
+    },
+    {
+      "id": "Q002",
+      "status": "answered",
+      "answer": "严格小于：qty < safety_stock 才计入告警，qty == safety_stock 不告警（贴合术语表「低于它」的定义）。",
+      "answered_at": "2026-12-04T14:38:42+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "qty 恰好等于安全库存算不算\"低于\"？",
+      "body": "术语表（CONTEXT.md）定义：\"安全库存：低于它就算需要补货的数量阈值\"。边界场景：某 SKU qty == safety_stock，库存贴着阈值但尚未跌破。选项：a) 严格小于（qty < safety_stock）才计入告警；b) 小于等于（qty <= safety_stock）就告警，把\"贴线\"也视为需要补货。",
+      "recommendation": "a：贴合术语表现有定义（\"低于它\"），不改动已确认术语；b 会在每次恰好补到阈值时持续告警，噪音大。若业务上认为贴线就该补货，应先改术语表定义。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "CONTEXT.md 术语表已有「安全库存」词条：低于它就算需要补货的数量阈值；每个 SKU 可单独配置，缺省用全局默认值。"
+    },
+    {
+      "id": "Q003",
+      "status": "answered",
+      "answer": "库存项记录加 safety_stock 字段（缺省回退全局 default_safety_stock，存量数据零迁移），新增 set-safety <sku> <n> 子命令维护；inventory.json 只放全局配置键。",
+      "answered_at": "2026-12-04T14:38:42+08:00",
+      "adr": null,
+      "dimension": "data-model",
+      "title": "每-SKU 安全库存存在哪、用什么命令维护？",
+      "body": "现状：全局默认 default_safety_stock=10 已在 inventory.json 与 config.py 的 DEFAULTS；库存项记录是 {sku, name, qty, price}，无每-SKU 字段；开发规范写\"配置键用 snake_case，统一放在仓库根的 inventory.json\"。选项：a) 库存项记录加 safety_stock 字段（字段缺省即回退全局默认，老数据天然兼容），新增 set-safety <sku> <n> 子命令维护——业务数据跟着库存项走，inventory.json 只放全局键；b) inventory.json 里加 per-SKU 映射表（如 safety_stocks: {\"A-1\": 5}）——字面符合\"配置进 inventory.json\"，但库存数据分裂在数据文件与配置文件两处；c) 不提供维护命令，手编文件——零开发但基本不可用。",
+      "recommendation": "a：安全库存是库存项的业务属性而非环境配置，应跟数据文件走；规范里\"配置键统一放 inventory.json\"指的是全局配置键，不冲突；字段缺省回退全局也让存量数据零迁移。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "store.py 的库存项结构为 {sku, name, qty, price}；config.py DEFAULTS 含 default_safety_stock=10；inventory.json 已有 default_safety_stock: 10；开发规范要求配置键 snake_case 放 inventory.json、缺省值写 DEFAULTS。"
+    },
+    {
+      "id": "Q004",
+      "status": "answered",
+      "answer": "新增 alerts 子命令输出低库存清单（JSON，风格同 list）；export 改为只导出低于安全库存的行（修正 ALERT_COLUMNS/alerts.csv 的告警报表本意；仓库无外部调用方，无兼容包袱）。",
+      "answered_at": "2026-12-04T14:38:42+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "命令行入口怎么整合——新子命令还是改既有命令？",
+      "body": "需求要两件事：命令行列出低于安全库存的 SKU、导出低库存 CSV 报表。现状：list 输出全部库存（JSON）；export 导出全部库存，但列头叫 ALERT_COLUMNS、README 示例文件名是 alerts.csv——本意就是告警报表，只是没做过滤。选项：a) 新增 alerts 子命令（输出低库存清单，风格同 list）+ 把 export 改为只导出低库存行；b) 不加子命令，list 与 export 各加 --low 过滤旗标；c) 新增 alerts + 新增 export-alerts，export 保持全量不动。",
+      "recommendation": "a：仓库仅一个 init 提交、无外部调用方与兼容包袱；export 的列头与示例文件名表明它本来就是告警报表，改为过滤是修正本意而非破坏契约；子命令风格（add/list/export/sync-prices 均为动词子命令）也更一致。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "cli.py 现有子命令 add/list/export/sync-prices；report.py 的 ALERT_COLUMNS=[SKU,NAME,QTY,SAFETY_STOCK]；当前 export 对全部库存逐行写 cfg['default_safety_stock']，无过滤；git 历史仅一个 init 提交。"
+    },
+    {
+      "id": "Q005",
+      "status": "answered",
+      "answer": "有低库存时 alerts 退出码 1，无低库存退出码 0（grep 风格，便于 shell/cron 直接判断）；语义写进 --help 与设计文档。",
+      "answered_at": "2026-12-04T14:38:42+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "alerts 子命令的退出码语义？",
+      "body": "现有约定：0 成功、2 参数错误（argparse）。alerts 发现低库存时是否用非零退出码表达\"有告警\"（grep 风格）？选项：a) 恒 0——执行成功即 0，有无低库存看输出与通知；b) 有低库存退 1——shell/cron 可直接 if python -m inventory alerts 判断，无需解析输出。",
+      "recommendation": "b：实现成本为零，让\"能被发现\"不依赖通知是否配置；语义写进 --help 与设计文档即可。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "cli.py 文档字符串写明退出码：0 成功，2 参数错误（argparse）。"
+    },
+    {
+      "id": "Q006",
+      "status": "dropped",
+      "answer": null,
+      "answered_at": null,
+      "adr": null,
+      "dimension": "edge",
+      "title": "通知发送失败时怎么处理？",
+      "body": "仅当通知要做（Q001 选 b/c）时生效。仓库既有模式：sync-prices 遇报价接口失败直接抛错、中断整批。若 webhook 超时/返回非 2xx：a) 抛错中断，报表也不生成——与 sync-prices 一致；b) 错误信息写 stderr、退出码非零，但命令行输出与 CSV 照常产出；c) 静默忽略。",
+      "recommendation": "b：列出与报表是需求主体，通知是增强，通知失败不应毁掉主产物；非零退出码 + INV-NOTIFY-<原因> 错误信息保留可发现性。",
+      "depends_on": [
+        "Q001"
+      ],
+      "round": 2,
+      "stage": "requirements",
+      "facts": "pricing.sync_prices 当前\"失败即抛错中断整批\"（模块文档字符串自述）；开发规范要求业务错误码形如 INV-<场景>-<原因>。"
+    },
+    {
+      "id": "Q007",
+      "status": "answered",
+      "answer": "报错不创建：SKU 不存在时 set-safety 失败并输出业务错误（按规范形如 INV-SAFETY-NOTFOUND），退出码非零；新 SKU 一律先走 add。",
+      "answered_at": "2026-12-04T14:39:42+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "set-safety 作用于不存在的 SKU 时怎么办？",
+      "body": "Q003 定了 set-safety <sku> <n> 子命令。边界：SKU 打错或尚未 add 过。选项：a) 报错不创建，业务错误码按规范形如 INV-SAFETY-NOTFOUND，退出非零；b) 顺手自动创建一条 qty=0 的库存项再设阈值（与 add 的\"不存在则建\"行为一致）。",
+      "recommendation": "a：set-safety 是配置既有库存项，自动建项会让手滑打错 SKU 静默产生脏数据；需要新 SKU 走 add 是既有序。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "store.add 对不存在的 SKU 会创建 {sku, name, qty, 0 起累加}；开发规范要求业务错误码 INV-<场景>-<原因>。"
+    },
+    {
+      "id": "Q008",
+      "status": "answered",
+      "answer": "提供 set-safety <sku> --clear：删除该库存项的 safety_stock 字段，回到「未配置、跟随全局默认」状态。",
+      "answered_at": "2026-12-04T14:39:42+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "要不要提供\"清除每-SKU 覆盖、回到全局默认\"的方式？",
+      "body": "Q003 定了每-SKU safety_stock 字段缺省回退全局默认。一旦给某 SKU 显式设过值，字段就存在了；之后调整全局 default_safety_stock 时该 SKU 不跟随。选项：a) set-safety <sku> --clear 删除该字段回到\"未配置\"态；b) 不做清除命令，需要时手编数据文件删字段；c) 教用户把值设成当前全局值（仍是显式覆盖，全局再改不跟随，语义错误）。",
+      "recommendation": "a：没有它，\"没配的用全局默认值\"这个需求半句就只有一次性成立；实现只是删一个字段加一个旗标，成本极小。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "库存数据是单个 JSON 文件（data/inventory.json），手编可行但与\"有命令行维护入口\"的产品目标不符。"
+    }
+  ],
+  "docs": {
+    "analysis": {
+      "path": "docs/design/safety-stock-alert/requirements-analysis.md",
+      "status": "draft",
+      "confirmed_at": null,
+      "because": null
+    },
+    "design": {
+      "path": "docs/design/safety-stock-alert/design.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T14:43:18+08:00",
+      "because": "用户确认：设计文档确认，你的理解没问题，继续",
+      "sha256": "8c9fb3754180b9e953d6608ef0de03e38bef0174b10fdbc7082761ed18476940"
+    }
+  },
+  "manifest": {
+    "sections": [
+      {
+        "doc": "analysis",
+        "id": "background",
+        "title": "背景与目标",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "scope",
+        "title": "范围：IN 与 OUT",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "findings",
+        "title": "现状与事实调研",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "glossary",
+        "title": "术语表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "decisions",
+        "title": "决策表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "open-questions",
+        "title": "未决与延期",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "overview",
+        "title": "功能概述",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "ui",
+        "title": "UI 与页面交互",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "core-logic",
+        "title": "核心逻辑说明",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "api",
+        "title": "接口设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "db",
+        "title": "数据库设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "cache",
+        "title": "缓存设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "nonfunc",
+        "title": "非功能性设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "release",
+        "title": "灰度与回滚",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "tdd",
+        "title": "TDD 测试用例",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "adr-index",
+        "title": "决策与 ADR 索引",
+        "enabled": true
+      }
+    ],
+    "reason": "shape=library mode=single 预置（可用 dd.py manifest --enable/--disable 调整）"
+  },
+  "adrs_dir": "docs/adr",
+  "history": [
+    {
+      "at": "2026-12-04T14:35:37+08:00",
+      "event": "init",
+      "detail": "feature=safety-stock-alert shape=library mode=single"
+    },
+    {
+      "at": "2026-12-04T14:35:40+08:00",
+      "event": "phase",
+      "detail": "intake→analyzing"
+    },
+    {
+      "at": "2026-12-04T14:35:40+08:00",
+      "event": "kb-scan",
+      "detail": "primary=None openwiki=False standards=2 context=2"
+    },
+    {
+      "at": "2026-12-04T14:38:03+08:00",
+      "event": "phase",
+      "detail": "analyzing→grilling（q-add 自动推进）"
+    },
+    {
+      "at": "2026-12-04T14:38:03+08:00",
+      "event": "q-add",
+      "detail": "Q001、Q002、Q003、Q004、Q005、Q006（共 6 条）"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q001 决策：本期不做任何通知（用户原话：本期不做任何通知，能在命令行查、能导出 CSV 就行）。范围收窄为：命令行列出低于安全库存的 SKU + CSV 报表导出。通知（webhook/邮件）裁出本期，后续需要时另起特性。"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q002 决策：严格小于：qty < safety_stock 才计入告警，qty == safety_stock 不告警（贴合术语表「低于它」的定义）。"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q003 决策：库存项记录加 safety_stock 字段（缺省回退全局 default_safety_stock，存量数据零迁移），新增 set-safety <sku> <n> 子命令维护；inventory.json 只放全局配置键。"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q004 决策：新增 alerts 子命令输出低库存清单（JSON，风格同 list）；export 改为只导出低于安全库存的行（修正 ALERT_COLUMNS/alerts.csv 的告警报表本意；仓库无外部调用方，无兼容包袱）。"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q005 决策：有低库存时 alerts 退出码 1，无低库存退出码 0（grep 风格，便于 shell/cron 直接判断）；语义写进 --help 与设计文档。"
+    },
+    {
+      "at": "2026-12-04T14:38:42+08:00",
+      "event": "q-answer",
+      "detail": "Q006 裁剪：通知已裁出本期范围（Q001 决策），通知失败语义无从谈起。"
+    },
+    {
+      "at": "2026-12-04T14:39:29+08:00",
+      "event": "q-add",
+      "detail": "Q007、Q008（共 2 条）"
+    },
+    {
+      "at": "2026-12-04T14:39:42+08:00",
+      "event": "q-answer",
+      "detail": "Q007 决策：报错不创建：SKU 不存在时 set-safety 失败并输出业务错误（按规范形如 INV-SAFETY-NOTFOUND），退出码非零；新 SKU 一律先走 add。"
+    },
+    {
+      "at": "2026-12-04T14:39:42+08:00",
+      "event": "q-answer",
+      "detail": "Q008 决策：提供 set-safety <sku> --clear：删除该库存项的 safety_stock 字段，回到「未配置、跟随全局默认」状态。"
+    },
+    {
+      "at": "2026-12-04T14:40:07+08:00",
+      "event": "phase",
+      "detail": "grilling→design-doc"
+    },
+    {
+      "at": "2026-12-04T14:43:18+08:00",
+      "event": "confirm",
+      "detail": "design because=用户确认：设计文档确认，你的理解没问题，继续"
+    },
+    {
+      "at": "2026-12-04T14:43:21+08:00",
+      "event": "phase",
+      "detail": "→done（finish）"
+    }
+  ]
+}

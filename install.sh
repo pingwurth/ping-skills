@@ -26,6 +26,7 @@ INSTALLABLE_SKILLS=(
     "pwiki"
     "design-doc-writer"
     "knowledge-wiki"
+    "code-skeleton-generator"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────

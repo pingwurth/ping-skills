@@ -7,6 +7,8 @@ original_stderr / _restore_stderr），同源修复可以文件 diff 传播。�
   创建日志目录，杜绝拼错 --repo 路径被塞进 .agent/ 目录树；
 - stderr 与日志共用同一文件句柄——两个独立句柄各持各的偏移，后写者会把
   先写者的尾部内容互相覆盖（stderr 诊断被静默销毁）。
+- 日志追加写（mode="a"）：每次调用一行 [cmd]，上一次调用的异常栈不被下一次
+  调用清空——台账 history[] 只记成功的状态变更，失败的现场只在这里。
 """
 from __future__ import annotations
 
@@ -53,7 +55,7 @@ def setup_logging(name: str, log_path: Path, create_dirs: bool = True) -> loggin
     if not create_dirs and not log_path.parent.is_dir():
         return logger  # 只读探测：不建目录、不落日志
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = logging.FileHandler(str(log_path), encoding="utf-8", mode="w")
+    fh = logging.FileHandler(str(log_path), encoding="utf-8", mode="a")
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     logger.addHandler(fh)

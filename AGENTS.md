@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-This repo is a collection of ten **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of eleven **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
 
 ## Project Structure & Module Organization
 
@@ -16,6 +16,7 @@ This repo is a collection of ten **agent skills** (for Claude Code, Qwen, Qoder,
 | `pwiki/` | Unified repo-wiki engine (supersedes `wiki-plan-gen`/`qwiki`/`repowiki`, kept for reference): single CLI `scripts/pwiki.py` — theme-pack/layered/seed planners, per-style citation gates (concise/deep), parallel-safe job claiming, snapshot increments, BM25 search, Qoder-IDE plan emit/lint |
 | `design-doc-writer/` | Interview-driven requirement analysis → detailed design docs (功能概述/UI/核心逻辑/接口/DB/缓存/非功能/TDD 用例, mermaid-gated): question ledger + frontier rounds via single CLI `scripts/dd.py`, Draft/Confirmed confirm gate, ADR triple gate, KB-aware fact-finding, resumable |
 | `knowledge-wiki/` | Bootstrap & refresh a repo code-knowledge wiki (merged the former knowledge-card skill): five knowledge layers + AGENTS.md routing via single CLI `scripts/kw.py` — entry index, per-module×role skeletons, on-demand feature cards with evidence fingerprints, OpenWiki freshness; built-in `python3 scripts/kw.py selftest` instead of pytest |
+| `code-skeleton-generator/` | Turn a user-provided, confirmed detailed design doc into a compilable code skeleton (declarations + stubs, one `// TODO` per method) using `knowledge/template/`; four gates (shape → coding rules → compile → ArchUnit) via single CLI `scripts/sk.py`; rules live in `rules/rules.json` (Alibaba-baseline thresholds, project-overridable) and run on Checkstyle / ArchUnit / ESLint without touching the host build files |
 
 > `pwiki` 取代 `wiki-plan-gen`/`qwiki`/`repowiki` 三个 skill(主体功能覆盖;
 > 少数旧闸门按决策降级为警告, 口径见 `pwiki/references/validation.md`)。
@@ -30,7 +31,7 @@ Inside a skill: `SKILL.md` (triggers + workflow), `references/` and `protocol/` 
 No root-level runner exists; run tests from inside a skill directory:
 
 ```bash
-cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / code-review-p / pwiki / design-doc-writer
+cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / code-review-p / pwiki / design-doc-writer / code-skeleton-generator
 python3 -m pytest tests/                     # full suite
 python3 -m pytest tests/test_cli.py          # one file
 python3 -m pytest tests/test_cli.py::test_x  # one test
@@ -48,7 +49,7 @@ Scripts are Python 3 stdlib-only (pytest only for tests); each `tests/conftest.p
 
 ## Testing Guidelines
 
-Use pytest, matching existing frameworks and conventions. Add focused tests beside related ones, name cases `test_<behavior>`, and cover failure paths, exit codes, and protocol `next_step` blocks. `sensors-analyze`'s suite is its `tests/test_p0..p3_regressions.py` + `tests/test_artifact_dir.py` (37 tests). `sensitive-log-review`, `pwiki`, `code-review-p`, and `design-doc-writer` also carry suites; `claude-review` and the `code-review-p` subagent prompts have no tests/ directory.
+Use pytest, matching existing frameworks and conventions. Add focused tests beside related ones, name cases `test_<behavior>`, and cover failure paths, exit codes, and protocol `next_step` blocks. `sensors-analyze`'s suite is its `tests/test_p0..p3_regressions.py` + `tests/test_artifact_dir.py` (37 tests). `sensitive-log-review`, `pwiki`, `code-review-p`, and `design-doc-writer` also carry suites; `code-skeleton-generator` skips (never silently passes) the cases that need java / the Checkstyle jar / javac + ArchUnit jars / the node toolchain / mvn when they are missing; `claude-review` and the `code-review-p` subagent prompts have no tests/ directory.
 
 ## Architecture & Agent Notes
 
@@ -58,6 +59,8 @@ Use pytest, matching existing frameworks and conventions. Add focused tests besi
 - `code-review-p/workflows/deep-review.js` assumes the Workflow tool's script API (agent/parallel/pipeline/phase/log/budget) — check it against the workflow-authoring reference when editing; its suite (`tests/test_workflow_script.py`) needs node and skips without it. Its dedup/aggregate semantics must stay in lockstep with `code-review-p/scripts/crp/ledger.py`/`verify.py` — parity is asserted over the shared fixtures `tests/fixtures/dedup_cases.json` in both suites; after changing either side, run both.
 - `code-review-p`'s engine writes only to its run dir outside the reviewed repo (XDG state home; `CRP_HOME` overrides) — the reviewed repo stays strictly read-only, and `state.json` is never hand-edited.
 - `design-doc-writer` keeps its question ledger at `<repo>/.agent/design-doc-writer/ledger.json` — script-only, never hand-edited; docs move draft→confirmed solely through `dd.py confirm --because` after the check gate; the target repo's code is read-only (docs, `docs/adr/`, `.agent/` are the only writes).
+
+- `code-skeleton-generator` only writes the files in its approved plan (`sk.py plan --approve --because`) and never edits the host `pom.xml`/`package.json`: coding rules run through Checkstyle / ESLint on the plan's files and through ArchUnit on the compiled classes declared by them; `SKIPPED` (tool missing) and `ERROR` (environment) are not passes — they exit 1 until fixed or waived with `check --waive <gate> --because`; FAIL cannot be waived, and a waiver is dropped once its gate passes on its own. `rules/rules.json` is the single source of rules; `references/coding-rules.md` is reconciled against it. The skill is also listed in `install.sh`'s `INSTALLABLE_SKILLS` allowlist — new skills must be added there.
 
 ## Commit & Pull Request Guidelines
 

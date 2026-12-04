@@ -1,0 +1,316 @@
+{
+  "version": 1,
+  "note": "本文件只允许经 scripts/dd.py 子命令修改，禁止手编",
+  "mode": "single",
+  "project": {
+    "feature": "price-sync-retry",
+    "updated_at": "2026-12-04T14:52:04+08:00"
+  },
+  "phase": "done",
+  "kb": {
+    "detected": [],
+    "openwiki_mcp": false,
+    "primary": null,
+    "standards_docs": [
+      {
+        "path": "docs/开发规范.md",
+        "source": "auto"
+      },
+      {
+        "path": "docs/开发规范.md",
+        "source": "manual"
+      }
+    ],
+    "context_docs": [
+      {
+        "path": "CONTEXT.md",
+        "source": "auto"
+      },
+      {
+        "path": "CONTEXT.md",
+        "source": "manual"
+      }
+    ]
+  },
+  "questions": [
+    {
+      "id": "Q001",
+      "status": "answered",
+      "answer": "A：首次失败后最多重试 3 次，单 SKU 最多 4 次请求，退避间隔 1s/2s/4s（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "「最多 3 次」指重试 3 次还是总共请求 3 次？",
+      "body": "需求原文「失败的 SKU 按指数退避重试、最多 3 次」有两种读法：\nA) 首次失败后再重试最多 3 次，单 SKU 最多 4 次请求；\nB) 总共最多请求 3 次（首次 + 2 次重试）。\n这决定退避序列长度与最坏耗时。",
+      "recommendation": "推荐 A：「重试最多 3 次」的字面语义就是重试 3 次、共 4 次请求，退避间隔 1s/2s/4s。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q002",
+      "status": "answered",
+      "answer": "A：任何失败一律重试（网络错误/超时/HTTP 4xx/5xx/脏响应），统一包装为 PriceSourceError（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "edge",
+      "title": "哪些失败触发重试？",
+      "body": "选项：\nA) 任何失败一律重试（网络错误、超时、HTTP 4xx/5xx、响应缺 price 字段或值非法都算失败）；\nB) 只重试网络错误/超时/5xx，4xx 与脏数据直接判失败不重试。\nB 需要给异常分类并包装响应校验，A 不需要。",
+      "recommendation": "推荐 A：小库无错误分类设施、批量规模小，404 多试 3 次代价可忽略；所有失败统一包装为 PriceSourceError 后重试，逻辑最简单。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "fetch_quote 目前直接抛 urllib 原始异常（URLError/HTTPError/超时），PriceSourceError 已定义但代码中从未抛出；quote[\"price\"] 缺字段时抛 KeyError，均未被捕获。"
+    },
+    {
+      "id": "Q003",
+      "status": "answered",
+      "answer": "A：基础延迟 1s、倍率 2、无抖动；参数为 pricing.py 模块常量 RETRY_MAX、RETRY_BASE_DELAY_S，不新增配置键（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "technical",
+      "title": "退避参数取多少？写死常量还是进配置？",
+      "body": "建议基础延迟 1s、倍率 2（重试前依次等 1s/2s/4s），不加抖动（单进程顺序调用，无并发风暴）。最坏单个失败 SKU 耗时 ≈ 4×3s 超时 + 7s 退避 ≈ 19s，失败 SKU 多时整批时长线性增长。\n参数载体选项：\nA) pricing.py 模块常量（UPPER_SNAKE_CASE，如 RETRY_MAX、RETRY_BASE_DELAY_S）；\nB) 新增配置键 retry_max_attempts / retry_base_delay_s 进 inventory.json。",
+      "recommendation": "推荐 A：需求只要求新增 alerts.webhook_url 一个配置项；重试参数写常量，调参改代码即可，避免配置面膨胀。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": null
+    },
+    {
+      "id": "Q004",
+      "status": "answered",
+      "answer": "POST JSON {\"failed_skus\": [{\"sku\", \"error\"}], \"failed_count\", \"success_count\"}；超时复用 price_api_timeout_s；Webhook 失败不重试、stderr 警告后继续，不影响批次与清单；alerts.webhook_url 缺省空串，未配置跳过告警但仍写清单（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "api",
+      "title": "Webhook 告警的契约与失败行为？",
+      "body": "重试用尽后调运维 Webhook，需拍板：请求与载荷、超时、Webhook 自身失败怎么办、alerts.webhook_url 未配置怎么办。\n推荐包：POST JSON {\"failed_skus\": [{\"sku\": ..., \"error\": ...}], \"failed_count\": n, \"success_count\": n}；超时复用 price_api_timeout_s（3s）；Webhook 失败不重试、向 stderr 打警告后继续（告警失败绝不中止批次、不影响失败清单落盘）；webhook_url 缺省空串，未配置则跳过告警但仍写清单。",
+      "recommendation": "推荐上述包：载荷只含运维定位所需最小字段；告警是旁路通知，任何失败都不影响主流程。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "现有配置键全部扁平 snake_case，load_config 用浅合并 cfg.update()；alerts.webhook_url 为需求指定的新增嵌套键，DEFAULTS 需补 alerts 缺省对象。"
+    },
+    {
+      "id": "Q005",
+      "status": "answered",
+      "answer": "复用 report.write_csv 写 CSV，列头 SKU,ERROR（ERROR 为异常摘要文本，不引入新业务错误码）；固定路径仓库根 failed_skus.csv；每次运行覆盖写，全部成功时写只有表头的空文件（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "data-model",
+      "title": "失败清单：格式、路径、写入时机与列？",
+      "body": "推荐：复用 report.write_csv 写 CSV，列头 SKU,ERROR（UPPER_SNAKE_CASE，ERROR 为异常摘要文本，不引入新业务错误码——代码库现无错误码使用处）；路径固定仓库根 failed_skus.csv（常量，不新增配置键）；每次运行都覆盖写，全部成功时写只有表头的空文件——避免上次运行的旧清单残留误导运维。\n备选：路径可配置（新增 failed_skus_file 键）；或仅失败时写文件。",
+      "recommendation": "推荐固定路径 + 每次覆盖写：与「只新增 alerts.webhook_url」的最小配置面一致；空文件表头保证清单永远反映最近一次运行。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "report.write_csv(path, columns, rows) 可直接复用；既有先例 ALERT_COLUMNS = [\"SKU\", \"NAME\", \"QTY\", \"SAFETY_STOCK\"]；开发规范规定 CSV 列头 UPPER_SNAKE_CASE。"
+    },
+    {
+      "id": "Q006",
+      "status": "answered",
+      "answer": "B：存在失败 SKU 返回 1、全部成功返回 0；stderr 打一行摘要（成功 N / 失败 M / 清单路径）；重试不逐次打日志；既有中止测试随新语义改写（用户：按推荐）",
+      "answered_at": "2026-12-04T14:47:17+08:00",
+      "adr": null,
+      "dimension": "compat",
+      "title": "部分失败时 CLI 退出码与终端输出？",
+      "body": "改造后失败不再中止批次。选项：\nA) 有失败仍返回 0，细节只靠清单与 Webhook；\nB) 存在失败 SKU 时返回 1、全部成功返回 0，并向 stderr 打一行摘要（成功 N / 失败 M / 清单路径）。\n若 cron/监控按退出码判断成败，B 能机器可读地感知部分失败；代价是改变「sync-prices 正常跑完总 0」的既有契约。重试过程不逐次打日志，仅最终摘要与 Webhook 失败警告。",
+      "recommendation": "推荐 B：运维需要退出码信号；旧行为（异常 traceback、退出 1 且成功更新也不落盘）本就是要修的缺陷，不算破坏性变更。",
+      "depends_on": [],
+      "round": 1,
+      "stage": "requirements",
+      "facts": "cli.main 目前恒返回 0；sync_prices 抛异常时 store.save() 不执行，已成功的更新也丢失；既有测试 test_sync_prices_stops_on_first_failure 断言中止行为，需随新语义改写。"
+    }
+  ],
+  "docs": {
+    "analysis": {
+      "path": "docs/design/price-sync-retry/requirements-analysis.md",
+      "status": "draft",
+      "confirmed_at": null,
+      "because": null
+    },
+    "design": {
+      "path": "docs/design/price-sync-retry/design.md",
+      "status": "confirmed",
+      "confirmed_at": "2026-12-04T14:52:02+08:00",
+      "because": "用户审阅后回复：确认，你的理解没问题，继续。",
+      "sha256": "f15f53700124812eae8127afa56bd64ed732c5f0f3a3ac14a3d2b1fbcf7dc186"
+    }
+  },
+  "manifest": {
+    "sections": [
+      {
+        "doc": "analysis",
+        "id": "background",
+        "title": "背景与目标",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "scope",
+        "title": "范围：IN 与 OUT",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "findings",
+        "title": "现状与事实调研",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "glossary",
+        "title": "术语表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "decisions",
+        "title": "决策表",
+        "enabled": false
+      },
+      {
+        "doc": "analysis",
+        "id": "open-questions",
+        "title": "未决与延期",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "overview",
+        "title": "功能概述",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "ui",
+        "title": "UI 与页面交互",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "core-logic",
+        "title": "核心逻辑说明",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "api",
+        "title": "接口设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "db",
+        "title": "数据库设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "cache",
+        "title": "缓存设计",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "nonfunc",
+        "title": "非功能性设计",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "release",
+        "title": "灰度与回滚",
+        "enabled": false
+      },
+      {
+        "doc": "design",
+        "id": "tdd",
+        "title": "TDD 测试用例",
+        "enabled": true
+      },
+      {
+        "doc": "design",
+        "id": "adr-index",
+        "title": "决策与 ADR 索引",
+        "enabled": true
+      }
+    ],
+    "reason": "shape=library mode=single 预置（可用 dd.py manifest --enable/--disable 调整）"
+  },
+  "adrs_dir": "docs/adr",
+  "history": [
+    {
+      "at": "2026-12-04T14:45:56+08:00",
+      "event": "init",
+      "detail": "feature=price-sync-retry shape=library mode=single"
+    },
+    {
+      "at": "2026-12-04T14:45:56+08:00",
+      "event": "kb-scan",
+      "detail": "primary=None openwiki=False standards=2 context=2"
+    },
+    {
+      "at": "2026-12-04T14:45:56+08:00",
+      "event": "phase",
+      "detail": "intake→analyzing"
+    },
+    {
+      "at": "2026-12-04T14:46:26+08:00",
+      "event": "phase",
+      "detail": "analyzing→grilling（q-add 自动推进）"
+    },
+    {
+      "at": "2026-12-04T14:46:26+08:00",
+      "event": "q-add",
+      "detail": "Q001、Q002、Q003、Q004、Q005、Q006（共 6 条）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q001 决策：A：首次失败后最多重试 3 次，单 SKU 最多 4 次请求，退避间隔 1s/2s/4s（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q002 决策：A：任何失败一律重试（网络错误/超时/HTTP 4xx/5xx/脏响应），统一包装为 PriceSourceError（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q003 决策：A：基础延迟 1s、倍率 2、无抖动；参数为 pricing.py 模块常量 RETRY_MAX、RETRY_BASE_DELAY_S，不新增配置键（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q004 决策：POST JSON {\"failed_skus\": [{\"sku\", \"error\"}], \"failed_count\", \"success_count\"}；超时复用 price_api_timeout_s；Webhook 失败不重试、stderr 警告后继续，不影响批次与清单；alerts.webhook_url 缺省空串，未配置跳过告警但仍写清单（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q005 决策：复用 report.write_csv 写 CSV，列头 SKU,ERROR（ERROR 为异常摘要文本，不引入新业务错误码）；固定路径仓库根 failed_skus.csv；每次运行覆盖写，全部成功时写只有表头的空文件（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:17+08:00",
+      "event": "q-answer",
+      "detail": "Q006 决策：B：存在失败 SKU 返回 1、全部成功返回 0；stderr 打一行摘要（成功 N / 失败 M / 清单路径）；重试不逐次打日志；既有中止测试随新语义改写（用户：按推荐）"
+    },
+    {
+      "at": "2026-12-04T14:47:36+08:00",
+      "event": "phase",
+      "detail": "grilling→design-doc"
+    },
+    {
+      "at": "2026-12-04T14:52:02+08:00",
+      "event": "confirm",
+      "detail": "design because=用户审阅后回复：确认，你的理解没问题，继续。"
+    },
+    {
+      "at": "2026-12-04T14:52:04+08:00",
+      "event": "phase",
+      "detail": "→done（finish）"
+    }
+  ]
+}
