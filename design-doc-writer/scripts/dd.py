@@ -117,6 +117,9 @@ MERMAID_ALIAS = {"graph": "flowchart"}  # 归一化报告用
 MAX_NODES = 15       # 单图复杂度 WARN 阈值（与 references/mermaid-uml.md 一致）
 MAX_EDGES = 25
 MAX_CODE_LINES = 15  # 非 mermaid 代码块行数 WARN 阈值（硬约束 5：文档不堆砌代码，伪代码 ≤10 行）
+SEQ_PARTICIPANT_RE = re.compile(r"^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$", re.I)
+SEQ_ARROW_RE = re.compile(r"^([^\s:<>\-]+)\s*(?:--?>>|--?>|--?x|--?\))\s*[+-]?([^\s:]+)\s*:")
+NET_CALL_HINT_RE = re.compile(r"\b(Redis|Kafka|RocketMQ|RabbitMQ|Feign|gRPC|Elasticsearch)\b", re.I)
 
 # 占位符禁词与配套匹配模式（按下标对齐）：词边界防误伤——
 # “等待定时”“/TODOS” 等正常文本不命中（待定/TODO/TBD/FIXME 带边界；待补充/
@@ -612,6 +615,140 @@ def _complexity(block: list[str], mtype: str) -> tuple[int, int]:
     return len(nodes), edges
 
 
+def _parse_net_call_table(section_lines: list[str], section_states: list[bool]) -> tuple[list[tuple[str, str]], bool]:
+    """解析「核心逻辑说明」中的网络调用清单表，返回 ([(target, kind_lower), ...], explicit_none)。"""
+    explicit_none = False
+    entries: list[tuple[str, str]] = []
+    i, n = 0, len(section_lines)
+    while i < n:
+        if section_states[i]:
+            i += 1
+            continue
+        s = section_lines[i].strip()
+        if "无网络调用" in s:
+            explicit_none = True
+        if s.startswith("|") and "目标" in s and "类型" in s and i + 1 < n:
+            sep = section_lines[i + 1].strip()
+            if sep.startswith("|") and re.fullmatch(r"[\|\-\s:]+", sep):
+                headers = [c.strip() for c in s.strip("|").split("|")]
+                t_idx = next((k for k, h in enumerate(headers) if "目标" in h), None)
+                k_idx = next((k for k, h in enumerate(headers) if "类型" in h), None)
+                i += 2
+                while i < n and not section_states[i]:
+                    row = section_lines[i].strip()
+                    if not row.startswith("|"):
+                        break
+                    cols = [c.strip() for c in row.strip("|").split("|")]
+                    if t_idx is not None and k_idx is not None and max(t_idx, k_idx) < len(cols):
+                        target = cols[t_idx].strip("` ")
+                        kind = cols[k_idx].strip("` ").lower()
+                        if target and target != "-" and target != "—":
+                            entries.append((target, kind))
+                    i += 1
+                continue
+        i += 1
+    return entries, explicit_none
+
+
+def _extract_seq_interactions(blocks: list[tuple[str, list[str], int]]) -> tuple[set[str], set[str]]:
+    """提取所有 sequenceDiagram 中有真实调用箭头的参与方集合（id 与 alias 小写）及仅声明集合。"""
+    active: set[str] = set()
+    declared: set[str] = set()
+    for lang, block, _ in blocks:
+        if lang != "mermaid" or _mermaid_type(block) != "sequencediagram":
+            continue
+        id_to_alias: dict[str, str] = {}
+        touched_ids: set[str] = set()
+        for raw in block:
+            s = raw.strip()
+            if not s or s.startswith("%%"):
+                continue
+            pm = SEQ_PARTICIPANT_RE.match(s)
+            if pm:
+                pid = pm.group(1).strip()
+                alias = (pm.group(2) or "").strip()
+                declared.add(pid.lower())
+                if alias:
+                    id_to_alias[pid.lower()] = alias.lower()
+                    declared.add(alias.lower())
+                continue
+            am = SEQ_ARROW_RE.match(s)
+            if am:
+                touched_ids.add(am.group(1).strip().lower())
+                touched_ids.add(am.group(2).strip().lower())
+        for pid in touched_ids:
+            active.add(pid)
+            if pid in id_to_alias:
+                active.add(id_to_alias[pid])
+    return active, declared
+
+
+def _check_net_calls(lines: list[str], states: list[bool], headings: dict[str, int],
+                     blocks: list[tuple[str, list[str], int]], ledger: dict) -> list[Item]:
+    """设计文档网络调用清单 ↔ sequenceDiagram 100% 覆盖硬门禁。"""
+    enabled = {s["id"] for s in ledger["manifest"]["sections"] if s["doc"] == "design" and s["enabled"]}
+    if "core-logic" not in enabled:
+        return []
+    core_title = next((t for d, sid, t, _ in MANIFEST_DEFAULTS if d == "design" and sid == "core-logic"), "核心逻辑说明")
+    if core_title not in headings:
+        return []
+    start = headings[core_title] + 1
+    end = len(lines)
+    for k in range(start, len(lines)):
+        if not states[k] and re.match(r"^#{1,2}\s", lines[k]):
+            end = k
+            break
+
+    entries, explicit_none = _parse_net_call_table(lines[start:end], states[start:end])
+    db_on, cache_on = "db" in enabled, "cache" in enabled
+    if not entries:
+        if explicit_none and not db_on and not cache_on:
+            return [Item("PASS", "net-call-ok", "已声明无网络调用且未启用数据库/缓存章节")]
+        need = "、".join([x for x, on in (("数据库", db_on), ("缓存", cache_on)) if on])
+        extra = f"（当前已启用{need}章节）" if need else ""
+        return [Item("FAIL", "net-call-table",
+                     f"「{core_title}」缺少有效的「网络调用清单」表{extra}",
+                     "按 references/doc-templates.md 补齐 ### 网络调用清单 表（含 目标/类型 列）；纯本地无网络调用且停用 db/cache 时写明「无网络调用」")]
+
+    out: list[Item] = []
+    kinds = {k for _, k in entries}
+    if db_on and "db" not in kinds:
+        out.append(Item("FAIL", "net-call-db",
+                        "已启用「数据库设计」但网络调用清单缺少 DB 类型条目",
+                        "在 ### 网络调用清单 补充 DB 目标并在 sequenceDiagram 中画出数据库调用"))
+    if cache_on and "cache" not in kinds:
+        out.append(Item("FAIL", "net-call-cache",
+                        "已启用「缓存设计」但网络调用清单缺少 Cache 类型条目",
+                        "在 ### 网络调用清单 补充 Cache/Redis 目标并在 sequenceDiagram 中画出缓存调用"))
+
+    active, declared = _extract_seq_interactions(blocks)
+    for target, _ in entries:
+        t_norm = target.strip().lower()
+        if t_norm not in active:
+            if t_norm in declared:
+                out.append(Item("FAIL", "net-call-sequence",
+                                f"网络调用目标「{target}」在 sequenceDiagram 中仅声明了 participant 但无调用箭头",
+                                f"在 sequenceDiagram 中补画与 {target} 的实际调用交互箭头"))
+            else:
+                out.append(Item("FAIL", "net-call-sequence",
+                                f"网络调用目标「{target}」未在任何 sequenceDiagram 中体现",
+                                f"在 sequenceDiagram 中将 {target} 作为独立 participant 并画出调用箭头（禁止折叠/省略）"))
+
+    # 正文信号词提示（仅 WARN，防误杀纯术语提及）
+    listed_blob = " ".join(f"{t} {k}" for t, k in entries).lower()
+    prose = "\n".join(line for line, in_fence in zip(lines, states) if not in_fence)
+    missed_hints = sorted({m.group(1) for m in NET_CALL_HINT_RE.finditer(prose)
+                           if m.group(1).lower() not in listed_blob and m.group(1).lower() not in active})
+    if missed_hints:
+        out.append(Item("WARN", "net-call-hint",
+                        f"正文提及 {'、'.join(missed_hints)} 但未出现在网络调用清单或 sequenceDiagram 中",
+                        "若涉及真实网络调用请补充到 ### 网络调用清单 并在 sequenceDiagram 中体现"))
+
+    if not any(i.level == "FAIL" for i in out):
+        out.append(Item("PASS", "net-call-ok", f"网络调用清单全部 {len(entries)} 项已在 sequenceDiagram 中体现"))
+    return out
+
+
 def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False) -> tuple[list[Item], set[str]]:
     """对单份文档跑检查项 ①~⑧（⑨⑩ 由 run_checks 汇总层处理）。
 
@@ -770,11 +907,13 @@ def check_doc(repo: Path, ledger: dict, doc_key: str, confirm_mode: bool = False
     if not ref_bad:
         items.append(Item("PASS", "adr-ref-ok", f"文档 ADR 引用均有对应文件（{len(refs)} 处）"))
 
-    if doc_key == "design" and mermaid_n == 0 and any(
-            s["doc"] == "design" and s["id"] == "core-logic" and s["enabled"]
-            for s in ledger["manifest"]["sections"]):
-        items.append(Item("WARN", "mermaid-none",
-                          "设计文档没有任何 mermaid 图", "复杂逻辑应以图表达（硬约束 5）"))
+    if doc_key == "design":
+        items.extend(_check_net_calls(lines, states, headings, blocks, ledger))
+        if mermaid_n == 0 and any(
+                s["doc"] == "design" and s["id"] == "core-logic" and s["enabled"]
+                for s in ledger["manifest"]["sections"]):
+            items.append(Item("WARN", "mermaid-none",
+                              "设计文档没有任何 mermaid 图", "复杂逻辑应以图表达（硬约束 5）"))
     return items, refs
 
 

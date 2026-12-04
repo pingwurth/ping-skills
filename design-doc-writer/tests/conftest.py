@@ -112,6 +112,27 @@ def make_analysis(status: str = "Draft", deferred: list[str] | None = None,
 
 def make_design(status: str = "Draft", extra: str = "") -> str:
     """一份能过门禁的详细设计文档（默认 shape=api：ui/cache/release 停用不校验）。"""
-    body = "\n\n".join(f"## {h}\n\n内容：{h}的实质内容。" for h in DESIGN_H2S)
+    parts = []
+    for h in DESIGN_H2S:
+        if h == "核心逻辑说明":
+            parts.append(
+                "## 核心逻辑说明\n\n"
+                "### 网络调用清单\n\n"
+                "| 调用方 | 目标（participant） | 类型 | 调用说明 |\n"
+                "|---|---|---|---|\n"
+                "| ExportService | MySQL | DB | 写入任务记录 |\n"
+                "| ExportService | Redis | Cache | 写入任务进度 |\n\n"
+                "```mermaid\n"
+                "sequenceDiagram\n"
+                "    participant SVC as ExportService\n"
+                "    participant DB as MySQL\n"
+                "    participant R as Redis\n"
+                "    SVC->>DB: INSERT t_export_task\n"
+                "    SVC->>R: SET export:progress\n"
+                "```"
+            )
+        else:
+            parts.append(f"## {h}\n\n内容：{h}的实质内容。")
+    body = "\n\n".join(parts)
     mermaid = ("\n```mermaid\nflowchart TD\n    A[开始] --> B[结束]\n```\n")
     return f"# 特性 详细设计\n\n状态: {status}\n\n{body}\n{mermaid}\n{extra}"

@@ -18,8 +18,31 @@
 - **图后一句结论**：读者该从中带走什么（"失败最多重试 3 次后终态 FAILED"）。
 - 节点 id 用 ascii（`A`、`SVC`、`T_TASK`），**标签用中文**：`A[异步任务]`。
 - 相关角色/阶段用 `subgraph` 分组；flowchart 主方向 `TD`（步骤多而窄优于宽而扁）。
-- sequenceDiagram 参与方 ≤6；超过先拆图或合并次要参与方。
+- 单张 sequenceDiagram 参与方建议 ≤8；超过按子流程拆分为多张 `sequenceDiagram`，**禁止合并或省略任何网络调用参与方（关联系统接口、远程 RPC/HTTP、数据库、Redis、MQ 等中间件）**。
 - 边上标注关键条件/事件（`RUNNING --> FAILED: 失败(重试≤3)`）。
+
+## 网络调用必画规约（dd.py check 硬门禁）
+
+- **全量覆盖**：设计中涉及的每一项外部网络调用（关联系统接口、远程 RPC/HTTP、数据库、Redis、MQ、对象存储等中间件）都必须先登记在 `## 核心逻辑说明` 下的 `### 网络调用清单` 表，并在至少一张 `sequenceDiagram` 中作为独立 `participant` 且带真实调用箭头体现；缺漏即门禁 FAIL。
+- **参与方对齐**：清单的「目标」列须与 `sequenceDiagram` 中的 `participant <id>` 或 `as <名称>` 一致。
+- **标准示例**：
+
+```mermaid
+sequenceDiagram
+    participant API as 导出 API
+    participant SVC as ExportService
+    participant ORD as OrderAPI
+    participant DB as MySQL
+    participant REDIS as Redis
+    participant MQ as Kafka
+    API->>SVC: 创建导出任务
+    SVC->>ORD: 查询订单明细 (RPC)
+    ORD-->>SVC: 订单数据
+    SVC->>DB: INSERT t_export_task
+    SVC->>REDIS: SET export:progress:{id}
+    SVC-)MQ: 发送导出任务事件
+    SVC-->>API: taskId
+```
 
 ## 复杂度上限（与 dd.py check WARN 阈值一致）
 

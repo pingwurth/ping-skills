@@ -106,9 +106,33 @@ sequenceDiagram
 
 ## 核心逻辑说明
 
-（按子域拆 H3 小节；每小节一张图 + 一段文字：图前一句"这张图回答什么"，图后一句结论）
+（先列「网络调用清单」表——涉及的所有关联系统/远程接口/DB/Redis/MQ 等中间件必须登记并在下方 sequenceDiagram 中 100% 体现，dd.py check 强门禁对账；纯本地无网络调用且停用 db/cache 节时写明「无网络调用」。随后按子域拆 H3 小节；每小节一张图 + 一段文字：图前一句"这张图回答什么"，图后一句结论）
 
-### <子域 1：如 导出任务状态机>
+### 网络调用清单
+
+| 调用方 | 目标（participant） | 类型 | 调用说明 |
+|---|---|---|---|
+| ExportService | MySQL | DB | 插入/更新导出任务状态 |
+| ExportService | Redis | Cache | 写入任务进度缓存 |
+| ExportService | OrderAPI | RPC | 查询订单明细 |
+
+### <子域 1：如 创建导出任务主流程>
+
+下图说明创建导出任务时的跨系统与中间件调用时序。
+
+```mermaid
+sequenceDiagram
+    participant SVC as ExportService
+    participant ORD as OrderAPI
+    participant DB as MySQL
+    participant REDIS as Redis
+    SVC->>ORD: 查询订单明细
+    ORD-->>SVC: 明细列表
+    SVC->>DB: INSERT t_export_task
+    SVC->>REDIS: SET export:progress:{id}
+```
+
+### <子域 2：如 导出任务状态机>
 
 ```mermaid
 stateDiagram-v2
@@ -117,8 +141,6 @@ stateDiagram-v2
     RUNNING --> DONE: 成功
     RUNNING --> FAILED: 失败(重试≤3)
 ```
-
-### <子域 2>
 
 ## 接口设计
 

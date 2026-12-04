@@ -116,7 +116,7 @@ python3 <skill>/scripts/dd.py status --repo <repo> [--feature <slug>]
 
 | | |
 |---|---|
-| LLM 做 | `dd.py phase design-doc`（`full` 模式须经 `design-grilling` 完成；`single` 模式由 `grilling` 直接进入）→ 按模板写设计文档：章节以台账 manifest 为准（`dd.py manifest --enable/--disable <id> --reason ".."` 可裁剪）；核心逻辑按子域拆小节、每节一张 mermaid（选型见 `references/mermaid-uml.md`）；接口=表格+一行签名；DB=表结构+erDiagram；命名与码值遵循 `references/coding-standards.md`（目标库规范/惯例优先，码值字段给全码值表）；TDD 用例表（TC-xxx，Given/When/Then，覆盖核心路径+边界+异常，建议覆盖非功能场景） |
+| LLM 做 | `dd.py phase design-doc`（`full` 模式须经 `design-grilling` 完成；`single` 模式由 `grilling` 直接进入）→ 按模板写设计文档：章节以台账 manifest 为准（`dd.py manifest --enable/--disable <id> --reason ".."` 可裁剪）；核心逻辑先列 `### 网络调用清单`（登记所有关联系统/远程接口/DB/Redis/MQ 等中间件调用，须在 `sequenceDiagram` 中 100% 体现，由 `dd.py check` 强门禁对账；无网络调用且停用 db/cache 时写明「无网络调用」），再按子域拆小节配 mermaid（选型见 `references/mermaid-uml.md`）；接口=表格+一行签名；DB=表结构+erDiagram；命名与码值遵循 `references/coding-standards.md`（目标库规范/惯例优先，码值字段给全码值表）；TDD 用例表（TC-xxx，Given/When/Then，覆盖核心路径+边界+异常，建议覆盖非功能场景） |
 | 脚本做 | `dd.py check --doc design`（含前置：phase 已进入 design-doc、analysis 已确认、台账零 open 零 deferred）迭代到全 PASS |
 | 问用户 | check 全过后请用户审阅确认 |
 | 禁止推进 | 设计文档禁整段实现代码；门禁未过禁 confirm |
