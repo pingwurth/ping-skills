@@ -22,11 +22,11 @@
 ## 质量关卡
 - 单元测试 ✔
 - 代码审查
-  - claude-review ✔
+  - claude-review & diff-review & code-review-p ✔
   - bug-finder 先假设指定函数或代码文件有很多问题再挖掘，逐个函数分析、探索关联代码，识别使用了哪些技术栈、组件，列一个清单，清单中每项单独列使用注意事项和易踩的坑（沉淀成技能可复用的 important-hole-schema.json），逐项检查代码是否犯错
   - custom-review 脚本为主，生成 TODO 清单(可交互)、dml/ddl SQL、接口文档、数据库设计excel、评审检查清单excel
 - 测试案例（`by 需规+真实代码+两轮复核`）
-- 自动测试：`agent-browser / playwright-mcp`
+- 自动冒烟测试：`agent-browser / playwright-mcp`
 
 ## 自动保鲜机制
 
