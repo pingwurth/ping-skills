@@ -28,7 +28,7 @@ sk.py tools --install    # 把缺的装到 ~/.cache/code-skeleton-generator/
 
 - `tools --install` 装得了的是三个 jar（Checkstyle、ArchUnit、slf4j-api）和 ESLint 工具链；java、mvn、node 要自己装，自检时会分开说。
 - jar 用 `mvn dependency:copy` 取——先用仓库的 `mvnw`，再用 PATH 上的 mvn；走宿主 `settings.xml` 里的私服与镜像，内网有私服就能取；取回来校验 sha256。
-- ESLint 工具链：把 `rules/ts/package.json` 拷进工具链目录，在那里跑 `npm install --omit=dev --no-audit --no-fund`，npm 源沿用宿主的 `npm config`。
+- ESLint 工具链：把 `rules/ts/package.json` 拷进工具链目录，在那里跑 `npm install --omit=dev --no-audit --no-fund`，并把 manifest 的 sha256 写进 `.pinned`——钉子升级后旧缓存不再算「已装」，`tools --install` 会重装。
 - 装不上的逐项说明，退出码 1；对应关卡会 SKIPPED。
 
 目录位置默认 `~/.cache/code-skeleton-generator/`；设了 `XDG_CACHE_HOME` 就在 `$XDG_CACHE_HOME/code-skeleton-generator/`；`SK_HOME` 优先于两者。
@@ -58,12 +58,15 @@ SKIPPED 不算过：`check` 会以退出码 1 停下，补上工具，或由用�
 |---|---|---|
 | 规矩 SKIPPED：没找到 Checkstyle jar 或 java | 敏感日志审查技能没装、缓存也没取 | `sk.py tools --install` |
 | 规矩 SKIPPED：JDK 太旧 | Checkstyle 13.7.0 的字节码要 JDK 21 | 换 JDK 21，或设 `SK_CHECKSTYLE_JAR` 指向旧版 Checkstyle 并同步改 `rules.json` 里的版本与 sha256 |
-| 规矩 SKIPPED：没找到 ESLint 工具链 | node 工具链没装 | `sk.py tools --install`（需要 node 与 npm） |
+| 规矩 SKIPPED：没找到 ESLint 工具链 | node 没装，或缓存与当前 `rules/ts/package.json` 的钉子不一致 | `sk.py tools --install`（需要 node 与 npm；钉子不一致时会重装） |
 | 规矩 FAIL：某个文件报 PARSE，Checkstyle 解析不了 | 这个 Java 文件有语法错误 | 修它；其余文件的发现照常列在同一个清单里 |
 | 规矩 ERROR：有文件没被 ESLint 检查 | 配置没生效 | 看 `gen/eslint.log` 与工具链目录里的 `eslint.config.*.mjs` |
 | 编译 SKIPPED：没找到 mvn / mvnw | 没装 Maven | 装上，或 `init` 时用 `--compile-cmd` 指定编译命令（`tools --install` 装不了 mvn） |
 | 编译 SKIPPED：没找到 vue-tsc / tsc | Vue 2 项目没有类型检查器 | `.vue` 只过了语法解析；要真编译就在 `init` 时给 `--compile-cmd "npm run build"` |
 | 编译 SKIPPED：TS / Vue 文件上面没有 package.json | 计划里的文件不属于任何一个前端包 | 挪到包里，或用 `--compile-cmd` 指定编译命令 |
+| 编译 SKIPPED：有 .vue 但没有 vue-tsc | 纯 tsc 不解析 `.vue`，装了它任务也会过——技能不建这种任务 | 装 vue-tsc，或 `init` 时用 `--compile-cmd` 指定前端构建 |
+| 编译 SKIPPED：计划文件不在 tsconfig 程序里 | include / exclude 之外的文件 tsc 根本不看（任务带 `--listFiles` 核对） | 把文件挪进 include，或改 tsconfig |
+| 编译 SKIPPED：测试源文件 | `src/test/` 下的计划文件不在编译范围（本技能本就不该写测试） | 从计划里去掉 |
 | 编译 ERROR：依赖拉不下来 | 私服 / 镜像 / 网络不通，或离线模式 | 修 Maven 环境；日志在 `gen/compile-N.log` |
 | 编译 ERROR：超过 N 秒没编完 | 大仓库首次 `-am` 很慢 | `check --timeout 1800`，或先把依赖模块 install 一遍；超时的进程树会被整个杀掉 |
 | 编译 ERROR：另有 N 条编译错误不在本次文件里 | 既有代码编不过 | 修环境或既有代码；骨架是否可编译没法单独验证 |

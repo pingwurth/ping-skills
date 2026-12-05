@@ -284,7 +284,7 @@ def test_16a_waiver_never_covers_a_real_failure(sk, repo):
     _fake_mvnw(repo, rc=1, canned=f"[ERROR] {f}:[3,5] 找不到符号\n")
     code, out = sk("check", "--waive", "compile", "--because", "用户同意", cwd=repo)
     assert code == 1 and re.search(r"(?m)^编译\s+FAIL", out) and "WAIVED" not in out
-    assert "compile" in state(repo)["waived"]
+    assert "compile" not in state(repo)["waived"]      # 没用上的放行不记账（第三轮 R12）
 
 
 @needs_eslint
@@ -440,7 +440,7 @@ def test_27_compile_skipped_hint_does_not_point_at_tools_install(sk, repo, tmp_p
     code, out = sk("check", cwd=repo, env=env)
     last = out.rstrip().splitlines()[-1]
     assert code == 1 and re.search(r"(?m)^编译\s+SKIPPED", out)
-    assert "tools --install" not in last and "--compile-cmd" in last
+    assert "tools --install" not in last and "编译关卡说明" in last and "init --reset" not in last
 
 
 def test_31_ledger_commands_on_a_wrong_repo_create_nothing(sk, tmp_path):

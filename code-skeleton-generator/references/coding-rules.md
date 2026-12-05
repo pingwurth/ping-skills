@@ -76,9 +76,9 @@
 }
 ```
 
-- `rules.<ID>`：改阈值（`max`）、开关（`enabled`）、生效阶段（`stages`）或工具规则（`java`、`ts`）。写错 ID、写错键名（`maximum` 之类）都直接报错，不会静默忽略——拼错的键以前会被悄悄合并成没用的字段，阈值没变也没人知道。
+- `rules.<ID>`：改阈值（`max`）、开关（`enabled`）、生效阶段（`stages`）或工具规则（`java`、`ts`；checkstyle 项要是模块名或带 `name` 键的对象）。`metric` / `source` 运行时没人读，不许覆盖。
 - `java`：ArchUnit 认角色用的注解名（`controller_annotations`、`service_annotations`、`persistence_annotations`）、包名（`persistence_packages`，ArchUnit 的 `..包名..` 写法）与实现类后缀。
-- `ts`：哪些目录算视图层 / 接口层（`view_globs`、`api_globs`），各自禁止 import 什么（`view_banned_imports`、`api_banned_imports`，gitignore 风格）。
+- `ts`：哪些目录算视图层 / 接口层（`view_globs`、`api_globs`），各自禁止 import 什么（`view_banned_imports`、`api_banned_imports`，gitignore 风格）。顶层只认 `rules`、`java`、`ts` 三个节，写错（大小写、多余的节）直接报错。
 
 `init` 还会把宿主自带的 lint 配置（`checkstyle*.xml`、`.eslintrc*`、`eslint.config.*` 等）列出来：本技能不替宿主跑它们，读一下有没有要照办的规矩，再决定覆盖哪些阈值。
 

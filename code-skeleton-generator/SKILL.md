@@ -26,7 +26,7 @@ tools: Read, Write, Edit, Glob, Grep, Bash
 
 ## 硬约束（全程有效，逐条编号）
 
-1. **设计文档必须由用户提供**，而且是已确认的（`状态: Confirmed`，或根本没有状态行的外部文档）。还是 Draft 就停下，让用户先在 design-doc-writer 里 confirm；用户明确同意拿草稿开工才带 `--accept-draft --because`。没有设计文档不开工，也不要替用户写一份。
+1. **设计文档必须由用户提供**，而且是已确认的（`状态: Confirmed`，或头部区一个状态行都没有的外部文档——状态行写成小写、中文「草稿」、加粗等不认识的样子一律按 Draft 拦，宁可多拦）。
 2. **只写计划里的文件**。计划外的既有文件一个都不碰；`pom.xml`、`package.json`、构建配置一律不改，也不往宿主仓库写测试。
 3. **计划先批后写**：`plan --batch` 的表原样给用户看，得到明确同意后 `plan --approve --because`，之后才能写文件、才能 `check`。
 4. **骨架只写声明 + 桩 + 一条 TODO**：类 / 字段 / 方法签名 / 注解 / Javadoc，方法体是一条 `// TODO 主干逻辑` 加一个桩，不写实现。骨架必须能直接编译。
@@ -50,7 +50,7 @@ $SK status --repo <repo>
 | | |
 |---|---|
 | LLM 做 | 向用户拿到设计文档路径；仓库里已有规范文档 / 自定义阈值就准备项目覆盖文件 |
-| 脚本做 | `$SK init --design <doc> [--compile-cmd ".."] [--rules <覆盖.json>]`：校验文档（必须是 `.md`、状态行）、记指纹、认栈（先 `knowledge/wiki.json`，再认构建文件）、认模板目录、工具预检、列出宿主自带的 lint 配置 |
+| 脚本做 | `$SK init --design <doc> [--compile-cmd ".."] [--rules <覆盖.json>]`：校验文档（必须是 `.md`、状态行）、记指纹、认栈（先 `knowledge/wiki.json`，再认构建文件）、认模板目录并列出第一层的人工模板、工具预检、列出宿主自带的 lint 配置 |
 | 问用户 | 没有构建工具可用时编译命令是什么（`--compile-cmd`）；团队的规矩与默认阈值不一样时要不要覆盖 |
 | 禁止推进 | 设计文档缺失或仍是 Draft（除非用户带 `--accept-draft --because` 明确同意） |
 
@@ -59,7 +59,7 @@ $SK status --repo <repo>
 | | |
 |---|---|
 | LLM 做 | 读设计文档（接口设计、核心逻辑、数据库、UI 各节）与 `knowledge/template/README.md`，写 `plan.json`：每条 {path, action, role, template, reason, from}；`$SK plan --batch <plan.json>` 校验；**把打印的计划表原样给用户看** |
-| 脚本做 | 校验（create 的文件必须不存在、modify 的必须存在且写 reason、模板引用必须真在 `knowledge/template/` 里、路径不越界）；`$SK plan --approve --because "<用户原话摘要>"` 记批准 |
+| 脚本做 | 校验（create 的文件必须不存在、modify 的必须存在且写 reason、模板引用必须真在 `knowledge/template/` 里且角色与 `role` 一致、路径不越界）；`$SK plan --approve --because "<用户原话摘要>"` 记批准 |
 | 问用户 | 计划是否批准（文件清单、哪些套模板哪些手写、要改哪些既有文件） |
 | 禁止推进 | 用户没明确批准；批准后改了计划，批准自动作废，要重新批 |
 
@@ -81,6 +81,8 @@ $SK check --repo <repo>          # 默认编译超时 900 秒，大仓库可 --t
 | 架构 | 编码规矩的字节码级部分：分层方向、面向接口、包间无环（标准输出与字段注入是「实现期」规矩，只在 `sk.py rules --profile impl` 时查） | ArchUnit，跑在编译产物上 |
 
 便宜的先跑、先挂先停。**FAIL 就按清单修骨架再跑**（最多 8 轮，超过 `check --reset-rounds` 要先让人看）；SKIPPED / ERROR 先看 `gen/` 里的日志补环境，补不了再问用户是否放行。
+
+两个边界：计划里没有要编译的文件（纯登记式修改）时编译关卡是「不涉及」，不算卡；`--waive` 只给真用上的关卡记账——关卡 PASS 或 FAIL（放行不了）时给了也不留记录。
 
 几个容易误判的地方：某个 Java 文件语法坏了，规矩关卡把它单列成一条 `PARSE`，其余文件的发现照常报——修那个文件，不是修环境。计划里有文件压根没法编译（上面没有 `package.json` 的 TS、不在任何构建模块里的 Java）时，编译关卡是 SKIPPED，不是 PASS。自定义 `--compile-cmd` 打出的错误如果不是 Maven / javac / tsc 的格式，只会得到 PASS 或 ERROR，完整输出在 `gen/compile-N.log`。
 

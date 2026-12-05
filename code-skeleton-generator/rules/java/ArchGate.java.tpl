@@ -118,7 +118,9 @@ public class ArchGate {
                 // 自身代理（@Lazy private XxxServiceImpl self;）是 Spring 事务自调用的惯用写法，不算违规。
                 // 「自身」按全限定名比：不同包里的同名 Impl（各模块各有一份 XxxServiceImpl）互相依赖是真的违规
                 String element = elementName(target);
+                // 以 Impl 结尾的接口 / 枚举不是「具体实现类」，不报
                 if (element.substring(element.lastIndexOf('.') + 1).endsWith(IMPL_SUFFIX)
+                        && !target.isInterface() && !target.isEnum()
                         && !topQualifiedName(target).equals(topQualifiedName(item))) {
                     events.add(SimpleConditionEvent.violated(dependency,
                             dependency.getDescription() + " @ " + topQualifiedName(dependency.getOriginClass())));

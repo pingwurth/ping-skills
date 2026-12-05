@@ -56,6 +56,23 @@ def test_init_records_stacks_templates_host_lint_and_digest(sk, repo):
     assert "1 份" in out and ".eslintrc.js" in out
 
 
+def test_init_lists_manual_templates_in_the_first_level(sk, repo):
+    """第一层的人工模板（保留名之外直接放在那里的文件）列出来；子目录里的与 roles/ 下的不列，没有就照实说。"""
+    design_doc(repo)
+    write(repo, "knowledge/template/roles/a/service.java.tmpl", "// 自动")
+    write(repo, "knowledge/template/README.md", "# 代码模板")
+    write(repo, "knowledge/template/.notes", "")
+    code, out = sk("init", "--design", DOC, cwd=repo)
+    assert code == 0 and "第一层的人工模板：还没有" in out
+    write(repo, "knowledge/template/service.java.tmpl", "// 人工")
+    write(repo, "knowledge/template/api.ts.tmpl", "// 人工")
+    write(repo, "knowledge/template/sub/x.vue.tmpl", "// 子目录里的")
+    code, out = sk("init", "--design", DOC, "--reset", cwd=repo)
+    assert code == 0, out
+    line = next(l for l in out.splitlines() if l.startswith("第一层的人工模板："))
+    assert line == "第一层的人工模板：api.ts.tmpl、service.java.tmpl（找模板时优先于 roles/ 下的同名角色）"
+
+
 def test_stacks_detected_from_build_files_when_no_wiki(sk, repo):
     design_doc(repo)
     write(repo, "package.json", json.dumps({"dependencies": {"vue": "3"}}))

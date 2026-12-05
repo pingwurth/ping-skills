@@ -64,7 +64,7 @@ const skeletonPlugin = {
       create(context) {
         // 选项就是阈值本身（sk.py 渲染成 [严重度, 2]）；给了对象也认 { max }
         const first = context.options[0];
-        const max = typeof first === "number" ? first : (first && first.max) || 2;
+        const max = typeof first === "number" ? first : (first?.max ?? 2);   // {max: 0} 是合法语义（任何有体函数都提醒）
         const check = (node) => {
           if (!node.body || node.body.type !== "BlockStatement" || isNotAMethod(node)) return;
           if (node.body.body.length > max) context.report({ node, messageId: "stub", data: { max } });

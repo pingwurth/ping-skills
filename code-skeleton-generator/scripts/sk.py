@@ -64,7 +64,7 @@ MAX_ROUNDS = 8                              # check 的修复轮次上限：超�
 DEFAULT_TIMEOUT = 900                       # 编译关卡超时（秒）：大仓库首次 -am 可能要十几分钟
 ITEM_CAP = 200                              # 一道关卡最多打印多少条发现
 CHECKSTYLE_JAVA = 21                        # Checkstyle 13.7.0 的 class 文件是 major 65：JDK 21 起才跑得动
-OVERRIDE_KEYS = ("max", "enabled", "stages", "java", "ts", "metric", "source")   # 项目覆盖文件里每个规矩可以改的键
+OVERRIDE_KEYS = ("max", "enabled", "stages", "java", "ts")   # 项目覆盖文件里每个规矩可以改的键（metric/source 运行时没人读，不许覆盖）
 FETCHABLE = ("checkstyle", "archunit + slf4j-api", "eslint 工具链")   # tools --install 装得了的几样；其余（java / mvn / node）只能自己装
 
 PASS, FAIL, SKIPPED, ERROR, WAIVED = "PASS", "FAIL", "SKIPPED", "ERROR", "WAIVED"
@@ -80,7 +80,6 @@ _SRC_ROOT_RE = re.compile(r"(?:^|/)src/[^/]+/(?:java|kotlin)/")
 _TOP_TYPE_RE = re.compile(
     r"(?m)^(?P<head>(?:@[\w.]+(?:\((?:[^()\n]|\([^()\n]*\))*\))?\s+)*(?:(?:public|abstract|final|sealed|non-sealed|static|strictfp)\s+)*)"
     r"(?:class|interface|enum|record|@interface)\s+(?P<name>[\w$]+)")
-_STATUS_RE = re.compile(r"^\s*状态\s*[:：]\s*(Draft|Confirmed)\s*$", re.M)
 _TODO_RE = re.compile(r"//\s*(TODO\b.*)$")      # 行首、语句后面写的都认：口径要与 SKEL-1 一致，不然清单里少条目
 _PACKAGE_RE = re.compile(r"(?m)^\s*package\s+([\w.]+)\s*;")
 
@@ -283,6 +282,12 @@ def load_rules(override: str | None) -> dict:
     ov = _read_json(Path(override).resolve(), "项目规矩覆盖文件")
     if not isinstance(ov, dict):
         raise SkError("项目规矩覆盖文件要是一个 JSON 对象")
+    bad_top = sorted(set(ov) - {"rules", "java", "ts"})
+    if bad_top:
+        # 大小写写错（TS）、多余的节（tools）都静默忽略过：用户以为覆盖生效，实际全按默认跑
+        raise SkError(f"覆盖文件里有不认识的节：{'、'.join(bad_top)}（只认 rules、java、ts）")
+    if ov.get("rules") is not None and not isinstance(ov["rules"], dict):
+        raise SkError("覆盖文件的 rules 要是一个对象，如 {\"SRP-1\": {\"max\": 50}}")
     by_id = {r["id"]: r for r in rules["rules"]}
     for rid, patch in (ov.get("rules") or {}).items():
         if rid not in by_id:
@@ -304,6 +309,36 @@ def load_rules(override: str | None) -> dict:
         for key in ("java", "ts"):
             if key in patch and not isinstance(patch[key], dict):
                 raise SkError(f"覆盖 rules.{rid}.{key} 要是一个对象")
+        def _check_style(where: str, j: dict):
+            """校验一份 java 侧覆盖：props 要 dict、parent 要 str、MatchXpath 项必带 query 与 message。"""
+            if not isinstance(j.get("props", {}), dict):
+                raise SkError(f"覆盖 {where} 的 props 要是对象")
+            if not isinstance(j.get("parent", "TreeWalker"), str):
+                raise SkError(f"覆盖 {where} 的 parent 要是字符串")
+            cs = j.get("checkstyle")
+            if cs is None:
+                return
+            for it in cs if isinstance(cs, list) else [cs]:
+                if not isinstance(it, (str, dict)) or (isinstance(it, dict) and not it.get("name")):
+                    raise SkError(f"覆盖 {where}.checkstyle 的每一项要是模块名或带 name 键的对象，现在是 {it!r:.60}")
+                if not isinstance(it, dict):
+                    continue
+                for k in ("props", "parent"):
+                    if k in it and not isinstance(it[k], dict if k == "props" else str):
+                        raise SkError(f"覆盖 {where}.checkstyle 里 {it.get('name')} 的 {k} 类型不对")
+                if it.get("name") == "MatchXpath":
+                    for k in ("query", "message"):
+                        if not isinstance(it.get(k), str) or not it.get(k):
+                            raise SkError(f"覆盖 {where}.checkstyle 里的 MatchXpath 项缺 {k}（渲染必读）")
+        if "java" in patch:
+            _check_style(f"rules.{rid}.java", patch["java"])
+        # java / ts 子字典按键合并（不能整个替换：只写 props 会把 checkstyle / eslint 绑定挤掉，规矩静默失效）
+        for key in ("java", "ts"):
+            if key in patch:
+                merged = dict(by_id[rid].get(key) or {})
+                merged.update(patch[key])
+                patch = {k: v for k, v in patch.items() if k != key}
+                by_id[rid][key] = merged
         by_id[rid].update(patch)
     for sec in ("java", "ts"):
         if ov.get(sec) is not None:
@@ -451,10 +486,17 @@ def find_archunit(rules: dict) -> tuple | None:
 
 
 def node_toolchain() -> tuple | None:
-    """→ (node 可执行文件, eslint 的 bin/eslint.js)；缺一个就 None。"""
+    """→ (node 可执行文件, eslint 的 bin/eslint.js)；缺一个、或缓存的钉子与当前 package.json 不一致就 None。
+    jar 每次都验 sha256，工具链也一样：技能升级钉子后，旧缓存不再冒充「已装」。"""
     node = shutil.which("node")
-    bin_js = cache_home() / "node" / "node_modules" / "eslint" / "bin" / "eslint.js"
-    return (node, bin_js) if node and bin_js.is_file() else None
+    chain = cache_home() / "node"
+    bin_js = chain / "node_modules" / "eslint" / "bin" / "eslint.js"
+    try:
+        want = _sha256(SKILL_HOME / "rules" / "ts" / "package.json")
+        pinned = (chain / ".pinned").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None                                    # manifest / .pinned 读不了：当作没装
+    return (node, bin_js) if node and bin_js.is_file() and pinned == want else None
 
 
 def tools_report(rules: dict) -> list:
@@ -517,9 +559,19 @@ def _mvn_tool(repo: Path) -> list | None:
 
 def _kill_tree(proc) -> None:
     """超时后连子进程一起杀：mvnw / gradlew 是脚本，真正干活的 java 是它的孩子——只杀脚本会留下孤儿继续写 target/。"""
+    if os.name == "nt":
+        # Windows 没有 killpg，proc.kill() 只杀直接子进程（cmd / mvnw.cmd），孙进程握着管道会让 communicate 永久挂起
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)             # 进程是自己起的一个会话，组号就是它的 pid
-    except (AttributeError, OSError, ValueError):       # Windows 没有 killpg；或进程组已经没了
+    except (AttributeError, OSError, ValueError):       # 进程组已经没了
         try:
             proc.kill()
         except OSError:
@@ -540,7 +592,10 @@ def _run(cmd, cwd: Path, timeout: int, log: Path | None = None) -> tuple:
             code, out = proc.returncode, stdout + (("\n" + stderr) if stderr else "")
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
-            proc.communicate()
+            try:
+                proc.communicate(timeout=30)            # 兜底再等 30 秒：孙进程还握着管道时放弃读取，别永久挂起
+            except subprocess.TimeoutExpired:
+                pass
             code, out = 124, f"__TIMEOUT__ 超过 {timeout} 秒"
     if log is not None:
         try:
@@ -585,6 +640,9 @@ def install_tools(rules: dict, repo: Path) -> tuple:
         chain.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SKILL_HOME / "rules" / rules["tools"]["node_manifest"], chain / "package.json")
         code, out = _run([shutil.which("npm"), "install", "--omit=dev", "--no-audit", "--no-fund"], chain, 600)
+        manifest = SKILL_HOME / "rules" / rules["tools"]["node_manifest"]
+        if code == 0:
+            _atomic_write_text(chain / ".pinned", _sha256(manifest))       # 先钉上再验：node_toolchain 要看它
         if code == 0 and node_toolchain():
             lines.append(f"  eslint 工具链：已装到 {chain}")
         else:
@@ -622,19 +680,28 @@ def detect_stacks(repo: Path) -> list:
     return sorted(found)
 
 
+# 规范状态行：可有 ** 加粗，键后跟冒号；宽认形态：键后直接跟空格和值（**状态** Draft 这类没冒号的）
+_STATUS_LINE_RE = re.compile(r"^\s*\**\s*(?:状态|[Ss]tatus)\s*\**\s*[:：]\s*(.*?)\s*\**\s*$")
+_STATUS_LOOSE_RE = re.compile(r"^\s*\**\s*(?:状态|[Ss]tatus)\s*\**\s+(\S.*)$")
+
+
 def _design_status(text: str) -> str:
-    """设计文档的状态。以 H1 下第一个非空行为准（design-doc-writer 的格式就是这样）；
-    那一行不是状态行时（H1 与状态行之间有长篇前言），到第一个二级标题之前去找——
-    那里只要出现过 Draft 就按 Draft：宁可多拦一次，不能把草稿当成已确认。正文里引用的状态行不算。"""
-    h1 = re.search(r"(?m)^#\s+\S.*$", text)
+    """设计文档的状态。头部区（H1 到第一个二级标题）里第一个状态行说了算。
+    列表行（* - +）、引文（>）里的不算——历史结论抢先不了真正的状态行。
+    值必须精确是 Confirmed 才放行（小写、大写、别字、加粗后的残渣一律按 Draft）：宁可多拦一次。"""
+    h1 = re.search(r"(?m)^#[ \t]+\S.*$", text)        # [ 	] 不跨行：光杆 # 不是标题，吞不掉下一行
     header = text[h1.end():] if h1 else text
     section = re.search(r"(?m)^##\s", header)
     header = header[:section.start()] if section else header
-    first = re.search(r"\S.*", header)
-    if first and (m := _STATUS_RE.match(first.group(0))):
-        return m.group(1)
-    found = _STATUS_RE.findall(header)
-    return "Draft" if "Draft" in found else (found[0] if found else "未标注")
+    for line in header.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith((">", "* ", "- ", "+ ")) or re.match(r"^\d+\.\s", stripped):
+            continue                                    # 引文与列表里的状态行不算
+        m = _STATUS_LINE_RE.match(line) or _STATUS_LOOSE_RE.match(line)
+        if not m:
+            continue
+        return "Confirmed" if m.group(1).strip().strip("*").strip() == "Confirmed" else "Draft"
+    return "未标注"
 
 
 def template_dir(repo: Path) -> Path | None:
@@ -731,6 +798,9 @@ def cmd_init(args, repo: Path) -> tuple:
         return EXIT_FLOW, ("设计文档还是 Draft：先在 design-doc-writer 里 `dd.py confirm --doc design`；"
                            "用户明确同意拿草稿搭骨架时才带 --accept-draft --because \"<原话摘要>\" 重跑 init")
     tdir = template_dir(repo)
+    # 第一层除保留名与点开头的之外都是人工维护的模板（knowledge-wiki 的目录规则）；只列直接放在那里的文件，子目录里的套模板时不找
+    manual = sorted(p.name for p in tdir.iterdir() if p.is_file() and p.name not in ("README.md", "manifest.json", "NOTES.md")
+                    and not p.name.startswith(".")) if tdir else []
     st = {
         "version": STATE_VERSION, "repo": str(repo),
         "design": {"path": str(doc), "status": status, "sha256": digest,
@@ -749,6 +819,7 @@ def cmd_init(args, repo: Path) -> tuple:
     if tdir:
         n = sum(1 for _ in tdir.glob("roles/**/*.tmpl"))
         print(f"模板：{tdir}（{n} 份；模块 × 角色的表在 README.md，说明在 NOTES.md 生效区）")
+        print("第一层的人工模板：" + ("、".join(manual) + "（找模板时优先于 roles/ 下的同名角色）" if manual else "还没有"))
     else:
         print("模板：仓库里没有 knowledge/template/，骨架全部手写（计划里 template 写 null）")
     print("宿主自带的 lint 配置（本技能不替你跑，读一下有没有要遵守的规矩）：" + ("、".join(st["host_lint_configs"]) or "没发现"))
@@ -764,12 +835,16 @@ def cmd_init(args, repo: Path) -> tuple:
 
 
 def resolve_template(tdir: Path | None, ref: str, ext: str) -> Path | None:
-    """「模块::角色」→ knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl。模块「.」的模板目录叫 _root。"""
+    """「模块::角色」→ 先找第一层的人工模板 knowledge/template/<角色>.<扩展名>.tmpl（不分模块、只认同扩展名），
+    没有再找自动生成的 knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl。模块「.」的模板目录叫 _root。"""
     if tdir is None:
         return None
     module, _, role = ref.partition("::")
     if not module or not role:
         return None
+    manual = tdir / f"{role}{ext}.tmpl"
+    if manual.is_file():
+        return manual
     mdir = tdir / "roles" / ("_root" if module == "." else module)
     exact = mdir / f"{role}{ext}.tmpl"
     if exact.is_file():
@@ -834,19 +909,24 @@ def cmd_plan(args, repo: Path) -> tuple:
             problems.append(f"{tag}：模板引用 {tmpl} 里不许有通配符（* ? [ ]），把模块与角色名写全")
         elif tmpl is not None:
             tmpl_path = resolve_template(tdir, str(tmpl), Path(rel).suffix)
+            t_role = str(tmpl).partition("::")[2]
             if tmpl_path is None:
                 module = str(tmpl).partition("::")[0]
                 mdir = tdir / "roles" / ("_root" if module == "." else module) if tdir else None
                 have = sorted({p.name.removesuffix(".tmpl").rsplit(".", 1)[0] for p in mdir.glob("*.tmpl")}) if mdir else []
                 problems.append(f"{tag}：找不到模板 {tmpl}（{tdir or '仓库里没有 knowledge/template/'}；该模块有的角色："
                                 f"{'、'.join(have) or '无'}）。找不到合适的模板就把 template 写 null（手写）")
+            elif role and t_role != str(role):     # 交付摘要按 role 统计模板套用与手写：与套的模板对不上，就记成了另一个角色
+                problems.append(f"{tag}：role 与模板角色对不上：role 是 {role!r}，模板 {tmpl} 的角色是 {t_role!r}"
+                                "——role 改成模板的角色，或换成该角色的模板；没有就 template 写 null（手写）")
         files.append({"path": rel, "action": action if action in ("create", "modify") else str(action),
                       "role": str(role or ""), "template": tmpl, "tmpl": str(tmpl_path) if tmpl_path else None,
                       "reason": str(e.get("reason") or ""), "from": str(e.get("from") or "")})
     if problems:
         raise SkError("计划没通过校验：\n  " + "\n  ".join(problems), "改 plan.json 后重跑 `sk.py plan --batch`")
     was = st["phase"]
-    st.update({"files": files, "phase": "planned", "approved": None, "check_rounds": 0})
+    # 计划变了，之前的批准、修复轮次、放行记录、--classes 全部作废：放行是逐次用户同意的事
+    st.update({"files": files, "phase": "planned", "approved": None, "check_rounds": 0, "waived": {}, "classes": None})
     save_state(repo, st)
     if was in ("approved", "done"):
         print("计划变了：之前的批准作废，需要重新批准")
@@ -855,6 +935,8 @@ def cmd_plan(args, repo: Path) -> tuple:
     print(f"{'动作':<8}{('文件').ljust(w_path)}  {('角色').ljust(w_role)}  模板")
     for f in files:
         tail = f["template"] or ("手写" if f["action"] == "create" else "")
+        if f["tmpl"] and Path(f["tmpl"]).parent == tdir:
+            tail += "（第一层的人工模板）"        # 实际套的不是 roles/ 下的：写骨架的要读第一层那份
         print(f"{f['action']:<8}{f['path'].ljust(w_path)}  {f['role'].ljust(w_role)}  {tail}{('（' + f['reason'] + '）') if f['reason'] else ''}")
     hand = sorted({f["role"] for f in files if f["action"] == "create" and f["template"] is None})
     if hand:
@@ -865,8 +947,14 @@ def cmd_plan(args, repo: Path) -> tuple:
 # ==================== 关卡 1：形态 ====================
 
 
+def _line_of(m, lines: list) -> int:
+    """正则 match 起点在第几行（1 基）。"""
+    return m.string.count("\n", 0, m.start()) + 1
+
+
 def shape_gate(repo: Path, files: list) -> Gate:
-    """脚本自己查、纯正则：文件在且非空、没有残留占位符和模板头、Java 的 package 与 public 类型名跟文件对得上。"""
+    """脚本自己查、纯正则：文件在且非空、没有残留占位符和模板头、Java 的 package 与 public 类型名跟文件对得上。
+    改的既有文件只查这次新增的行——历史内容里的模板头、$TYPE$ 之类的字样不归这次修改管。"""
     g = Gate("形态")
     for f in files:
         rel, p = f["path"], repo / f["path"]
@@ -878,23 +966,36 @@ def shape_gate(repo: Path, files: list) -> Gate:
         if not text.strip():
             g.items.append(Item(rel, 0, "SHAPE", "文件是空的"))
             continue
-        for i, line in enumerate(text.splitlines(), 1):
+        # 新建文件全查；改的文件只查新增行（git 给不出 diff 就整文件查）
+        added = _added_lines(repo, rel) if f.get("action") == "modify" else None
+        lines = text.splitlines()
+        for i, line in enumerate(lines, 1):
+            if added is not None and i not in added:
+                continue
             hit = _PLACEHOLDER_RE.search(line)
             if hit:
                 g.items.append(Item(rel, i, "SHAPE", f"残留模板占位符 {hit.group(0)}：换成设计文档里的真名实参"))
             mark = next((mk for mk in _HEADER_MARKS if mk in line), None)
             if mark:
                 g.items.append(Item(rel, i, "SHAPE", "把模板的文件头说明抄进来了：模板头只是共识与占位符说明，不进骨架"))
+
+        def touched(m) -> bool:
+            """这个声明是不是这次写的（modify 只认新增行上的；新建 / 给不出 diff 的整文件都算）。"""
+            if added is None:
+                return True
+            return any(added) and _line_of(m, lines) in added
+
         if rel.endswith(".java"):
             m = _SRC_ROOT_RE.search(rel)
             pm = _PACKAGE_RE.search(text)
-            if m and pm and pm.group(1) != ".".join(Path(rel[m.end():]).parts[:-1]):
+            if m and pm and touched(pm) and pm.group(1) != ".".join(Path(rel[m.end():]).parts[:-1]):
                 g.items.append(Item(rel, 0, "SHAPE", f"package {pm.group(1)} 与所在目录不符"))
             # 只看第一个（顶层）类型，而且只管 public 的：包级私有的类里嵌着 public 类是合法写法
             tm = _TOP_TYPE_RE.search(text)
-            if tm and "public" in tm.group("head").split() and tm.group("name") != Path(rel).stem:
+            if tm and touched(tm) and "public" in tm.group("head").split() and tm.group("name") != Path(rel).stem:
                 g.items.append(Item(rel, 0, "SHAPE", f"public 类型名 {tm.group('name')} 与文件名 {Path(rel).name} 不符"))
-        elif rel.endswith(".vue") and "<script" not in text:
+        elif rel.endswith(".vue") and "<script" not in text and (added is None or not any(added)):
+            # 旧 .vue 缺 script 块只在没有新增内容时才报：登记式修改不负责补历史结构
             g.items.append(Item(rel, 0, "SHAPE", ".vue 文件里没有 <script> 块"))
     if g.items:
         g.status, g.note = FAIL, f"{len(g.items)} 条"
@@ -1030,13 +1131,21 @@ def run_eslint(repo: Path, rules: dict, profile: str, files: list) -> Gate:
 
 
 def rules_gate(repo: Path, rules: dict, profile: str, files: list) -> Gate:
+    """files 的每一项是路径（当新建文件 / 整文件处理）或 {path, action}（modify 的只看新增行上的发现）。"""
     g = Gate("规矩")
-    java = [f for f in files if f.endswith(tuple(rules["exts"]["java"]))]
-    ts = [f for f in files if f.endswith(tuple(rules["exts"]["ts"]))]
-    kotlin = [f for f in files if f.endswith(tuple(rules["exts"]["kotlin"]))]
-    other = [f for f in files if f not in java and f not in ts and f not in kotlin]
+    paths = [f["path"] if isinstance(f, dict) else f for f in files]
+    # modify 文件这次新增的行：规矩关卡也只报新增行上的发现——历史代码的旧账不卡登记式修改
+    scope = {f["path"]: _added_lines(repo, f["path"]) for f in files
+             if isinstance(f, dict) and f.get("action") == "modify"}
+    java = [f for f in paths if f.endswith(tuple(rules["exts"]["java"]))]
+    ts = [f for f in paths if f.endswith(tuple(rules["exts"]["ts"]))]
+    kotlin = [f for f in paths if f.endswith(tuple(rules["exts"]["kotlin"]))]
+    other = [f for f in paths if f not in java and f not in ts and f not in kotlin]
     parts = [p for p in (run_checkstyle(repo, rules, profile, java) if java else None,
                          run_eslint(repo, rules, profile, ts) if ts else None) if p]
+    for p in parts:
+        p.items = [i for i in p.items if not (i.file in scope and scope[i.file] is not None
+                                              and (i.line == 0 or i.line not in scope[i.file]))]
     notes = []
     for p in parts:
         g.items.extend(p.items)
@@ -1089,7 +1198,7 @@ def compile_jobs(repo: Path, rules: dict, files: list, custom: str | None) -> tu
     if custom:
         return [Job("custom", custom, repo, "自定义编译命令")], []
     jobs, notes = [], []
-    no_mvn = "没找到 mvn / mvnw，Java 骨架没法编译（装上，或 init 时用 --compile-cmd 指定）"
+    no_mvn = "没找到 mvn / mvnw，Java 骨架没法编译（装上构建工具，或用户同意后 `check --waive compile` 放行）"
     java = [f for f in files if f.endswith(tuple(rules["exts"]["java"]))]
     if java:
         poms = {m for m in (build_module(repo, f, ("pom.xml",)) for f in java) if m}
@@ -1128,16 +1237,20 @@ def compile_jobs(repo: Path, rules: dict, files: list, custom: str | None) -> tu
             elif gw:
                 jobs.append(Job("gradle", [gw, "compileJava", "-q", "--console=plain"], repo / mod, f"gradle compileJava（{mod}）"))
             else:
-                notes.append(f"{mod}：没找到 gradle / gradlew，Java 骨架没法编译（装上，或 init 时用 --compile-cmd 指定）")
+                notes.append(f"{mod}：没找到 gradle / gradlew，Java 骨架没法编译（装上构建工具，或用户同意后 `check --waive compile` 放行）")
         if root_tasks:
             jobs.append(Job("gradle", _gradlew_cmd(repo / "gradlew") + sorted(root_tasks) + ["-q", "--console=plain"],
                             repo, "gradlew " + " ".join(sorted(root_tasks))))
+        test_src = [f for f in java if re.search(r"(?:^|/)src/test/", f)]
+        if test_src:
+            notes.append(f"{len(test_src)} 个测试源文件不在编译范围（本技能不该写测试——SKILL.md 硬约束 2）："
+                         f"{'、'.join(Path(f).name for f in test_src[:5])}")
         # 不在任何构建模块里的 Java 文件逐个点名：别的文件有模块、任务也过了，它们仍是没被编译验证到的
         loose = [f for f in java if not build_module(repo, f, ("pom.xml",))
                  and not build_module(repo, f, ("build.gradle", "build.gradle.kts"))]
         if loose:
             notes.append(f"{len(loose)} 个 Java 文件不在任何 pom.xml / build.gradle 的模块里，没法编译："
-                         f"{'、'.join(Path(f).name for f in loose[:5])}（用 --compile-cmd 指定编译命令）")
+                         f"{'、'.join(Path(f).name for f in loose[:5])}（挪进构建模块，或用户同意后放行）")
     kotlin = [f for f in files if f.endswith(tuple(rules["exts"]["kotlin"]))]
     if kotlin:
         notes.append(f"{len(kotlin)} 个 Kotlin 文件没编译（首版不支持 .kt 的编译关卡）：{'、'.join(Path(f).name for f in kotlin[:5])}")
@@ -1153,12 +1266,22 @@ def compile_jobs(repo: Path, rules: dict, files: list, custom: str | None) -> tu
         base = repo / root
         for tool, script in (("vue-tsc", "vue-tsc/bin/vue-tsc.js"), ("tsc", "typescript/bin/tsc")):
             js = base / "node_modules" / script
+            has_vue = any(f.endswith(".vue") for f in files if (build_module(repo, f, ("package.json",)) or ".") == root)
             if js.is_file() and (base / "tsconfig.json").is_file() and node:
-                jobs.append(Job("tsc", [node, str(js), "--noEmit"], base, f"{tool} --noEmit（{root}）"))
+                if tool == "tsc" and has_vue:
+                    # 纯 tsc 不解析 .vue：装了它任务也会 exit 0，.vue 全都白查——别建这个任务
+                    notes.append(f"{root}：有 .vue 文件但没有 vue-tsc（tsc 不解析 .vue）——装 vue-tsc，"
+                                 f"或用户同意后 `check --waive compile` 放行")
+                    break
+                # --pretty false：输出格式钉死成 file(l,c): error（tsconfig 设 pretty 时是 ANSI + file:l:c - error）
+                # --listFiles：成功之后要核对计划文件真在 tsconfig 程序里（include 外的文件 tsc 根本不看）
+                jobs.append(Job("tsc", [node, str(js), "--noEmit", "--pretty", "false", "--listFiles"],
+                                base, f"{tool} --noEmit（{root}）"))
                 break
         else:
             why = "没找到 node" if not node else f"{base / 'node_modules'} 里没有 vue-tsc / tsc，或没有 tsconfig.json"
-            notes.append(f"{root}：{why}——.vue 只过了 ESLint 的语法解析；Vue 2 项目可在 init 时用 --compile-cmd \"npm run build\" 指定")
+            notes.append(f"{root}：{why}——.vue 只过了 ESLint 的语法解析；要真编译就用自定义编译命令（重新 init 时登记），"
+                         f"或用户同意后 `check --waive compile` 放行")
     return jobs, notes
 
 
@@ -1187,8 +1310,19 @@ def _tail(out: str, n: int = 6) -> str:
 
 
 def _ts_errors(out: str, cwd: Path, repo: Path) -> list:
-    return [(_relpath(repo, os.path.join(str(cwd), m.group(1))), int(m.group(2)), f"{m.group(4)}: {m.group(5).strip()}")
-            for m in _TS_ERR_RE.finditer(out)]
+    """tsc / vue-tsc 的错误（file(line,col): error 与 pretty 的 file:line:col - error 两种形状，先剥 ANSI）。"""
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out)   # pretty 输出带 ANSI 控制序列（不止 SGR 颜色码）
+    found = [(_relpath(repo, os.path.join(str(cwd), m.group(1))), int(m.group(2)), f"{m.group(4)}: {m.group(5).strip()}")
+             for m in _TS_ERR_RE.finditer(out)]
+    for m in re.finditer(r"(?m)^\s*(.+?):(\d+):(\d+)\s*-\s*error\s+(TS\d+):\s*(.*)$", out):
+        full = m.group(1) if os.path.isabs(m.group(1)) else os.path.join(str(cwd), m.group(1))
+        found.append((_relpath(repo, full), int(m.group(2)), f"{m.group(4)}: {m.group(5).strip()}"))
+    seen, uniq = set(), []
+    for f, l, msg in found:
+        if (f, l, msg) not in seen:
+            seen.add((f, l, msg))
+            uniq.append((f, l, msg))
+    return uniq
 
 
 def _worse(g: Gate, status: str) -> None:
@@ -1201,6 +1335,9 @@ def compile_gate(repo: Path, rules: dict, files: list, custom: str | None, timeo
     g = Gate("编译")
     rel_files = [f["path"] if isinstance(f, dict) else f for f in files]
     jobs, notes = compile_jobs(repo, rules, rel_files, custom)
+    if not jobs and not notes:
+        g.note = "不涉及（计划里没有要编译的文件）"       # 纯登记式计划：没有东西可查就是过了，别逼人放行
+        return g
     if not jobs:
         g.status, g.note = SKIPPED, "；".join(notes) or "没有要编译的文件"
         return g
@@ -1209,6 +1346,24 @@ def compile_gate(repo: Path, rules: dict, files: list, custom: str | None, timeo
     for n, job in enumerate(jobs):
         labels.append(job.label)
         code, out = _run(job.cmd, job.cwd, timeout, gen / f"compile-{n}.log")
+        if job.kind == "tsc":
+            # tsc 只查 tsconfig 程序里的文件：include / exclude 之外的计划文件它根本不看，exit 0 也是白查。
+            # 只核 tsc 管的扩展名（.js 要 allowJs 才进程序，不核）；路径按整行比并归一化大小写与分隔符
+            # （tsc 的 --listFiles 打正斜杠，Windows 的 resolve() 给反斜杠）
+            owned = {".ts", ".tsx", ".mts", ".cts"} | ({".vue"} if "vue-tsc" in job.label else set())
+            root = str(job.cwd.relative_to(repo)) if job.cwd != repo else "."
+            mine = [f for f in plan if Path(f).suffix in owned
+                    and (build_module(repo, f, ("package.json",)) or ".") == root]
+            # 只收像源文件路径的行：错误行（src/a.ts(3,5): error …）resolve 出来是怪串，不能当清单
+            listed = {os.path.normcase(str(Path(l.strip()).resolve())) for l in out.splitlines()
+                      if l.strip() and Path(l.strip()).suffix in owned}
+            absent = [f for f in mine if os.path.normcase(str((repo / f).resolve())) not in listed] if listed else []
+            # listed 为空说明输出里一行路径都没有（工具没给清单）：核对不了，别乱报
+            if absent and code == 0:
+                _worse(g, SKIPPED)
+                g.note += (f"{job.label}：{len(absent)} 个计划文件不在 tsconfig 程序里（include/exclude 之外），"
+                           f"类型没被检查：{'、'.join(Path(f).name for f in absent[:5])}。")
+                continue
         if code == 0:
             continue
         failed = True
@@ -1216,11 +1371,17 @@ def compile_gate(repo: Path, rules: dict, files: list, custom: str | None, timeo
             # tsc 查的是整个项目：既有代码的错误不计，只看落在计划内文件上的
             errs = _ts_errors(out, job.cwd, repo)
             mine = [e for e in errs if e[0] in plan]
-            g.items += [Item(f, l, "COMPILE", msg) for f, l, msg in mine]
             if mine:
                 _worse(g, FAIL)
-            elif errs:
+                g.items += [Item(f, l, "COMPILE", msg) for f, l, msg in mine]
+            elif any(Path(e[0]).suffix in owned for e in errs):
+                # 错误落在源码文件上（哪怕是计划外的源码）说明 tsconfig 程序本身是好的：既有代码不计
                 g.note += f"{job.label}：既有代码有 {len(errs)} 条类型错误，不在本次文件里，不计。"
+            elif errs:
+                # 错误全落在非源码上（tsconfig.json 的 TS5xxx）：配置坏了，一个文件都没被检查
+                _worse(g, ERROR)
+                g.note += (f"{job.label}：报的 {len(errs)} 条错误都不在源码文件上（多半 tsconfig 有错），"
+                           f"计划文件一个都没被类型检查：看 gen/ 里这一轮的日志。")
             else:
                 _worse(g, ERROR)
                 g.note += f"{job.label} 退出码 {code}：" + ("超时" if code == 124 else _tail(out)) + "。"
@@ -1271,9 +1432,17 @@ def _java_array(values: list) -> str:
 def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str | None = None) -> Gate:
     """ArchUnit 跑在编译产物上：只查计划里的类，存量代码不进检查范围，所以用不着「冻结存量违规」。"""
     g = Gate("架构")
-    java = [f for f in files if f.endswith(tuple(rules["exts"]["java"]))]
+    java = [f["path"] if isinstance(f, dict) else f for f in files if
+            (f["path"] if isinstance(f, dict) else f).endswith(tuple(rules["exts"]["java"]))]
+    notes = []
+    # 测试源编译到 target/test-classes（架构关卡只导 target/classes）；package-info / module-info 没有普通类
+    skip = [f for f in java if re.search(r"(?:^|/)src/test/", f) or Path(f).stem in ("package-info", "module-info")]
+    if skip:
+        notes.append(f"{len(skip)} 个文件不进架构范围（测试源 / package-info / module-info）："
+                     f"{'、'.join(Path(f).name for f in skip[:5])}")
+        java = [f for f in java if f not in skip]
     if not java:
-        g.note = "计划内没有 Java 文件，不涉及"
+        g.note = "计划内没有 Java 文件，不涉及" + ("（都在架构范围之外）" if skip else "")
         return g
     enabled = [r["java"]["archunit"] for r in active(rules, profile) if (r.get("java") or {}).get("archunit")]
     if not enabled:
@@ -1312,7 +1481,6 @@ def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str |
         g.note = "计划里有两个文件声明同一个类，架构关卡分不开它们：" + "；".join(
             f"{k}（{a}、{b}）" for k, a, b in dup)
         return g
-    notes = []
     # SRP-8 在计划内的类之间找环（只管跨包的）：源码都在同一个包里就没有环可言
     if "SRP-8" in enabled and len(packages) == 1:
         enabled = [e for e in enabled if e != "SRP-8"]
@@ -1330,6 +1498,12 @@ def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str |
     code, out = _run([java_bin, "-cp", os.pathsep.join(map(str, arch)), str(gate_java), ",".join(sorted(set(dirs))),
                       ",".join(sorted(fq)), ",".join(enabled)], repo, 600, gen / "arch.log")
     lines = out.splitlines()
+    # ArchGate 自己喊的错（空导入等）是干净的一行 ERROR\t原因：先认它，别截进尾巴里混着 SLF4J 噪声
+    gate_error = next((l for l in lines if l.startswith("ERROR\t")), None)
+    if gate_error:
+        g.status = ERROR
+        g.note = "ArchGate：" + gate_error.split("\t", 1)[1]
+        return g
     if not any(l.startswith("SUMMARY\t") for l in lines):
         g.status = ERROR
         g.note = "ArchGate 没给出结果：" + _tail(out)
@@ -1343,6 +1517,13 @@ def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str |
             return g
         if parts[0] == "SCOPE":
             scope = f"导入 {parts[1]} 个类，计划内 {parts[2]} 个"
+            # 对账（只拦「少了」）：计划里的类有一个没进范围（顶层类型名与文件名不符、--classes 指向陈旧目录），
+            # 检查范围就静默缩小了——宁可喊出来。多了不算错：嵌套类、匿名类的顶层名跟外层同一个，本来就一起进
+            if int(parts[2]) < len(fq):
+                g.status = ERROR
+                g.note = (f"计划内 {len(fq)} 个类只进去了 {parts[2]} 个（{scope}）：类名对不上编译产物，"
+                          f"检查计划文件的顶层类型名或 --classes 指的目录")
+                return g
         elif parts[0] == "VIOL":
             # 说明可能是多行的（ArchGate 把换行换成了空格、留着缩进）：压成一行
             detail = " ".join(parts[2].split())
@@ -1385,7 +1566,9 @@ def print_gate(g: Gate) -> None:
 
 
 def _added_lines(repo: Path, path: str) -> set | None:
-    """git diff（相对 HEAD，已暂存的也算）里这个文件新增的行号；跑不了 git 给 None。"""
+    """这次为这个文件新增的行号。
+    git diff（相对 HEAD，已暂存的也算）有输出 → 新增行（只有删除的改动是空集）；没有输出
+    （untracked、改动已提交、无 HEAD）或跑不了 git → None，调用方按整文件处理（保守口径，已记录在文档）。"""
     try:
         out = subprocess.run(["git", "diff", "-U0", "HEAD", "--", path], cwd=repo, capture_output=True,
                              text=True, errors="replace", timeout=30).stdout
@@ -1394,7 +1577,9 @@ def _added_lines(repo: Path, path: str) -> set | None:
     added = set()
     for m in re.finditer(r"(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", out):
         added.update(range(int(m.group(1)), int(m.group(1)) + int(m.group(2) or 1)))
-    return added
+    if out.strip():
+        return added                                   # 有 diff：新增行（只有删除的改动会是空集，也是答案）
+    return None                                        # diff 没输出：untracked、改动已提交、无 HEAD——调用方整文件处理
 
 
 def collect_todos(repo: Path, files: list) -> list:
@@ -1406,9 +1591,8 @@ def collect_todos(repo: Path, files: list) -> list:
             lines = (repo / f["path"]).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        # 新建文件全数；改的既有文件只数这次新增的行（git 给不出 diff——untracked、已提交、非 git 仓库——就整文件数）
         added = _added_lines(repo, f["path"]) if f["action"] == "modify" else None
-        if f["action"] == "modify" and added is None:
-            continue
         for n, line in enumerate(lines, 1):
             if (added is None or n in added) and (m := _TODO_RE.search(line)):
                 todos.append((f["path"], n, m.group(1).strip()))
@@ -1447,8 +1631,9 @@ def _blocked_hint(g: Gate) -> str:
     if g.status == FAIL:
         return "按上面的清单修骨架后重跑 `sk.py check`"
     if g.status == SKIPPED:
-        # 编译关卡缺的是构建工具，tools --install 装不了；规矩 / 架构关卡缺的才是它能装的
-        how = ("装上构建工具（mvn / gradle / vue-tsc / tsc），或 `init --reset` 时用 --compile-cmd 指定编译命令"
+        # 编译关卡的 SKIPPED 不都是缺工具（include 外、测试源、缺 vue-tsc 都不是）：指回上面关卡说明里写的原因，
+        # 重新初始化会作废已批准的计划，别在提示里引导人去跑
+        how = ("按上面编译关卡说明里写的原因处理（缺工具的装工具，文件问题的挪文件或改计划）"
                if key == "compile" else "补齐用 `sk.py tools --install`")
         return (f"{g.name}关卡没法查：{how}；补不了、用户同意跳过时"
                 f"`sk.py check --waive {key} --because \"<原话摘要>\"`")
@@ -1485,7 +1670,7 @@ def cmd_check(args, repo: Path) -> tuple:
     waived, cleared, gates = st.setdefault("waived", {}), [], []
     for name in GATES:
         g = {"shape": lambda: shape_gate(repo, st["files"]),
-             "rules": lambda: rules_gate(repo, rules, "skeleton", files),
+             "rules": lambda: rules_gate(repo, rules, "skeleton", st["files"]),
              "compile": lambda: compile_gate(repo, rules, st["files"], st.get("compile_cmd"), args.timeout),
              "arch": lambda: arch_gate(repo, rules, "skeleton", files, st.get("classes"))}[name]()
         if g.status in (SKIPPED, ERROR) and name in waived and not any(not i.warn for i in g.items):
@@ -1505,6 +1690,12 @@ def cmd_check(args, repo: Path) -> tuple:
         print(f"{GATE_NAMES[name]:<6}未跑    前面的关卡没过")
     if cleared:
         print("放行记录已作废（关卡自己过了）：" + "、".join(GATE_NAMES[n] for n in cleared))
+    # 放行只给真用上的关卡记账：给了 --waive 但关卡 PASS、FAIL（放行不了）的，不留在台账里当死账
+    ran = {next(k for k, v in GATE_NAMES.items() if v == g.name): g for g in gates}
+    for name in list(st.get("waived", {})):
+        if name in ran and ran[name].status != WAIVED:
+            del st["waived"][name]
+    save_state(repo, st)
     blocked = [g for g in gates if g.status not in (PASS, WAIVED)]     # 放行的不算卡住
     if blocked:
         return EXIT_FLOW, _blocked_hint(blocked[0]) + f"（第 {st['check_rounds']}/{MAX_ROUNDS} 轮）"

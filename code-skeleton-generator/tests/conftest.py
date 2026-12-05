@@ -41,6 +41,7 @@ needs_arch = pytest.mark.skipif(
     _why("java", "javac") or not skm.find_archunit(RULES),
     reason="缺 java / javac 或 archunit、slf4j-api jar（sk.py tools --install）")
 needs_eslint = pytest.mark.skipif(not skm.node_toolchain(), reason="缺 node 或 ESLint 工具链（sk.py tools --install）")
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="缺 node")
 needs_mvn = pytest.mark.skipif(bool(_why("mvn", "java", "javac")), reason="缺 mvn / java / javac")
 
 

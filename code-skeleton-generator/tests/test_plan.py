@@ -67,6 +67,43 @@ def test_template_resolution(sk, repo):
     assert code == 2 and "找不到模板 mod-a::nope" in out and "mapper、service" in out and "template 写 null" in out
 
 
+def test_manual_template_in_the_first_level_wins(sk, repo):
+    """第一层的 <角色>.<扩展名>.tmpl（人工维护）优先于 roles/ 下的自动模板：不分模块、只认同扩展名、不进子目录。"""
+    _init(sk, repo)
+    write(repo, "knowledge/template/roles/mod-a/service.java.tmpl", "// auto")
+    write(repo, "knowledge/template/service.ts.tmpl", "// manual，别的扩展名")
+    write(repo, "knowledge/template/sub/service.java.tmpl", "// manual，子目录里的")
+    plan, a = ".agent/code-skeleton-generator/plan.json", "src/main/java/x/A.java"
+
+    def run(ref):
+        plan_file(repo, [entry(a, role="service", template=ref)])
+        code, out = sk("plan", "--batch", plan, cwd=repo)
+        return code, out, (state(repo)["files"][0]["tmpl"] if code == 0 else None)
+
+    code, out, tmpl = run("mod-a::service")                 # 第一层只有别的扩展名：同扩展名的自动模板照用
+    assert code == 0 and tmpl.endswith("roles/mod-a/service.java.tmpl"), out
+    code, out, _ = run("mod-b::service")                    # 子目录里的不算，mod-b 也没有
+    assert code == 2 and "找不到模板 mod-b::service" in out
+    write(repo, "knowledge/template/service.java.tmpl", "// manual")
+    code, out, tmpl = run("mod-b::service")                 # 有了：不分模块，哪个模块的引用都能用
+    assert code == 0 and tmpl.endswith("knowledge/template/service.java.tmpl"), out
+    assert "第一层的人工模板" in out
+    code, out, tmpl = run("mod-a::service")                 # roles/ 下有同名的也用第一层的
+    assert code == 0 and tmpl.endswith("knowledge/template/service.java.tmpl"), out
+
+
+def test_role_must_match_the_template_role(sk, repo):
+    _init(sk, repo)
+    write(repo, "knowledge/template/roles/mod-a/service.java.tmpl", "// t")
+    plan_file(repo, [entry("src/main/java/x/AController.java", role="controller", template="mod-a::service")])
+    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    assert code == 2 and "role 与模板角色对不上" in out and "'controller'" in out and "'service'" in out
+    assert state(repo)["files"] == []                    # 对不上的不进台账
+    plan_file(repo, [entry("src/main/java/x/AService.java", role="service", template="mod-a::service")])
+    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    assert code == 0, out
+
+
 def test_template_ref_without_knowledge_dir_is_an_error(sk, repo):
     _init(sk, repo)                                               # 没有 knowledge/template/
     plan_file(repo, [entry("a.java", template="m::service")])

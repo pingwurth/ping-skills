@@ -36,7 +36,7 @@
 - `path`：仓库相对路径。
 - `action`：`create`（文件必须还不存在）或 `modify`（文件必须已存在，且必须写 `reason`——改既有文件只做登记式修改）。
 - `role`：knowledge-wiki 的角色 id（controller、service、service-contract、mapper、po、vo、api、page、store……）。手写的也填，交付摘要按它统计。
-- `template`：`模块::角色`，对应 `knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl`；模块「.」的目录叫 `_root`。找不到合适的模板写 `null`。
+- `template`：`模块::角色`。脚本先找第一层的人工模板 `knowledge/template/<角色>.<扩展名>.tmpl`（不分模块、只认同扩展名），没有才用自动生成的 `knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl`；模块「.」的目录叫 `_root`。找不到合适的模板写 `null`。套了模板时 `role` 必须与模板的角色一致，对不上会被拦下。
 - `from`（可选）：这条来自设计文档的哪一节，给自己和审阅的人看。
 
 脚本会校验每一条，问题一次报齐；`create` 的文件已经存在、`modify` 的不存在、模板引用对不上都会被拦下。**改既有文件是 OCP-2「只做加法」的落点**：每条理由都会进交付摘要，删了多少行也会报。
@@ -45,7 +45,7 @@
 
 模板（`knowledge/template/`）是 knowledge-wiki 从同类文件里统计出来的「共识 + 声明头」，带 `$VAR$` 占位符，没有 package、import 和方法体。四步：
 
-1. **定位**：模块路径取 `knowledge/wiki.json` 的 `modules[].path`，在 `knowledge/template/README.md` 的表里查这个模块有哪些角色。
+1. **定位**：模块路径取 `knowledge/wiki.json` 的 `modules[].path`，在 `knowledge/template/README.md` 的表里查这个模块有哪些角色。第一层有同角色的 `<角色>.<扩展名>.tmpl`（人工维护的模板，计划表里标「第一层的人工模板」）就用它——它可能是人写的，没有 `[自动生成]` 头，照它的写法套；没有才用 `roles/` 下的。
 2. **读共识**：模板文件头的 `[自动生成]` 各行是事实——放在哪（目录几个里几个）、命名（`*Controller 35/51`）、类注解（`@RestController 51/51`）、注入写法（`@Resource private $TYPE$ $FIELD_NAME$`）、函数注解（`@Operation`、`@PreAuthorize` 各多少处）。再看 `NOTES.md` 里 `### 模块::角色` 的说明（什么时候用 / 如何用 / 遵循什么规范）。
 3. **换真名**：用设计文档里的真名实参替换占位符——`$NAME$` 是与文件同名的主类型，`$TYPE_NAME$` / `$FIELD_NAME$` / `$METHOD_NAME$` 是声明自己的名字，`$TYPE$` 是一个类型，`$PARAMS$` 是参数表，`$VALUE$` 是字面量，`$END$` 展开成类型的成员。package 和 import 自己补。模板文件头那些说明**不要抄进骨架**。
 4. **填桩**：登记来的声明头里方法体是 `$END$`，换成 TODO + 桩（见下）。
@@ -110,3 +110,5 @@ export function createExportTask(data: ExportTaskCreateVO): Promise<string> {
 ## 改既有文件
 
 只做**登记式修改**：路由表加一条、依赖注入配置加一行、枚举追加一个值、菜单 SQL 加一行。每一条都进计划、写清 `reason`、经用户批准。不要在骨架阶段改既有方法的实现——那是「详细逻辑实现」的事，也要单独立项。
+
+关卡对改的既有文件只看这次新增的行（`git diff` 相对 HEAD，已暂存的也算）：历史内容里的模板头、`$TYPE$` 之类的字样、老的 TODO 不归这次修改管，也不会混进交付清单。git 给不出 diff（文件没进过 git、改动已提交、不是 git 仓库）时才退回整文件。

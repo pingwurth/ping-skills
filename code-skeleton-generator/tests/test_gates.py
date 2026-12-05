@@ -252,7 +252,7 @@ def test_compile_gate_skips_when_no_type_checker(repo):
     """Vue 2 项目：没有 vue-tsc / tsc，编译关卡 SKIPPED，并说明 .vue 只过了语法解析。"""
     write(repo, "package.json", json.dumps({"dependencies": {"vue": "2"}}))
     g = skm.compile_gate(repo, RULES, ["src/views/a.vue"], None, 60)
-    assert g.status == SKIPPED and "--compile-cmd" in g.note
+    assert g.status == SKIPPED and "自定义编译命令" in g.note
 
 
 # ==================== 关卡 4：架构（ArchUnit） ====================
