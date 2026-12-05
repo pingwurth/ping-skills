@@ -19,6 +19,11 @@ from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, K
 
 SKEL_SUFFIX = ".tmpl"
 
+RESERVED = ("README.md", "manifest.json", "NOTES.md", "roles")     # 第一层里归脚本与补注的名字；其余的都是人工维护的模板
+
+MANUAL_CAP = 200    # README 里「人工维护的模板」最多列几行
+
+
 SIB_CAP = 30      # 模板里「同类其它文件」最多列几个
 
 _WIDTH = 108
@@ -236,6 +241,11 @@ def report(stats):
             "、".join("%s %s %d" % (m, e, n) for m, c in sorted(uns.items()) for e, n in sorted(c.items()))))
     if stats["unlisted"]:
         lines.append("盘上有 %d 个模板不在清单里（旧清单读不了或被手改过）：对不了账，也不会被自动清。" % len(stats["unlisted"]))
+    manual = stats.get("manual", [])          # 只有 cmd_template 放这个键：第一层列不了时是 None
+    if manual:
+        lines.append("第一层的人工模板 %d 份：生成器不动它们。" % len(manual))
+    elif manual is None:
+        lines.append("第一层列不了（目录没有读权限）：人工模板没列进 README。")
     skipped = stats["skipped"]
     return {"summary": lines,
             "skipped": "" if not skipped else "没参与的文件 %d 个（语言不属于所在模块认出的栈，多半是还没登记的栈）：%s。" % (
@@ -245,14 +255,66 @@ def report(stats):
             "overlap": [overlap_line(m, rid, lst) for (m, rid), lst in sorted(stats["overlap"].items())]}
 
 
+def manual_templates(base):
+    """第一层的人工模板 → [(相对 template 目录的路径, 语言, 字节数)]，按路径排。保留名与点开头的文件不算，子目录里的也列。
+    目录列不了（权限）回 None：照实说，不裸崩，也不悄悄当没有。"""
+    found = []
+
+    def gather(folder):
+        for p in sorted(folder.iterdir()):              # PermissionError 从这里冒到下面的 except
+            if folder == base and (p.name in RESERVED or p.name.startswith(".")):
+                continue
+            if p.is_dir() and not p.is_symlink():
+                gather(p)
+            elif p.is_file():
+                found.append(p)
+
+    try:
+        if base.is_dir():
+            gather(base)
+        out = []
+        for p in found:
+            name = p.name
+            lang = lang_of(name[:-len(SKEL_SUFFIX)]) if name.endswith(SKEL_SUFFIX) else lang_of(name)
+            out.append((p.relative_to(base).as_posix(), lang or "—", p.stat().st_size))
+        return sorted(out)
+    except OSError:
+        return None
+
+
 def template_readme(stats):
     nt, rep = stats["notes"], report(stats)
+    raw = stats.get("manual", [])            # 第一层列不了时是 None（只有 cmd_template 放这个键）
+    manual = raw or []
     L = ["# 代码模板（自动生成）", "",
          "> 由 `kw.py template` 生成，勿手改。",
+         "> 第一层放**人工维护的模板**；自动生成的模板只在 `roles/` 之下。规则见下面「目录规则」。",
          "> 每个模块的每种角色一份模板：代表文件里每种声明（类型 / 变量 / 函数）最多登记 %d 条，名字换成占位符，"
          "文件头是从同类全部文件统计出的共识与变体。" % TOP_N,
          "> 说明写在 [NOTES.md](NOTES.md) 的生效区（`### 模块::角色`，或 `### 路径::符号`），重跑后并入；LLM 只能写草稿区。",
-         "> 模板文件带 `%s` 后缀，防止被构建与 lint 当成源码；复制使用时去掉后缀。" % SKEL_SUFFIX, ""]
+         "> 模板文件带 `%s` 后缀，防止被构建与 lint 当成源码；复制使用时去掉后缀。" % SKEL_SUFFIX, "",
+         "## 目录规则", "",
+         "| 位置 | 谁维护 | `kw.py template --write` 对它做什么 |", "|---|---|---|",
+         "| 第一层其余的文件与目录 | **仅人工**：人写、人改 | 不动——不写、不改、不删，只在下面列出名字、语言与大小 |",
+         "| `roles/<模块>/<角色>.<扩展名>.tmpl` | 脚本自动生成，勿手改 | 重跑时重写；不再产出的按 `manifest.json` 清掉 |",
+         "| `README.md`、`manifest.json` | 脚本生成 | 每次重跑覆盖 |",
+         "| `NOTES.md` | 人写（LLM 只能往草稿区起草） | 只在缺失时建一份默认的，之后不动 |", "",
+         "- 自动生成的模板只落在 `roles/` 之下，**永远不会写到第一层**：生成器在第一层只写 `README.md` 与 `manifest.json`。",
+         "- 人工模板直接放在本目录下，放子目录也行（第一层下的目录同样归人工）。文件名建议以 `%s` 结尾，构建与 lint 不会把它当源码；"
+         "别用上表四个保留名。从 `roles/` 复制出来改的，把文件头「自动生成，勿手改」那一行删掉。" % SKEL_SUFFIX,
+         "- LLM / agent 不在第一层写、改、删任何东西；要给某类文件出自动模板，在 [wiki.json](../wiki.json) 的 `roles` 里加角色（见下面「角色模板」）。",
+         "",
+         "## 人工维护的模板（第一层）", ""]
+    if raw is None:
+        L += ["（列不了：目录没有读权限。）", ""]
+    elif not manual:
+        L += ["（还没有。）", ""]
+    else:
+        L += ["| 模板 | 语言 | 字节 |", "|---|---|---|"]
+        L += ["| [%s](%s) | %s | %d |" % (_md(rel), md_path(rel), lang, size) for rel, lang, size in manual[:MANUAL_CAP]]
+        if len(manual) > MANUAL_CAP:
+            L.append("| … | | 另 %d 份 |" % (len(manual) - MANUAL_CAP))
+        L.append("")
     L += ["- " + s for s in rep["summary"]]
 
     L += ["", "## 占位符", "",
@@ -331,8 +393,10 @@ def _old_manifest(root):
     """上一份产物清单 → (它列的路径, 盘上不在清单里的模板)。
     清单要在写新清单之前读：写在前面，读到的就是新的，过期产物永远删不掉。
     读不了、JSON 坏了、手改坏了形状，都当作没有——重生成不能反过来被它拦住（体检让人来重生成）；代价是这些产物对不了账、
-    也不会被自动清（删除只认清单列了的），所以盘上不在清单里的模板要报出来，不能一声不吭。"""
-    base, mf = root / TEMPLATE_DIR, root / TEMPLATE_DIR / "manifest.json"
+    也不会被自动清（删除只认清单列了的），所以盘上不在清单里的模板要报出来，不能一声不吭。
+    只扫 roles/：第一层保留名之外都是人工维护的模板，不算产物。"""
+    base, roles = root / TEMPLATE_DIR, root / TEMPLATE_DIR / "roles"
+    mf = base / "manifest.json"
     try:
         doc = json.loads(mf.read_text(encoding="utf-8")) if mf.exists() else {}
         files = doc.get("files", []) if isinstance(doc, dict) else []
@@ -340,7 +404,7 @@ def _old_manifest(root):
         files = []
     old = [r for r in files if isinstance(r, str) and r] if isinstance(files, list) else []   # 手改坏的清单（混进数字、写成字符串）：只认得出路径的条目
     try:
-        unlisted = [p.relative_to(root).as_posix() for p in sorted(base.rglob("*" + SKEL_SUFFIX))] if base.exists() else []
+        unlisted = [p.relative_to(root).as_posix() for p in sorted(roles.rglob("*" + SKEL_SUFFIX))] if roles.is_dir() else []
     except OSError:          # 列不了目录（权限）：对不了账的数目未知，就不报个数
         unlisted = []
     return old, [p for p in unlisted if p not in old]
@@ -356,6 +420,7 @@ def cmd_template(args):
     groups = entry_groups(root)
     out, stats = build_template(root, files, cfg, graph, groups, registry)
     old, stats["unlisted"] = _old_manifest(root)
+    stats["manual"] = manual_templates(root / TEMPLATE_DIR)
     out[TEMPLATE_DIR + "/README.md"] = template_readme(stats)
     out[TEMPLATE_DIR + "/manifest.json"] = stable_json({"kw_version": KW_VERSION, "files": sorted(out)})
     rep = report(stats)
@@ -383,18 +448,18 @@ def cmd_template(args):
         lines += ["", "（未写文件；确认后加 --write。完整报告会写进 %s/README.md）" % TEMPLATE_DIR]
         sys.stdout.write("\n".join(lines) + "\n")
         return 0
-    base = root / TEMPLATE_DIR
-    base_real, notes_real = base.resolve(), (root / NOTES_NAME).resolve()
+    base, roles = root / TEMPLATE_DIR, root / TEMPLATE_DIR / "roles"
+    base_real, roles_real = base.resolve(), roles.resolve()
     removed, written, same, created = [], 0, 0, ""
     try:
         # 先删后写：清单是过期产物的唯一记录。先写新清单再删，这中间一断（Ctrl-C、写盘失败）旧清单已经没了，过期产物永久留在盘上
         for rel in old:
             victim = root / rel
-            if (rel not in out and str(victim.resolve()).startswith(str(base_real) + os.sep)
-                    and victim.is_file() and victim.resolve() != notes_real):
+            # 删除只在 roles/ 之内：第一层（保留名之外）是人工维护的模板，清单被手改、列了它也不删
+            if rel not in out and str(victim.resolve()).startswith(str(roles_real) + os.sep) and victim.is_file():
                 victim.unlink()
                 removed.append(rel)
-        for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
+        for d in sorted((d for d in base.rglob("*") if d.is_dir() and roles in d.parents), key=lambda x: -len(str(x))):
             if not any(d.iterdir()):
                 d.rmdir()
         for rel in sorted(out):

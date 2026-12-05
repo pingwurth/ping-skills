@@ -18,14 +18,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .pages import boundary_tags, build_page, first_para, openapi_index, proto_rpc_index
-from .cards import ID_RE, check_registry, entry_index, missing_page, propose_registry, propose_rows, ref_of
+from .cards import (ID_RE, by_route, check_registry, entry_index, index_page, index_stale, missing_page, propose_registry, propose_rows,
+                    ref_of, resolve_ref, stable_ref, write_index)
 from .cli import main
 from .brief import upstream
 from .codegraph import Graph, N, annotated_nodes, decorates_of, open_graph
 from .doctor import check_links, doctor, has_tool
-from .entries import _abstract_member, _assign_pages, _extras, _is_feign, diff_entries, feign_triggers, indexer_skipped, scan_entries
-from .evidence import (SECTIONS, apply_drift, evidence_of, find_window, front_id, heal_labels, inspect, load_evidence,
-                       dead_page_links, lost_sections, parse_refs, range_hash, stray_cards, text_hash, _outside)
+from .entries import (_abstract_member, _assign_pages, _extras, _is_feign, chain_moves, diff_entries, explain_gone, feign_triggers,
+                       indexer_skipped, moved_pages, scan_entries)
+from .evidence import (SECTIONS, TAG_NOTE, apply_drift, card_index, evidence_of, find_window, front_id, front_tags, heal_labels, inspect,
+                       load_evidence, dead_page_links, lost_sections, parse_refs, range_hash, stray_cards, tags_problem, text_hash, _outside,
+                       RELINK_NOTE, relink_pages)
 from .findings import HEAD, PENDING, _cells, open_section, pending_findings
 from . import findings as findings_mod
 from .fixtures import FIXTURE, GO_SAMPLE, JAVA_SAMPLE, PY_SAMPLE, ROUTE_SAMPLE, RUST_SAMPLE, TS_SAMPLE, VUE_OPTIONS_SAMPLE, VUE_SAMPLE
@@ -37,10 +40,11 @@ from .scan import code_chars
 from .skeleton import TOP_N, _rust_test_modules, decl_text, file_decls, parse_notes, role_decls
 from .stacks import detect_modules, detect_stacks, load_registry, top_join
 from .stale import changed_since, openwiki_stale, untracked_files
-from .template import SKEL_SUFFIX, build_template, template_readme, unroled_rows
+from .template import SKEL_SUFFIX, build_template, manual_templates, template_readme, unroled_rows
 from .util import (AGENTS_END, AGENTS_START, CARDS_NAME, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME,
-                   FINDINGS_NAME, GROUP_SHAPE, IndexUnavailable, KW_HOME, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, READ_CAP, TEMPLATE_DIR, agents_pointer,
-                   call_depth, detect_host, eol_of, entry_groups, gitignored, lang_of, matches, module_of, repo_files, read_exact, run, stable_json,
+                   FINDINGS_NAME, GROUP_SHAPE, INDEX_NAME, IndexUnavailable, KW_HOME, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, READ_CAP, TEMPLATE_DIR,
+                   agents_pointer,
+                   call_depth, detect_host, eol_of, entry_groups, gitignored, lang_of, matches, md_path, module_of, repo_files, read_exact, run, stable_json,
                    write_if_changed, KwError, bare_line, TEST_CASE_GLOBS, TEST_GLOBS,)
 
 
@@ -797,7 +801,7 @@ def _t_evidence(ok):
         (d / "pct%20dir").mkdir()
         (d / "pct%20dir" / "a%20b.rs").write_text("1\n2\n3\n", encoding="utf-8")
         (d / "knowledge/cards").mkdir(parents=True)
-        card, skel = d / "knowledge/cards/w.md", "---\nkind: feature_card\ncard: w\n---\n\n" + "\n".join(
+        card, skel = d / "knowledge/cards/w.md", "---\nkind: feature_card\ncard: w\ntitle: 示例\ntags: [示例, 取数]\n---\n\n" + "\n".join(
             "## %d. %s\n\n本功能不涉及。\n" % (i, n) for i, n in enumerate(SECTIONS, 1))
 
         def note_of(link, span, want="0" * 64, key=None):
@@ -1032,6 +1036,10 @@ def _t_evidence(ok):
         ok(lost_sections(tpl) == [],
            "evidence: templates/card.md 的骨架与 SECTIONS 对得上——模板少一节、标题写错，照它写出的卡全是「开头不对」（%s）"
            % lost_sections(tpl))
+        ok("\ntags: [〈主题词〉, 〈主题词〉]\n---\n" in tpl
+           and front_tags(tpl.replace("〈主题词〉, 〈主题词〉", "示例, 取数")) == ["示例", "取数"],
+           "evidence: templates/card.md 的骨架开头带 tags 行、写法与 front_tags 对得上——模板少这一行，照它写出的卡全是「开头不对」（%s）"
+           % tpl.split("\n---\n", 1)[0])
         old9 = skel.split("## 10. ")[0]
         want = {"src.txt:L1-L1": range_hash(["one\n"], 1, 1)}
         text = old9 + "见 [b](../../src.txt#L1-L1)。\n"
@@ -1312,6 +1320,142 @@ def _t_evidence(ok):
         ok(sorted(openapi_index(d, ["openapi.yaml"])) == [("GET", "/a")],
            "openapi: 新路径开始时上一个路径的方法不串过来——/b 没有 get，不凭空造契约行（%s）"
            % sorted(openapi_index(d, ["openapi.yaml"])))
+        # ---- 标签：卡片开头的 tags 行，索引按它反查。一行写完的才认：引号可有可无、中英文逗号都认、不带方括号的 `tags: a, b` 也认，
+        #      重复的只留第一个。写了这一行却取不出标签的（tags: []、多行的块列表）是空列表，没写的是 None——
+        #      盖戳的校验与索引靠这个区分「老卡还没有标签」与「写了但写错」
+        tagged = "---\nkind: feature_card\ncard: w\ntitle: 示例\ntags: [人事, \"导入导出\"，员工档案，人事]\n---\n\n# 示例\n"
+        ok(front_tags(tagged) == ["人事", "导入导出", "员工档案"],
+           "evidence: front_tags 认开头一行的 tags——引号可有可无、中英文逗号都认，重复的只留第一个（%s）" % front_tags(tagged))
+        edge = (front_tags(tagged.replace('[人事, "导入导出"，员工档案，人事]', "人事, 导入导出")),
+                front_tags("---\nkind: feature_card\ncard: w\ntags: []\n---\n"),
+                front_tags("---\nkind: feature_card\ncard: w\ntags:\n  - 人事\n  - 导入\n---\n"),
+                front_tags("---\nkind: feature_card\ncard: w\n---\n"),
+                front_tags("# 不是卡片\ntags: [a, b]\n"),
+                front_tags("---\nkind: feature_card\ncard: w\n---\n\n```yaml\ntags: [a, b]\n```\n"),
+                front_tags(chr(0xFEFF) + tagged.replace("\n", "\r\n")))
+        ok(edge == (["人事", "导入导出"], [], [], None, None, None, ["人事", "导入导出", "员工档案"]),
+           "evidence: front_tags 的几种开头——不带方括号的 `tags: a, b` 也认；`tags: []`、多行的块列表是空列表（写了、写错了）；"
+           "没写这一行、没有 front matter、只在正文的围栏里出现的是 None（没有）；带 BOM 与 CRLF 的照认（%r）" % (edge,))
+        bad = [[], ["a"], list("abcdef"), ["a", "长" * 31], ["a", "〈主题词〉"], ["a", "b|c"], ["a", "b[c]"]]
+        ok([tags_problem(t) for t in bad] == ["要 2–5 个，现在是 0 个", "要 2–5 个，现在是 1 个", "要 2–5 个，现在是 6 个",
+                                              "「长长长长长长长长长长长长」太长", "「〈主题词〉」带了方括号、竖线或〈〉",
+                                              "「b|c」带了方括号、竖线或〈〉", "「b[c]」带了方括号、竖线或〈〉"]
+           and tags_problem(["人事", "导入导出", "XxlJob", "Redis", "缓存"]) == "",
+           "evidence: tags_problem——个数（2–5）、太长（超过 30 个字）、带方括号竖线与模板占位符〈〉的各说各的；5 个短词合规（%s）"
+           % [tags_problem(t) for t in bad])
+        # ---- 标签不进指纹：开头的 tags 行不参与正文哈希。只改标签、老卡补一行标签都不算改卡；没有 tags 行的卡哈希与加标签之前一字不差
+        plain = "---\nkind: feature_card\ncard: w\ntitle: 示例\n---\n\n正文\n"
+        same = (text_hash(plain.replace("title: 示例\n", "title: 示例\ntags: [a, b]\n")),
+                text_hash(plain.replace("kind: feature_card\n", "tags: [a]\nkind: feature_card\n")),
+                text_hash(chr(0xFEFF) + plain.replace("---\n", "---\ntags: [a]\r\n", 1)))
+        ok(same == (text_hash(plain),) * 3
+           and text_hash(plain) == "82f4a992de4ca9d00afb3ecd0880e88d13a61ea44464aedb5c78d2b247ea7a3d"
+           and text_hash(plain + "```yaml\ntags: [a, b]\n```\n") != text_hash(plain),
+           "evidence: 开头的 tags 行不进正文哈希——加一行、挪到最前、带 CRLF 与 BOM，算出来都与没有标签时相同；没有 tags 行的卡哈希钉死"
+           "（= 0.3.11 算出来的那个），存量 evidence.json 不用重盖；正文围栏里以 tags: 开头的行照旧算（%s）" % (same,))
+        # ---- 标签的校验：新写的卡（没盖过戳）没有 tags 或写错 → 开头不对，说明里给写法；--legacy 恢复时不要求（老卡才盖得回去）
+        secs, link = skel.split("---\n\n", 1)[1], "见 [b](../../src.txt#L1-L1)。\n"
+        fm = "kind: feature_card\ncard: w\ntitle: 示例\ntags: [示例, 取数]\n"
+
+        def put(head, body=secs):
+            """写一张开头是 head 的卡 → (现状, 全文)。"""
+            text = "---\n" + head + "---\n\n" + body + link
+            card.write_text(text, encoding="utf-8")
+            LINE_CACHE.clear()
+            return inspect(d, "knowledge/cards/w.md", "w", None), text
+
+        got = [put(h)[0] for h in (fm.replace("tags: [示例, 取数]\n", ""),                 # 没写
+                                   fm.replace("[示例, 取数]", "[只有一个]"),                # 1 个
+                                   fm.replace("[示例, 取数]", "[a, b, c, d, e, f]"),        # 6 个
+                                   fm.replace("[示例, 取数]", "[示例, " + "长" * 31 + "]"),   # 太长
+                                   fm.replace("[示例, 取数]", "[示例, 〈主题词〉]"),           # 还是模板占位符
+                                   fm.replace("tags: [示例, 取数]", "tags:\n  - 示例\n  - 取数"))]  # 多行的块列表
+        why = ["开头的 front matter 缺 tags", "现在是 1 个", "现在是 6 个", "」太长", "「〈主题词〉」", "现在是 0 个"]
+        ok(all(st[0] == "invalid" and want in st[3] and "tags: [人事, 导入导出]" in st[3] for st, want in zip(got, why)),
+           "evidence: 新写的卡没有 tags、只有 1 个、6 个、太长、还是模板占位符、写成了多行的块列表 → 都是「开头不对」，"
+           "说明点名是哪种、给出写法（%s）" % [st[3] for st in got])
+        ok(put(fm.replace("[示例, 取数]", "[a, b, c, d, e]"))[0][0] == "unstamped"
+           and inspect(d, "knowledge/cards/w.md", "w", None, legacy=True)[0] == "unstamped",
+           "evidence: 5 个标签的卡是待盖戳；--legacy（evidence.json 丢了之后的恢复）不要求标签——加标签之前的老卡才盖得回去")
+        # ---- 老卡（盖过戳、没有 tags 行）不拦只提醒；在开头补一行 tags 不算改卡——仍是新鲜、提醒消失、指纹不用重记
+        _, text = put(fm.replace("tags: [示例, 取数]\n", ""))
+        rec = {"card": text_hash(text), "evidence": evidence_of(d, text, "knowledge/cards/w.md")}
+        st = inspect(d, "knowledge/cards/w.md", "w", rec)
+        ok(st[0] == "fresh" and st[3] == TAG_NOTE,
+           "evidence: 盖过戳、没有 tags 的卡是新鲜 + 说明「缺标签」——不拦，加标签之前盖的戳不该一升级都成「开头不对」（%s / %s）"
+           % (st[0], st[3]))
+        old9 = secs.split("## 10. ")[0]
+        _, text9 = put(fm.replace("tags: [示例, 取数]\n", ""), old9)
+        rec9 = {"card": text_hash(text9), "evidence": evidence_of(d, text9, "knowledge/cards/w.md")}
+        st9 = inspect(d, "knowledge/cards/w.md", "w", rec9)
+        ok(st9[0] == "fresh" and st9[3].startswith("老骨架") and st9[3].endswith(TAG_NOTE),
+           "evidence: 九节老卡又没有标签——老骨架与缺标签两条提醒并排，都算新鲜、都不拦（%s）" % st9[3])
+        _, text9t = put(fm, old9)
+        st9t = inspect(d, "knowledge/cards/w.md", "w", rec9)
+        ok(text9t != text9 and st9t[0] == "fresh" and TAG_NOTE not in st9t[3] and st9t[3].startswith("老骨架"),
+           "evidence: 老卡在开头补一行 tags——标签不进指纹，记录不用重记就仍是新鲜、缺标签的提醒消失；九节的老卡也不因此要补两节（%s）"
+           % st9t[3])
+        put(fm.replace("[示例, 取数]", "[示例]"), old9)
+        ok(inspect(d, "knowledge/cards/w.md", "w", rec9)[0] == "invalid",
+           "evidence: 老卡补了 tags 但写错了（只有 1 个）→ 开头不对——不拦的只是「还没有标签」，写了就得写对")
+        # ---- 卡片索引的原料：card_index 按路径列出卡片目录里每张卡的开头。孤儿卡、放错位置的卡照列——索引说的是盘上有什么；
+        #      问题清单、索引自己、不是卡片的文件不进；不是 UTF-8 的卡标签取不出、位置照列
+        put(fm)
+        (d / "knowledge/cards/后 端").mkdir()
+        (d / "knowledge/cards/后 端/a b.md").write_text(
+            "---\nkind: feature_card\ncard: ab\ntitle: 甲 | 乙\ntags: [人事, 导入导出]\n---\n\n正文\n", encoding="utf-8")
+        (d / "knowledge/cards/gbk.md").write_bytes(
+            "---\nkind: feature_card\ncard: gbk\ntitle: 员工\n---\n\n正文\n".encode("gbk"))
+        (d / "knowledge/cards/问题清单.md").write_text("| 卡片 | 问题 |\n", encoding="utf-8")
+        (d / "knowledge/cards/stray/Huge.md").unlink()       # 4MB 出头、不是卡片：下面要读几遍目录，别拖着它
+        (d / INDEX_NAME).write_text("# 知识卡片 · 索引\n", encoding="utf-8")
+        rows = card_index(d)
+        ok([(r[0], r[3]) for r in rows] == [("", "knowledge/cards/gbk.md"), ("big", "knowledge/cards/stray/Big.md"),
+                                            ("w", "knowledge/cards/w.md"), ("ab", "knowledge/cards/后 端/a b.md")]
+           and rows[0][1:3] == ("", []) and rows[2][1:3] == ("示例", ["示例", "取数"])
+           and rows[3][1:3] == ("甲 | 乙", ["人事", "导入导出"]) and rows == card_index(d),
+           "evidence: card_index 按路径列出卡片目录里每张卡的开头，跑两遍相同——放错位置的卡也列，问题清单、索引自己、不是卡片的文件不进；"
+           "不是 UTF-8 的卡标签取不出、位置照列（%s）" % rows)
+        page, u = index_page(rows), "%E5%90%8E%20%E7%AB%AF/a%20b.md"
+        L = page.split("\n")
+        ok(L[:2] == ["# 知识卡片 · 索引", ""] and "勿手改" in L[2]
+           and L[4:7] == ["| 卡片 | 标题 | 标签 | 位置 |", "|---|---|---|---|", "| `` |  | — | [gbk.md](gbk.md) |"]
+           and "| `ab` | 甲 \\| 乙 | 人事、导入导出 | [后 端/a b.md](%s) |" % u in L
+           and "| `w` | 示例 | 示例、取数 | [w.md](w.md) |" in L and "| `big` |  | — | [stray/Big.md](stray/Big.md) |" in L,
+           "cards: index_page 一张一行——功能 id、标题、标签、从索引出发的相对链接（中文与空格转义，体检的链接检查点得开）；"
+           "标题里的竖线转义、没有标签写 —（%s）" % page)
+        ok(page.endswith("## 标签 → 卡片\n\n- 人事：[`ab`](%s)\n- 取数：[`w`](w.md)\n- 导入导出：[`ab`](%s)\n- 示例：[`w`](w.md)\n" % (u, u))
+           and index_page(list(reversed(rows))).split("\n## 标签 → 卡片")[1] == page.split("\n## 标签 → 卡片")[1]
+           and index_page([r for r in rows if not r[2]]).endswith("## 标签 → 卡片\n\n（还没有带标签的卡）\n"),
+           "cards: 文末按标签反查——标签按码点排、卡片按路径排，与行的先后无关；没有标签的卡不出现，一张带标签的卡都没有时写一句实话（%s）"
+           % page[-200:])
+
+        def on_disk():
+            return (d / INDEX_NAME).read_text(encoding="utf-8") if (d / INDEX_NAME).exists() else ""
+
+        ok(index_stale(d) and write_index(d) == (4, True) and on_disk() == page and not index_stale(d) and write_index(d) == (4, True),
+           "cards: 索引还是别的抬头（上面写的那一行）→ 落后；write_index 重写落盘，之后与按盘上的卡重写出来的逐字相同就不算落后；"
+           "再写一遍是同一个内容（幂等）")
+        (d / INDEX_NAME).write_text(page + "手改的一行\n", encoding="utf-8")
+        ok(index_stale(d) and write_index(d) == (4, True) and on_disk() == page and not index_stale(d),
+           "cards: 索引被手改 → 落后；write_index 一次重写还原")
+        (d / "knowledge/cards/后 端/a b.md").rename(d / "a b.keep")
+        ok(index_stale(d) and write_index(d) == (3, True) and "| `ab` |" not in on_disk(),
+           "cards: 卡被手删 → 落后；重写后没有它的行")
+        (d / "a b.keep").rename(d / "knowledge/cards/后 端/a b.md")
+        with _tmp("kw-selftest-nocard-") as e:
+            (e / "knowledge/cards").mkdir(parents=True)
+            ok(card_index(e) == [] and not index_stale(e) and write_index(e) == (0, False) and not (e / INDEX_NAME).exists(),
+               "cards: 一张卡都没有、也没有索引——不落一份空的索引，也不算落后")
+            (e / INDEX_NAME).write_text("# 旧的\n", encoding="utf-8")
+            ok(index_stale(e) and write_index(e) == (0, True) and not (e / INDEX_NAME).exists(),
+               "cards: 卡都没了、索引还留着 → 落后；重写就是删掉它——不留一份指向已经不存在的卡的清单")
+        if _NON_ROOT:
+            (d / INDEX_NAME).chmod(0o000)
+            try:
+                ok(index_stale(d), "cards: 索引读不了（权限）当作落后——write_index 会说出原因，index_stale 自己不裸崩")
+            finally:
+                (d / INDEX_NAME).chmod(0o644)
     LINE_CACHE.clear()
 
 
@@ -2727,6 +2871,78 @@ def _t_calls(ok):
         ok(sent == [("x/StockApiImpl.java", "PUT /rpc/pay/stock")],
            "entries: 契约方法的映射注解下面跟着 @Parameters({ … }) 这类数组式注解时，注解块照样收全——触发词解得出来，"
            "入口落在实现类上；注解与声明同一行的成员（`@GetMapping(…) void gone();`）照样是边界，它的映射不算到下一个方法头上（%s）" % sent)
+        # ---- 映射写在契约的父接口上（芋道的 XxxApi extends XxxCommonApi，后者在公共包里）、契约里带映射的 default 方法：
+        #      实现方法从祖先拿到触发词；实现类没覆写的 default 方法由契约自己应答——入口挂在声明它的接口节点上，每个契约只记一次
+        #      （两个服务端实现类也只记一条）；覆写了的就只落实现类。`@GetMapping("select")` 这种不带斜杠的字面量补成 /select
+        (d / "x/OrderCommonApi.java").write_text(
+            "package p;\n\npublic interface OrderCommonApi {\n\n    String PREFIX = \"/rpc/order\";\n\n"
+            "    @PostMapping(PREFIX + \"/cancel\")\n    CommonResult<Boolean> cancel(@RequestParam(\"id\") Long id);\n\n"
+            "    @GetMapping(\"select\")\n    default CommonResult<String> select(@RequestParam(\"id\") Long id) {\n"
+            "        return get(id);\n    }\n\n"
+            "    @GetMapping(PREFIX + \"/gone\")\n    default CommonResult<String> gone() {\n        return null;\n    }\n}\n",
+            encoding="utf-8")
+        (d / "x/OrderApi.java").write_text(
+            "package p;\n\n@FeignClient(name = \"x-server\")\npublic interface OrderApi extends OrderCommonApi {\n\n"
+            "    String PREFIX = \"/rpc/order\";\n\n    @GetMapping(PREFIX + \"/get\")\n"
+            "    CommonResult<String> get(@RequestParam(\"id\") Long id);\n}\n", encoding="utf-8")
+        (d / "x/OrderApiImpl.java").write_text(
+            "package p;\n\n@RestController\npublic class OrderApiImpl implements OrderApi {\n\n"
+            "    @Override\n    public CommonResult<String> get(Long id) {\n        BIZ\n    }\n\n"
+            "    @Override\n    public CommonResult<Boolean> cancel(Long id) {\n        BIZ\n    }\n\n"
+            "    @Override\n    public CommonResult<String> gone() {\n        return null;\n    }\n}\n", encoding="utf-8")
+        IMPL2 = ("package p;\n\n@RestController\npublic class OrderApiImpl2 implements OrderApi {\n\n"
+                 "    @Override\n    public CommonResult<String> get(Long id) {\n        BIZ\n    }\n\n"
+                 "    @Override\n    public CommonResult<Boolean> cancel(Long id) {\n        BIZ\n    }\n\n"
+                 "    @Override\n    public CommonResult<String> gone() {\n        return null;\n    }\n}\n")
+        (d / "x/OrderApiImpl2.java").write_text(IMPL2, encoding="utf-8")
+        for row in (("c:OrderCommonApi", "interface", "OrderCommonApi", "p.OrderCommonApi", "x/OrderCommonApi.java", 3, 19),
+                    ("m:common-cancel", "method", "cancel", "OrderCommonApi::cancel", "x/OrderCommonApi.java", 7, 8),
+                    ("m:common-select", "method", "select", "OrderCommonApi::select", "x/OrderCommonApi.java", 10, 13),
+                    ("m:common-gone", "method", "gone", "OrderCommonApi::gone", "x/OrderCommonApi.java", 15, 18),
+                    ("c:OrderApi", "interface", "OrderApi", "p.OrderApi", "x/OrderApi.java", 4, 10),
+                    ("m:order-get", "method", "get", "OrderApi::get", "x/OrderApi.java", 8, 9),
+                    ("c:OrderApiImpl", "class", "OrderApiImpl", "p.OrderApiImpl", "x/OrderApiImpl.java", 4, 20),
+                    ("m:impl-order-get", "method", "get", "OrderApiImpl::get", "x/OrderApiImpl.java", 6, 9),
+                    ("m:impl-order-cancel", "method", "cancel", "OrderApiImpl::cancel", "x/OrderApiImpl.java", 11, 14),
+                    ("m:impl-order-gone", "method", "gone", "OrderApiImpl::gone", "x/OrderApiImpl.java", 16, 19),
+                    ("c:OrderApiImpl2", "class", "OrderApiImpl2", "p.OrderApiImpl2", "x/OrderApiImpl2.java", 4, 20),
+                    ("m:impl2-order-get", "method", "get", "OrderApiImpl2::get", "x/OrderApiImpl2.java", 6, 9),
+                    ("m:impl2-order-cancel", "method", "cancel", "OrderApiImpl2::cancel", "x/OrderApiImpl2.java", 11, 14),
+                    ("m:impl2-order-gone", "method", "gone", "OrderApiImpl2::gone", "x/OrderApiImpl2.java", 16, 19)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        for src, dst in (("c:OrderApiImpl", "c:OrderApi"), ("c:OrderApiImpl2", "c:OrderApi"), ("c:OrderApi", "c:OrderCommonApi")):
+            conn.execute("insert into edges values (?, ?, 'implements', NULL, 4, 1, NULL)", (src, dst))
+        go, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                {"ignore_globs": [], "modules": [{"path": "x", "stacks": ["java-spring"]}]}, REG, Graph(conn, d))
+        oent = sorted((e["file"], e["trigger"], e["handler"]) for g in go for e in g["entries"]
+                      if e["kind"] == "http_route" and "/Order" in e["file"])
+        ok(oent == [("x/OrderApiImpl.java", "GET /rpc/order/get", "OrderApiImpl::get"),
+                    ("x/OrderApiImpl.java", "GET /rpc/order/gone", "OrderApiImpl::gone"),
+                    ("x/OrderApiImpl.java", "POST /rpc/order/cancel", "OrderApiImpl::cancel"),
+                    ("x/OrderApiImpl2.java", "GET /rpc/order/get", "OrderApiImpl2::get"),
+                    ("x/OrderApiImpl2.java", "GET /rpc/order/gone", "OrderApiImpl2::gone"),
+                    ("x/OrderApiImpl2.java", "POST /rpc/order/cancel", "OrderApiImpl2::cancel"),
+                    ("x/OrderCommonApi.java", "GET /select", "OrderCommonApi::select")],
+           "entries: 映射写在契约的父接口上（XxxApi extends XxxCommonApi）时，实现类的同名方法从祖先拿到触发词；契约里带映射、"
+           "实现类没覆写的 default 方法由契约自己应答——入口挂在声明它的接口节点上，两个服务端实现类也只记一条；覆写了的只落实现类；"
+           "@GetMapping(\"select\") 这种不带斜杠的字面量补成 /select（%s）" % oent)
+        # ---- 祖先在仓库外（框架的监听接口：Flowable 的 ExecutionListener 这些）：索引里没有它的节点，连 extends 边都没有。
+        #      登记表的 external_members 点名它的回调成员，声明里 implements 它的 *Listener.java 就出方法级入口，
+        #      不用再靠 extra_entries 手工登记整文件；没点名的成员（helper）不算
+        (d / "x/FlowListener.java").write_text(
+            "package p;\n\n@Component\npublic class FlowListener implements ExecutionListener {\n"
+            "    @Override\n    public void notify(DelegateExecution execution) {\n        BIZ\n    }\n\n"
+            "    public void helper() {\n    }\n}\n", encoding="utf-8")
+        for row in (("c:FlowListener", "class", "FlowListener", "p.FlowListener", "x/FlowListener.java", 4, 12),
+                    ("m:flow-notify", "method", "notify", "FlowListener::notify", "x/FlowListener.java", 5, 8),
+                    ("m:flow-helper", "method", "helper", "FlowListener::helper", "x/FlowListener.java", 10, 11)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        gx, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                {"ignore_globs": [], "modules": [{"path": "x", "stacks": ["java-spring"]}]}, REG, Graph(conn, d))
+        xent = sorted((e["kind"], e["trigger"]) for g in gx for e in g["entries"] if e["file"] == "x/FlowListener.java")
+        ok(xent == [("event_listener", "ExecutionListener notify")],
+           "entries: 类 implements 的是仓库外的监听接口（索引里没有它的节点、没有边）时，照声明原文认、回调成员由登记表的 "
+           "external_members 点名——出方法级入口，不再只能靠 extra_entries 手工登记整文件；没点名的成员不算（%s）" % xent)
 
         # ---- 守卫口径必须各分支一致（审查 2026-12-01 三条现行 bug）：实现契约的类叫 *Resource.java 时撞 override 的
         #      file_glob——契约接口不算监听器祖先，同一方法不再双记成 event_listener；索引不可用的兜底模式下，
@@ -3150,8 +3366,8 @@ def _t_calls(ok):
            and "UserController::getSimpleUserList（GET /a/simple-list）" in txt
            and "`UserController::getSimpleUserList` |" not in txt,
            "brief: 两条入口共用一个 handler 时入口列带上触发词——两行分得清是两个端点（用户少漏写一个）")
-        ok("\n---\nkind: feature_card\ncard: user\ntitle: 用户'列表 (旧)\n---\n" in txt,
-           "brief: 照抄的 front matter 是带 --- 的完整块、行首不缩进；登记表标题里的换行与反引号先清掉——"
+        ok("\n---\nkind: feature_card\ncard: user\ntitle: 用户'列表 (旧)\ntags: [〈主题词〉, 〈主题词〉]\n---\n" in txt,
+           "brief: 照抄的 front matter 是带 --- 的完整块、行首不缩进，末行是待填的 tags；登记表标题里的换行与反引号先清掉——"
            "抄出来的卡才能过「开头不对」这一关")
         ok("同名散在多个文件" in txt and "只服务登记表里靠前的一条" in txt,
            "brief: check_registry 算好的本功能错误直接渲染；dup 记的是裸 id，按 id 点名——"
@@ -4369,8 +4585,26 @@ def _repo_template(ok, st):
     ok("## 占位符" in rd and "| `$END$` |" in rd and "登记声明" in rd
        and "还没有说明的符号" not in rd and "未能去除函数体" not in rd,
        "template: README 有占位符表与登记数，没有整份骨架时代的两节")
+    # ---- 第一层是人工的：README 把目录规则写出来，并列出人工模板（保留名之外、子目录里的也算；列不了照实说）
+    ok("## 目录规则" in rd and "**仅人工**" in rd and "不写、不改、不删" in rd and "永远不会写到第一层" in rd
+       and "## 人工维护的模板（第一层）" in rd and "（还没有。）" in rd
+       and rd.index("## 目录规则") < rd.index("## 人工维护的模板（第一层）") < rd.index("## 占位符"),
+       "template: README 有「目录规则」（第一层仅人工、生成器不动、自动模板永远不会写到第一层），后面紧跟「人工维护的模板」一节")
+    ok("第一层的人工模板" not in rd and "第一层列不了" not in rd,
+       "template: 第一层没有人工模板时 README 与汇总句不多这两句")
+    rd_m = template_readme(dict(stats, manual=[("统一响应.java.tmpl", "java", 120), ("custom/x|y[1].ts.tmpl", "ts", 40)]))
+    ok("| [统一响应.java.tmpl](%s) | java | 120 |" % md_path("统一响应.java.tmpl") in rd_m
+       and "| [custom/x\\|y\\[1\\].ts.tmpl](%s) | ts | 40 |" % md_path("custom/x|y[1].ts.tmpl") in rd_m
+       and "第一层的人工模板 2 份" in rd_m and "（还没有。）" not in rd_m,
+       "template: README 列出第一层的人工模板（链接文字、链接路径各按自己的写法转义），汇总句带份数")
+    rd_none = template_readme(dict(stats, manual=None))
+    ok("（列不了：目录没有读权限。）" in rd_none and "第一层列不了" in rd_none and "（还没有。）" not in rd_none,
+       "template: 第一层列不了时 README 与汇总句照实说，不悄悄当没有")
     ok(not any(k.startswith((TEMPLATE_DIR + "/infra/", TEMPLATE_DIR + "/entries/")) for k in out)
        and not any("BIZ_" in v for k, v in out.items() if k.endswith(SKEL_SUFFIX)), "template: 只出 roles/，所有模板里都没有业务代码")
+    ok(all(k.startswith(TEMPLATE_DIR + "/roles/") for k in out if k.endswith(SKEL_SUFFIX)),
+       "template: 自动生成的模板一份都不落第一层——全在 knowledge/template/roles/ 之下（%d 份）"
+       % sum(1 for k in out if k.endswith(SKEL_SUFFIX)))
     unparsed, negations = indexer_skipped(st.files, st.cfg, st.graph)
     ok("admin/src/views/build/index.vue" in unparsed and "!**/src/views/build/" in negations
        and not [f for f in unparsed if "/build/" not in f and "/vendor/" not in f],
@@ -4458,12 +4692,13 @@ def _repo_template(ok, st):
 
 def _repo_write(ok, st):
     """带着写盘的完整流程：entries / pages / template --write 落盘且幂等；NOTES.md 生效区进模板、草稿区不进；没归角色的目录按文件数排；render 默认只出 diff。"""
-    # 旧格式的产物（按文件复制的骨架）还列在旧 manifest 里：重跑后要被清掉
-    (st.d / (TEMPLATE_DIR + "/infra/legacy")).mkdir(parents=True)
-    (st.d / (TEMPLATE_DIR + "/infra/legacy/X.java.tmpl")
+    # 旧 manifest 里列着、这一轮不再产出的模板（旧格式按文件复制的骨架）：重跑后要被清掉，空目录也清掉。
+    # 夹具放在 roles/ 里——删除只在 roles/ 之内，第一层是人工的（见 _repo_template_edges）
+    (st.d / (TEMPLATE_DIR + "/roles/infra/legacy")).mkdir(parents=True)
+    (st.d / (TEMPLATE_DIR + "/roles/infra/legacy/X.java.tmpl")
      ).write_text("// 旧产物\n", encoding="utf-8")
     (st.d / (TEMPLATE_DIR + "/manifest.json")).write_text(
-        stable_json({"kw_version": KW_VERSION, "files": [TEMPLATE_DIR + "/infra/legacy/X.java.tmpl"]}), encoding="utf-8")
+        stable_json({"kw_version": KW_VERSION, "files": [TEMPLATE_DIR + "/roles/infra/legacy/X.java.tmpl"]}), encoding="utf-8")
     for argv in (["entries", "--write"], ["pages", "--write"], ["template", "--write"]):
         rc = _run(argv, st.d)[0]
         ok(rc == 0, "%s --write: 退出码 0" % argv[0])
@@ -4471,8 +4706,8 @@ def _repo_write(ok, st):
     ok((st.d / (TEMPLATE_DIR + "/manifest.json")).exists() and (st.d / (TEMPLATE_DIR + "/README.md")).exists()
        and (st.d / NOTES_NAME).exists() and (st.d / (TEMPLATE_DIR + "/roles/svc/controller.java.tmpl")).exists(),
        "template --write: 产物真的落盘（manifest、README、NOTES.md、角色模板）")
-    ok(not (st.d / (TEMPLATE_DIR + "/infra")).exists(),
-       "template --write: 旧 manifest 里不再产出的骨架被清掉，空目录也清掉")
+    ok(not (st.d / (TEMPLATE_DIR + "/roles/infra")).exists(),
+       "template --write: 旧 manifest 里不再产出的模板被清掉，空目录也清掉")
     ok((st.d / ENTRIES_NAME).exists() and len(list((st.d / ENTRIES_DIR).rglob("*.md"))) == len(st.groups),
        "entries / pages --write: 索引与全部索引页落盘")
     ok(any(g["page"].startswith(ENTRIES_DIR + "/frontend/") for g in st.groups)
@@ -4939,6 +5174,10 @@ def _repo_boot(ok, st):
            and "CLAUDE.md" not in again and all(first[k] == v for k, v in again.items()),
            "render: 首次接线写出的 OpenWiki 说明就带着 AGENTS.md 这一条——第二遍 render 一个字节都不用改（%s）"
            % [k for k, v in again.items() if first.get(k) != v])
+        ok("knowledge/cards/index.md" in (first.get("AGENTS.md") or "") + (first.get("openwiki/INSTRUCTIONS.md") or "")
+           and "cards/index.md" in (first.get("knowledge/README.md") or ""),
+           "render: 路由块、knowledge/README、OpenWiki 说明都指向卡片索引 knowledge/cards/index.md——新会话找得到有哪些卡、能按标签反查"
+           "（README 自己在 knowledge/ 下，写相对路径）")
         ign = first.get(".openwikiignore") or ""
         with _tmp("kw-selftest-cm-") as fresh:
             with_cm = dict(plan_render(fresh, [], dict(
@@ -5660,8 +5899,8 @@ def _repo_cards(ok, st):
     rc, _ = _run(["cards", "--write"], st.d)
     reg = json.loads((st.d / CARDS_NAME).read_text(encoding="utf-8"))
     ok(rc == 0 and reg["tiers"] == ["frontend"]
-       and [(f["id"], f["entries"]) for f in reg["features"]] == [("commands", ["get_items"])],
-       "cards --write: 默认提议落盘——第一档里一个入口组一个功能")
+       and [(f["id"], f["entries"]) for f in reg["features"]] == [("commands", ["commands.rs::get_items"])],
+       "cards --write: 默认提议落盘——第一档里一个入口组一个功能；写法一律带文件名（stable_ref），以后别处出现同名入口也不写坏")
     ok((st.d / MISSING_NAME).exists() and "| `commands` |" in (st.d / MISSING_NAME).read_text(encoding="utf-8"),
        "cards --write: 默认提议落盘时缺卡清单也落盘——这时每个功能都缺卡")
     # 登记表在了、入口索引却是配档之前扫的（全组 tier=null）：uncovered 会被静默清零——要指路重扫
@@ -5704,7 +5943,7 @@ def _repo_cards(ok, st):
 
     state = [CONFIG_NAME, ENTRIES_NAME, TEMPLATE_DIR + "/manifest.json", CARDS_NAME, EVIDENCE_NAME,
              ".openwikiignore", "openwiki/INSTRUCTIONS.md", "openwiki/.last-update.json", ".mcp.json",
-             "knowledge/README.md"]
+             "knowledge/README.md", INDEX_NAME]
     broken = {}
     for rel in state:
         for mode in ("000", "dir") if _NON_ROOT else ("dir",):     # root 读得了 000 的文件：这个形态测不出东西
@@ -5832,6 +6071,8 @@ def _repo_card_lifecycle(ok, st):
        and "entries/frontend/app/src-tauri.src.commands.md" in out
        and "knowledge/cards/frontend/app/items.md" in out,
        "cards --brief: 入口表带签名与注释，指向索引页与落盘路径")
+    ok("title: 取数\ntags: [〈主题词〉, 〈主题词〉]\n---" in out and "由你填" in out and "还没有别的卡带标签" in out,
+       "brief: 开头的 front matter 带 tags 行、由写卡的人填（写法跟着给出）；仓库里还没有带标签的卡时照实说")
     ok("相对前缀" in out and "到仓库根是 `../../../..`、到 knowledge/ 根是 `../../..`" in out,
        "brief: 给出卡片到仓库根、到 knowledge/ 根的相对前缀——按卡片目录的层数数出来，不随启动目录或仓库所在的绝对路径变；"
        "往 knowledge/ 下写链接别少一级")
@@ -5900,7 +6141,7 @@ def _repo_card_lifecycle(ok, st):
                     encoding="utf-8")
     rc, out = _run(["cards"], st.d)
     ok(rc == 1 and "开头不对 1" in out and "没有证据链接" in out, "cards: 卡片里没有证据链接 → 开头不对")
-    head = "---\nkind: feature_card\ncard: items\ntitle: 取数\n---\n\n# 取数\n\n"
+    head = "---\nkind: feature_card\ncard: items\ntitle: 取数\ntags: [取数, 示例应用]\n---\n\n# 取数\n\n"
     secs = "\n".join("## %d. %s\n\n本功能不涉及。\n" % (i, name)
                      for i, name in enumerate(SECTIONS, 1))
     evid = ("命令在 [commands.rs:L6-L8](../../../../app/src-tauri/src/commands.rs#L6-L8)，"
@@ -5909,6 +6150,21 @@ def _repo_card_lifecycle(ok, st):
                     "## 9. 关联\n\n略。\n", encoding="utf-8")
     rc, out = _run(["cards"], st.d)
     ok(rc == 1 and "各节要齐全" in out and "第 2 节 接口" in out, "cards: 节缺了 → 开头不对，点名缺哪节")
+    # ---- 新写的卡没有 tags、或 tags 还是模板占位符 → 开头不对，说明点名是哪种、给出写法
+    whole = head + secs.replace("## 2. 接口\n\n本功能不涉及。", "## 2. 接口\n\n" + evid)
+    card.write_text(whole.replace("tags: [取数, 示例应用]\n", ""), encoding="utf-8")
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "开头不对 1" in out and "开头的 front matter 缺 tags" in out and "tags: [人事, 导入导出]" in out,
+       "cards: 新写的卡没有 tags → 开头不对，说明里给写法——以前这样的卡盖得了戳，索引里它永远没有标签（%s）"
+       % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    card.write_text(whole.replace("tags: [取数, 示例应用]", "tags: [〈主题词〉, 〈主题词〉]"), encoding="utf-8")
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "开头不对 1" in out and "「〈主题词〉」" in out,
+       "cards: tags 原样照抄了 brief 里的占位符 → 开头不对，点名是哪一个（%s）"
+       % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    ok(json.loads(_run(["cards", "--json"], st.d)[1]).get("index_stale") is True
+       and "卡片索引落后" in _run(["cards"], st.d)[1] and not (st.d / INDEX_NAME).exists(),
+       "cards: 卡写了、还没 --write——卡片索引还没有跟上：空跑点出来、--json 带 index_stale，不另落盘")
     # 证据链接指空的卡：待盖戳、说明里点名；--write 不给它盖戳——盖了，假指纹进了 evidence.json，下次就成了「过期」，
     # 还在人维护的问题清单里留了一行待补
     card.write_text(head + secs.replace("## 2. 接口\n\n本功能不涉及。",
@@ -5961,6 +6217,79 @@ def _repo_card_lifecycle(ok, st):
     ok("## 第 1 批 · items" in log and "| items | （待补） | | | |" in log and rc == 1,
        "cards --write: 问题清单追加一节，给新卡留一行待补，退出码 1")
     ok(not (st.d / MISSING_NAME).exists(), "cards --write: 不缺卡了，缺卡清单跟着删")
+    # ---- 卡片索引：cards --write 重写 knowledge/cards/index.md——每张卡开头的标签与位置一张一行，文末按标签反查。
+    #      卡片新增、改了开头的标签、手挪手删，或索引被手改，空跑与体检都报它落后（不拦）；--write 一次重写
+    idx = st.d / INDEX_NAME
+
+    def now():
+        return idx.read_text(encoding="utf-8") if idx.exists() else ""
+
+    page = now()
+    ok("| `items` | 取数 | 取数、示例应用 | [frontend/app/items.md](frontend/app/items.md) |" in page
+       and page.endswith("## 标签 → 卡片\n\n- 取数：[`items`](frontend/app/items.md)\n- 示例应用：[`items`](frontend/app/items.md)\n")
+       and "勿手改" in page,
+       "cards --write: 卡片索引落盘——一张一行（功能 id、标题、标签、从索引出发的相对链接），文末按标签反查（%s）" % page[-240:])
+    ok([r for r in doctor(st.d)[0] if r[1] == "卡片索引"] == [("ok", "卡片索引", "")]
+       and "卡片索引落后" not in _run(["cards"], st.d)[1],
+       "doctor / cards: 索引与盘上的卡对得上——体检 ok、空跑不提它")
+    b = _run(["cards", "--brief", "items"], st.d)[1]
+    ok("本仓库已有的标签" in b and "取数、示例应用" in b,
+       "brief: 列出本仓库已有的标签——写卡的人能沿用就沿用，反查才聚得拢（%s）"
+       % next((l for l in b.split("\n") if "已有的标签" in l), ""))
+    # 只改开头的 tags：标签不进指纹——卡仍是新鲜，不用重新盖戳、问题清单不留行；索引落后，--write 只重写索引
+    ev0, log0 = (st.d / EVIDENCE_NAME).read_bytes(), (st.d / FINDINGS_NAME).read_bytes()
+    full0 = card.read_text(encoding="utf-8")
+    card.write_text(full0.replace("tags: [取数, 示例应用]", "tags: [取数, 条目]"), encoding="utf-8")
+    LINE_CACHE.clear()
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 1 and "新鲜 1" in out and "待盖戳" not in out and "卡片索引落后" in out,
+       "cards: 只改了开头的 tags——标签不进指纹，卡仍是新鲜（不是待盖戳）；索引落后，空跑点出来（%s）"
+       % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    rc, outw = _run(["cards", "--write"], st.d)
+    ok("盖戳 0 张" in outw and "卡片索引：1 张，记在 %s" % INDEX_NAME in outw
+       and (st.d / EVIDENCE_NAME).read_bytes() == ev0 and (st.d / FINDINGS_NAME).read_bytes() == log0
+       and "| `items` | 取数 | 取数、条目 |" in now() and "卡片索引落后" not in _run(["cards"], st.d)[1],
+       "cards --write: 只重写了索引——指纹、问题清单一个字节不动（不留待补的行），空跑不再报落后（%s）" % outw.strip().split("\n")[-3:])
+    card.write_text(full0, encoding="utf-8")
+    (st.d / EVIDENCE_NAME).write_bytes(ev0)
+    (st.d / FINDINGS_NAME).write_bytes(log0)
+    LINE_CACHE.clear()
+    _run(["cards", "--write"], st.d)
+    ok(now() == page and (st.d / EVIDENCE_NAME).read_bytes() == ev0 and (st.d / FINDINGS_NAME).read_bytes() == log0,
+       "cards --write: 标签改回去，索引也跟着回去——指纹与问题清单自始至终没动")
+    # 索引被手改：空跑报落后、--json 带 index_stale、体检提醒并给药方；--write 还原
+    idx.write_text(page + "手改的一行\n", encoding="utf-8")
+    out = _run(["cards"], st.d)[1]
+    row = [r for r in doctor(st.d)[0] if r[1] == "卡片索引"]
+    ok("卡片索引落后" in out and json.loads(_run(["cards", "--json"], st.d)[1]).get("index_stale") is True
+       and len(row) == 1 and row[0][0] == "warn" and "kw.py cards --write" in row[0][2],
+       "cards / doctor: 索引被手改——空跑点出来、--json 带 index_stale、体检「卡片索引」提醒并给药方（不拦：%s）" % row)
+    _run(["cards", "--write"], st.d)
+    ok(now() == page and [r[0] for r in doctor(st.d)[0] if r[1] == "卡片索引"] == ["ok"]
+       and (st.d / EVIDENCE_NAME).read_bytes() == ev0 and (st.d / FINDINGS_NAME).read_bytes() == log0,
+       "cards --write: 手改过的索引被重写还原，体检回到 ok；指纹与问题清单不动")
+    # 卡被手删了没跑 --write：索引里留着它的行——落后，体检提醒；那条链接成了死链，链接检查照旧报失败。
+    # 最后一张卡也没了，--write 把索引删掉
+    away = st.d / "knowledge/cards/frontend/app/items.away"
+    card.rename(away)
+    try:
+        out = _run(["cards"], st.d)[1]
+        rows = doctor(st.d)[0]
+        outw = _run(["cards", "--write"], st.d)[1]
+    finally:
+        away.rename(card)
+    LINE_CACHE.clear()
+    ok("卡片索引落后" in out and any(r[1] == "卡片索引" and r[0] == "warn" for r in rows)
+       and any(r[1] == "链接检查" and r[0] == "fail" for r in rows),
+       "cards / doctor: 卡被手删、索引没重写——空跑与体检都点出来；索引里那条链接成了死链，链接检查照旧报失败（%s）"
+       % [(r[0], r[1]) for r in rows if r[0] == "fail"])
+    ok("盖戳 0 张" in outw and not idx.exists() and (st.d / MISSING_NAME).exists() and "卡片索引：没有卡" in outw,
+       "cards --write: 最后一张卡也没了——索引跟着删掉（不留一份指向已经不存在的卡的清单）；缺卡清单照常落盘（%s）"
+       % outw.strip().split("\n")[-2:])
+    _run(["cards", "--write"], st.d)
+    ok(now() == page and not (st.d / MISSING_NAME).exists()
+       and (st.d / EVIDENCE_NAME).read_bytes() == ev0 and (st.d / FINDINGS_NAME).read_bytes() == log0,
+       "cards --write: 卡回来了索引跟着回去、缺卡清单跟着删；指纹与问题清单自始至终没动")
     rc, out = _run(["cards", "--write"], st.d)
     ok(rc == 1 and "新鲜 1" in out and "盖戳 0 张" in out and "问题清单待填" in out
        and (st.d / EVIDENCE_NAME).read_text(encoding="utf-8") == ev
@@ -5993,6 +6322,31 @@ def _repo_card_lifecycle(ok, st):
     ok(rc == 0 and "新鲜 1" in out and "老骨架 1 张" in out and "第 10 节 关联系统接口" in out and "开头不对" not in out,
        "cards: 老卡（盖过戳、没再动过，只有前九节）→ 新鲜、退出码 0，说明列与合计行提醒补第 10、11 节——不拦（%s）"
        % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    # 加 tags 之前盖的戳、又是九节的老卡：老骨架与缺标签两条提醒并排，都不拦（退出码 0）；resolve 带出来、体检一行点数。
+    # 在开头补一行 tags 不算改卡：仍是新鲜、缺标签的提醒消失；--write 只重写索引
+    no_tags = old9.replace("tags: [取数, 示例应用]\n", "")
+    evd["items"]["card"] = text_hash(no_tags)
+    card.write_text(no_tags, encoding="utf-8")
+    (st.d / EVIDENCE_NAME).write_text(stable_json(evd), encoding="utf-8")
+    LINE_CACHE.clear()
+    ev_no = (st.d / EVIDENCE_NAME).read_bytes()
+    rc, out = _run(["cards"], st.d)
+    ok(rc == 0 and "老骨架 1 张" in out and "缺标签 1 张" in out and "卡片索引落后" in out
+       and "缺标签" in _run(["resolve", "items"], st.d)[1]
+       and any(r[1] == "知识卡片" and r[0] == "warn" and "缺标签 1 张" in r[2] for r in doctor(st.d)[0]),
+       "cards / resolve / doctor: 九节老卡又没有标签——两条提醒并排，都不拦（退出码 0）；resolve 带出来，体检「知识卡片」一行点数；"
+       "索引落后也一并报出来（%s）" % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    card.write_text(old9, encoding="utf-8")
+    LINE_CACHE.clear()
+    rc, out = _run(["cards"], st.d)
+    outw = _run(["cards", "--write"], st.d)[1]
+    ok(rc == 0 and "老骨架 1 张" in out and "缺标签" not in out and "卡片索引落后" not in out and "盖戳 0 张" in outw
+       and (st.d / EVIDENCE_NAME).read_bytes() == ev_no and "| `items` | 取数 | 取数、示例应用 |" in now(),
+       "cards / --write: 老卡在开头补一行 tags——标签不进指纹，指纹不重记就仍是新鲜、缺标签的提醒消失（九节也不用补两节）；"
+       "--write 只重写索引、不在问题清单留行（%s）" % next((l.strip() for l in out.split("\n") if l.strip().startswith("items")), ""))
+    evd["items"]["card"] = text_hash(old9)          # 新旧引擎下都与上面同一个值；写回去，别把状态留给后面的用例
+    (st.d / EVIDENCE_NAME).write_text(stable_json(evd), encoding="utf-8")
+    LINE_CACHE.clear()
     ok("老骨架" in _run(["resolve", "items"], st.d)[1]
        and any(r[1] == "知识卡片" and r[0] == "warn" and "老骨架 1 张" in r[2] for r in doctor(st.d)[0]),
        "resolve / doctor: 老卡也提醒——resolve 在状态后面带一句，体检的「知识卡片」行点数（提醒，不算失败）")
@@ -6146,6 +6500,8 @@ def _repo_card_lifecycle(ok, st):
     rc, out = _run(["cards", "--write"], st.d)
     ok(rc == 0 and card.exists() and "孤儿卡 1 张" in out and "不自动删" in out,
        "cards --write: 孤儿卡只点名不自动删——重命名过功能 id 时手写的卡不能就这么没了")
+    ok("| `items` | 取数 | 取数、示例应用 | [frontend/app/items.md](frontend/app/items.md) |" in now(),
+       "cards --write: 孤儿卡也进索引——索引说的是盘上有什么卡片文件，不看登记表（%s）" % now()[-160:])
     rows, _ = doctor(st.d)
     ok(not [r for r in rows if r[0] == "fail"] and any(r[1] == "知识卡片" for r in rows),
        "doctor: 有知识卡片一项，全程没有失败项")
@@ -6358,6 +6714,36 @@ def _repo_template_edges(ok, st):
        "（rc=%s / %s）" % (rc, rc2))
     shutil.rmtree(str(orphan.parent))
     _run(["template", "--write"], st.d)
+    # ---- 第一层是人工的：人工模板（含子目录里的、空目录）生成器不写、不删——不报「不在清单里」，清单被手改、列了它也不删；
+    #      不进新清单；README 与空跑都报份数；第二遍零改动
+    mine, sub, empty = base / "统一响应.java.tmpl", base / "custom/x.ts.tmpl", base / "自定义"
+    sub.parent.mkdir()
+    mine.write_text("// 统一响应体\n", encoding="utf-8")
+    sub.write_text("export {}\n", encoding="utf-8")
+    empty.mkdir()
+    doc = json.loads(mf.read_text(encoding="utf-8"))
+    doc["files"].append(TEMPLATE_DIR + "/统一响应.java.tmpl")
+    mf.write_text(stable_json(doc), encoding="utf-8")
+    rc, buf = _run(["template", "--write"], st.d)
+    again = _run(["template", "--write"], st.d)[1]
+    dry = _run(["template"], st.d)[1]
+    rd = (base / "README.md").read_text(encoding="utf-8")
+    listed = json.loads(mf.read_text(encoding="utf-8"))["files"]
+    try:
+        ok(rc == 0 and mine.is_file() and mine.read_text(encoding="utf-8") == "// 统一响应体\n"
+           and sub.is_file() and sub.read_text(encoding="utf-8") == "export {}\n" and empty.is_dir()
+           and "不在清单里" not in buf and "第一层的人工模板 2 份" in buf and "第一层的人工模板 2 份" in dry
+           and "## 目录规则" in rd and "| [统一响应.java.tmpl](%s) | java |" % md_path("统一响应.java.tmpl") in rd
+           and "custom/x.ts.tmpl" in rd and "新写/改写 0" in again and "第一层的人工模板 2 份" in again
+           and not any("统一响应" in f or "custom/" in f for f in listed),
+           "template --write: 第一层的人工模板（含子目录里的、空目录）生成器不动——不报「不在清单里」、清单被手改列了它也不删、"
+           "不进新清单；README 与空跑都报份数，第二遍零改动（原来：报成「不在清单里…手动删」，清单列了就真删，空目录被清）（rc=%s）" % rc)
+    finally:                                # 行为退回去时人工文件已被删掉：复原不能因此崩，不然这一段后面的用例都不跑
+        mine.unlink(missing_ok=True)
+        shutil.rmtree(str(sub.parent), ignore_errors=True)
+        if empty.is_dir():
+            empty.rmdir()
+    _run(["template", "--write"], st.d)
     # ---- 先删后写；删不掉给一句话。清单是过期产物的唯一记录：先写新清单再删，中间一断旧清单就没了
     if _NON_ROOT:              # root 不受权限位约束，「删不掉」造不出来
         locked = base / "roles/locked"
@@ -6459,12 +6845,104 @@ def _repo_template_edges(ok, st):
        % (s_big.get("oversize"), [k for k in s_big["stale"] if big in k]))
 
 
+def _repo_refresh(ok, st):
+    """refresh：空跑只出影响；--write 会给登记表多出「认不出」时停下、一个文件不动；页迁移记进 entries.json 之后，
+    cards --write 把卡片里的入口索引页链接改指过去——九节的老卡不用补两节，照样新鲜。跑完整棵 knowledge/ 与接线文件复原。"""
+    from .cards import page_moves
+    K = st.d / "knowledge"
+    wiring = [st.d / x for x in ("AGENTS.md", ".openwikiignore", "openwiki/INSTRUCTIONS.md", "CLAUDE.md")]
+    with _tmp("kw-selftest-refresh-keep-") as keep:
+        shutil.copytree(str(K), str(keep / "knowledge"))
+        for i, w in enumerate(wiring):
+            if w.exists():
+                shutil.copy2(str(w), str(keep / ("w%d" % i)))
+        try:
+            rc, out = _run(["refresh"], st.d)
+            ok(rc == 0 and "保鲜预演（未写文件；确认后加 --write）" in out and "对登记表与卡片的影响" in out
+               and "依次会跑：entries → pages → template → render" in out,
+               "refresh: 空跑只出预演——这一轮入口的增减与对登记表、卡片的影响，一个文件不写（%s）" % out.strip().splitlines()[-1])
+            doc = json.loads((st.d / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
+            ent = next(e for g in doc["groups"] for e in g["entries"]
+                       if e["file"] == "svc/src/main/java/demo/api/PingController.java" and e["handler"])
+            page = next(g["page"] for g in doc["groups"] if any(x["id"] == ent["id"] for x in g["entries"]))
+            (st.d / CARDS_NAME).write_text(stable_json({"tiers": [], "features": [
+                {"id": "rl", "title": "改指", "entries": [ref_of(ent, entry_index(doc["groups"]))]}], "skip": {}}), encoding="utf-8")
+            rc, js = _run(["cards", "--json"], st.d)
+            card = next(f["card"] for f in json.loads(js)["features"] if f["id"] == "rl")
+            (st.d / card).parent.mkdir(parents=True, exist_ok=True)
+            here = posixpath.dirname(card)
+            old_page = posixpath.join(posixpath.dirname(page), "OldName.md")
+            far = posixpath.relpath(old_page, here)
+            L = ["---", "kind: feature_card", "card: rl", "title: 改指", "tags: [测试, 改指]", "---", "", "# 改指", "",
+                 "> **入口索引页**：[OldName](%s)｜[看这个](%s#入口清单)" % (far, far), "",
+                 "## 1. %s" % SECTIONS[0], "",
+                 "说明：[PingController.java:L%d-L%d](%s#L%d-L%d)" % (
+                     ent["line"], ent["line"], posixpath.join(posixpath.relpath(".", here), ent["file"]), ent["line"], ent["line"]), ""]
+            L += [bit for i, name in enumerate(SECTIONS[1:9], 2) for bit in ("## %d. %s" % (i, name), "", "内容", "")]
+            (st.d / card).write_text("\n".join(L), encoding="utf-8")
+            (st.d / old_page).write_text("# OldName\n", encoding="utf-8")      # 先让链接指得到，盖得上升；盖完再让它「挪走」
+            _run(["cards", "--write", "--legacy"], st.d)                        # 九节的老骨架：--legacy 才盖得上
+            ok("rl" in load_evidence(st.d), "refresh 前置：九节的老卡按老骨架盖上了戳")
+            (st.d / old_page).unlink()
+            doc["page_moves"] = {old_page: page, "knowledge/entries/bad.md": 5, "knowledge/entries/bad2.md": None}   # 后两条是手改坏的
+            (st.d / ENTRIES_NAME).write_text(stable_json(doc), encoding="utf-8")
+            rc, out = _run(["entries", "--write"], st.d)
+            ok(rc == 0 and page_moves(st.d) == {old_page: page}
+               and json.loads((st.d / ENTRIES_NAME).read_text(encoding="utf-8"))["page_moves"] == {old_page: page},
+               "entries: entries.json 里的 page_moves（消失的页 → 入口挪去的页）重写时留着——目标页还在的才留，手改坏的条目丢掉（%s）"
+               % page_moves(st.d))
+            rc, out = _run(["cards"], st.d)
+            row = next((l for l in out.split("\n") if l.startswith("  rl ")), "")
+            ok("新鲜" in row and RELINK_NOTE % 1 in row and "老骨架" in row,
+               "cards: 索引页挪走之后，链接指空但旧页对得到新页的卡不算过期——状态照证据指纹算，说明里只说 --write 会自动改指（%s）"
+               % row.strip())
+            rc, out = _run(["cards", "--write"], st.d)
+            text = (st.d / card).read_text(encoding="utf-8")
+            near = posixpath.relpath(page, here)
+            ok("入口索引页链接自动改指 1 张" in out and not dead_page_links(text, here, st.d)
+               and "[%s](%s)｜[看这个](%s#入口清单)" % (page.rsplit("/", 1)[-1][:-3], near, near) in text,
+               "cards --write: 把卡片里的入口索引页链接改指到新页——文字等于旧页文件名的换成新页的，别的文字与锚点不动；"
+               "引擎改的不算人动过（%s）" % text.split("\n")[10])
+            rc, out = _run(["cards"], st.d)
+            row = next((l for l in out.split("\n") if l.startswith("  rl ")), "")
+            ok("新鲜" in row and "老骨架" in row and "自动改指" not in row and "开头不对" not in out
+               and not [f for f in check_links(st.d, ["knowledge"]) if f["file"] == card],
+               "cards: 改指之后九节的老卡还是新鲜（不用为了改链接补第 10、11 节），说明里不再提改指，体检的链接检查里也没有它（%s）"
+               % row.strip())
+
+            cfg_text = (st.d / CONFIG_NAME).read_text(encoding="utf-8")
+            cfg = json.loads(cfg_text)
+            cfg["ignore_globs"] = list(cfg.get("ignore_globs") or []) + [ent["file"]]      # 这次的入口里不再有登记表引用的那一条
+            (st.d / CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            frozen = (st.d / ENTRIES_NAME).read_bytes()
+            rc, out = _run(["refresh", "--write"], st.d)
+            ok(rc == 1 and "没有写" in out and "认不出 1 处（现在 0）" in out and (st.d / ENTRIES_NAME).read_bytes() == frozen,
+               "refresh --write: 重生成会让登记表多出「认不出」的写法时停下——先照预演改登记表，一个文件不写（%s）"
+               % out.strip().splitlines()[-1])
+            (st.d / CONFIG_NAME).write_text(cfg_text, encoding="utf-8")
+            rc, out = _run(["refresh", "--write"], st.d)
+            steps = [l.strip() for l in out.split("\n") if re.match(r"  (entries|pages|template|render|cards)：", l)]
+            ok(len(steps) == 5 and steps[0].startswith("entries：") and "entries.json：无变化" in steps[0]
+               and steps[1].startswith("pages：") and "落盘：" in steps[1] and steps[2].startswith("template：")
+               and steps[3].startswith("render：") and steps[4].startswith("cards：") and page_moves(st.d) == {old_page: page},
+               "refresh --write: 依次重生成入口、索引页、模板、接线、卡片，每步一行汇总（卡片那一步的要人处理就全文带出来，退出码带出来）；"
+               "页迁移的记录还在（rc=%s；%s）" % (rc, " ⏎ ".join(l[:120] for l in steps)))
+        finally:
+            LINE_CACHE.clear()
+            shutil.rmtree(str(K), ignore_errors=True)
+            shutil.copytree(str(keep / "knowledge"), str(K))
+            for i, w in enumerate(wiring):
+                if (keep / ("w%d" % i)).exists():
+                    shutil.copy2(str(keep / ("w%d" % i)), str(w))
+            LINE_CACHE.clear()
+
+
 # _t_repo 的各段，按先后跑
 _REPO_PLAIN = (_repo_files, _repo_stack, _repo_stack2,
                _repo_stack_more, _repo_prefix, _repo_config, _repo_entries_regex)
 _REPO_INDEXED = (_repo_locked, _repo_entries, _repo_pages, _repo_template, _repo_write, _repo_wiring, _repo_owned, _repo_boot, _repo_stale,
                  _repo_links_drift, _repo_cards, _repo_card_lifecycle, _repo_stale_index, _repo_bad_index, _repo_bad_config,
-                 _repo_template_edges)
+                 _repo_template_edges, _repo_refresh)
 
 
 def _safe(ok, step, *a):
@@ -7368,6 +7846,142 @@ def _t_rereview4_fix(ok):
         LINE_CACHE.clear()
 
 
+def _t_refresh_parts(ok):
+    """refresh 的影响预演用到的零件：页迁移（moved_pages / chain_moves）、移除的入口去哪了（explain_gone）、登记表按路由引用入口
+    与带文件名的写法（resolve_ref / stable_ref）、卡片入口索引页链接的自动改指（relink_pages）。手写的数据与临时目录，不依赖夹具仓。"""
+    from types import SimpleNamespace
+    P = "knowledge/entries/backend/svc/"
+
+    def ent(kind, trigger, handler="Ctl::get", file="svc/Ctl.java", n=0, line=5):
+        return {"id": "%s|%d" % (kind, n), "kind": kind, "trigger": trigger, "handler": handler, "file": file, "line": line}
+
+    def grp(page, *es):
+        return {"page": page, "entries": list(es)}
+
+    old = [grp(P + "Old.md", ent("http_route", "GET /a", n=1), ent("http_route", "GET /b", "Ctl2::get", "svc/Ctl2.java", 2))]
+    new = [grp(P + "New.md", ent("http_route", "GET /a", "Ctl9::get", "svc/Ctl9.java", 1),
+               ent("http_route", "GET /b", "Ctl2::get", "svc/Ctl2.java", 2)), grp(P + "Same.md", ent("http_route", "GET /c", "Ctl::c", n=3))]
+    mv = moved_pages(old, new)
+    ok(mv == {P + "Old.md": P + "New.md"},
+       "entries: 消失的索引页 → 入口挪去的页——同一条路由换了类来应答（GET /a）、处理函数没变只是归到别的页（GET /b）都认得出；"
+       "还活着的页不算（%s）" % mv)
+    split = moved_pages([grp(P + "S.md", ent("http_route", "GET /a"), ent("http_route", "GET /b", n=2))],
+                        [grp(P + "N1.md", ent("http_route", "GET /a")), grp(P + "N2.md", ent("http_route", "GET /b", n=2))])
+    ok(split == {}, "entries: 一页的入口散到了两页——说不出该指哪一页，不记迁移（%s）" % split)
+    api = moved_pages([grp("knowledge/entries/backend/m-api/DeptApi.md", ent("http_route", '@GetMapping(PREFIX + "/get")', "DeptApi::get", n=1),
+                           ent("http_route", '@GetMapping(PREFIX + "/list")', "DeptApi::getList", n=2))],
+                      [grp("knowledge/entries/backend/m-server/DeptApiImpl.md",
+                           ent("http_route", "GET /rpc/dept/get", "DeptApiImpl::get", n=1),
+                           ent("http_route", "GET /rpc/dept/list", "DeptApiImpl::getList", n=2))])
+    ok(api == {"knowledge/entries/backend/m-api/DeptApi.md": "knowledge/entries/backend/m-server/DeptApiImpl.md"},
+       "entries: 契约接口的页挪到实现类的页（DeptApi → DeptApiImpl）——方法名都对得上就认，路由的写法变了也认（%s）" % api)
+    near = moved_pages([grp("knowledge/entries/backend/m-api/DeptApi.md", ent("http_route", "x", "DeptApi::get", n=1),
+                            ent("http_route", "y", "DeptApi::gone", n=2))],
+                       [grp("knowledge/entries/backend/m-server/DeptApiImpl.md", ent("http_route", "GET /a", "DeptApiImpl::get", n=1))])
+    ok(near == {}, "entries: 契约页里有一个方法在实现类页上找不到——不记迁移，免得把链接指到一个已经没有那条入口的页（%s）" % near)
+    live = {P + "C.md", P + "D.md"}
+    ch = chain_moves({P + "B.md": P + "C.md", P + "X.md": P + "gone.md"}, {P + "A.md": P + "B.md", P + "B.md": P + "C.md"}, live)
+    ok(ch == {P + "A.md": P + "C.md", P + "B.md": P + "C.md"},
+       "entries: 页迁移接得上——A→B 之后 B 又挪到 C，A 直接指到 C；目标页已经没了的旧记录丢掉，不会越积越多（%s）" % ch)
+
+    with _tmp("kw-selftest-gone-") as d:
+        (d / "svc").mkdir()
+        (d / "svc/Ctl.java").write_text('package p;\n\n@RestController\npublic class Ctl {\n    @GetMapping("/still")\n'
+                                        '    public void still() {\n    }\n}\n', encoding="utf-8")
+        gone_old = [grp(P + "G.md",
+                        ent("http_route", '@GetMapping("/moved")', "Ctl::moved", n=1),       # 还在：换了类
+                        ent("http_route", '@GetMapping("/still")', "Ctl::still", n=2),       # 源码里还有映射注解：规则不再认
+                        ent("http_route", '@PostMapping("/bye")', "Ctl::bye", n=3, line=40),  # 源码里没了
+                        ent("page_file", "ui/views/Bye.vue", "", "ui/views/Bye.vue", 4),      # 文件型入口：文件没了
+                        ent("page_file", "svc/Ctl.java", "", "svc/Ctl.java", 5))]             # 文件型入口：文件还在
+        gone_new = [grp(P + "N.md", ent("http_route", '@GetMapping("/moved")', "Ctl2::moved", "svc/Ctl2.java", 9))]
+        why = ["%s→%s" % (e["handler"] or e["file"], w) for e, w in explain_gone(d, None, gone_old, gone_new)]
+        ok(why == ["Ctl::moved→还在，换了文件、类或页：Ctl2::moved（Ctl2.java）",
+                   "Ctl::still→源码里这个位置还有入口的写法，只是入口规则不再认它",
+                   "Ctl::bye→源码里没了（文件或这个入口删掉了）",
+                   "ui/views/Bye.vue→源码里没了（文件或这个入口删掉了）",
+                   "svc/Ctl.java→文件还在，只是不再当入口登记（多半是 wiki.json 的 extra_entries 去掉了，或登记规则变了）"],
+           "entries: 移除的入口每条给一个解释——还在（换了类）、源码里还有写法只是规则不再认、源码里没了；文件型入口看文件在不在（%s）" % why)
+        node = N()
+        node.name, node.kind = "still", "method"
+        helper = SimpleNamespace(by_file={"svc/Ctl.java": [node]})
+        why2 = [w for _, w in explain_gone(d, helper, gone_old, gone_new)]
+        ok(why2[1] == "源码里这个处理函数还在，只是入口规则不再认它", "entries: 有索引时先看处理函数还在不在——在就是规则变了（%s）" % why2[1])
+
+    groups = [{"module": "svc", "tier": "backend", "entries": [
+        ent("http_route", "GET /a", "Ctl::get", "svc/Ctl.java", 1),
+        ent("http_route", "GET /dup", "A::x", "svc/A.java", 2), ent("http_route", "GET /dup", "B::x", "svc/B.java", 3),
+        ent("http_route", "POST /c", "Other::create", "svc/Other.java", 4),
+        ent("page_file", "ui/views/X.vue", "", "ui/views/X.vue", 5)]}]
+    index = entry_index(groups)
+    hit = resolve_ref("GET /a", index)
+    ok(len(hit) == 1 and hit[0][1]["id"] == "http_route|1" and by_route("GET /a", index) and not by_route("get", index),
+       "cards: 登记表可以按路由引用入口（`GET /a`，照触发词的写法）——端点换了个类来应答时路由不变，登记表不用跟着改（%s）"
+       % [e["id"] for _, e in hit])
+    feats, probs = check_registry({"features": [{"id": "f", "title": "F", "entries": ["GET /a"]},
+                                                {"id": "g", "title": "G", "entries": ["GET /dup"]}]}, groups, [])
+    ok(not probs["unknown"] and not feats[0]["wrong"] and len(feats[0]["picked"]) == 1
+       and probs["ambiguous"] == ["g → GET /dup"] and feats[1]["wrong"] == ["路由 GET /dup 在几个文件里各登记了一次，要写成「文件名::入口名」"],
+       "cards: 同一条路由在几个文件里各登记了一次时按路由引用算有歧义，话术说「路由在几个文件里各登记了一次」；名字写法的话术不变（%s / %s）"
+       % (probs["ambiguous"], feats[1]["wrong"]))
+    ok(resolve_ref("ui/views/X.vue", index)[0][1]["id"] == "page_file|5"
+       and stable_ref(groups[0]["entries"][0], index) == "Ctl.java::get" and stable_ref(groups[0]["entries"][4], index) == "ui/views/X.vue",
+       "cards: stable_ref——带处理函数的一律带文件名，没有处理函数的写文件路径；文件路径的写法照旧认得")
+
+    with _tmp("kw-selftest-relink-") as d:
+        (d / "knowledge/entries/backend/svc").mkdir(parents=True)
+        (d / "knowledge/entries/backend/svc/New.md").write_text("# New\n", encoding="utf-8")
+        base = "knowledge/cards/backend"
+        O, NW = "knowledge/entries/backend/svc/Old.md", "knowledge/entries/backend/svc/New.md"
+        text = "\n".join([
+            "> **入口索引页**：[Old](../../entries/backend/svc/Old.md)｜[看这个](../../entries/backend/svc/Old.md#入口清单)",
+            "````", "[Old](../../entries/backend/svc/Old.md)", "````", "[Nope](../../entries/backend/svc/Nope.md)", ""])
+        got, n = relink_pages(text, base, d, {O: NW})
+        ok(n == 2 and "[New](../../entries/backend/svc/New.md)｜[看这个](../../entries/backend/svc/New.md#入口清单)" in got
+           and got.count("Old.md") == 1 and "Nope.md" in got,
+           "evidence: 入口索引页链接自动改指——对得到新页的改过去（文字等于旧页文件名的一起换、别的文字与锚点原样带走），"
+           "围栏里的、对不上新页的不动（%s）" % got.replace("\n", " ⏎ "))
+        cr, n2 = relink_pages(text.replace("\n", "\r"), base, d, {O: NW})
+        ok(n2 == 2 and "\n" not in cr and cr.count("\r") == 5, "evidence: 只有 CR 的旧式行尾改完还是只有 CR（%r）" % cr[:60])
+        ok(dead_page_links(text, base, d) == sorted({O, "knowledge/entries/backend/svc/Nope.md"}),
+           "evidence: dead_page_links 与改指用同一个口径找入口索引页链接（围栏里的不算）")
+
+    from .stacks import _norm_members
+    shaped = {"external_members": {"ExecutionListener": "notify"}}
+    _norm_members(shaped, "stacks/x.json")
+    bad = _err(_norm_members, {"external_members": {"ExecutionListener": 3}}, "stacks/x.json")
+    ok(shaped["external_members"] == {"ExecutionListener": ["notify"]} and "external_members 每一项要是" in bad
+       and "要是对象" in _err(_norm_members, {"external_members": ["notify"]}, "stacks/x.json"),
+       "stacks: external_members 写成单个字符串也认、归成列表；别的形状读进来就报一句话（%s）" % bad)
+
+
+def _t_manual_templates(ok):
+    """第一层的人工模板（手写的目录，不依赖夹具仓）：保留名与点文件不算，子目录里的也列，语言去掉 .tmpl 再认；列不了回 None。"""
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-manual-"))
+    try:
+        for rel in ("README.md", "manifest.json", "NOTES.md", "roles/svc/controller.java.tmpl", ".DS_Store", "统一响应.java.tmpl",
+                    "规范.md", "custom/x.ts.tmpl", "custom/deep/y.vue.tmpl"):
+            (box / rel).parent.mkdir(parents=True, exist_ok=True)
+            (box / rel).write_text("xyz", encoding="utf-8")
+        (box / "custom/空目录").mkdir()
+        got = manual_templates(box)
+        ok(got == [("custom/deep/y.vue.tmpl", "vue", 3), ("custom/x.ts.tmpl", "ts", 3), ("统一响应.java.tmpl", "java", 3),
+                   ("规范.md", "—", 3)],
+           "manual_templates: 第一层的保留名与点开头的文件不算、子目录里的也列、语言去掉 .tmpl 再认（认不出写 —）、按路径排（%s）" % got)
+        ok(manual_templates(box / "没有这个目录") == [], "manual_templates: 目录还没有（第一次生成之前）当没有，不报错")
+        locked = box / "锁着的"
+        locked.mkdir()
+        if _NON_ROOT:                 # root 不受权限位约束，「列不了」造不出来
+            locked.chmod(0o000)
+            try:
+                got_lock = manual_templates(box)
+            finally:
+                locked.chmod(0o755)
+            ok(got_lock is None, "manual_templates: 目录列不了（权限）回 None——照实说，不悄悄当没有、不裸崩（%r）" % got_lock)
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+
+
 def _t_harness(ok):
     """自检自己的兜底：半路抛异常的用例只记一条失败，不带崩调用它的人。"""
     def boom(_):
@@ -7404,6 +8018,8 @@ def cmd_selftest(args):
     indexed = has_tool("codegraph")
     print("夹具仓（%s索引）" % ("带" if indexed else "不带"))
     _safe(ok, _t_repo, indexed)
+    group("第一层的人工模板（手写的目录，不依赖夹具仓）", _t_manual_templates)
+    group("保鲜与登记表的零件（手写的数据与临时目录，不依赖夹具仓）", _t_refresh_parts)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

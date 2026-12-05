@@ -85,6 +85,22 @@ def _norm_lists(d, where, keys):
                           % (where, k, json.dumps(d[k], ensure_ascii=False)[:120]))
 
 
+def _norm_members(ed, where):
+    """external_members（仓库外祖先的回调成员）与列表键同一个口径：成员写成单个字符串也认；别的形状给一句话——
+    悄悄滤掉的话这类监听器一条入口都出不来（只剩 extra_entries 手工登记整文件），改了一轮还以为生效了。"""
+    em = ed.get("external_members")
+    shown = lambda v: json.dumps(v, ensure_ascii=False)[:120]     # noqa: E731
+    if not isinstance(em, dict) or not em:
+        raise KwError("%s 的 external_members 要是对象（如 {\"ExecutionListener\": \"notify\"}），现在是 %s" % (where, shown(em)))
+    for k, v in em.items():
+        vals = [v] if isinstance(v, str) else v
+        if not isinstance(k, str) or not k or not isinstance(vals, list) or not vals \
+                or not all(isinstance(x, str) and x for x in vals):
+            raise KwError("%s 的 external_members 每一项要是 {\"祖先名\": \"成员名\"} 或 {\"祖先名\": [\"成员名\", …]}，"
+                          "都写成非空字符串，现在是 %s" % (where, shown(em)))
+        em[k] = list(vals)
+
+
 def _check_fallback(st_id, ed):
     """fallback 是工具请用户手补的部分（「补 stacks/*.json，重跑」）：缺 pattern / file_glob、拼错键名的话，
     扫的时候是 KeyError / TypeError 裸堆栈——读进来就校验，坏了给一句话。"""
@@ -125,6 +141,8 @@ def load_registry(only=None):
                                 ("imports_exclude", "node_kinds", "annotations", "decorators", "ext"))
                     if ed.get("fallback") is not None:
                         _check_fallback(d["id"], ed)
+                    if ed.get("external_members") is not None:
+                        _norm_members(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
                     if ed.get("source") == "route":
                         n_route += 1
             if n_route > 1:      # 第二条的路由表与兜底正则会静默盖掉第一条（一个赢在前、一个赢在后），没有任何报错

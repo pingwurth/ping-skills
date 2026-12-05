@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from .entries import usable
+from .evidence import TAGS_RULE, card_index
 from .pages import code, first_para
 from .scan import node_doc
 from .util import (FUNC_KINDS, KW_HOME, READ_CAP, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
@@ -19,6 +20,7 @@ UI_EXTS = ("vue", "nvue", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", 
 CALLER_CAP = 3      # brief 里每一处上游调用点最多带几个调用方（原来带 12 个，大仓库里一行上千个字符）
 TEST_CAP = 5        # 「测试里另有 N 处」最多列几个测试文件（原来全列，大仓库里一行列几百个）
 SCAN_CAP = READ_CAP     # 搜索只认前 4MB：显式传 cap，read_text 不打「行号不准」的告警（那是给要行号对齐的调用方看的）
+KNOWN_CAP = 40         # 「本仓库已有的标签」最多列这么多：标签会收敛，列不全时报总数
 PLACE = re.compile(r"\$\{[^}]*\}|\{[^}]*\}|:[A-Za-z_]\w*")       # 路由里的占位符：${id}、{id}、:id
 
 
@@ -163,19 +165,26 @@ def brief(root, files, cfg, graph, features, feat, problems):
     ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
     # 登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让 agent 照抄的围栏块和 H1 被它弄坏
     title = " ".join(str(feat["title"]).split()).replace("`", "'")
+    known = sorted({t for _, _, tags, _ in card_index(root) for t in tags})    # 让标签收敛：写卡的人看得到别的卡用了哪些词，反查才聚得拢
+    known_line = (("- 本仓库已有的标签（能沿用就沿用，别另造同义词）："
+                   + "、".join(known[:KNOWN_CAP]) + (" …共 %d 个" % len(known) if len(known) > KNOWN_CAP else ""))
+                  if known else "- 本仓库已有的标签：还没有别的卡带标签——你起的词是后来者沿用的参照")
     L = ["# 功能卡 brief：%s —— %s" % (feat["id"], title), "",
          "- 卡片落盘：`%s`" % feat["card"],
          "- 证据链接的相对前缀：卡片在 knowledge/cards/ 下，从卡片到仓库根是 `%s`、到 knowledge/ 根是 `%s`"
          % ("../" * (ups - 1) + "..", "../" * (ups - 2) + ".."),
          "- 卡片模板：%s（十一节骨架与写卡规矩，先读）" % (KW_HOME / "templates" / "card.md"),
-         "- 开头的 front matter 原样照抄（连 --- 各一行，行首不缩进）：", "",
+         "- 开头的 front matter 照抄（连 --- 各一行，行首不缩进）；`tags` 行由你填：%s" % TAGS_RULE, "",
          "```",
          "---",
          "kind: feature_card",
          "card: %s" % feat["id"],
          "title: %s" % title,
+         "tags: [〈主题词〉, 〈主题词〉]",
          "---",
-         "```", "",
+         "```",
+         known_line,
+         "",
          "## 入口（%d 条）" % len(feat["picked"]), "",
          "| 入口 | 签名 | 现有说明 | 位置 |", "|---|---|---|---|"]
     labels = [e["handler"] or e["trigger"] for _, e in feat["picked"]]

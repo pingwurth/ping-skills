@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.11"
+KW_VERSION = "0.3.15"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -56,6 +56,10 @@ FINDINGS_NAME = "knowledge/cards/问题清单.md"
 
 # 缺卡清单：登记表里有、还没有卡的功能（脚本写，--write 时重写；没有缺卡就删）
 MISSING_NAME = "knowledge/cards/缺卡清单.md"
+
+
+# 卡片索引：每张卡开头的标签与卡片的位置、按标签反查（脚本写，--write 时重写；没有卡就删）
+INDEX_NAME = "knowledge/cards/index.md"
 
 
 AGENTS_START = "<!-- knowledge-wiki:start -->"

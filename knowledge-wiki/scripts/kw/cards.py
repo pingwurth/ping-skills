@@ -1,7 +1,7 @@
 """知识卡片：功能登记表与 `cards` 命令。
 
-卡片本身由 agent 按需写（SKILL.md 的「写卡」）。这里管两件事：
-哪个功能包含哪些入口（`knowledge/cards.json`）、卡片的状态表与 `--write`。
+卡片本身由 agent 按需写（SKILL.md 的「写卡」）。这里管三件事：
+哪个功能包含哪些入口（`knowledge/cards.json`）、卡片的状态表与 `--write`、卡片索引（`knowledge/cards/index.md`，`--write` 时重写）。
 给 agent 的起点材料在 `brief`，过没过期的判定在 `evidence`。"""
 
 from __future__ import annotations
@@ -14,13 +14,14 @@ import sys
 from pathlib import Path
 
 from .brief import brief
-from .entries import module_slug
+from .entries import module_slug, read_index
 from .scan import tag_of
-from .evidence import ADDED, LABEL, apply_drift, evidence_of, heal_labels, inspect, load_evidence, stray_cards, text_hash
+from .evidence import (ADDED, LABEL, TAG_NOTE, apply_drift, card_index, dead_page_links, evidence_of, heal_labels, inspect, load_evidence,
+    page_links, relink_pages, stray_cards, text_hash)
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
-from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, KW_VERSION, LINE_CACHE, MISSING_NAME,
-    IndexUnavailable, KwError, entry_groups, read_exact, read_text, short_hash, stable_json, write_if_changed)
+from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, INDEX_NAME, KW_VERSION, LINE_CACHE,
+    MISSING_NAME, IndexUnavailable, KwError, entry_groups, md_path, read_exact, read_text, short_hash, stable_json, write_if_changed)
 
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")     # \Z 而不是 $：$ 还匹配行尾换行之前，「pay\n」会溜进文件名
@@ -62,9 +63,11 @@ def root_path(file):
 
 
 def entry_index(groups):
-    """入口的三本字典，键依次是入口名、「文件名::入口名」、文件路径（只收没有处理函数的入口）。
-    不同目录下的同名文件靠「文件名::入口名」还是分不开，所以带全路径的写法也登记一条。"""
-    by_name, by_qual, by_file = {}, {}, {}
+    """入口的四本字典，键依次是入口名、「文件名::入口名」、文件路径（只收没有处理函数的入口）、触发词。
+    不同目录下的同名文件靠「文件名::入口名」还是分不开，所以带全路径的写法也登记一条。
+    触发词这本给登记表按路由引用入口用（`GET /rpc-api/system/dept/get`，照入口索引页里的写法）：端点换了个类来应答时路由不变，
+    登记表不用跟着改——按名字、按文件引用的，类一改名就「认不出」。"""
+    by_name, by_qual, by_file, by_trigger = {}, {}, {}, {}
     for g in groups:
         for e in g["entries"]:
             name = e["handler"].rsplit("::", 1)[-1]
@@ -76,7 +79,9 @@ def entry_index(groups):
                 by_qual.setdefault(full, []).append((g, e))
             else:
                 by_file.setdefault(e["file"], []).append((g, e))
-    return by_name, by_qual, by_file
+            if e.get("trigger"):
+                by_trigger.setdefault(e["trigger"], []).append((g, e))
+    return by_name, by_qual, by_file, by_trigger
 
 
 def spread(hits):
@@ -100,11 +105,23 @@ def ref_of(entry, index):
 
 
 def resolve_ref(ref, index):
-    """登记表里的一条 → [(入口组, 入口)]；认不出来是空列表。算不算歧义由调用方按 `spread` 判。"""
-    by_name, by_qual, by_file = index
+    """登记表里的一条 → [(入口组, 入口)]；认不出来是空列表。算不算歧义由调用方按 `spread` 判。
+    带 `::` 的按「文件名::入口名」认；其余依次认入口名、文件路径、触发词（按路由引用，见 entry_index）。"""
+    by_name, by_qual, by_file, by_trigger = index
     if "::" in ref:
         return by_qual.get(ref, [])
-    return by_name.get(ref) or by_file.get(ref) or []
+    return by_name.get(ref) or by_file.get(ref) or by_trigger.get(ref) or []
+
+
+def by_route(ref, index):
+    """这条写法是不是靠触发词认出来的（登记表里写的是路由）：只给报错的话术用。"""
+    return "::" not in ref and not index[0].get(ref) and not index[2].get(ref) and bool(index[3].get(ref))
+
+
+def stable_ref(entry, index):
+    """登记表里最耐改的名字写法：带处理函数的一律带文件名——以后别处出现同名入口，登记表也不会因此写坏；
+    没有处理函数的写文件路径。提议（propose_*）与 `resolve` 的起手都用它；HTTP 路由入口想更耐改可以自己写成触发词（见 entry_index）。"""
+    return qualified_ref(entry, index) if entry["handler"].rsplit("::", 1)[-1] else entry["file"]
 
 
 def card_path(feature_id, picked, declared=None):
@@ -153,7 +170,8 @@ def check_registry(reg, groups, tiers=()):
             wrong.append("入口 %s 认不出" % ref)
         elif spread(hits):
             problems["ambiguous"].append("%s → %s" % (fid, ref))
-            wrong.append("入口 %s 同名散在多个文件，要写成「文件名::入口名」" % ref)
+            wrong.append(("路由 %s 在几个文件里各登记了一次，要写成「文件名::入口名」" if by_route(ref, index)
+                          else "入口 %s 同名散在多个文件，要写成「文件名::入口名」") % ref)
             return []
         return hits
 
@@ -256,8 +274,8 @@ def propose_registry(groups, cfg):
     features = []
     for g in picked:
         refs = []
-        for e in g["entries"]:                # 同一文件里重名的入口（按平台各写一份的命令）只登记一次
-            ref = ref_of(e, index)
+        for e in g["entries"]:                # 同一文件里重名的入口（按平台各写一份的命令）只登记一次；写法一律带文件名（stable_ref）
+            ref = stable_ref(e, index)
             if ref not in refs:
                 refs.append(ref)
         features.append({"id": ids[g["id"]], "title": stem(g, level[g["id"]], full[g["id"]]), "entries": refs})
@@ -277,22 +295,24 @@ def entries_stale(reg, groups):
 
 def cards_summary(root, groups):
     """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id,
-    老骨架的卡数)；没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
+    老骨架的卡数, 缺标签的卡数)；没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
     reg = load_registry(root)
     if reg is None:
         return None
     features, problems = check_registry(reg, groups, tier_ids(root))     # wiki.json 在但坏了：tier_ids 抛，报成配置的锅
     evidence = load_evidence(root)
-    counts, states, missing, old = {}, [], [], 0
+    moves = page_moves(root)
+    counts, states, missing, old, untagged = {}, [], [], 0, 0
     for f in features:
-        state, _, _, note = inspect(root, f["card"], f["id"], evidence.get(f["id"]))
+        state, _, _, note = inspect(root, f["card"], f["id"], evidence.get(f["id"]), moves=moves)
         states.append(state)
         counts[state] = counts.get(state, 0) + 1
         if state == "missing":
             missing.append(f["id"])
         old += state == "fresh" and note.startswith("老骨架")   # 新鲜且说明以「老骨架」开头 = 缺后加的节：只提醒，与缺卡同类（新鲜的卡还会带「节排反了」的说明，不算）
+        untagged += state == "fresh" and TAG_NOTE in note        # 加 tags 之前盖的戳：同样只提醒
     return (len(features), counts, len(problems["uncovered"]), sum(len(problems[k]) for k, _ in WRONG),
-            len(pending_findings(root, {f["id"] for f in features}, stamped_ids(features, states, evidence))), missing, old)
+            len(pending_findings(root, {f["id"] for f in features}, stamped_ids(features, states, evidence))), missing, old, untagged)
 
 
 def missing_rows(features):
@@ -339,6 +359,60 @@ def write_missing(root, rows):
             raise KwError("删不了 %s（%s）" % (MISSING_NAME, e))
         return
     write_if_changed(path, missing_page(rows))
+
+
+def _cell(text):
+    return text.replace("|", "\\|")
+
+
+def index_page(rows):
+    """卡片索引 knowledge/cards/index.md 的全文：一张一行（功能 id、标题、标签、位置），文末按标签反查。
+    位置是从索引出发的相对链接（md_path 转义）：档名、模块名里有中文或空格也点得开；没有标签的卡写「—」，也不进反查。
+    行按路径排（card_index 给的）、反查按标签排：跑两遍字节相同。"""
+    def link(text, rel):
+        return "[%s](%s)" % (text, md_path(rel[len(CARDS_DIR) + 1:]))
+
+    L = ["# 知识卡片 · 索引", "",
+         "每张卡开头的标签（功能 id、标题、tags）与卡片的位置，一张一行；文末按标签反查。本页由 `kw.py cards --write` 生成，勿手改；"
+         "卡片新增、修改后盖戳时重写，没有卡时本页不存在。", "",
+         "| 卡片 | 标题 | 标签 | 位置 |", "|---|---|---|---|"]
+    L += ["| `%s` | %s | %s | %s |" % (_cell(cid), _cell(title), "、".join(_cell(t) for t in tags) or "—",
+                                      link(rel[len(CARDS_DIR) + 1:], rel))
+          for cid, title, tags, rel in rows]
+    by_tag = {}
+    for cid, _, tags, rel in rows:
+        for t in tags:
+            by_tag.setdefault(t, []).append(link("`%s`" % cid, rel))
+    L += ["", "## 标签 → 卡片", ""]
+    L += ["- %s：%s" % (_cell(t), "、".join(ls)) for t, ls in sorted(by_tag.items())] or ["（还没有带标签的卡）"]
+    return "\n".join(L) + "\n"
+
+
+def write_index(root):
+    """把卡片索引落盘 → (几张卡, 写之前有没有这个文件)。没有卡就删掉它——与缺卡清单同一条规矩：
+    留着一份指向已删卡片的清单比没有更糟（体检的链接检查还会报死链）。"""
+    path, rows = Path(root) / INDEX_NAME, card_index(root)
+    had = path.exists()
+    if not rows:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            raise KwError("删不了 %s（%s）" % (INDEX_NAME, e))
+    else:
+        write_if_changed(path, index_page(rows))
+    return len(rows), had
+
+
+def index_stale(root):
+    """盘上的卡片索引该不该重写了：与按现在的卡重写出来的逐字不同、该有而没有、或读不了；没有卡也没有索引 = 一致。
+    什么时候会落后：卡片手挪、手删、改了开头的标签没跑 --write，索引被手改。只报不拦——下一遍 --write 就重写。"""
+    path, rows = Path(root) / INDEX_NAME, card_index(root)
+    if not rows and not path.exists():
+        return False
+    try:
+        return path.read_bytes() != index_page(rows).encode("utf-8")
+    except OSError:                           # 读不了（权限、该是文件的地方是目录）：当作落后，--write 会说出原因
+        return True
 
 
 PROPOSE_ROWS = 40    # 默认提议的功能行最多列这么多，其余报个数、指到 --json
@@ -447,7 +521,7 @@ def propose_by(groups, cfg, graph, root, mode="package"):
     for fid, picked in sorted(raw.items(), key=lambda kv: key_of[kv[0]]):
         refs = []
         for g, e in picked:
-            r = ref_of(e, index)
+            r = stable_ref(e, index)
             if r not in refs:
                 refs.append(r)
         by_group = {}
@@ -498,12 +572,58 @@ def _cmd_propose(args, root, groups, cfg, graph):
     if args.write:
         res = write_if_changed(root / CARDS_NAME, stable_json(doc))
         write_missing(root, [(f["id"], f["title"], picked_of(f), "、".join(f["entries"])) for f in doc["features"]])
+        write_index(root)                      # 盘上可能还有孤儿卡：索引说的是盘上有什么，与登记表在不在无关
         out += ["", "%s：%s" % (CARDS_NAME, "已写入" if res == "written" else "无变化"),
                 "缺卡清单也写了（这时每个功能都缺卡）：%s" % MISSING_NAME]
     else:
         out += ["", "（未写文件；确认后加 --write 落盘 %s，再手改）" % CARDS_NAME]
     sys.stdout.write("\n".join(out) + "\n")
     return 0
+
+
+def registry_impact(root, groups, tiers, moves):
+    """这一轮扫出来的入口（盘上的 entries.json 还是上一份）对登记表与卡片的影响 → (给人看的几行, 会不会让登记表多出写错的写法)；
+    没启用知识卡片返回 None。
+    refresh 在落盘前拿它给人看：登记表会写错几处、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 --write 能自动改指）、
+    哪几张已有卡的功能换了落盘位置。括号里的「现在」是按盘上那份索引算的。"""
+    reg = load_registry(root)
+    if reg is None:
+        return None
+    blank = {"unknown": [], "ambiguous": [], "uncovered": []}
+    was_feats, was = check_registry(reg, entry_groups(root), tiers) if (root / ENTRIES_NAME).exists() else ([], blank)
+    feats, probs = check_registry(reg, groups, tiers)
+    live = {g["page"] for g in groups}
+    lines = []
+    for key, text in (("unknown", "认不出"), ("ambiguous", "同名散在多个文件")):
+        if probs[key]:
+            lines.append("  登记表会写错——%s %d 处（现在 %d）：%s" % (text, len(probs[key]), len(was[key]), more(probs[key], 6)))
+    if probs["uncovered"]:
+        lines.append("  会有 %d 条入口没归功能（现在 %d）：%s" % (len(probs["uncovered"]), len(was["uncovered"]), more(probs["uncovered"], 8)))
+    broken, auto = [], []
+    for f in feats:
+        if not (root / f["card"]).is_file():
+            continue
+        gone = sorted(set(p for _, _, p in page_links(read_text(root / f["card"]), posixpath.dirname(f["card"])) if p not in live))
+        if gone:
+            broken.append("%s（%s）" % (f["id"], "、".join(p.rsplit("/", 1)[-1] for p in gone)))
+            if all(p in moves for p in gone):
+                auto.append(f["id"])
+    if broken:
+        lines.append("  %d 张卡的入口索引页链接会断：%s" % (len(broken), "、".join(broken)))
+        lines.append("  其中 %d 张的旧页对得到新页：改完登记表后 cards --write 会自动把链接改指过去（其余的要手改）" % len(auto)
+                     if auto else "  旧页都对新页（入口换了类来应答）：这几张要手改链接")
+    moved = [(a, f) for a, f in zip(was_feats, feats) if a["card"] != f["card"] and (root / a["card"]).is_file()]
+    if moved:
+        lines.append("  %d 张卡要挪位置（入口归的模块变了）：%s" % (
+            len(moved), "、".join("%s %s → %s" % (f["id"], a["card"].rsplit("/", 1)[-1], f["card"]) for a, f in moved)))
+    worse = len(probs["unknown"]) + len(probs["ambiguous"]) > len(was["unknown"]) + len(was["ambiguous"])
+    return lines, worse
+
+
+def page_moves(root):
+    """entries.json 里记的「已经消失的索引页 → 它的入口挪去的页」（entries --write 维护）；没有、读不了都当没有。
+    cards --write 据此把卡片里的入口索引页链接改指过去；体检、resolve 的说明也拿它说会不会自动改指。"""
+    return read_index(root).get("page_moves") or {}
 
 
 def cmd_cards(args):
@@ -530,9 +650,10 @@ def cmd_cards(args):
         return 0
 
     evidence = load_evidence(root)
+    moves = page_moves(root)          # 索引页改名、合并的记录（entries --write 维护）：说明里说 --write 会不会自动改指
     rows, states = [], []
     for f in features:
-        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"]), legacy=args.legacy))
+        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"]), legacy=args.legacy, moves=moves))
         rows.append({"id": f["id"], "title": f["title"], "card": f["card"], "state": states[-1][0],
                      "drift": len(states[-1][2]), "note": states[-1][3]})
     ids = {f["id"] for f in features}
@@ -541,6 +662,7 @@ def cmd_cards(args):
     unfilled = pending_findings(root, ids, stamped_ids(features, [s[0] for s in states], evidence))
     wrong = {k: problems[k] for k, _ in WRONG if problems[k]}
     stale = entries_stale(reg, groups)
+    behind = index_stale(root)      # 卡片索引落后不拦（下一遍 --write 就重写）：空跑与 --json 里点出来就够了
     # 缺卡不算没做完：卡片按需写，登记了功能还没人点它写卡是常态
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
@@ -550,7 +672,8 @@ def cmd_cards(args):
     blocked = todo or problems["uncovered"] or unfilled or unstamp or others
     if args.json:
         sys.stdout.write(stable_json({"features": rows, "problems": problems, "orphans": orphans,
-                                      "stray": others, "findings_pending": unfilled, "entries_stale": stale}))
+                                      "stray": others, "findings_pending": unfilled, "entries_stale": stale,
+                                      "index_stale": behind}))
         return 1 if blocked else 0
 
     counts = {}
@@ -575,6 +698,9 @@ def cmd_cards(args):
         old = sum(1 for r in rows if r["state"] == "fresh" and r["note"].startswith("老骨架"))
         if old:                     # 加节之前写的卡：新鲜，只缺后加的节——提醒归提醒，退出码不动
             out.append("  老骨架 %d 张——缺%s，不拦，改到哪张补哪张：重写或下次改这张卡时补上" % (old, ADDED))
+        untagged = sum(1 for r in rows if r["state"] == "fresh" and TAG_NOTE in r["note"])
+        if untagged:                # 加 tags 之前盖的戳：与老骨架同类，提醒归提醒，退出码不动
+            out.append("  缺标签 %d 张——不拦，改到哪张补哪张：在开头加一行 tags 再 --write（补法见 references/write-card.md「补标签」）" % untagged)
         if missing:
             have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容逐字相同才是最新的：手改过登记表它就旧了
             if have == missing_page(missing_rows(missing)):
@@ -607,6 +733,8 @@ def cmd_cards(args):
     if unstamp:
         out.append("  待盖戳 %d 张——加 --write 盖戳，问题清单才会给它们留位%s" % (unstamp,
                    "；其中 %d 张链接指空（证据链接或入口索引页链接，见说明列），先改对——--write 不给它们盖戳" % bad if bad else ""))
+    if behind:
+        out.append("  卡片索引落后于盘上的卡（卡片手挪、手删、改了开头的标签没跑 --write，或索引被手改）：%s（--write 时重写）" % INDEX_NAME)
     if args.legacy:                 # evidence.json 丢了之后的恢复：九节的老卡证明不了自己盖过戳，这次按老骨架对待
         out.append("  --legacy：缺%s的九节卡这次按老骨架对待，盖得上戳（盖完照常提醒补两节）——只给这种恢复用" % ADDED)
     out.append("")
@@ -629,6 +757,7 @@ def cmd_cards(args):
         if state in ("unstamped", "fresh") and cur:
             read_exact(root / f["card"])        # 这一轮会写的卡先全部严格读一遍：中途坏一张会把已改的卡留成「卡已改、指纹还是旧的」半写状态
     stamped = repaired = healed = 0
+    relinked = []
     # 先留位、后动卡：清单写不了（只读、文末围着栏）时到这里什么都还没改。放到盖戳之后的话，戳已记、待补的行没留，
     # 下一遍 cards 就报「都填了」——这一批的记发现义务静默丢失；先改了别的卡再失败，还会留下「卡已改、指纹还是旧的」半写状态
     fresh = [f["id"] for f, (state, cur, _, _) in zip(features, states) if state == "unstamped" and cur]
@@ -638,14 +767,22 @@ def cmd_cards(args):
         if state not in ("unstamped", "fresh") or not cur:    # 待盖戳而证据表是空的：链接指空（说明里点了名），不盖
             continue
         path, text = root / f["card"], read_exact(root / f["card"])     # 要写回去：严格解码，坏了就停，不按替换后的内容盖戳
+        mended = 0
+        if moves:                # 入口索引页链接指向已经挪走的页：先改指（不动行号），再照常修行号漂移、重记指纹
+            text, mended = relink_pages(text, posixpath.dirname(f["card"]), root, moves)
+            if mended and not drift:
+                write_if_changed(path, text)
+                LINE_CACHE.clear()
         if drift:
             text = apply_drift(text, drift, posixpath.dirname(f["card"]), root)
             write_if_changed(path, text)
             repaired += len(drift)
             LINE_CACHE.clear()      # 同一轮里后面的卡可能引用这张刚改过的卡：不能拿旧行算指纹
-        if state == "unstamped" or drift:
+        if state == "unstamped" or drift or mended:
             evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
             stamped += state == "unstamped"
+        if mended:
+            relinked.append(f["id"])
         if state == "fresh":
             # 旧引擎修漂移时只改了锚点：卡面上写着旧行号、状态却是新鲜。按锚点把文字改齐——文字变了指纹要重记，但不算新卡
             text, n = heal_labels(text, posixpath.dirname(f["card"]), root)
@@ -658,14 +795,20 @@ def cmd_cards(args):
     evidence = {k: v for k, v in evidence.items() if k in ids}
     if evidence or (root / EVIDENCE_NAME).exists():
         write_if_changed(root / EVIDENCE_NAME, stable_json(evidence))
-    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s%s。" % (
-        stamped, repaired, "；链接文字里的行号按锚点改齐 %d 处" % healed if healed else "",
+    out.append("已写入：盖戳 %d 张，修行号漂移 %d 处%s%s%s。" % (
+        stamped, repaired, "；入口索引页链接自动改指 %d 张" % len(relinked) if relinked else "",
+        "；链接文字里的行号按锚点改齐 %d 处" % healed if healed else "",
         "；问题清单给这 %d 张卡留了待填的行" % len(fresh) if fresh else ""))
+    if relinked:
+        out.append("  - " + "、".join(relinked[:20]))
     if args.legacy and stamped:
         out.append("--legacy：这次盖了 %d 张；其中缺后两节的九节卡是按老骨架盖的，下一遍起提醒补两节。" % stamped)
     had = (root / MISSING_NAME).exists()
     write_missing(root, missing_rows(missing))
     out.append("缺卡清单：%s。" % ("%d 张，记在 %s" % (len(missing), MISSING_NAME) if missing
                                 else "没有缺卡" + ("，已删 %s" % MISSING_NAME if had else "")))
+    n_cards, had = write_index(root)      # 每次盖戳都重写：卡片新增、修改之后索引必须跟上，不靠 agent 记得
+    out.append("卡片索引：%s。" % ("%d 张，记在 %s" % (n_cards, INDEX_NAME) if n_cards
+                                 else "没有卡" + ("，%s 不留" % INDEX_NAME if had else "")))
     sys.stdout.write("\n".join(out) + "\n")
     return 1 if (blocked or fresh) else 0

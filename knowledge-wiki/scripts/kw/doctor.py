@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .codegraph import open_graph
-from .cards import cards_summary
+from .cards import cards_summary, index_stale, page_moves
 from .evidence import ADDED, LABEL, SCHEME, _external, _outside
 from .stale import openwiki_stale
 from .render import OWNED, agents_block, plan_render, unfenced_find
@@ -67,7 +67,7 @@ def md_headings(path):
     return out
 
 
-def check_links(root, rel_dirs):
+def check_links(root, rel_dirs, moves=None):
     """检查 Markdown 链接：只许相对链接；目标要存在；锚点要能对上。→ [finding]"""
     root = Path(root)
     # heads_of：每个目标页的标题，查到时读一次——同一页常被很多链接指向，本页的目录也是
@@ -110,8 +110,10 @@ def check_links(root, rel_dirs):
                 if path and not target.exists() and not _outside(decoded):
                     target = (f.parent / unquote(path)).resolve()
                 if path and not target.exists():
+                    # 卡片链到已经挪走的入口索引页、旧页又对得到新页的（moves = entries.json 的 page_moves）：cards --write 自己改指
                     out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
-                                "hint": "目标不存在"})
+                                "hint": "目标不存在（索引页已挪走：kw.py cards --write 自动改指）" if moves and decoded in moves
+                                else "目标不存在"})
                     continue
                 if anchor and target.is_file() and target.suffix == ".md" and not re.match(r"^L\d+", anchor):   # 同页锚点（#x）：目标就是本页
                     if target not in heads_of:
@@ -282,7 +284,7 @@ def doctor(root, preflight=False, at=None):
             add("skip", "知识卡片",
                 "还没登记功能：kw.py cards 看默认提议；功能怎么切要用户点了头（引导流程的确认点 ③）再 --write 落盘")
         else:
-            total, counts, uncovered, wrong, unfilled, missing, old = cards
+            total, counts, uncovered, wrong, unfilled, missing, old, untagged = cards
             todo = ["%s %d" % (LABEL[k], counts[k]) for k in LABEL if k not in (
                 "fresh", "missing") and counts.get(k)]
             if uncovered:
@@ -304,7 +306,12 @@ def doctor(root, preflight=False, at=None):
                     len(missing), "、".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
             if old:                                         # 加节之前写的老卡：新鲜，只缺后加的节——不拦，与缺卡同类提醒
                 state += "；老骨架 %d 张：缺%s，不拦，改到哪张补哪张" % (old, ADDED)
-            add("warn" if todo or missing or old else "ok", "知识卡片", state)
+            if untagged:                                    # 加 tags 之前盖的戳：新鲜，只缺开头一行标签——同样只提醒
+                state += "；缺标签 %d 张：不拦，改到哪张补哪张" % untagged
+            add("warn" if todo or missing or old or untagged else "ok", "知识卡片", state)
+            behind = index_stale(root)                      # 索引落后于盘上的卡：提醒（体检只在 FAIL 时才非零），--write 一次重写
+            add("warn" if behind else "ok", "卡片索引", "" if not behind else
+                "落后于盘上的卡（卡片手挪、手删、改了开头的标签没跑 --write，或索引被手改）：kw.py cards --write")
     pages, info = openwiki_stale(root)
     if info["exists"]:
         status = info["last"].get("status") or ""      # 值是 null（半截写盘）与没这个键同样当「未知」，不打出字面的 None
@@ -406,7 +413,7 @@ def doctor(root, preflight=False, at=None):
             pass
     add("ok" if wired else "skip", "项目 MCP（codegraph）",
         "" if wired else ".mcp.json 里没有 codegraph：新会话里若看不到 codegraph_explore 再加")
-    findings = check_links(root, ["openwiki", "knowledge"])
+    findings = check_links(root, ["openwiki", "knowledge"], moves=page_moves(root))
     hard = [f for f in findings if f["kind"]
             in ("root-absolute", "missing-target")]
     add("ok" if not hard else "fail", "链接检查",

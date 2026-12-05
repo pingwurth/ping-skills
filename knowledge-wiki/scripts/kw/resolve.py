@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-from .cards import _kebab, check_registry, entry_index, load_registry, more, qualified_ref, resolve_ref, spread, tier_ids
+from .cards import _kebab, by_route, check_registry, entry_index, load_registry, more, page_moves, resolve_ref, stable_ref, spread, tier_ids
 from .evidence import LABEL, inspect, load_evidence
 from .util import CARDS_NAME, ENTRIES_NAME, KW_HOME, entry_groups
 
@@ -35,9 +35,9 @@ def entry_label(entry):
 
 
 def suggest_ref(entry, index):
-    """新登记时建议的写法：带处理函数的入口一律带文件名——以后别处出现同名入口，登记表也不会因此写坏。
-    写法以引擎为准（kw.cards.qualified_ref）：不同目录下还有同名文件时给全路径，仓库根下的文件写成 ./main.rs。"""
-    return qualified_ref(entry, index) if has_handler(entry) else entry["file"]
+    """新登记时建议的写法：带处理函数的入口一律带文件名——以后别处出现同名入口，登记表也不会因此写坏（cards.stable_ref，
+    提议用的也是它）：不同目录下还有同名文件时给全路径，仓库根下的文件写成 ./main.rs。"""
+    return stable_ref(entry, index)
 
 
 def shown(entry, index):
@@ -89,6 +89,8 @@ def resolve(query, features, groups, index, skips):
     if exact:
         return "feature", exact, []
     hits = resolve_ref(q, index)
+    if by_route(q, index):
+        hits = []            # 触发词命中的照旧走下面不分大小写的那一步：连同别处同名入口名一起认，不因为先命中了触发词就丢了归着功能的那一个
     if not hits and "::" in q:                 # 带文件名的写法不分大小写再认一次：上一步刚教人「带上文件名再点」，别因为大小写落空
         hits = [x for k, v in index[1].items() if k.lower() == low for x in v]
     route = False
@@ -128,7 +130,8 @@ def id_hint(label):
 
 def feature_lines(root, evidence, feat):
     """一个功能两行：入口清单；卡的位置与状态。登记表在这个功能上写错了的再带一行（认不出的入口、拼错的档）。"""
-    state, _, _, note = inspect(root, feat["card"], feat["id"], evidence.get(feat["id"]))
+    state, _, _, note = inspect(root, feat["card"], feat["id"], evidence.get(feat["id"]),
+                                moves=page_moves(root))
     names = "、".join(entry_label(e) for _, e in feat["picked"])
     lines = ["%s「%s」｜ 入口 %d 条：%s" % (feat["id"], feat["title"], len(feat["picked"]), names[:200] + ("…" if len(names) > 200 else "")),
              "卡 %s：%s%s" % (feat["card"], LABEL[state], "（%s）" % note if note else "")]

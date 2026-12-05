@@ -22,8 +22,8 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 层 | 在哪 | 谁产出 |
 |---|---|---|
 | 入口索引 | `knowledge/entries/`：每个功能入口所属的类/文件一页，带调用链与证据 | `kw.py entries` + `pages`（零 LLM） |
-| 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图、关联系统接口、中间件与应用场景），每条事实带证据 | agent 按需写（「写卡」一节）；`kw.py cards` 管名单与指纹 |
-| 代码模板 | `knowledge/template/`：每个模块每种角色一份模板（Controller、Service、Mapper……） | `kw.py template`（零 LLM）；说明来自 `NOTES.md` |
+| 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图、关联系统接口、中间件与应用场景），开头带标签，每条事实带证据；卡片索引在 `cards/index.md` | agent 按需写（「写卡」一节）；`kw.py cards` 管名单、标签与指纹 |
+| 代码模板 | `knowledge/template/`：每个模块每种角色一份模板（Controller、Service、Mapper……） | `kw.py template`（零 LLM）；说明来自 `NOTES.md`。第一层其余位置放人工维护的模板（仅人工，LLM 不写不改不删），自动模板只在 `roles/` |
 | 叙事 | `openwiki/`：架构、流程、坑，每条论断带证据指纹 | `openwiki` skill（agent 写） |
 | 人工 | `knowledge/*.md`：人写的实现走查 | 人 |
 
@@ -39,7 +39,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 |---|---|
 | 新仓库、搭知识库、初始化（无参数） | 走「引导流程」，八个确认点逐个停 |
 | 裸参数一个词（不是已存在的目录） | 当作功能 id：`$KW resolve <词>` 认得出就走「写卡」（与 `--card` 同一条路）；是已存在的目录才按 `[path]` 走引导/体检 |
-| `--refresh`、更新 wiki、保鲜 | 走 [references/refresh.md](references/refresh.md) |
+| `--refresh`、更新 wiki、保鲜 | 先跑 `$KW refresh`（空跑）看这一轮的影响，再按 [references/refresh.md](references/refresh.md) 走 |
 | `--doctor`、体检 | 跑 `$KW doctor`，按表逐项说明并提议修法，不动手 |
 | `--map`、地图 | 重建 Graphify 地图并对照叙事页，见 refresh.md |
 | `--card <功能…>`、写卡、补卡、重写某张卡 | 走「写卡（按需）」一节（用户点名哪个功能才写；只说「补卡」不点名，就先列缺卡、过期的卡让用户点） |
@@ -91,10 +91,10 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 |---|---|---|
 | 1 定目标 | `$KW resolve <用户点的功能>…`：对到登记表上的功能，报出卡现在的状态 | 对上好几个功能：列出来让用户点 |
 | 2 登记 | 功能不在登记表里才做：加进 `knowledge/cards.json`，`$KW cards` 确认没有「认不出的入口」 | 范围是你猜的（哪些相邻入口算同一个功能），或拿不准并进已有功能还是新立一项：问用户 |
-| 3 起点 | `$KW cards --brief <id>`：入口表、上游调用点、要读的索引页、落盘路径与开头的 front matter | — |
+| 3 起点 | `$KW cards --brief <id>`：入口表、上游调用点、要读的索引页、落盘路径与开头的 front matter（`tags` 行由你填，brief 列了本仓库已有的标签） | — |
 | 4 写卡 | 照 [templates/card.md](templates/card.md) 探索、写卡。一张自己写；多张每张派一个子 agent（说明在 [references/card-agent-brief.md](references/card-agent-brief.md)） | 仓库里还没有一张卡：写完给用户看样式 |
 | 5 校验 | `$KW cards`：这一张是「待盖戳」、「说明」一列空白；图能解析（见 [references/write-card.md](references/write-card.md)「验图」）；写卡的人报的发现逐条对着代码核过 | — |
-| 6 盖戳 | `$KW cards --write`：记指纹，并在问题清单里给这批卡留「待补」的行 | — |
+| 6 盖戳 | `$KW cards --write`：记指纹，重写卡片索引 `knowledge/cards/index.md`，并在问题清单里给这批卡留「待补」的行 | — |
 | 7 记发现 | 把核过的发现填进 `knowledge/cards/问题清单.md`（没有就写「没有新发现」），`$KW cards` 不再报「问题清单待填」 | — |
 | 8 收尾 | `$KW doctor`；按「不可破的规矩」第 7 条把缺卡原样告诉用户 | — |
 
@@ -103,12 +103,12 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 点名的每种结果怎么办（新鲜的问要不要重写、缺卡/过期/开头不对的直接写）、没点名时怎么办（列缺卡与过期的卡让用户点、不要替用户挑、说「全部」才全写、一批不超过六张、「随便写一张试试」挑单入口功能），见 [references/write-card.md](references/write-card.md) 的「定目标」表与「用户没点名时」——第 1 步本来就要读它。
 
 - 一次点了几个：每个走一遍第 2–5 步，最后一起盖戳、记发现。
-- **会话中断 / 上下文被压缩后恢复**：`$KW cards` 空跑报什么补什么——「待盖戳」的先校验再盖戳，「问题清单待填」的从 `knowledge/cards/子代理回报.md` 取回报核对；回报文件不在就问子 agent（或重写那张卡）。
+- **会话中断 / 上下文被压缩后恢复**：`$KW cards` 空跑报什么补什么——「待盖戳」的先校验再盖戳，「问题清单待填」的从 `knowledge/cards/子代理回报.md` 取回报核对；回报文件不在就问子 agent（或重写那张卡）；报「卡片索引落后」的加 `--write` 重写。
 
 **写卡的规矩**（接上面的「不可破的规矩」）
 
 1. **只写四样**：`knowledge/cards.json`（登记新功能）、卡片、问题清单、`knowledge/cards/子代理回报.md`（子 agent 回报的草稿，填完问题清单就删，不入库）。不提交，用户要提交时只 `git add` 明确路径。
-2. **盖戳由主会话统一做**（盖戳 = `cards --write` 记证据指纹）：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而手改之后重新盖戳，问题清单都会再多留一行待补（`--write` 自己修的行号漂移不算改过，不留行）。
+2. **盖戳由主会话统一做**（盖戳 = `cards --write` 记证据指纹）：写卡的子 agent 不跑 `--write`。没盖戳的卡不会在问题清单里留位，`$KW cards` 退出码 1。校验、验图、核发现、通读都在盖戳之前做完：盖戳之后再改一个字都要重新盖戳，而手改之后重新盖戳，问题清单都会再多留一行待补（`--write` 自己修的行号漂移、自动改指的入口索引页链接不算改过，不留行）。
 3. **发现核过才记**：「没接进」「没调用方」「没实现」这类否定性结论，先到定义处全文搜一遍再写。
 
 定目标每种结果怎么办、登记新功能、派子 agent、重写卡、问题清单的写法与排障，都在 [references/write-card.md](references/write-card.md)。
@@ -117,9 +117,11 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 
 ```
 $KW stack [--write]        认识工作空间：栈、模块、角色；--write 生成 knowledge/wiki.json
-$KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差
+$KW refresh [--write] [--force]   保鲜：先出这一轮入口对登记表与卡片的影响（移除的入口逐条说去哪了）；--write 依次重生成
+                                 entries → pages → template → render → cards，会让登记表多出「认不出」时停下
+$KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差（移除的入口逐条说去哪了）
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
-$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹（--legacy 只给 evidence.json 丢了之后用）
+$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹、卡片索引（--legacy 只给 evidence.json 丢了之后用）
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
 $KW resolve <词>…          把用户点的功能对到登记表上（写卡第 1 步）
 $KW template [--write]     生成代码模板（模块 × 角色各一份）+ README

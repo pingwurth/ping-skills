@@ -23,6 +23,15 @@ LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d+)(?:-L?(\d+))?\)")
 # 不带行号的链接（入口索引页这类）：不是证据，指纹管不到，只查它的页面还在不在
 PAGE_LINK = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
 
+# 同上，连链接文字、锚点一起取：索引页改名之后把链接改指到新页时，文字等于旧页文件名的要一起换，锚点原样带走
+PAGE_LINK_TEXT = re.compile(r"\[([^\]\n]*)\]\(([^)\s#]+)((?:#[^)\s]*)?)\)")
+
+# 卡片「过期」说明里点名入口索引页链接的那一句的开头（对不到新页、要人手改的那种）
+DEAD_NOTE = "入口索引页链接指向的页面已不存在"
+
+# 同一种链接、但旧页对得到新页：cards --write 自己改指，说明里只是提一句（按这个开头认出来给体检报数）
+RELINK_NOTE = "入口索引页链接 %d 处指向已经挪走的页，--write 自动改指"
+
 CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
 
 # 协议开头的样子（https:、mailto:）。带 // 的才是外部地址，见 _external；入口索引页的死链检查也拿它滤外部链接
@@ -49,6 +58,13 @@ OLD_COUNT = 9     # 加节之前的节数：放宽只对盖过戳、正文没动
 OLD_NOTE = "老骨架：缺%s——不拦，改到哪张补哪张；补上后 --write 重新盖戳"
 ADDED = "第 %s 节（%s）" % ("、".join(str(i) for i in range(OLD_COUNT + 1, len(SECTIONS) + 1)), "、".join(SECTIONS[OLD_COUNT:]))
 LEGACY_HINT = "补上缺的节再自检；例外：加后两节之前写的九节老卡、evidence.json 又丢了，才用 cards --write --legacy 盖回戳"
+
+# 标签：卡片开头 front matter 里的 tags 行，卡片索引按它反查。一行写完：`tags: [a, b]`
+TAGS_MIN, TAGS_MAX, TAG_LEN = 2, 5, 30
+TAGS_LINE = re.compile(r"(?m)^tags:[ \t]*(.*?)[ \t]*$")     # 开头里的一行：值在 group 1（text_hash 也按「以 tags: 起头的行」整行抹掉）
+TAG_BAD = re.compile(r"[\[\]|〈〉]")     # 方括号是列表的边界、竖线撑破索引的表格、〈〉是模板与 brief 里的占位符
+TAGS_RULE = "2–5 个主题词写在一行，如 tags: [人事, 导入导出]；每个不超过 30 个字，不带 [ ] | 〈 〉"
+TAG_NOTE = "缺标签：开头的 front matter 没有 tags——不拦，改到哪张补哪张（补法见 write-card.md「补标签」）"
 
 
 def _scan_sections(text, count):
@@ -189,8 +205,14 @@ def range_hash(lines, start, end):
 
 def text_hash(text):
     """卡片正文的指纹。行尾与开头的 BOM 先归一再算：同一个文件在 Windows 上保存、或 git autocrlf 检出不算改过——
-    逐字节算的话换一次平台全部卡翻成「待盖戳」，重盖又翻回去。LF、无 BOM 的卡算出来的哈希不变，不用重盖戳。"""
-    return hashlib.sha256(to_lf(text.lstrip("\ufeff")).encode("utf-8")).hexdigest()
+    逐字节算的话换一次平台全部卡翻成「待盖戳」，重盖又翻回去。LF、无 BOM 的卡算出来的哈希不变，不用重盖戳。
+    开头 front matter 里的 tags 行不算：标签不是事实——改标签、老卡补一行标签都不算改卡（不用重新盖戳、不在问题清单留行）；
+    没有 tags 行的卡算出来的哈希与加标签之前一字不差，存量 evidence.json 不用重盖。"""
+    flat = to_lf(text.lstrip("\ufeff"))
+    m = FRONT_RE.match(flat)
+    if m:      # 只抹开头这一段里的：正文里以 tags: 开头的行（围栏里贴的示例）照旧算。按整行抹：tags 在第一行、最后一行时都不留下多余的换行
+        flat = flat[:m.start(1)] + "\n".join(l for l in m.group(1).split("\n") if not l.startswith("tags:")) + flat[m.end(1):]
+    return hashlib.sha256(flat.encode("utf-8")).hexdigest()
 
 
 def _nlines(lines):
@@ -219,6 +241,65 @@ def front_id(text):
     return c.group(1) if c else ""
 
 
+def front_tags(text):
+    """卡片开头 front matter 里 tags 行的标签 → [标签…]。没写这一行返回 None；写了却取不出（`tags: []`、多行的块列表）返回 []——
+    inspect 与索引靠这个区分「老卡还没有标签」与「写了但写错」。
+    只认一行：`tags: [a, b]`，引号可有可无、中英文逗号都认；不带方括号的 `tags: a, b` 也认——同一个意思的两种写法不该一种是卡、
+    一种不是卡。重复的只留第一个。正文里的 tags: 不算（围栏里贴的骨架示例）。"""
+    m = FRONT_RE.match(text)
+    if not m:
+        return None
+    line = TAGS_LINE.search(to_lf(m.group(1)))
+    if not line:
+        return None
+    value = line.group(1).strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    out = []
+    for part in re.split(r"[,，]", value):
+        part = part.strip().strip("\"'").strip()
+        if part and part not in out:
+            out.append(part)
+    return out
+
+
+def tags_problem(tags):
+    """一组标签的毛病（空串 = 合规）：2–5 个；每个不超过 TAG_LEN 个字，不带方括号、竖线与模板占位符〈〉——
+    占位符单列出来拦：把 brief 里那一行原样照抄的卡，标签全是〈主题词〉（去重之后只剩一个，光报个数看不出为什么）。"""
+    parts = []
+    if not TAGS_MIN <= len(tags) <= TAGS_MAX:
+        parts.append("要 %d–%d 个，现在是 %d 个" % (TAGS_MIN, TAGS_MAX, len(tags)))
+    bad = "、".join("「%s」%s" % (t[:12], "太长" if len(t) > TAG_LEN else "带了方括号、竖线或〈〉")
+                    for t in tags if len(t) > TAG_LEN or TAG_BAD.search(t))
+    if bad:
+        parts.append(bad)
+    return "；".join(parts)
+
+
+def card_index(root):
+    """卡片目录里每张卡的开头 → [(功能 id, 标题, 标签, 仓库相对路径)]，按路径排。卡片索引（cards.index_page）与 brief 的
+    「已有的标签」都从这取。只认开头写着 kind: feature_card 的文件（与 stray_cards 同一个判法）：问题清单、缺卡清单、
+    索引自己、子代理回报都不是卡。孤儿卡、放错位置的卡照列——索引说的是盘上有什么，不看登记表。
+    读不了的卡（不是 UTF-8、没有权限）标签取不出：认得出是卡的只列位置。"""
+    base, rows = Path(root) / CARDS_DIR, []
+    if not base.is_dir():
+        return rows
+    for p in sorted(base.rglob("*.md")):
+        head = read_text(p, cap=READ_CAP)                  # 先按替换符读：不是卡的文件（问题清单这类）不必严格整读
+        m = FRONT_RE.match(head)
+        if not m or front_id(head) is None:
+            continue
+        try:
+            text, strict = read_exact(p), True              # 是卡：标签从严格解码的全文里取
+        except KwError:
+            text, strict = "", False
+        fm = to_lf(m.group(1)) if strict else ""
+        cid, title = re.search(r"(?m)^card:[ \t]*(.*?)[ \t]*$", fm), re.search(r"(?m)^title:[ \t]*(.*?)[ \t]*$", fm)
+        rows.append((cid.group(1) if cid else "", title.group(1) if title else "",
+                     (front_tags(text) or []) if strict else [], p.relative_to(root).as_posix()))
+    return rows
+
+
 def evidence_of(root, text, rel):
     """一张卡当下的证据表：{路径:L起-L止: 内容指纹}。"""
     return {ref_key(r): range_hash(file_lines(root, r[0]), r[1], r[2])
@@ -230,22 +311,52 @@ def wide_refs(refs):
     return [ref_key(r) for r in refs if r[2] - r[1] + 1 > 80]
 
 
-def dead_page_links(text, base, root):
-    """卡片里指向入口索引页、页面却不存在的链接 → [仓库相对路径]。
-    这种链接不带行号，不是证据：索引页改名、合并之后（引擎的规则变了、代码重构了）卡片照样「新鲜」，
-    以前只有体检的链接检查报。围栏里的、指向别处的、外部链接不管。"""
+def page_links(text, base):
+    """卡片里指向入口索引页的链接 → [(链接文字, 链接里写的地址, 仓库相对路径)]。
+    这种链接不带行号，不是证据。围栏里的、指向别处的、外部链接不管。"""
     out, fence = [], 0
     for raw in cr_to_lf(text).split("\n"):
         fence, tog = fence_state(fence, raw)
         if tog or fence:
             continue
-        for m in PAGE_LINK.finditer(raw):
-            if _external(m.group(1)):
+        for m in PAGE_LINK_TEXT.finditer(raw):
+            if _external(m.group(2)):
                 continue                           # 外部地址（判法与 _refs 同一个）：像协议开头、其实落在 knowledge/entries/ 里的照查
-            path = posixpath.normpath(posixpath.join(base, unquote(m.group(1))))
-            if path.startswith(ENTRIES_DIR + "/") and not (Path(root) / path).is_file():
-                out.append(path)
-    return sorted(set(out))
+            path = posixpath.normpath(posixpath.join(base, unquote(m.group(2))))
+            if path.startswith(ENTRIES_DIR + "/"):
+                out.append((m.group(1), m.group(2), path))
+    return out
+
+
+def dead_page_links(text, base, root):
+    """卡片里指向入口索引页、页面却不存在的链接 → [仓库相对路径]。
+    索引页改名、合并之后（引擎的规则变了、代码重构了）卡片的内容没动，证据指纹照样对得上，以前只有体检的链接检查报。"""
+    return sorted(set(path for _, _, path in page_links(text, base) if not (Path(root) / path).is_file()))
+
+
+def relink_pages(text, base, root, moves):
+    """把指向「已经挪走的入口索引页」的链接改指到新页 → (新全文, 改了几处)。
+    moves = {旧页: 新页}（仓库相对路径，entries --write 记在 entries.json 的 page_moves 里）；对不上的、新页也不在盘上的不动。
+    链接文字等于旧页文件名时一起换成新页的（[DeptApi](…/DeptApi.md) → [DeptApiImpl](…/DeptApiImpl.md)），写别的文字的不碰。
+    围栏里的不动；行尾原样保留。"""
+    cr_only = "\r" in text and "\n" not in text
+    out, fence, n = [], 0, 0
+
+    def sub(m):
+        nonlocal n
+        if _external(m.group(2)):
+            return m.group(0)
+        path = posixpath.normpath(posixpath.join(base, unquote(m.group(2))))
+        if path not in moves or not (Path(root) / moves[path]).is_file():
+            return m.group(0)
+        n += 1
+        old, new = path.rsplit("/", 1)[-1][:-3], moves[path].rsplit("/", 1)[-1][:-3]
+        return "[%s](%s%s)" % (new if m.group(1) == old else m.group(1), posixpath.relpath(moves[path], base), m.group(3))
+
+    for raw in (cr_to_lf(text) if cr_only else text).split("\n"):
+        fence, tog = fence_state(fence, raw)
+        out.append(raw if tog or fence else PAGE_LINK_TEXT.sub(sub, raw))
+    return "\n".join(out).replace("\n", "\r") if cr_only else "\n".join(out), n
 
 
 def _bad_note(ref):
@@ -258,17 +369,20 @@ def _bad_note(ref):
     return "%s 指向的行段已不存在" % ref_key(ref)
 
 
-def inspect(root, rel, fid, record, legacy=False):
+def inspect(root, rel, fid, record, legacy=False, moves=None):
     """一张卡的现状 → (状态, 证据表, 漂移, 说明)。
 
     legacy（cards --write --legacy）：evidence.json 丢了之后的恢复——九节的老卡证明不了自己盖过戳，用户显式要求按老骨架对待。
+    moves（entries.json 的 page_moves）：只影响说明的措辞——入口索引页链接指空、旧页又对得到新页的，说明里说 --write 会自动改指。
 
     状态：missing 缺卡 / invalid 开头不对 / unstamped 待盖戳（新写的，或盖戳之后又被改过）/
     stale 过期 / fresh 新鲜。漂移 = [(证据, 新起始行)]：原文还在，只是上方增删了行。
     证据表 = 这张卡当下的指纹（键照卡片里现有的引用，与 evidence_of 同一个）；盖不了戳的卡给空的，--write 靠「空」知道这张不盖。
     待盖戳的卡如果引得太宽，说明里点名，写卡的 agent 自检时就能看到；老骨架的新鲜卡（盖过戳、没动过、缺后加的节）
     说明里提醒，不拦。``` 围栏没闭合的卡也算开头不对：围栏延伸到文件尾，后面的证据都当围栏里的、没人核对。
-    读不了的卡（不是 UTF-8、没有权限）同理，说明里是读不了的原因。"""
+    读不了的卡（不是 UTF-8、没有权限）同理，说明里是读不了的原因。
+    标签：写了 tags 行就得写对（盖过戳的老卡手补的这一行同样核）；新写的卡必须有——盖了戳才想起来就只剩提醒了；
+    盖过戳、没有 tags 的老卡与老骨架同类，新鲜、说明里提醒、不拦。"""
     path = Path(root) / rel
     if not path.is_file():
         return "missing", {}, [], ""
@@ -292,12 +406,24 @@ def inspect(root, rel, fid, record, legacy=False):
     scan = _scan_sections(text, OLD_COUNT if stamped or legacy else len(SECTIONS))
     if scan:
         return "invalid", {}, [], _sections_note(scan)
+    tags = front_tags(text)
+    problem = tags is not None and tags_problem(tags)
+    if problem:                                      # 写了就得写对：不拦的只是「还没有标签」
+        return "invalid", {}, [], "开头的 tags 不对（%s）：%s" % (problem, TAGS_RULE)
+    if tags is None and not stamped and not legacy:
+        # 新写的卡必须带标签：索引按标签反查，盖了戳才想起来就只剩「缺标签」的提醒了。
+        # --legacy 不要求：那是 evidence.json 丢了之后的恢复，加标签之前的老卡才盖得回去
+        return "invalid", {}, [], "开头的 front matter 缺 tags：%s" % TAGS_RULE
     bad = [r for r in refs if "\\" in r[0] or _outside(r[0]) or not (Path(root) / r[0]).is_file()      # 反斜杠路径哪个平台都算坏链（见 _bad_note）
            or not 1 <= r[1] <= r[2] <= _nlines(file_lines(root, r[0]))]
     dead = dead_page_links(text, posixpath.dirname(rel), root)
+    # 入口索引页链接指空、旧页又对得到新页的（moves = entries.json 的 page_moves）：cards --write 自己改指，不算卡有毛病——
+    # 状态照证据指纹算（新鲜的就还是新鲜，行号漂移照常修，--write 改完链接重记指纹）；盖过戳没动过的老骨架卡也因此不用为了
+    # 改链接去补第 10、11 节。对不到新页的才是「过期」，要人手改
+    heal = bool(dead) and bool(moves) and all(p in moves and (Path(root) / moves[p]).is_file() for p in dead)
     # 有毛病的卡证据表给空的：--write 靠它知道这张不盖——盖了，假指纹进了 evidence.json，下一遍就成了「过期」，坏链卡永远是「新鲜」。
     # 所以指纹只给没毛病的卡算：被判非法的引用不读（越出仓库的见了就是拿卡片探仓库外，见 _outside）
-    current = {} if bad or dead else evidence_of(root, text, rel)
+    current = {} if bad or (dead and not heal) else evidence_of(root, text, rel)
     if not stamped:
         # 没盖过戳的卡说「过期」会让人看不懂（它没有可「过」的指纹）：还是「待盖戳」，链接的毛病写进说明
         wide = wide_refs(refs)
@@ -305,13 +431,13 @@ def inspect(root, rel, fid, record, legacy=False):
         if bad:
             note = "；".join(x for x in (note, "证据链接先要能解析：%s" % _bad_note(bad[0])) if x)
         if dead:
-            note = "；".join(x for x in (note, "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
+            note = "；".join(x for x in (note, RELINK_NOTE % len(dead) if heal else
+                                         "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
         return "unstamped", current, [], note
     if bad:
         return "stale", {}, [], _bad_note(bad[0])
-    if dead:                    # 内容未必过期：索引页挪走了而已，把链接改指到现在的页面再盖戳，不用整卡重写
-        return "stale", {}, [], ("入口索引页链接指向的页面已不存在：%s——索引页改名或合并了，把链接改指到现在的页面，再重新盖戳"
-                                 % dead[0])
+    if dead and not heal:         # 内容未必过期：索引页挪走了而已，把链接改指到现在的页面再盖戳，不用整卡重写
+        return "stale", {}, [], "%s：%s——索引页改名或合并了，把链接改指到现在的页面，再重新盖戳" % (DEAD_NOTE, dead[0])
     want = record.get("evidence") or {}
     drift = []
     for r in refs:
@@ -337,7 +463,8 @@ def inspect(root, rel, fid, record, legacy=False):
     missing = "、".join("第 %d 节 %s" % (i, name) for i, name, late in lack if not late)
     after = _misplaced(lack)             # 两节都在、只是排到了第 9 节前面的，说「缺」就不对了
     return "fresh", current, drift, "；".join(x for x in (
-        OLD_NOTE % missing if missing else "", "%s——挪回模板的顺序，再重新盖戳" % "、".join(after) if after else "") if x)
+        OLD_NOTE % missing if missing else "", "%s——挪回模板的顺序，再重新盖戳" % "、".join(after) if after else "",
+        TAG_NOTE if tags is None else "", RELINK_NOTE % len(dead) if dead else "") if x)
 
 
 def _template_label(lm, ref):

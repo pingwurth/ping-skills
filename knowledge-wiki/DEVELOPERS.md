@@ -12,9 +12,11 @@
 | **CodeGraph 索引只读** | 以 `mode=ro` 打开；表结构不符抛 `IndexUnavailable`，路由类入口降级到兜底正则 |
 | **默认只看不写** | 所有子命令要 `--write` 才落盘；产物只写 `knowledge/` 与接线文件 |
 | **路径不越界** | 写盘前校验目标落在该落的地方：索引页只在 `knowledge/entries/` 之下、卡片只在 `knowledge/cards/` 之下、模板只在 `knowledge/template/` 之下；目标与基准都按解析后的路径比（`knowledge/` 是符号链接的仓库也写得进去） |
+| **第一层是人工的** | `knowledge/template/` 第一层除 `README.md`、`manifest.json`、`NOTES.md`、`roles` 四个保留名之外全是人工维护的模板：`template --write` 在第一层只写 `README.md` 与 `manifest.json`，自动生成的模板只在 `roles/` 之下，删除、空目录清理、「不在清单里」的点名都只看 `roles/` |
 | **要写回去的文件原样读** | 接线文件（`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`Makefile`）、卡片、问题清单用 `util.read_exact` 读：行尾不翻译、UTF-8 严格解码。`util.read_text` 是给只读场景的，拿它的结果写回去会改坏别人的文件 |
 | **补注只读生效区** | 草稿区的内容不进模板，这是"LLM 写的东西必须经人审"的落点 |
 | **模块单向依赖** | `util` 不依赖任何兄弟模块；对 CodeGraph 库表的依赖只在 `codegraph`；只有 `cli` 知道全部命令 |
+| **改入口识别规则要对拍** | 改了 `entries` 怎么认入口，在真实仓库上空跑 `kw.py refresh`（或 `entries`）：移除的入口每条都要说得清（「规则不再认」的是不是有意的要有人认），新旧引擎的扫描结果逐条比；真实仓库里见过的形态（父接口上的映射、契约的 default 方法、仓库外的监听接口）在自检里有固定的手写夹具 |
 
 ## 2. 代码地图
 
@@ -27,11 +29,11 @@ scripts/
     ├── scan       词法（整个包只有这一套）、括号匹配与函数体定位、声明块、注解与说明文本、索引节点的行范围   ← util
     ├── routes     前端路由表：记号流、对象字面量路由表、导入串解析、pages.json             ← scan、util
     ├── stacks     登记表、栈与模块识别、配置、各生成器共用的 open_context         ← codegraph、roles、util
-    ├── entries    扫描功能入口、归成入口组、与上次做差、cmd_entries              ← codegraph、routes、scan、stacks、util
+    ├── entries    扫描功能入口、归成入口组、与上次做差（移除的入口去哪了、页迁移）、cmd_entries、refresh 的影响预演     ← codegraph、roles、routes、scan、stacks、util
     ├── pages      入口索引页（knowledge/entries/）、OpenAPI 与 proto 索引、cmd_pages                    ← entries、scan、stacks、util
-    ├── evidence   卡片证据的解析与指纹：过没过期、行号漂移                                              ← util
-    ├── brief      卡片的起点材料：入口表、上游调用点、要读的索引页                                        ← entries、pages、scan、util
-    ├── cards      功能登记表（knowledge/cards.json）、状态表、cmd_cards                                  ← brief、entries、evidence、findings、scan、stacks、util
+    ├── evidence   卡片证据的解析与指纹：过没过期、行号漂移；开头的标签；卡片索引的原料（card_index）              ← util
+    ├── brief      卡片的起点材料：入口表、上游调用点、要读的索引页、本仓库已有的标签                              ← entries、evidence、pages、scan、util
+    ├── cards      功能登记表（knowledge/cards.json）、状态表、卡片索引（knowledge/cards/index.md）、cmd_cards      ← brief、entries、evidence、findings、scan、stacks、util
     ├── resolve    定目标：把用户点的功能对到登记表上，cmd_resolve                                        ← cards、evidence、util
     ├── findings   问题清单（knowledge/cards/问题清单.md）：盖戳时留「待补」位、报出没填的卡                  ← util
     ├── skeleton   声明登记：挑 top 3、换成占位符、补注解析                              ← roles、scan、util
@@ -51,7 +53,9 @@ scripts/
 
 ### 2.1 子命令的执行顺序与交接物
 
-十个子命令不是流水线里先后执行的脚本：每次 `kw.py → cli.main → 某一个 cmd_*`，跑完进程就退出。子命令之间没有函数调用，全靠盘上的文件交接——上游的产物就是下游的输入。顺序由 SKILL.md 规定，代码里靠「缺上游就退出 3」钉死：没有 `wiki.json`，entries / pages / cards / template / render 都进不去；没有 `entries.json` 或索引，pages / cards / template 进不去。阶段号对应 SKILL.md「引导流程」的表；`==>` 是落盘的交接物，`读：` 只列这一步特有的输入（索引与源码各步都读）。
+十个子命令不是流水线里先后执行的脚本（`refresh` 是唯一的例外，见下一段）：每次 `kw.py → cli.main → 某一个 cmd_*`，跑完进程就退出。子命令之间没有函数调用，全靠盘上的文件交接——上游的产物就是下游的输入。顺序由 SKILL.md 规定，代码里靠「缺上游就退出 3」钉死：没有 `wiki.json`，entries / pages / cards / template / render 都进不去；没有 `entries.json` 或索引，pages / cards / template 进不去。阶段号对应 SKILL.md「引导流程」的表；`==>` 是落盘的交接物，`读：` 只列这一步特有的输入（索引与源码各步都读）。
+
+**`refresh` 是唯一按顺序起别的子命令的。** 保鲜的确定性部分收成一条命令：空跑先用 `entries.index_entries`（扫一遍、与上次比、算页迁移与移除的解释）和 `cards.registry_impact` 把这一轮对登记表与卡片的影响算给人看——登记表会写错几处（括号里是按盘上那份索引算的「现在」）、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 `--write` 能自动改指）、哪几张已有卡的功能换了落盘位置；`--write` 才依次起五个 `kw.py` 子进程（`entries → pages → template → render → cards`，每个仍是独立进程、靠盘上的文件交接，`PYTHONIOENCODING=utf-8` 保证输出解得开），每步只留汇总行，那一步非零就把它整段印出来。会让登记表多出「认不出 / 有歧义」的写法时 `--write` 停下、一个文件不写（退出码 1）：先照预演改 `cards.json`、空跑核对，确认要带着错误重生成才加 `--force`——体检那句「重跑 entries --write」以前等于把人直接带进体检变红。没有登记表时 `refresh` 不替人建（默认提议只适合入口组个位数的小仓库），也不跑 `cards`。（`cli.py`）
 
 ```
  0  doctor --preflight     只查工具与仓库根
@@ -64,7 +68,7 @@ scripts/
  |                         读：wiki.json；与上次的 entries.json 做差；没索引时退到兜底正则
  3  pages --write         ==> knowledge/entries/**/*.md
  |                         读：entries.json、OpenAPI / proto 文件
- 4  cards --write         ==> knowledge/cards.json、knowledge/cards/缺卡清单.md
+ 4  cards --write         ==> knowledge/cards.json、knowledge/cards/缺卡清单.md、knowledge/cards/index.md
  |                         读：entries.json；只在还没有登记表时走这一步（落默认提议）
  5  template --write      ==> knowledge/template/roles/**.tmpl、README.md、manifest.json、NOTES.md
  |                         读：wiki.json、entries.json（按入口种类认角色）、NOTES.md 生效区
@@ -77,7 +81,7 @@ scripts/
  9  doctor / stale / cards 空跑：演练「以后怎么保鲜」
 ```
 
-保鲜（`--refresh`）是阶段 2–6 的 `--write` 再跑一遍：`doctor → entries → pages → cards → template → render → stale`（有过期页才唤起 openwiki）`→ doctor`。内容没变的文件不重写。
+保鲜（`--refresh`）是阶段 2–6 的 `--write` 再跑一遍，收成了一条命令 `refresh`（空跑先出影响预演，`--write` 依次 `entries → pages → template → render → cards`，每步一个子进程；前后照旧 `doctor`、`stale`、`doctor`）。原来的逐条写法：`doctor → entries → pages → cards → template → render → stale`（有过期页才唤起 openwiki）`→ doctor`。内容没变的文件不重写。
 
 ### 2.2 写卡：按需，LLM 在环里
 
@@ -87,31 +91,33 @@ scripts/
 
    resolve         读 cards.json + entries.json + evidence.json + wiki.json（档的 id） ->  对到哪个功能、卡现在什么状态
                    （不开索引、不列仓库文件）
-   cards --brief   读 entries.json + 索引 + 源码                                      ->  输出 brief，零 token
-   agent           读 brief 指向的入口索引页，探索代码                                ->  写 knowledge/cards/…/<id>.md
+   cards --brief   读 entries.json + 索引 + 源码 + 盘上的卡片（已有的标签）                  ->  输出 brief，零 token
+   agent           读 brief 指向的入口索引页，探索代码                                ->  写 knowledge/cards/…/<id>.md（开头带 tags）
    cards --write   读 卡片 + evidence.json + 问题清单.md                              ->  写 evidence.json、改卡片里漂移的行号、
-                                                                                          问题清单留「待补」行、重写缺卡清单.md
+                                                                                          问题清单留「待补」行、重写缺卡清单.md 与卡片索引 index.md
 
  卡的状态：缺卡 →（写卡）→ 待盖戳 →（--write）→ 新鲜 →（被引用的行段内容变了）→ 过期 →（重写）→ 待盖戳 …
-           只是行号漂移：--write 自动改回；盖戳后又动了卡片：退回待盖戳；开头 / 各节 / 证据链接不对：开头不对
+           只是行号漂移：--write 自动改回；盖戳后又动了卡片：退回待盖戳；开头 / 各节 / 标签 / 证据链接不对：开头不对
            加节之前盖过戳、没再动过的老骨架卡：仍新鲜，说明里提醒（不拦）
+           加 tags 之前盖的戳：同样新鲜、提醒「缺标签」；只改开头的 tags 行不算动过卡片（标签不进指纹）
 ```
 
 ### 2.3 一次调用里模块怎么被调到
 
 ```
 stack     repo_files → stacks.load_registry(技能的 stacks/*.json) → detect_stacks → detect_modules → roles.assign_roles(只数命中) → 写
-entries   open_context → entries.scan_entries(codegraph.Graph、routes.route_table、scan.*) → apply_register_prefixes → diff_entries → 写
+entries   open_context → entries.index_entries（scan_entries(codegraph.Graph、routes.route_table、scan.*) → apply_register_prefixes → read_index
+          → moved_pages / chain_moves / explain_gone → diff_entries）→ 写
 pages     open_context → openapi_index / proto_rpc_index → pages.build_page(graph.closure…) → 逐页写、删过期页
 cards     open_context → cards.load_registry(cards.json) → 没有登记表：propose（默认提议 / --by 草案）
-          有：check_registry → [--brief: brief.brief] 或 evidence.inspect × N
-          → --write：evidence.apply_drift → findings.open_section → write_missing
+          有：check_registry → [--brief: brief.brief，读 evidence.card_index 列已有的标签] 或 evidence.inspect × N（带 cards.page_moves）→ index_stale → registry_impact（refresh 的影响预演）
+          → --write：evidence.relink_pages（指向已挪走索引页的链接改指）→ evidence.apply_drift → findings.open_section → write_missing → write_index
 template  open_context → roles.assign_roles(入口种类取自 entries.json) → pick_representative
           → skeleton.file_decls / role_decls（top 3 + 占位符）→ roles.role_facts → 写
 render    repo_files + load_config → plan_render（拿技能的 templates/*.md 填空）→ 写
 resolve   cards.load_registry → entry_groups → check_registry → evidence.load_evidence → report
 stale     openwiki_stale（比对 .claims 指纹）→ changed_since（git diff）
-doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary → openwiki_stale → plan_render（只比对）→ check_links
+doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary + cards.index_stale → openwiki_stale → plan_render（只比对）→ check_links
 ```
 
 `open_context` 是 entries / pages / cards / template 共用的开场：`repo_files（git ls-files）→ load_config（wiki.json）→ stacks.load_registry（按 wiki.json 的 stacks 过滤）→ codegraph.open_graph`（只读打开索引，打不开给 `None`）。
@@ -192,7 +198,11 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **靠实现接口进来的回调按覆写认。** 监听器、任务类、Coap 资源的方法上没有注解、名字与父类相同：`source: "override"` 的入口种类限定 `file_glob`（`*Listener.java`、`*Job.java`…），沿祖先链（常隔着中间那个抽象基类）找祖先的**抽象**成员（抽象方法、接口里没给实现的方法），子类里覆写了它们的方法才算入口；挂着路由注解的方法不算（那是 http_route）。只认抽象成员是 0.3.4 收的口：从前「与祖先成员同名」就算，芋道 IoT 的轮询调度器继承一个抽象基类、基类里只有 `pollPoint` 是抽象的，覆写基类具体方法的三个模板步骤全成了「事件监听器」。抽象与否索引给不出（签名不带修饰词），`_abstract_member` 读声明原文——从节点起点（第一个注解所在行）到方法体的 `{` 或收尾的 `;`；读不了原文按「是」算，宁可多认。`Graph.members` 同时只返回类自己的成员：嵌套类的成员按行范围落在外层类里，从前被当成外层类的成员，嵌套类里同名的 getter 也跟着成了入口。（`entries.py`、`codegraph.py`、`stacks/java-spring.json`）
 
-**Feign 契约不是服务端路由。** 带 `@FeignClient` 的接口（`-api` 模块里的 `XxxApi`）方法上的映射注解不是服务端路由：`source: "feign"` 把入口记在实现类（`@RestController` 的那个）的同名方法上，触发词用接口注解里的路径——常量一层层解（同一文件的 `PREFIX = ApiConstants.PREFIX + "/dept"` → `/rpc-api/system/dept/get`，`*Constants.java` 里的 `A.B` 按这个文件的 import 认是哪一份同名常量类）。FallbackFactory 这些也 implements 契约，但它们不是服务端，认 `@RestController`/`@Controller`。方法上的注解靠 `scan.annot_block` 回收：只有注解的行即使以 `{` 结尾（`@Parameters({ … })` 这类数组式注解，芋道契约接口里常见）也不是边界——当成边界的话，上面的映射注解被挡在外面，触发词解不出来，实现类上少 39 个入口；注解和声明同一行的成员是边界（不然它的映射会算到下一个方法头上）。（`entries.py`、`scan.py`）
+**Feign 契约不是服务端路由。** 带 `@FeignClient` 的接口（`-api` 模块里的 `XxxApi`）方法上的映射注解不是服务端路由：`source: "feign"` 把入口记在实现类（`@RestController` 的那个）的同名方法上，触发词用接口注解里的路径——常量一层层解（同一文件的 `PREFIX = ApiConstants.PREFIX + "/dept"` → `/rpc-api/system/dept/get`，`*Constants.java` 里的 `A.B` 按这个文件的 import 认是哪一份同名常量类）。FallbackFactory 这些也 implements 契约，但它们不是服务端，认 `@RestController`/`@Controller`。映射也常写在契约的父接口上（芋道的 `XxxApi extends XxxCommonApi`，后者在公共包里）：实现类的同名方法从祖先拿触发词，祖先一路往上找（防成环）、近的声明优先。契约里带映射、实现类又没覆写的 default 方法由契约自己应答（Spring MVC 找处理方法时连接口方法一起找；没起服务实测）：入口挂在声明它的接口节点上——页面是那个接口的，不在实现类上；每个契约只记一次（按成员节点去重，两个服务端实现类也只出一条），实现类覆写了的就只落实现类。不带斜杠的字面量（`@GetMapping("select")`）补成 `/select`。原来只认直接父接口的成员：芋道 `PermissionApiImpl` / `DictDataApiImpl` / `OperateLogApiImpl` 从 `*CommonApi` 继承的 5 个端点、`AdminUserApi` 的两个 default 方法（`select`、`select-list`）都不在索引里。方法上的注解靠 `scan.annot_block` 回收：只有注解的行即使以 `{` 结尾（`@Parameters({ … })` 这类数组式注解，芋道契约接口里常见）也不是边界——当成边界的话，上面的映射注解被挡在外面，触发词解不出来，实现类上少 39 个入口；注解和声明同一行的成员是边界（不然它的映射会算到下一个方法头上）。（`entries.py`、`scan.py`）
+
+**仓库外的祖先也认。** `source: "override"` 的祖先链来自索引的 `extends` 边，边的目标不在索引里就被丢了：`implements ExecutionListener`（Flowable 的监听接口，类在依赖里）的类连边都没有。所以带 `external_members` 的规则把全部类节点过一遍，`_outer_listeners` 看声明原文（`roles.type_decls` 的 `supers`）里 extends / implements 了哪些仓库外的祖先、成员由登记表点名（`stacks/java-spring.json` 的 Flowable 三种），覆写了这些回调的出 `event_listener`——以前这类文件只能靠 `wiki.json` 的 `extra_entries` 手工登记整文件。点名的成员都是回调，不区分抽象与具体（`AbstractFlowableEngineEventListener` 的钩子是空实现）；没点名的成员（辅助方法）不算。形状在 `stacks._norm_members` 里核：成员写成单个字符串也认。（`entries.py`、`stacks.py`）
+
+**移除的入口每条要有解释。** `entries.index_entries`（`cmd_entries` 与 `refresh` 共用）除了差值还算 `explain_gone`：上次有、这一轮没有的入口分三类——还在（处理函数或路由没变，换了文件、类、页）、源码里还在只是规则不再认它（索引里这个处理函数还在，或老位置上下还有映射注解）、源码里没了。空跑与 `--write` 都印前 25 条，`--json` 的 `gone` 是全量。改入口识别规则的验收见硬约束表。（`entries.py`）
 
 **接口说明认注解。** 芋道这类仓库不在源码里写 Javadoc，说明全在 `@Operation(summary = "…")` / `@ApiOperation(value = "…")` 上：`node_doc` 在注释与 docstring 都没有时取注解里的那段；`@Tag(name = "…")` 写成索引页页头的「接口分组」；`annot_text` 取注解原文带参数（`@Scheduled(cron = "0 0 * * * ?")` 的时间表达式是定时入口最要紧的信息，太长的——启动类的包扫描——只留注解名）。注解原文按括号配平切到这一条为止：参数折行的并成一行，同一行上有几个注解时只取要的那个，字符串里的 `//` 不是注释，行尾注释去掉；`summary` / `name` 写在哪个位置都认，第一个位置参数也算，转义的引号还原。（`scan.py`、`entries.py`、`pages.py`）
 
@@ -221,7 +231,9 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **入口种类记在处理函数所在的文件上。** 角色的一种认法是「这个文件有哪种入口」（`entry_kind`）。页面路由声明在路由表里、处理函数是页面组件：记到路由表上，路由表文件就成了「页面」，页面组件反倒没有任何入口种类——路由挂上的 `.vue` / `.tsx` 页面全部落进「没归角色」。所以 `build_template` 把每条入口的种类与触发词记到 `handler_id` 所在的文件上，没有处理函数的才记在入口文件上。（`template.py`）
 
-**旧清单要在写新清单之前读，删除要排在写盘之前。** `template --write` 靠上一份 `manifest.json` 找出不再产出的文件；写在读之前，读到的就是新清单，过期产物永远删不掉（原来就是这样，自检没盖到）。删除只限 `knowledge/template/` 之内、且不是 `NOTES.md` 的文件。清单是过期产物的唯一记录：先写新清单再删，中间一断（Ctrl-C、写盘失败）旧清单已经没了，过期产物永久留在盘上。清单读不了、被手改坏时当作没有（重生成不能反过来被它拦住），代价是那批产物对不了账、也不会被自动清——所以盘上不在清单里的模板每次都点名。删除与写盘的 `OSError` 转成 `KwError`：`cli` 只捕它，不转的话产物全部写完之后裸栈崩、汇总行不出，看着像写失败了。越界守卫两边都按解析后的路径比：只解析目标、不解析基准的话，`knowledge/` 是符号链接的仓库一条模板都写不出来（`pages` / `cards` 早就两边都解析）。（`template.py`）
+**旧清单要在写新清单之前读，删除要排在写盘之前。** `template --write` 靠上一份 `manifest.json` 找出不再产出的文件；写在读之前，读到的就是新清单，过期产物永远删不掉（原来就是这样，自检没盖到）。删除只限 `knowledge/template/roles/` 之内（第一层是人工的，见下一段；`NOTES.md` 不在里面，不必再特判）。清单是过期产物的唯一记录：先写新清单再删，中间一断（Ctrl-C、写盘失败）旧清单已经没了，过期产物永久留在盘上。清单读不了、被手改坏时当作没有（重生成不能反过来被它拦住），代价是那批产物对不了账、也不会被自动清——所以盘上不在清单里的模板每次都点名，只扫 `roles/`。删除与写盘的 `OSError` 转成 `KwError`：`cli` 只捕它，不转的话产物全部写完之后裸栈崩、汇总行不出，看着像写失败了。越界守卫两边都按解析后的路径比：只解析目标、不解析基准的话，`knowledge/` 是符号链接的仓库一条模板都写不出来（`pages` / `cards` 早就两边都解析）。（`template.py`）
+
+**第一层是人工的。** `knowledge/template/` 第一层除四个保留名（`README.md`、`manifest.json`、`NOTES.md`、`roles`）之外全是**人工维护的模板**（仅人工：人写、人改，LLM / agent 不动），子目录同样算。`template --write` 在第一层只写 `README.md` 与 `manifest.json`：自动生成的模板只在 `roles/` 之下（自检锁住「`.tmpl` 产物都以 `roles/` 开头」）；删除与空目录清理只在 `roles/` 之内，旧清单被手改、列了第一层的文件也不删；「不在清单里」只扫 `roles/`——原来整目录 `rglob`，人工放的 `.tmpl` 会被报成「确认是旧产物就手动删」。`manual_templates` 把第一层的人工模板列进 README（路径、语言、字节数；保留名与点开头的文件不算，语言去掉 `.tmpl` 再认），汇总句带份数；目录列不了（权限）回 `None`，README 与汇总句照实说。它自己递归 `iterdir` 而不用 `rglob`：pathlib 的 glob 把 `PermissionError` 吞掉，列不了就成了「还没有」。规则本身写在 `template_readme` 的「目录规则」一节——README 每次重跑覆盖，规则只在这一处。代价：0.3.0 之前旧格式目录（`infra/`、`entries/`）不再自动清、也不点名。（`template.py`）
 
 **补注有两种键。** `### 模块::角色` 渲染在模板文件头；`### 路径::符号` 只对代表文件里**登记进了模板**的声明生效，渲染在该声明上方并标明键（写类名则对该类里的声明生效）。没登记的——代表文件里的、同类其它文件上的——附在模板末尾，一条不丢；这两种之外的才报「对不上符号」。只有标题、没有正文的键不登记：算「有」的话统计说有、TODO 说没有，模板头还让人去写一个已经写了的键。四个数勾稽——角色级 + 符号级 + 对不上符号 = 生效区里有正文的键数（符号级只数用上了的）。record / object 的节点由 `roles.record_decls` 造、带着文件路径——不带的话键成了「::名字」，写在 record 上的补注永远挂不上，还会被当成「没登记进模板」。结构只有两种，都不要求前面空行——人改 `NOTES.md` 时漏个空行是常事，节头被并进正文的话草稿区的补注就进了生效区：引擎自己的节头（`## 生效区` / `## 草稿区`）、带 `::` 的条目头（`### 路径::符号`、`### 模块::角色`）。别的 `#` 开头的行一律是正文（粘进来的标题也是）；不带 `::` 的 `###` 标题、别的二级标题只在空行（或紧跟标题）之后才算结构；紧跟正文的别的二级标题往后再看一行——下一个非空行是带 `::` 的条目头、别的二级节头或文件尾，它就是漏了空行的节头（归档的补注不能就这样进生效区），后面是别的正文就是粘进来的标题。（`template.py`、`skeleton.parse_notes`）
 
@@ -268,6 +280,8 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **定目标先认准的、再认模糊的。** `kw.py resolve <词>` 依次认功能 id → 入口（名字、`文件名::入口名`、文件路径、HTTP 路由）→ 标题或 id 里的词 → 入口里的词。带文件名的写法不分大小写也认：上一步刚教人「带上文件名再点」，不能因为大小写落空成「都没找到」、让人去重扫入口。HTTP 路由不进登记表的字典（兜底正则扫出来的入口没有处理函数名），所以触发词、入口名、带类名的入口名正好等于这个词的再认一次（不分大小写），只报那一条，不带上同一个处理函数的别的路由；触发词与别处的入口名同时命中的两个都要（`deploy` 不吞掉归着功能的 `Deploy`）。同名入口散在多个文件报歧义、让人带文件名再点；触发词正好是这个的除外——一条路由、一个注解在几个文件里各登记一次是常态，不是名字有歧义：有功能认领、或全在 `skip` 里，照常列出每一条的归宿，都没归功能才报歧义（不然起手把几个文件的入口并成一个功能），这时说「同一个触发词在几个文件里各登记了一条」、不说「同名入口」；歧义分支给的写法与起手同一套，登记表认不出（路径里带 `::`）的不列。入口显示成「还没归功能」而登记表里有冲着它来的写法（认不出的、同名散在多个文件的）时，先说「登记表写错了，先改它再重新点」，不给再登记一个功能的起手——这条入口可能本来就要归在其中一个功能里，照起手再登记一个就重了。冲没冲着它来（`_aimed`）：认得出的写法只按它对到的入口判——有歧义的写法对得到的是别的入口，不能因为名字像就算到这条头上；认不出的对不到入口，按写法本身判：带文件名的（`Foo.java::bar`）名字要像、文件也要对得上（不然别的类里同名的方法也算进来），裸入口名只比名字像不像（`difflib`，阈值 0.8，`read_asst` ↔ `read_asset`），文件路径要整个对得上；报的时候点名是哪条入口。不相干的错误不在这里报（`cards`、体检照报），不然登记表里一处陈旧的写法就把所有新入口的起手都挡了；`skip` 里的写法有歧义时同样不算盖住了谁（与 `check_registry` 同口径），几条写法盖住同一条入口时理由按写法的字母序取第一条、不看登记表里键的先后。退出码 0 = 每个词都只对一个功能，对上的入口也都归了功能（在不立卡的 `skip` 里也算），1 = 有要用户点的（对上好几个、入口没归功能、没找到），2 = 没给词（空词不算给了词，不报成「没找到」）。新登记的建议写法一律带文件名（`qualified_ref`）：以后别处出现同名入口，登记表也不会因此写坏；起手只收没归功能的入口（`skip` 里的另起一句提醒），登记表认不出的写法（路径里带 `::`）不给人抄；功能 id 的起手与 `cards` 的提议同一个折法（`_kebab`），仓库根下的文件一样剥扩展名（`main.rs` → `main`）。对上的功能至多列 12 个（每个都要读一次卡文件），功能 id 重复时带一行「登记表写错了」。入口索引、登记表、配置读不了的都抛 `KwError`，由 `cli` 打成一句话、退出码 3。（`resolve.py`）
 
+**登记表可以按路由引用入口；提议的写法一律带文件名。** `entry_index` 多了第四本字典（触发词），`resolve_ref` 对不带 `::` 的写法依次认入口名、文件路径、触发词——登记表里写 `GET /rpc-api/system/dept/get` 就能引用一条 HTTP 路由（照入口索引页里的写法，区分大小写）：端点换了个类来应答时路由不变，登记表不用跟着改。同一条路由在几个文件里各登记了一次的算有歧义，话术说「路由在几个文件里各登记了一次」。`resolve` 里靠触发词命中的查询不走这本字典（`by_route` 认出来就清空，照旧走不分大小写那一步）：不然「触发词与别处入口名只差大小写」的那种会丢掉归着功能的那一个。提议（`propose_registry` / `propose_by`）与 `resolve` 的起手统一用 `stable_ref`：带处理函数的一律带文件名，不再因为是唯一同名就写裸名。已有的登记表不用迁移（裸名照旧认）。（`cards.py`、`resolve.py`）
+
 **上游调用点靠名字。** brief 把入口名当整词在别的代码文件里找（`invoke("命令名")`、路由路径字面量），再沿 `calls` 边往上找调用方。入口名是常见词时会很吵，所以只是线索，不是结论。路由串到前端文件里搜有三条规矩：① 带占位符的路由（`/user/{id}`、`/user/:id`、`${…}`）搜不到整条，只搜第一个占位符前的静态前缀；右边界 `(?![\w/-])`（防 `/update` 吞掉 `/update-password`）只给不以 `/` 结尾的前缀——前缀以 `/` 结尾时后面跟的就是具体编号，加边界的话 `/user/5` 永远搜不到。② 前缀至少要有一段完整的路径：占位符在第一段的路由（`/{module}/list`）前缀只剩 `/`，搜它等于搜所有斜杠，不搜，brief 如实说「没搜」而不是「前端文件里没有出现」。③ 几条路由共用一个静态前缀时（`/user/{id}` 与 `/user/{id}/roles`）命中行再按整条路由对一遍（占位符处是一段不含斜杠、引号的串，行里的 `${id}` 当一段具体路径），对得上的只归匹配最长的那条；拼接串（`'/user/' + id`）哪条都对不上，几条都列，brief 点明分不清。沿调用边找到的调用方按 (文件, 所在函数) 去重去到底：同一个处理函数登记成两条入口、两个处理函数共用一个调用方，都只出一行。上游调用点只讲别的文件：入口登记的文件与处理函数所在的文件整个不算，同文件里的调用也不列。（`brief.py`）
 
 **brief 给相对前缀与文件型入口的注释。** 卡片在 `knowledge/cards/` 下，写卡最常错的就是把到仓库根的相对路径写少一级——brief 直接给出前缀。前缀按卡片目录的路径段数出来（到仓库根 N 层、到 `knowledge/` 根 N−1 层）：`relpath` 会按启动目录和仓库所在的绝对路径算，层数跟着变。迁移、proto 这类没有处理函数的入口，把文件头第一行注释带进现有说明列（按文件名归功能容易猜错，写卡的人得看见它是什么）：只读前 8KB，去掉收尾的 `*/`，跳过 shebang。（`brief.py`）
@@ -278,7 +292,13 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **缺卡不拦，但要留痕。** 卡片按需写（SKILL.md 的「写卡」）：登记表里有这个功能、还没有卡是常态，所以不算没做完。检查不删：`cards` 把缺卡的功能点名列出，`--write` 时写 `knowledge/cards/缺卡清单.md`（一行一个功能；没有缺卡就删，免得留一份过期的），体检把它当提醒、点名（体检只在 FAIL 时才非零）。退出码只看过期、开头不对、待盖戳、入口没归功能、卡放错了位置或没写 `card:`、问题清单没填。位置不对、没写 `card:` 的卡由 `stray_cards` 认开头，认的时候显式给默认上限（`cap=READ_CAP`）：给小了（以前只读前 4KB），front matter 比它长的卡认不出是卡，既不算孤儿也不算位置不对，从报表里静默消失；不给的话，卡片目录里超过 4MB 的文件每次打一条与认卡头无关的截断提醒。（`cards.py`、`doctor.py`、`evidence.py`）
 
+**标签：新卡必填，老卡只提醒，标签不进指纹。** 卡片开头的 front matter 多一行 `tags`（`templates/card.md` 硬规矩 10）：2–5 个主题词，每个不超过 30 个字，不带方括号、竖线与模板占位符〈〉，一行写完。`front_tags` 认一行：引号可有可无、中英文逗号都认，不带方括号的 `tags: a, b` 也认（同一个意思的两种写法不该一种是卡、一种不是卡），重复的只留第一个；`tags: []` 与多行的块列表取出空列表，没写这一行返回 `None`——`inspect` 与索引靠这个区分「老卡还没有标签」与「写了但写错」。`inspect` 里写了这一行就核（`tags_problem`：个数、太长、带括号竖线占位符，一起报），写错是「开头不对」；没盖过戳的卡必须有，`--legacy` 恢复时不要求（加标签之前的老卡才盖得回去）。占位符单列出来拦：把 brief 里那一行原样照抄的卡，去重之后只剩一个〈主题词〉，光报个数看不出为什么。`brief` 把这一行留在 front matter 块里由写卡的人填，并列出本仓库已有的标签（`KNOWN_CAP` 个封顶）——标签不收敛，反查就散成同义词。**`text_hash` 算之前抹掉开头里的 `tags` 行**（按整行抹：在第一行、最后一行时都不留下多余的换行）：只改标签不算改卡，老卡补一行标签不用重新盖戳、不在问题清单留行，九节的老卡也不因此要补两节；没有 `tags` 行的卡哈希与 0.3.11 一字不差（自检钉了常量），存量 `evidence.json` 不用重盖。只抹开头这一段里的，正文围栏里以 `tags:` 开头的行照旧算。盖过戳、没有 `tags` 行的卡与老骨架同类：新鲜、说明带 `TAG_NOTE`，`cards` 的说明列与合计行、`resolve`、体检的「知识卡片」行都带出来，warn 不 fail。（`evidence.py`、`brief.py`、`cards.py`、`doctor.py`）
+
+**卡片索引是生成物，挂在 `cards --write` 上。** `knowledge/cards/index.md`（`INDEX_NAME`）：`card_index` 扫卡片目录里开头写着 `kind: feature_card` 的文件（与 `stray_cards` 同一个判法）→ `index_page` 一张一行（功能 id、标题、标签、从索引出发的相对链接，`md_path` 转义），文末「标签 → 卡片」反查（标签按码点排、卡片按路径排）。索引说的是盘上有什么，不看登记表：孤儿卡、放错位置的卡、还没盖戳的卡照列；问题清单、缺卡清单、索引自己不是卡；读不了的卡（不是 UTF-8、没有权限）标签取不出，认得出是卡的只列位置。`write_index` 在 `cards --write` 的收尾（没有登记表时的 `--write` 也重写）：卡片新增、修改之后索引必须跟上，不靠 agent 记得；没有卡就删，与缺卡清单同一条规矩。`index_stale` 只报不拦——空跑一行、`--json` 的 `index_stale`、体检的「卡片索引」行（warn，药方 `cards --write`）；什么时候会落后：卡片手挪、手删、改了开头的标签没跑 `--write`，索引被手改。索引不进 `.openwikiignore`：它是知识导航，叙事页可以指向它，卡片本身的改动本来就算 changed path。手删了卡没重写，索引里留着死链，由体检的链接检查报 FAIL（与 `knowledge/README.md` 同一行为），文档里写明手删之后要跑一次 `--write`。（`cards.py`、`evidence.py`、`doctor.py`）
+
 **卡片状态把失效的入口索引页链接算进去。** 卡片开头「入口索引页」那行是不带行号的链接，不是证据，指纹管不到：索引页改名、合并之后（引擎的规则变了，或代码重构了）卡片照样「新鲜」，从前只有体检的链接检查报（芋道 3 张卡 5 处死链挂了一轮）。`evidence.dead_page_links` 找指向 `knowledge/entries/` 而页面不存在的链接：盖过戳的卡报「过期」、说明里点名是哪个（改指链接再盖戳即可，不用整卡重写）；没盖戳的报「待盖戳」、证据表给空，`--write` 不给它盖——盖了就是一张永远「新鲜」的坏链卡。围栏里的、指向别处的、外部链接不管。（`evidence.py`、`cards.py`）
+
+**指向已挪走索引页的链接由 `--write` 自己改指。** `entries --write` 把消失的页 → 入口挪去的页记进 `entries.json` 的 `page_moves`（`moved_pages` 只认三种：同一文件同一处理函数换了页，触发词一点没变，或契约接口的页挪到了实现类的页——`DeptApi.md` → `DeptApiImpl.md`，页名正好差一个 `Impl` 后缀、每个方法名都在实现类的页上找得到（端点从契约接口改记到实现类的那一轮路由的写法也变了，前两种都对不上）；散到几页的、同名的实现在几页里的、路由也变了的不猜；`chain_moves` 接上以前的记录：A→B 之后 B 又挪到 C，A 直接指到 C，目标页没了的丢掉，条数不会越积越多）。`inspect` 里旧页都对得到新页的卡不算过期：状态照证据指纹算（新鲜就还是新鲜，行号漂移照常修），说明里只说 `--write 自动改指`；`--write` 先 `evidence.relink_pages` 再 `apply_drift`、重记指纹——引擎改的不算人动过，盖过戳没动的九节老卡不用为了改链接补第 10、11 节。链接文字等于旧页文件名的一起换成新页的，别的文字、锚点、围栏里的都不动。对不到新页的才「过期」要人手改，体检的链接检查也给这句话。以前这里是个死结：老卡改一个链接就成了「开头不对」。（`entries.py`、`evidence.py`、`cards.py`）
 
 **后加的两节不拦老卡。** 第 10 节「关联系统接口」、第 11 节「中间件与应用场景」是后加的（`SECTIONS` 九节→十一节，`templates/card.md` 同步；自检拿 `lost_sections` 核模板骨架与 `SECTIONS` 对得上）。老骨架的卡——`evidence.json` 里有记录、正文哈希对得上——只认前 `OLD_COUNT` 节：状态照旧「新鲜」、退出码不变，说明里提醒「老骨架：缺第 10 节 …」（`cards` 的说明列与合计行、`resolve`、体检的「知识卡片」行都带出来；体检与缺卡同类，warn 不 fail）。放宽的依据只能是「记录里的正文哈希对得上」：没盖过、改过（哪怕一个字、只改一条链接）、`evidence.json` 丢了或坏了的卡都照新骨架——缺后两节就是「开头不对」。不能挪进 `--write` 按「这一轮盖过」判：漂移与 heal 都会在新鲜的卡上重盖，老卡修一次行号就会被要求补节。连带两处：`--json` 里新鲜的卡从此可能带 `note`；`cards` 的说明列把提醒与行号漂移拼在一起（原来有说明就不显示漂移，而 `--write` 会改这张卡，得让人看见）。`evidence.json` 丢了的时候用 `cards --write --legacy` 恢复：`inspect(legacy=True)` 把缺后两节的九节卡按老骨架对待，盖得了戳、盖完照常提醒补两节；默认不开——开到底的话新写的卡漏了两节也盖得上。收尾行说的是「这次盖了几张；其中缺后两节的九节卡是按老骨架盖的」：这个开关出场的场景里十一节的卡也一起重盖，不能把这次盖的全说成缺后两节的。`lost_sections` 按出现顺序核、围栏里的标题不算有：两节贴反、只把标题贴进代码块示例的，都还算缺；贴反了的另起一句点明是谁排到了谁后面（`_scan_sections`、`_misplaced`、`_sections_note`），不混进「标题没照模板」那一句——只说「第 3 节 不对」，第 3 节明明在、标题也对，作者去查一无所获；盖过戳的老卡后两节排到第 9 节前面时也不说「缺」。老骨架的合计（`cards` 的合计行、体检）只数说明以「老骨架」开头的卡：新鲜的卡还会带「节排反了」的说明，按「新鲜且带说明」数会把它说成「缺第 10、11 节」。只缺后两节的卡报「开头不对」时，说明里带一句 `cards --write --legacy` 这条恢复路（`LEGACY_HINT`；只缺一节的也只说「补上缺的节」，不说「补上这两节」——照字面做会重复补一节）：`resolve`、体检调 `inspect` 不带这个开关，以前只叫人补两节，写卡 agent 会去重写一张没病的卡。（`evidence.py`、`cards.py`、`doctor.py`）
 
@@ -344,7 +364,7 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **读文件有上限，只在默认上限上提醒。** `util.read_text` 默认最多读 4MB（`READ_CAP`）。按行号取内容的调用方（索引页、模板、卡片的行段指纹）在超过 4MB 的文件上，后半截的行号会全错，所以读到了默认上限就往 stderr 提醒一次，单位由 `_size` 写（4MB、8KB）——不能按整除取 MB，上限不到 1MB 时会写成「超过 0MB」。显式给了 `cap` 的调用方不提醒：多数本来就只要开头（认生成标记、认栈、看卡片抬头各读前 8KB / 4KB），源文件比 8KB 长是常态，见文件就喊的话，真实仓库 `stack` 空跑一次要刷 299 行；brief 的全文搜索也显式传 `SCAN_CAP`（等于 4MB 上限）换静默——它要的是文件的前 4MB 而不是开头，真在意超大文件的后半截再升级成分段搜。`Graph._source` 按默认上限读源文件，走同一个截断（`cut_utf8`）：刀口落在多字节字符中间时整只丢掉末尾字符，与 `file_lines` 看到的最后一个字符一致。（`util.py`、`brief.py`、`codegraph.py`）
 
-**KW_VERSION 记在产物里，doctor 拿它比对。** `entries.json`、`manifest.json`、入口索引页的 `generated_by` 都带 `kw_version`；生成物的格式或规则变了就升 `KW_VERSION`——`doctor` 报「引擎版本」，点名重生成。0.2.0 之前的几轮改版（入口索引分层、角色模板、登记表）都没升过号，旧产物认不出新旧，0.2.0 起才算数。0.3.0：角色模板改成「每种声明登记 top 3 + 占位符」。0.3.1：登记的几处修正（单行体与同一行上的多段声明只取自己那一段、泛型默认值、泛型 / 带注解主构造的参数表、Python 的 `//`、同一行的测试模块）与注册处前缀的认法变了——0.3.0 写的入口索引与模板要重生成一遍。0.3.4：覆写只认祖先的抽象成员、只看类自己的成员，入口会少几条（芋道 IoT 的轮询调度器 6 条 → 1 条）；映射注解下面跟着 `@Parameters({ … })` 的契约方法，注解块收全了，实现类上多出入口（芋道 39 个）。0.3.7：模板报告的口径变了——过期节点查同类的全部文件，出不了模板的源文件、超过读入上限的文件、不在清单里的模板各自单列，覆盖数按文件去重，只有标题的补注键不算一条，控制台与 README 取同一份报告；0.3.6 写的模板与 README 要重生成一遍。0.3.8：角色认定改了——选代表时收 Java 方法的注解、record 节点带文件路径、Lombok 生成的成员不算声明、`suffix` 改成「以它结尾」、Kotlin 的 `enum class` 与主构造参数认得对——代表文件会换人：芋道克隆 312 份模板里 92 份换了代表、164 份内容有变，0.3.7 写的模板要重生成一遍。0.3.9：源码扫描的词法收成一套并补全（Rust 的原始串、跨行字符串、嵌套的块注释，Python 的 `'''`，JS 模板串的嵌套与「属性名叫关键字」的正则判定，Go 反引号串里的反斜杠），声明块的回扫重写（折行注解、注解括号里的注释、注解与声明同行，括号只数字符串外），注解原文与说明的取法修正；相对 0.3.8：芋道克隆上入口索引、索引页、模板逐字节不变，别的仓库的模板、入口触发表、说明可能变，升完各层重生成一遍。0.3.10：第二次、第三次复审的回修（清单在 `docs/code-review/`）——注解处理器生成成员的判定只对 Java / Kotlin 做（别的语言单行又没有括号的函数节点是真声明），老索引（只有 `provenance` 列）里 heuristic 的分派边照样进调用链，`.vue` 按块认脚本块、单行模板串里的 `import … from` 不算导入来源，声明头只取代码（注释里提到的类名不再当成父接口），长注解块、长文本块、第 1 行带 BOM 的源码收得全，record / object 的类体按顶层 `{` 算，`.nvue` 进前端共识；相对 0.3.9：芋道克隆上入口索引、索引页逐字节不变，312 份模板里 1 份换了代表（store），step-by-step 有 1036 个 protobuf 生成类的父接口少了一个假的；0.3.9 写的模板要重生成一遍。0.3.11：第四次复审的回修（清单在 `docs/code-review/`）——分隔线的认法改对（`── 小标题 ──` 两侧各两个线字符的又是分隔线，不再被当成说明），`/** 说明 **/` 收尾不多一个 `*`，包在 `useCallback(…)` 里的箭头函数取得到写在语句上方的 JSDoc，注解数组的最后一个元素与 `})` 同行时注解块不丢，Kotlin 没有体的类型声明不把别的类的继承记到自己头上，`NOTES.md` 里漏了空行的别的二级标题仍是节头（往后再看一行），JS 正则不跨行，`.vue` 的顶格只认第 0 列，含汉字的名字按整词比，`_source` 的截断刀口不劈开多字节字符，`stale` 的输出不怕非 UTF-8 文件名，`code_chars` 真按 8 行一段算；相对 0.3.10：芋道两个克隆与 step-by-step 的入口索引、索引页、模板逐字节不变（节点说明的变化都不落在登记进模板的声明上），别的仓库的模板里若有拿分隔线当说明的，重生成后会干净。`doctor` 取版本号只看文件尾 4KB：`kw_version` 是这两个文件按字母序的最后一个顶层键，整读的话入口索引一旦超过 4MB 就被 `read_text` 截掉，比对悄悄失效。（`util.py`、`doctor.py`）
+**KW_VERSION 记在产物里，doctor 拿它比对。** `entries.json`、`manifest.json`、入口索引页的 `generated_by` 都带 `kw_version`；生成物的格式或规则变了就升 `KW_VERSION`——`doctor` 报「引擎版本」，点名重生成。0.2.0 之前的几轮改版（入口索引分层、角色模板、登记表）都没升过号，旧产物认不出新旧，0.2.0 起才算数。0.3.0：角色模板改成「每种声明登记 top 3 + 占位符」。0.3.1：登记的几处修正（单行体与同一行上的多段声明只取自己那一段、泛型默认值、泛型 / 带注解主构造的参数表、Python 的 `//`、同一行的测试模块）与注册处前缀的认法变了——0.3.0 写的入口索引与模板要重生成一遍。0.3.4：覆写只认祖先的抽象成员、只看类自己的成员，入口会少几条（芋道 IoT 的轮询调度器 6 条 → 1 条）；映射注解下面跟着 `@Parameters({ … })` 的契约方法，注解块收全了，实现类上多出入口（芋道 39 个）。0.3.7：模板报告的口径变了——过期节点查同类的全部文件，出不了模板的源文件、超过读入上限的文件、不在清单里的模板各自单列，覆盖数按文件去重，只有标题的补注键不算一条，控制台与 README 取同一份报告；0.3.6 写的模板与 README 要重生成一遍。0.3.8：角色认定改了——选代表时收 Java 方法的注解、record 节点带文件路径、Lombok 生成的成员不算声明、`suffix` 改成「以它结尾」、Kotlin 的 `enum class` 与主构造参数认得对——代表文件会换人：芋道克隆 312 份模板里 92 份换了代表、164 份内容有变，0.3.7 写的模板要重生成一遍。0.3.9：源码扫描的词法收成一套并补全（Rust 的原始串、跨行字符串、嵌套的块注释，Python 的 `'''`，JS 模板串的嵌套与「属性名叫关键字」的正则判定，Go 反引号串里的反斜杠），声明块的回扫重写（折行注解、注解括号里的注释、注解与声明同行，括号只数字符串外），注解原文与说明的取法修正；相对 0.3.8：芋道克隆上入口索引、索引页、模板逐字节不变，别的仓库的模板、入口触发表、说明可能变，升完各层重生成一遍。0.3.10：第二次、第三次复审的回修（清单在 `docs/code-review/`）——注解处理器生成成员的判定只对 Java / Kotlin 做（别的语言单行又没有括号的函数节点是真声明），老索引（只有 `provenance` 列）里 heuristic 的分派边照样进调用链，`.vue` 按块认脚本块、单行模板串里的 `import … from` 不算导入来源，声明头只取代码（注释里提到的类名不再当成父接口），长注解块、长文本块、第 1 行带 BOM 的源码收得全，record / object 的类体按顶层 `{` 算，`.nvue` 进前端共识；相对 0.3.9：芋道克隆上入口索引、索引页逐字节不变，312 份模板里 1 份换了代表（store），step-by-step 有 1036 个 protobuf 生成类的父接口少了一个假的；0.3.9 写的模板要重生成一遍。0.3.11：第四次复审的回修（清单在 `docs/code-review/`）——分隔线的认法改对（`── 小标题 ──` 两侧各两个线字符的又是分隔线，不再被当成说明），`/** 说明 **/` 收尾不多一个 `*`，包在 `useCallback(…)` 里的箭头函数取得到写在语句上方的 JSDoc，注解数组的最后一个元素与 `})` 同行时注解块不丢，Kotlin 没有体的类型声明不把别的类的继承记到自己头上，`NOTES.md` 里漏了空行的别的二级标题仍是节头（往后再看一行），JS 正则不跨行，`.vue` 的顶格只认第 0 列，含汉字的名字按整词比，`_source` 的截断刀口不劈开多字节字符，`stale` 的输出不怕非 UTF-8 文件名，`code_chars` 真按 8 行一段算；相对 0.3.10：芋道两个克隆与 step-by-step 的入口索引、索引页、模板逐字节不变（节点说明的变化都不落在登记进模板的声明上），别的仓库的模板里若有拿分隔线当说明的，重生成后会干净。`doctor` 取版本号只看文件尾 4KB：`kw_version` 是这两个文件按字母序的最后一个顶层键，整读的话入口索引一旦超过 4MB 就被 `read_text` 截掉，比对悄悄失效。0.3.12：卡片开头加 `tags`（新卡必填 2–5 个，老卡不拦只提醒；标签不进指纹，没有 `tags` 行的卡哈希不变），新增生成物 `knowledge/cards/index.md`（`cards --write` 重写，空跑与体检报它落后）；相对 0.3.11：入口索引、索引页、模板逐字节不变，三份接线模板（路由块、`knowledge/README.md`、OpenWiki 说明）各多一句指向索引，存量仓库 `render --write` 之后体检才不再提醒。（`util.py`、`doctor.py`）0.3.13：`knowledge/template/` 第一层留给人工维护的模板（仅人工）——`template --write` 在第一层只写 `README.md` 与 `manifest.json`，删除、空目录清理、「不在清单里」的点名都只看 `roles/`，README 多「目录规则」与「人工维护的模板（第一层）」两节；相对 0.3.12：模板逐字节不变，README 只多这两节与头部一句；接线模板 `templates/knowledge-README.md` 的 `template/` 一行改了口径（存量仓库 `render --write` 之后体检才不再提醒）。（`template.py`）0.3.14：Feign 契约的入口认到父接口与 default 方法——映射写在契约的父接口上时实现类的同名方法从祖先拿触发词，契约里带映射、实现类没覆写的 default 方法把入口挂在声明它的接口节点上（每个契约只记一次），不带斜杠的字面量补成 `/select`；相对 0.3.13：芋道 4292 → 4299 条入口（多的 7 条就是漏掉的那 7 个端点，其余逐条不变），多一页 `AdminUserApi.md`，模板一份没变。（`entries.py`）0.3.15：保鲜收成一条命令 `refresh`（空跑出影响预演：入口增减、移除的入口去哪了、页迁移、对登记表与卡片的影响；`--write` 依次重生成，会让登记表多出写错的写法时停下）；`entries.json` 多 `page_moves`，`cards --write` 据此自动改指卡片里指向已挪走索引页的链接（九节老卡不用补两节）；登记表可按 HTTP 路由引用入口，提议的写法一律带文件名；`source: override` 认仓库外的祖先（`external_members`，Flowable 监听器不用再手工登记）；相对 0.3.14：芋道 4299 → 4311 条入口（多的 12 条是 Flowable 监听器的回调），模板不变。（`cli.py`、`entries.py`、`cards.py`、`evidence.py`、`stacks.py`）
 
 **stack 读已有的 wiki.json。** 再跑 `stack` 时按它确认过的 `ignore_globs` 过滤——报出来的文件数、模块表、角色命中数才是之后各步看到的；`roles` 也计入命中数，且按 `existing_raw` 的原始解析取：配置形状坏了时，从前的预览不算用户的角色、落盘却留着，确认时看到的和写下去的不一样。`roles` 里有一条读不了的（`stack` 指着已删的栈、正则写错）也不挡报告：逐条读，坏的那条点名，好的照算；`--force` 原样留着坏的那条，所以写入结果里再点名一次——stack 是约定的修复入口（从前直接退出码 3、一个字不报）。读角色时 `extra_entries` 也按 `existing_raw` 带上：角色按 `entry_kind` 认仓库自己登记的入口种类时，`stack` 与 `template` 读的是同一份词表（从前 `stack` 只带 `modules` / `roles`，这种角色被当成坏的、命中被剔掉）。`--force` 只重建「扫出来的那几样」（栈、模块、忽略项、host），`tiers` / `roles` / `extra_entries` / `scan` / `suspect_ignore` / `call_depth` / `language` 原样保留——用户的裁决不该被重建冲掉（`suspect_ignore` 从前漏在保留清单外，核实过的「疑似漏识别」每重建一次就丢一次）；配置形状坏了（`existing_config` 给 `{}`）也一样保留：保留清单按 `existing_raw` 的原始解析取，不然 doctor 推荐的修复命令 `stack --write --force` 会静默丢光手改的键。`tiers` 写了列表（哪怕是空的 `[]`，「定了不分档」也是裁决）就算定过：重建时留着，不再替用户提议。`--json` 只输出、不落盘，与 `--write` 同用直接报错（从前打出 JSON、退出码 0，却一个字不写）。本地索引目录（`.codegraph` 等）一律进忽略、不看目录在不在——冷启动时 `.codegraph/` 到阶段 2 才建，而配置阶段 1 就写好了，等它出现再加就晚一步；`detect_generator_output` 按 `<包>/.openapi-generator/FILES` 清单认代码生成器的产物（目录名不叫 generated、文件头未必带标记，`detect_generated_dirs` 认不出）；包根自己的文件也算——openapi-generator 把 `pom.xml`、`runtime.ts` 列在包根，从前只看严格在包根之下的目录，它们留在代码全集里，生成的 `pom.xml` 还立出一个幻影模块——包根的文件全在清单里就整包写 `<包>/**`；已被默认项盖住的生成物目录不再单列；`*.gradle.kts` 是构建脚本不算 Kotlin 源码。「待确认」按需追加：界面端栈（登记表 `side: "client"`）与服务端栈同仓 → 提议 `tiers`（前端 = 只有界面端栈的模块；一个这样的模块都没有时给不出能用的提议——`match` 为空的写法读配置就报错——只提示按目录结构手写）；已有知识源（`.qoder/repowiki` 等）逐个提示处置；疑似脚手架 / PoC 的模块点名；没归角色的文件列最多的几处目录。（`stacks.py`）
 
@@ -392,7 +412,11 @@ python3 scripts/kw.py selftest
 - 源码扫描用例（`_t_scan`）：各语言的字符串、注释、正则字面量与括号匹配，声明块回扫，注解原文，说明怎么取，路由在不在容器函数体内，用手写的文件与节点，不依赖索引。
 - 角色用例（`_t_roles`）：顶层类型扫描（多行注解、限定名、record、Kotlin 的冒号）、读角色与六种报错、圈同类、选代表、统计共识与变体（各语言的签名写法），用手写的文件与节点，不依赖索引。2026-12-02 审查回修的用例在 `_t_roles_fix` / `_t_roles_fix_calls`：不换签名就验得了的放前者，签名跟着变的（`record_decls` 收路径、`pick_representative` 收 deco）放后者——回修前的引擎在后者是崩不是红，并进前者会吞掉它后面用例的红。
 - 证据、登记表与定目标用例（`_t_evidence`、`_t_registry`、`_t_resolve`）：纯函数，不读仓库——转义过的链接、行号漂移的两种写法与前后互换、BOM / CRLF 的开头、同名文件的全路径写法、功能 id、入口 id、索引器取反行；定目标的每条分支（功能 id、入口、HTTP 路由、标题里的词）与新登记的起手。
+- 标签与卡片索引用例（`_t_evidence` 末段、`_repo_card_lifecycle`）：`front_tags` 的几种开头、`tags_problem`、标签不进指纹（没有 `tags` 行的卡哈希钉成 0.3.11 算出来的常量）、新卡缺标签的六种「开头不对」、老卡缺标签的提醒与补一行标签后仍是新鲜；`card_index` / `index_page` / `write_index` / `index_stale`（中文目录与空格的链接转义、竖线转义、不是 UTF-8 的卡只列位置、手改与手删、最后一张卡没了索引跟着删、读不了不裸崩）；夹具仓里 `cards --write` 落索引、只改标签不重盖戳、手改索引与手删卡、孤儿卡进索引、brief 列出已有的标签、三份接线产物指向索引。
+- 保鲜与登记表的零件（`_t_refresh_parts`）：页迁移（同一条路由换类、同一处理函数换页；散到两页不猜；接链）、移除的入口三类解释、登记表按路由引用与路由歧义的话术、`stable_ref`、链接自动改指（文字、锚点、围栏、CR 行尾）、`external_members` 的形状。调用边那组的末尾另有仓库外监听接口（`implements ExecutionListener`）的 `override` 入口。
+- 夹具仓的 `refresh`（`_repo_refresh`，排在最后、跑完整棵 `knowledge/` 复原）：空跑只出预演；会让登记表多出「认不出」时 `--write` 停下；`page_moves` 进 `entries.json`、重写时留着；指向已挪走索引页的九节老卡 `--write` 之后照样新鲜；`--write` 五步各一行汇总。
 - 夹具仓用例（`_t_repo`）：在临时目录搭一个十栈夹具仓（文件在 `fixtures.py`），先走无索引的兜底正则；本机有 `codegraph` 时再建一次真实索引，把 entries / pages / cards / template / render / stale / doctor、角色模板（旧 manifest 里的过期产物被清掉）与行号漂移全走一遍，十几秒。跑完自动 `codegraph uninit` 并删目录。
+- 第一层的人工模板用例（`_t_manual_templates`、`_repo_template` 的 README 段、`_repo_template_edges` 开头）：`manual_templates` 认不认保留名与点文件、子目录、`.tmpl` 的语言、目录列不了；README 的「目录规则」与「人工维护的模板」两节；夹具仓第一层放一份人工模板、一个子目录、一个空目录，旧清单被手改列了它，`template --write` 两遍一个不动、不报「不在清单里」、第二遍零改动。
 
 语法门槛（不得新于 3.8）这样查：
 

@@ -266,7 +266,65 @@
       "node_kinds": [
         "method"
       ],
-      "group_by": "class"
+      "group_by": "class",
+      "external_members": {
+        "ExecutionListener": [
+          "notify"
+        ],
+        "TaskListener": [
+          "notify"
+        ],
+        "AbstractFlowableEngineEventListener": [
+          "processCreated",
+          "processStarted",
+          "processCompleted",
+          "processCompletedWithTerminateEnd",
+          "processCompletedWithErrorEnd",
+          "processCompletedWithEscalationEnd",
+          "processCancelled",
+          "activityStarted",
+          "activityCompleted",
+          "activityCancelled",
+          "activitySignalWaiting",
+          "activitySignaled",
+          "activityCompensate",
+          "activityMessageWaiting",
+          "activityMessageReceived",
+          "activityMessageCancelled",
+          "activityErrorReceived",
+          "multiInstanceActivityStarted",
+          "multiInstanceActivityCompleted",
+          "multiInstanceActivityCompletedWithCondition",
+          "multiInstanceActivityCancelled",
+          "taskCreated",
+          "taskAssigned",
+          "taskCompleted",
+          "timerScheduled",
+          "timerFired",
+          "jobCancelled",
+          "jobExecutionSuccess",
+          "jobExecutionFailure",
+          "jobRetriesDecremented",
+          "jobRescheduled",
+          "custom",
+          "variableCreated",
+          "variableUpdatedEvent",
+          "variableDeletedEvent",
+          "sequenceFlowTaken",
+          "entityCreated",
+          "entityInitialized",
+          "entityUpdated",
+          "entityDeleted",
+          "entitySuspended",
+          "entityActivated",
+          "historicActivityInstanceCreated",
+          "historicActivityInstanceEnded",
+          "historicProcessInstanceCreated",
+          "historicProcessInstanceEnded",
+          "engineCreated",
+          "engineClosed"
+        ]
+      }
     },
     {
       "kind": "grpc_method",

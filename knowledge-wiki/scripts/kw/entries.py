@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .codegraph import N, annotated_nodes, decorates_of
+from .roles import type_decls
 from .routes import page_file, pages_json, resolve_import, route_table
 from .scan import annot_block, annot_text, body_start, node_doc
 from .stacks import open_context, pad
@@ -283,6 +284,8 @@ def feign_triggers(root, iface, graph, consts):
             continue
         arg = _mapping_arg(hit.group(2))
         path = _resolve(arg, consts, local, iface.path, imports) if arg else None
+        if path is not None and not path.startswith("/"):
+            path = "/" + path             # `@GetMapping("select")`：Spring 里是相对根的 /select，触发词照路由的写法
         out[m.name] = "%s %s" % (hit.group(1).upper(), path) if path is not None else hit.group(0)
     return out
 
@@ -722,18 +725,38 @@ def scan_entries(root, files, cfg, registry, graph):
                                 n.start, n.end, "codegraph:annot")
             elif src == "feign" and graph is not None:
                 ctx_consts = consts
-                # 契约接口（@FeignClient）的实现类上的方法就是服务端入口，触发词用接口上注解里的路径（同一文件的常量解出来）
+                # 契约接口（@FeignClient）的实现类上的方法就是服务端入口，触发词用接口上注解里的路径（同一文件的常量解出来）。
+                # 映射常写在契约的父接口上（芋道的 XxxApi extends XxxCommonApi，后者在公共包里）：祖先的成员一起认，近的声明优先。
+                # 契约里带映射、实现类又没覆写的 default 方法由契约自己应答：入口挂在声明它的接口节点上，每个契约只记一次
+                defaulted = set()
                 for cid in sorted(graph.extends):
                     c = graph.nodes[cid]
                     if c.kind not in CLASS_KINDS or c.lang not in langs or not usable(c.path, cfg, graph):
                         continue
+                    if not SERVER_RX.search("\n".join(file_lines(root, c.path)[:120])):
+                        continue             # 实现类也得是服务端（@RestController）：FallbackFactory 这些也 implements 契约
+                    own = {m.name for m in graph.members(c)}
                     for pid in graph.extends[cid]:
                         f = graph.nodes.get(pid)
                         if f is None or f.kind != "interface" or not _is_feign(root, f.path) or not usable(f.path, cfg, graph):
                             continue
-                        trig = feign_triggers(root, f, graph, ctx_consts)
-                        if not SERVER_RX.search("\n".join(file_lines(root, c.path)[:120])):
-                            continue             # 实现类也得是服务端（@RestController）：FallbackFactory 这些也 implements 契约
+                        trig, stack, seen_if = {}, [f.id], {f.id}
+                        while stack:
+                            a = graph.nodes.get(stack.pop())
+                            if a is None or a.kind != "interface":
+                                continue
+                            ta = feign_triggers(root, a, graph, ctx_consts)
+                            for name, t in ta.items():
+                                trig.setdefault(name, t)
+                            for m in graph.members(a):
+                                if m.name in ta and m.name not in own and m.id not in defaulted \
+                                        and not _abstract_member(graph, root, a, m):
+                                    add(st, ed, kind, ta[m.name], m, m.path, m.start, m.end, "codegraph:feign")
+                                    defaulted.add(m.id)
+                            for qid in graph.extends.get(a.id, ()):
+                                if qid not in seen_if:
+                                    seen_if.add(qid)
+                                    stack.append(qid)
                         for m in graph.members(c):
                             if m.name in trig:
                                 add(st, ed, kind, trig[m.name], m, m.path, m.start, m.end, "codegraph:feign")
@@ -745,7 +768,10 @@ def scan_entries(root, files, cfg, registry, graph):
                 # 一条都不出——宁可少，不把类里的辅助方法当入口
                 rx = re.compile(ed.get("extends_pattern", ".*$"))
                 globs = ed.get("file_glob", [])
-                for cid in sorted(graph.extends):
+                ext = ed.get("external_members") or {}    # 仓库外的祖先（框架的监听接口）→ 它的回调成员；形状在 load_registry 里核过
+                # 祖先全在仓库外的类连 extends 边都没有（边的目标不在索引里就被丢了）：配了 external_members 时要把全部类过一遍
+                cands = sorted(graph.extends) if not ext else sorted(nid for nid, n in graph.nodes.items() if n.kind in CLASS_KINDS)
+                for cid in cands:
                     c = graph.nodes[cid]
                     if (c.kind not in CLASS_KINDS or c.lang not in langs or not usable(c.path, cfg, graph)
                             or (globs and not _globs(globs, c.path))):
@@ -760,17 +786,22 @@ def scan_entries(root, files, cfg, registry, graph):
                             continue          # 契约祖先归 feign 入口收（http_route 记在实现类上），不算监听器覆写
                         chain.append(p)
                         stack.extend(graph.extends.get(p.id, ()))
+                    # 祖先在仓库外（框架的监听接口：Flowable 的 ExecutionListener 这些）索引里没有节点、成员也看不到：
+                    # 看声明原文认，回调成员由登记表的 external_members 点名——不然这类文件只能靠 extra_entries 手工登记整文件
+                    outer = _outer_listeners(root, c, ext, {p.name for p in chain}) if ext else []
                     hit = next((p for p in chain if rx.search(p.name)), None)
-                    if hit is None:
+                    outer_hit = next((s for s, _ in outer if rx.search(s)), None)
+                    if hit is None and outer_hit is None:
                         continue
                     names = {m.name for p in chain for m in graph.members(p) if _abstract_member(graph, root, p, m)}
+                    names |= {n for s, ms in outer if rx.search(s) for n in ms}
                     deco_of = decorates_of(graph)   # Java 注解在 unresolved_refs(decorates) 里，节点的 deco 列表收不到
                     for m in graph.members(c):
                         # 挂着路由注解的方法是 HTTP 入口（http_route 那条已收），不再记成监听器
                         if m.name in names and not (any(d.endswith("Mapping") for d in m.deco)
                                                     or any(d.endswith("Mapping") for d in deco_of.get(m.id, ()))):
-                            add(st, ed, kind, "%s %s" % (hit.name, m.name), m, m.path, m.start, m.end,
-                                "codegraph:override")
+                            add(st, ed, kind, "%s %s" % (hit.name if hit is not None else outer_hit, m.name), m, m.path,
+                                m.start, m.end, "codegraph:override")
             elif src == "extends" and graph is not None:
                 rx = re.compile(ed.get("extends_pattern", ".*$"))
                 suffix = ed.get("parent_suffix", "")
@@ -976,26 +1007,160 @@ def diff_entries(old, new):
             "groups_new": sorted(ng - og), "groups_gone": sorted(og - ng)}
 
 
+def read_index(root):
+    """上一份入口索引（entries.json 的原文）。没有、读不了、不是对象、形状坏了（手改过）都当没有——重生成不能反过来被它拦住。
+    page_moves 不是「页路径 → 页路径」的条目丢掉：手改坏的记录不能让后面的改指写到别处去。"""
+    prev = Path(root) / ENTRIES_NAME
+    if not prev.exists():
+        return {}
+    try:
+        entry_groups(root)            # 形状的把关照旧在这里（与 util.entry_groups 同一口径）
+        doc = json.loads(prev.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, KwError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    moves = doc.get("page_moves")
+    doc["page_moves"] = {k: v for k, v in moves.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(moves, dict) else {}
+    return doc
+
+
+def moved_pages(old, new):
+    """消失的索引页 → 它的入口都挪到了哪一页。只认三种：处理函数还在（同一文件同一函数，只是归到了别的页），
+    触发词一点没变（同一条路由换了个类来应答），或契约接口的页挪到了实现类的页（XxxApi → XxxApiImpl，方法名都对得上——
+    端点从契约接口改记到实现类的那一轮，路由的写法也跟着变，前两种都对不上）；对不上的、散到了几页的都不猜。"""
+    live = {g["page"] for g in new}
+    where, impl = {}, {}
+    for g in new:
+        on = g["page"].rsplit("/", 1)[-1][:-3]
+        for e in g["entries"]:
+            if e["handler"]:
+                where.setdefault((e["kind"], e["file"], e["handler"]), set()).add(g["page"])
+                if on.endswith("Impl"):
+                    impl.setdefault((e["kind"], e["handler"].rsplit("::", 1)[-1]), set()).add(on)   # 实现类的页，按页名存
+            where.setdefault((e["kind"], e["trigger"]), set()).add(g["page"])
+    out = {}
+    for g in old:
+        homes = set()
+        if g["page"] in live:
+            continue
+        stem = g["page"].rsplit("/", 1)[-1][:-3]
+        for e in g["entries"]:
+            name = e["handler"].rsplit("::", 1)[-1]
+            hit = (where.get((e["kind"], e["file"], e["handler"])) if name else None) or where.get((e["kind"], e["trigger"]))
+            if not hit and name and stem + "Impl" in impl.get((e["kind"], name), ()):
+                hit = {g2["page"] for g2 in new if g2["page"].rsplit("/", 1)[-1][:-3] == stem + "Impl"}    # 同名的实现在几页里就不猜
+            if not hit or len(homes | hit) != 1:
+                break
+            homes |= hit
+        else:
+            if homes:
+                out[g["page"]] = next(iter(homes))
+    return out
+
+
+def chain_moves(prev, fresh, live):
+    """这一轮的页迁移接上以前记下的：A→B 之后 B 又挪到 C，A 直接指到 C。只留目标页还在的——目标页没了的记录再也用不上，
+    条数不会越积越多（每一轮 entries --write 都过一遍）。"""
+    out = {}
+    for old, new in list(fresh.items()) + [kv for kv in prev.items() if kv[0] not in fresh]:
+        if old in live:
+            continue                     # 这一页又回来了，用不着再指
+        seen, target = {old}, new
+        while target in fresh and target not in seen:
+            seen.add(target)
+            target = fresh[target]
+        if target in live:
+            out[old] = target
+    return out
+
+
+def _still_declared(root, e):
+    """老位置附近还有没有入口的写法：路由类入口上下三行里的映射注解，文件型入口的文件本身 → None 表示文件型入口、文件还在。"""
+    if not e["handler"]:
+        return True if (Path(root) / e["file"]).is_file() else None
+    try:
+        lines = file_lines(root, e["file"])
+    except KwError:
+        return False
+    return any(MAPPING_RX.search(ln) for ln in lines[max(0, e["line"] - 4):e["line"] + 2])
+
+
+def explain_gone(root, graph, old, new):
+    """上次有、这一轮没有的入口 → [(入口, 去哪了)]，每条给一个解释——改入口规则的人要能说清每一条为什么没了：
+    还在（处理函数或路由没变，换了文件、类或页）／源码里还在，只是入口规则不再认它（规则变了）／源码里没了（代码删了）。"""
+    ids, now, handlers = set(), {}, {}
+    for g in new:
+        for e in g["entries"]:
+            ids.add(e["id"])
+            name = e["handler"] or e["trigger"]
+            now.setdefault((e["kind"], e["trigger"]), "%s（%s）" % (name, e["file"].rsplit("/", 1)[-1]))
+            if e["handler"]:
+                now.setdefault((e["kind"], e["file"], e["handler"]), "%s（%s）" % (name, e["file"].rsplit("/", 1)[-1]))
+    if graph is not None:
+        for path, ns in graph.by_file.items():
+            handlers[path] = {n.name for n in ns if n.kind in FUNC_KINDS}
+    out = []
+    for g in old:
+        for e in g["entries"]:
+            if e["id"] in ids:
+                continue
+            name = e["handler"].rsplit("::", 1)[-1]
+            hit = (now.get((e["kind"], e["file"], e["handler"])) if name else None) or now.get((e["kind"], e["trigger"]))
+            if hit:
+                why = "还在，换了文件、类或页：" + hit
+            elif name and name in handlers.get(e["file"], ()):
+                why = "源码里这个处理函数还在，只是入口规则不再认它"
+            else:
+                declared = _still_declared(root, e)
+                why = ("源码里没了（文件或这个入口删掉了）" if not declared else
+                       "文件还在，只是不再当入口登记（多半是 wiki.json 的 extra_entries 去掉了，或登记规则变了）" if not name else
+                       "源码里这个位置还有入口的写法，只是入口规则不再认它")
+            out.append((e, why))
+    return out
+
+
+def _gone_rows(gone):
+    """移除的入口去哪了 → JSON 里的形状（入口的定位字段加 why）。"""
+    return [dict({"why": why}, **{k: e.get(k) for k in ("kind", "file", "line", "handler", "trigger")}) for e, why in gone]
+
+
+def index_entries(root, files, cfg, registry, graph):
+    """扫一遍入口、与上次比 → dict（doc 这一轮的索引、old 上一份、diff、moved 这一轮挪了家的页、gone 移除的入口去哪了、
+    suspects、skipped、multi）。`cmd_entries` 与 `refresh` 共用：refresh 拿它算这一轮入口对登记表与卡片的影响，不写盘。"""
+    groups, suspects, skipped = scan_entries(root, files, cfg, registry, graph)
+    groups, multi = apply_register_prefixes(root, files, registry, groups)
+    doc = {"kw_version": KW_VERSION, "index": "codegraph" if graph is not None else "regex-fallback", "groups": groups}
+    old = read_index(root)
+    moved = moved_pages(old.get("groups", []), groups) if old else {}
+    doc["page_moves"] = chain_moves(old.get("page_moves", {}), moved, {g["page"] for g in groups})
+    return {"doc": doc, "old": old, "diff": diff_entries(old, doc), "moved": moved,
+            "gone": explain_gone(root, graph, old["groups"], groups) if old.get("groups") else [],
+            "suspects": suspects, "skipped": skipped, "multi": multi}
+
+
+def _outer_listeners(root, cls, table, indexed):
+    """类声明里 extends / implements、却不在仓库索引里的祖先（框架的监听接口，索引里没有它的节点）：看声明原文认，
+    回调成员由登记表的 external_members 点名 → [(祖先名, [成员名…])]，按声明顺序。"""
+    try:
+        supers = [s for d in type_decls(file_lines(root, cls.path)) if d["name"] == cls.name for s in d["supers"]]
+    except KwError:
+        return []
+    return [(s, list(table[s])) for s in supers if s in table and s not in indexed and table[s]]
+
+
 def cmd_entries(args):
     if args.json and args.write:             # --json 先于一切落盘返回：不拦的话打出 JSON、退出码 0，却一个字不写
         raise KwError("--json 只输出结果、不落盘：要写就去掉 --json")
     root, files, cfg, registry, graph = open_context(args)
-    groups, suspects, skipped = scan_entries(root, files, cfg, registry, graph)
-    groups, multi = apply_register_prefixes(root, files, registry, groups)
-    doc = {"kw_version": KW_VERSION, "index": "codegraph" if graph is not None else "regex-fallback",
-           "groups": groups}
-    old = {}
-    prev = root / ENTRIES_NAME
-    if prev.exists():                 # 上次的索引坏了（手改过）就当没有、直接重建：别的命令开给坏索引的药方正是这一条
-        try:
-            old = {"groups": entry_groups(root)}
-        except KwError:
-            old = {}
-    d = diff_entries(old, doc)
+    scan = index_entries(root, files, cfg, registry, graph)      # 与上次比、页迁移、移除的入口去哪了：refresh 也拿它算影响
+    doc, old, d = scan["doc"], scan["old"], scan["diff"]
+    groups, suspects, skipped, multi = doc["groups"], scan["suspects"], scan["skipped"], scan["multi"]
     unparsed, negations = indexer_skipped(files, cfg, graph)
     if args.json:
         sys.stdout.write(stable_json({"groups": groups, "suspects": suspects, "skipped": skipped, "diff": d,
-                                      "multi_prefix": multi, "indexer_skipped": {"files": unparsed, "gitignore": negations}}))
+                                      "multi_prefix": multi, "indexer_skipped": {"files": unparsed, "gitignore": negations},
+                                      "page_moves": scan["moved"], "gone": _gone_rows(scan["gone"])}))
         return 0
     total = sum(len(g["entries"]) for g in groups)
     by = {}                     # 按入口种类合并各栈：手工登记的与登记表扫出来的是同一种入口，不拆成两行
@@ -1065,6 +1230,16 @@ def cmd_entries(args):
         out.append("与上次比较：新增 %d，移除 %d，内容变化 %d，仅行号变化 %d；新页 %d，消失的页 %d"
                    % (len(d["added"]), len(d["removed"]), len(d["changed"]), len(d["moved"]),
                       len(d["groups_new"]), len(d["groups_gone"])))
+        if scan["gone"]:
+            out.append("  移除的 %d 条去哪了（改入口规则时每一条都要说得清）：" % len(scan["gone"]))
+            for e, why in scan["gone"][:25]:
+                out.append("    - %s %s（%s:L%s）：%s" % (
+                    e["kind"], e["handler"] or e["trigger"][:60], e["file"].rsplit("/", 1)[-1], e["line"], why))
+            if len(scan["gone"]) > 25:
+                out.append("    … 另 %d 条，--json 查看" % (len(scan["gone"]) - 25))
+        if scan["moved"]:
+            out.append("  消失的页里 %d 页的入口挪到了别的页：记进 entries.json 的 page_moves，"
+                       "cards --write 据此把卡片的入口索引页链接改指过去" % len(scan["moved"]))
     if args.write:
         res = write_if_changed(root / ENTRIES_NAME, stable_json(doc))
         out.append("")
