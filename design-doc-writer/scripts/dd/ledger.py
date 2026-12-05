@@ -83,6 +83,13 @@ STANDARDS_SKIP_SUBDIRS = {"design", "adr", "adrs"}
 # 领域术语表探测（只读基线，不修改目标库根目录 CONTEXT.md；不参与 primary 评选）
 CONTEXT_FILENAMES = ("CONTEXT.md", "CONTEXT-MAP.md")
 CONTEXT_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+\.md)\)")
+# 知识卡关联：knowledge-wiki 的卡片索引（kw.py cards --write 生成）是唯一入口——没有就整步跳过；
+# 结果记在 kb.cards，intake → analyzing 前脚本把关（实现见 dd/cards.py）
+CARDS_DIR = "knowledge/cards"
+CARDS_INDEX = CARDS_DIR + "/index.md"
+CARD_STATES = ("pending", "confirmed", "none")
+# status=none 的缘由：前两种是「索引不可用、无从检索」，索引之后可用了关卡要重新把关（见 dd/cards.py）
+CARD_REASONS = ("no-index", "index-unusable", "zero-hit", "rejected")
 ADR_FILE_RE = re.compile(r"^(\d{4})-.*\.md$")
 EXIT_OK, EXIT_FLOW, EXIT_ERR = 0, 1, 2
 
@@ -193,6 +200,42 @@ def is_single_mode(ledger: dict) -> bool:
     return ledger.get("mode", "full") == "single"
 
 
+def _strs(items) -> bool:
+    """列表，且每一项都是非空字符串。"""
+    return isinstance(items, list) and all(isinstance(x, str) and x for x in items)
+
+
+def _card_entry_ok(e: object) -> bool:
+    return (isinstance(e, dict) and isinstance(e.get("id"), str) and bool(e["id"])
+            and isinstance(e.get("title"), str) and isinstance(e.get("path"), str) and bool(e["path"]))
+
+
+def _cards_errors(c: object) -> list[str]:
+    """kb.cards 的逐字段核对（一条问题一行，带键名）。"""
+    if not isinstance(c, dict):
+        return ["kb.cards 须是对象"]
+
+    def hit_ok(h) -> bool:
+        return (isinstance(h, dict) and _strs([h.get("tag"), h.get("index")])
+                and h.get("how") in ("exact", "contains"))
+
+    errs = []
+    if c.get("status") not in CARD_STATES:
+        errs.append(f"kb.cards.status 非法：{c.get('status')!r}（合法：{'|'.join(CARD_STATES)}）")
+    if not _strs(c.get("tags")):
+        errs.append("kb.cards.tags 须为字符串列表")
+    if c.get("reason") is not None and c.get("reason") not in CARD_REASONS:   # 可缺省：pending / confirmed 不带缘由
+        errs.append(f"kb.cards.reason 非法：{c.get('reason')!r}（合法：{'|'.join(CARD_REASONS)}）")
+    if not isinstance(c.get("candidates"), list) or any(
+            not _card_entry_ok(e) or not isinstance(e.get("score"), int)
+            or not isinstance(e.get("hits"), list) or not all(hit_ok(h) for h in e["hits"])
+            for e in c["candidates"]):
+        errs.append("kb.cards.candidates 非法（须为含 id/title/path/score/hits[{tag,index,how}] 的对象列表）")
+    if not isinstance(c.get("confirmed"), list) or any(not _card_entry_ok(e) for e in c["confirmed"]):
+        errs.append("kb.cards.confirmed 非法（须为含 id/title/path 的对象列表）")
+    return errs
+
+
 def validate_ledger(data: object) -> list[str]:
     """结构校验，返回错误清单（空 = 合法）。
 
@@ -270,8 +313,12 @@ def validate_ledger(data: object) -> list[str]:
             or not isinstance(kb.get("openwiki_mcp"), bool)
             or not (kb.get("primary") is None or isinstance(kb.get("primary"), str))):
         errs.append("kb 非法（须含 detected 列表 / openwiki_mcp 布尔 / primary 字符串或 null）")
-    # standards_docs / context_docs 可缺省（init 未填/旧台账）；存在则须为 path/source 对象列表
-    for kb_key in ("standards_docs", "context_docs"):
+    # cards 可缺省（cards 命令才写/旧台账）；存在则逐字段核——关卡与 status 会下标取 status、遍历两张清单
+    cards = kb.get("cards") if isinstance(kb, dict) else None
+    if cards is not None:
+        errs.extend(_cards_errors(cards))
+    # standards_docs / context_docs / ref_docs 可缺省（init 未填/旧台账）；存在则须为 path/source 对象列表
+    for kb_key in ("standards_docs", "context_docs", "ref_docs"):
         entries = kb.get(kb_key) if isinstance(kb, dict) else None
         if entries is not None and (
                 not isinstance(entries, list)
@@ -469,8 +516,8 @@ def _print_overview(ledger: dict, stats: dict) -> None:
     print(f"== design-doc-writer 台账 ==  phase: {ledger['phase']}  feature: {ledger['project']['feature']}{mode_s}")
     print(f"问题 {stats['total']}：answered {stats['answered']} / open {stats['open']} / "
           f"deferred {stats['deferred']}{drop_s}   ADR 已分配 {stats['adr']}")
+# intake 不在此表：它的下一步随知识卡关联的状态变，唯一出处是 cards.intake_guide（_guide 与 cards._next 在 intake 下不走这里）
 PHASE_GUIDE = {
-    "intake": "输入已收集则 dd.py phase analyzing 进入分析阶段，随后 dd.py kb-scan",
     "analyzing": "dd.py kb-scan 后按 primary 知识库做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add",
     "grilling": "dd.py frontier 取本轮问题，按 grilling 格式一轮全问（建议每轮 3~6 题；编号+推荐答案+---），用户答复后 dd.py q-answer（支持 --batch）",
     "analysis-doc": "按 references/doc-templates.md 写需求分析文档（状态: Draft），dd.py check --doc analysis 迭代到 PASS，用户明确确认后 dd.py confirm --doc analysis --because \"<原话摘要>\"",

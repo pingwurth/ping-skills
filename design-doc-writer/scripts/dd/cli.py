@@ -13,9 +13,9 @@ import logging
 import sys
 from pathlib import Path
 
+from .cards import cmd_cards
 from .confirm import cmd_check, cmd_confirm, cmd_finish, cmd_reopen
 from . import gates, questions
-from .confirm import cmd_check, cmd_confirm, cmd_finish, cmd_reopen
 from .ledger import (
     DDError, EXIT_ERR, MODES, SHAPE_PRESETS, SKILL_NAME, STAGES, _arg_feature,
     default_log_path, ledger_path, load_ledger, question_stats
@@ -54,13 +54,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--adrs-dir", default=None, help="ADR 目录（默认 <docs>/adr）")
     s.set_defaults(func=cmd_init)
 
-    s = sub.add_parser("kb-scan", parents=[common], help="探测目标库知识库、规范文档与领域术语表")
+    s = sub.add_parser("kb-scan", parents=[common], help="探测目标库知识库、规范文档与领域术语表，登记补充参考文档")
     s.add_argument("--openwiki", action="store_true", help="环境有 openwiki MCP 时自报")
     s.add_argument("--standards", action="append", default=None, metavar="PATH",
                    help="登记规范文档路径（可多次；相对路径按目标库根解析，重扫保留手动项）")
     s.add_argument("--context", action="append", default=None, metavar="PATH",
                    help="登记领域术语表路径（如 CONTEXT.md；可多次，相对路径按目标库根解析，重扫保留手动项）")
+    s.add_argument("--ref", action="append", default=None, metavar="PATH",
+                   help="登记补充参考文档路径（PRD / 接口约定等；可多次，相对路径按目标库根解析，重扫保留手动项）")
     s.set_defaults(func=cmd_kb_scan)
+
+    s = sub.add_parser("cards", parents=[common], help="关联知识卡：按 tag 检索 knowledge/cards/index.md，经用户确认后落账")
+    s.add_argument("--tags", default=None, metavar="TAGS",
+                   help="检索：从需求提取的关键 tag，逗号分隔（3~8 个短词；exit 1 = 有候选待确认）")
+    s.add_argument("--use", default=None, metavar="IDS",
+                   help="确认：用户确认关联的卡片 id，逗号分隔（索引里现有的卡都能加，不限于候选）")
+    s.add_argument("--none", action="store_true", help="确认：无关联（候选全不相关 / 被否决 / 用户明确不要）")
+    s.add_argument("--because", default=None, help="用户确认原话摘要（--use / --none 必填，审计留痕）")
+    s.set_defaults(func=cmd_cards)
 
     s = sub.add_parser("q-add", parents=[common], help="追加问题（LLM 判断，脚本记账）")
     s.add_argument("--dimension", default=None, help="维度枚举（见 SKILL.md）")
@@ -143,6 +154,8 @@ def _snapshot(repo: Path, feat) -> dict:
                  "mode": ledger.get("mode", "full"),
                  "docs": {k: d["status"] for k, d in ledger["docs"].items()},
                  "questions": {k: v for k, v in question_stats(ledger).items() if v}})
+    if ledger["kb"].get("cards"):
+        snap["cards"] = ledger["kb"]["cards"]
     return snap
 
 

@@ -8,6 +8,7 @@ import re
 import sys
 from pathlib import Path
 
+from .cards import intake_guide
 from .ledger import (
     ADR_FILE_RE, DDError, DIMENSIONS, EXIT_FLOW, EXIT_OK, FRONTIER_SOFT_LIMIT, STAGES,
     _arg_feature, _print_overview, add_history, compute_frontier, is_single_mode, load_ledger,
@@ -102,9 +103,10 @@ def _assert_acyclic(ledger: dict) -> None:
 def cmd_q_add(args, repo: Path) -> tuple[int, str]:
     ledger = load_ledger(repo, _arg_feature(args))
     if ledger["phase"] == "intake":
-        # 指引必须可直接执行：kb-scan 不改阶段，只有 phase 命令能解锁 intake
+        # 指引必须可直接执行：kb-scan 不改阶段，只有 phase 命令能解锁 intake。intake 的下一步随知识卡关联的状态变
+        # （目标库有索引又没做关联时，phase analyzing 自己就会被关卡拒）——与 status 的 next_step 同源
         raise DDError("phase=intake，先完成输入收集（kb-scan 与事实调研）再提问",
-                      next_="先 dd.py phase analyzing 进入分析阶段，再 dd.py kb-scan 做事实调研")
+                      next_=intake_guide(repo, ledger))
     if ledger["phase"] == "done":
         raise DDError("phase=done 已终态", next_="流程已完成；如需修订请先 dd.py reopen --reason \"<原因>\"，或 init 新特性")
     auto = False

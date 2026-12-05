@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .cards import intake_guide
 from .gates import (
     _content_fingerprint, _fence_states, _find_status_line, render_items, run_checks
 )
@@ -94,7 +95,7 @@ def cmd_confirm(args, repo: Path) -> tuple[int, str]:
                       next_="确认设计文档请执行 dd.py confirm --doc design --because \"<原话摘要>\"")
     if ledger["phase"] == "intake":
         raise DDError("phase=intake：访谈流程尚未开始（分析与提问轮次不可跳过）",
-                      next_="dd.py phase analyzing 进入分析阶段，kb-scan + q-add 识别问题")
+                      next_=intake_guide(repo, ledger))       # intake 的下一步随知识卡关联的状态变，与 status 同源
     if ledger["phase"] == "done":
         raise DDError("phase=done 已终态",
                       next_="流程已完成；如需修订请先 dd.py reopen --reason \"<原因>\"")
@@ -154,7 +155,7 @@ def cmd_reopen(args, repo: Path) -> tuple[int, str]:
         raise DDError("--reason 必填（记录重开修订的理由，供审计）")
     if ledger["phase"] == "intake":
         raise DDError("phase=intake 尚未开始，无需 reopen",
-                      next_="dd.py phase analyzing 进入分析阶段")
+                      next_=intake_guide(repo, ledger))
 
     target_doc = args.doc
     if single and target_doc == "analysis":

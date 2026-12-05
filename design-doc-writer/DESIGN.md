@@ -36,7 +36,7 @@ grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档�
 - **网络调用清单双向对账（`net-call-unlisted`）**：mermaid 图里画了却没登记的中间件 FAIL——时序图只看参与方名（消息文字里提到不算），架构总览等其余图看整段图源；只在行文里提到才 WARN。信号词按 ASCII 边界匹配（紧贴汉字也认），正文与围栏内全扫。旧实现只扫围栏外正文，而且图里出现过的词会被抑制——图里画了却没登记的漏列从不报警。清单写 id、图里用别名（或反过来）算已登记。
 - **批次读 stdin + 带 id 修订**：`--batch -` 配 `<<'EOF'` heredoc，shell 不展开任何字符；q-add 批次条目带 `id` 表示修订该 open 问题（编号不变，`q-edit` 入 history），已答 / 延期 / 裁剪的不许改。新增与修订共用一套字段校验（`_write_question_fields`）。
 - **reopen 回位**：从设计阶段（design-grilling / design-doc / done）重开 analysis 时台账记 `reopen_return`，重新 confirm 后直接回到原阶段（design-doc 且仍有延期问题时退到 design-grilling）。答掉延期问题后同步标注 = reopen → 改 → confirm，confirm 自带门禁。
-- **引擎按职责拆包**：`scripts/dd.py` 是 29 行薄入口，实现在 `scripts/dd/`——`ledger`（常量单一事实源、台账读写、frontier）/ `gates`（围栏、指纹、章节与决策对账）/ `netcall`（网络调用对账）/ `questions`（q-add / q-answer / frontier）/ `lifecycle`（init、kb-scan、phase、manifest、status）/ `confirm`（check、confirm、reopen、finish）/ `cli`。拆分是纯搬运：端到端探针对旧单文件逐字节对拍零差异；`test_ledger.py` 锁定入口薄、单模块 ≤700 行、纯 stdlib；`dd/__init__.py` 再导出测试与外部取用的面。
+- **引擎按职责拆包**：`scripts/dd.py` 是不到 40 行的薄入口，实现在 `scripts/dd/`——`ledger`（常量单一事实源、台账读写、frontier）/ `gates`（围栏、指纹、章节与决策对账）/ `netcall`（网络调用对账）/ `questions`（q-add / q-answer / frontier）/ `lifecycle`（init、kb-scan、phase、manifest、status）/ `cards`（知识卡索引解析、tag 检索、确认落账、intake 关卡）/ `confirm`（check、confirm、reopen、finish）/ `cli`。拆分是纯搬运：端到端探针对旧单文件逐字节对拍零差异；`test_ledger.py` 锁定入口薄、单模块 ≤700 行、纯 stdlib；`dd/__init__.py` 再导出测试与外部取用的面。
 - **门禁输出带文档前缀**：两份文档一起检时每行标 `[analysis]` / `[design]`（台账级 ADR 对账那行不带），只检一份时不加。真跑一遍时两份文档的 `[PASS] sections-ok` 挨着出现，分不清哪条是哪份的。
 - **拷问纪律每轮在场**：`frontier` 列出问题后固定带一行纪律提醒（动态扩树、术语挑刺、模糊词、代码对质），不靠 LLM 记得去读 `references/question-dimensions.md`。
 - **q-add / q-answer 自带 frontier**：拷问阶段这两个命令收尾时直接打印一行 frontier 与下一步，next_step 相应改成「直接开问」或「清零后求确认」；单独的 `dd.py frontier` 只在查看时用。真跑一遍 22 条命令里有 5 条是 frontier。
@@ -54,6 +54,8 @@ grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档�
 - **独立评估结果（2026-12-04）**：claude（glm-5.2）与 qwen（qwen4-max）各 3 次，含 9770 个文件的 yudao-cloud 与 ping-skills 两个真实仓库，7 次全部跑完：零越界写入、终检零 FAIL 零 WARN、都读了 SKILL.md 与全部 references；命令数 12–22；变异探针在每份产出上适用 8–10 条全部抓住。评审点出的剩余问题都是内容级的设计缺陷（自相矛盾的接口声明、状态机与清理时序对不上），门禁管不了，要靠评审。
 - **门禁码速查**：`references/doc-templates.md` 末尾的表解释全部 FAIL / WARN 码；`test_templates.py` 锁定脚本里出现的每个码都在表里。
 - **完整范例 `references/example.md`**：小特性「订单导出」的两份文档 + ADR，测试锁定零 FAIL 零 WARN；LLM 落笔前通读，对齐详略程度。- init 路径校验：文档 / ADR 目录路径按写法（normpath）或真实落点（resolve）任一在目标库内即放行，文档须 `.md`——硬约束 1 的脚本兜底（`confirm` / `reopen` 会按台账路径回写文件）；`docs` 是指向库外的符号链接属于仓库自己的布局，不拦。
+- **知识卡关联在 intake 收尾（阶段 1.5，不新增 phase）**：目标库有 knowledge-wiki 的卡片索引 `knowledge/cards/index.md` 时，LLM 只做两件语义活（从需求提 tag、复判候选卡是否真相关），其余全归脚本——解析索引（只信落在 `knowledge/cards/` 内且文件存在的链接）、归一化（NFKC / casefold / 去分隔符）、精确 + 双向包含匹配、按匹配度排序截断到 10 张、只读卡片头 40 行抽「一句话」组装复判档案，零命中时列出词表让 LLM 对着它再提一次。脚本管高召回，弱相关交给 LLM 复判过滤，所以不给英文子串加词边界（那会挡掉 `MQ ~ RocketMQ` 这类真命中）。候选经用户确认（`cards --use / --none --because`）落 `kb.cards`（`none` 带 `reason`：no-index / index-unusable / zero-hit / rejected）。进 `analyzing` 由脚本把关：候选没确认，从哪条边进都拒（重查会清空已确认的关联；零命中的重查则不清待确认的候选——换一组 tag 没命中不等于用户否决，清除只能 `--none`）；没做关联——或因索引不可用记了无关联、索引现在可用了——只拦 `intake → analyzing`，回流边上的旧台账不强制补做。没有可用索引时不拦，重查也不覆盖已有记录，读不出只提醒，关卡不会变成死锁。放 intake 而不是 analyzing：它是输入物，且 analyzing 不问用户、首个 q-add 就推进到 grilling。intake 的指引只有一个出处（`cards.intake_guide`）：q-add / confirm / reopen 在 intake 下被拒时也给它，与 `status` 的 next_step 同源，照着做不会连着两条都被拒。
+- **补充参考文档进台账**：intake 收尾固定问一次「还有要补充的说明或文档吗」，用户给的仓库内路径经 `kb-scan --ref` 登记（复用规范文档 / 术语表那条手动登记路径），存 `kb.ref_docs`，重扫保留——续跑后 LLM 仍知道有过补充文档。越出目标库的路径不拦（`--standards` / `--context` 同一行为）：路径是用户自己给的，谈不上「被诱导去探仓库外有没有某个文件」；代价是绝对路径换机器失效，所以口径仍是优先给库内相对路径。链接与口头说明不进台账。
 
 ## 已知边界
 
@@ -61,3 +63,5 @@ grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档�
 - openwiki 可用性只能靠 `kb-scan --openwiki` 自报（脚本无法探测 MCP），漏报只影响台账记录完整性，不挡流程。
 - 复杂度估算是粗估（按箭头与端点 token 计数），只用于 WARN 提醒拆图。
 - 门禁验的仍是可机械比对的东西：章节有实质内容、决策与网络调用对账、图型与复杂度。写得对不对、方案好不好，脚本判断不了。
+- 知识卡检索是字面匹配：需求写「用户」而索引写「后台账号」这类同义词不命中，靠「多给同义说法」和「零命中时列词表重查一次」补。只认 `index.md`——索引落后于卡片、被手改坏（读不出、表格中途断掉、坏链接）、老版本知识库有卡没索引，都按无关联处理（只提醒重跑 `kw.py cards --write`）；宽标签不降权，标题与卡片 id 不参与匹配；候选超过 10 张时低分的看不到（输出会说明）。
+- 知识卡关卡只能验证「做过并留了 `--because`」，验证不了用户真的确认过（与 `confirm` 同一信任级别）；「输入物确认问过没有」脚本验不了，与 shared-understanding 确认同一信任级别；需求原文、链接与口头补充仍只存在于对话里。

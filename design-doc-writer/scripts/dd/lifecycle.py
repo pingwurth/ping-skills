@@ -1,11 +1,12 @@
-"""阶段流转：init（建台账与路径校验）、kb-scan（知识库 / 规范文档 / 术语表探测）、
-phase（合法边与防空过守卫）、manifest（章节清单）、status（恢复入口）。"""
+"""阶段流转：init（建台账、路径校验、探明知识卡索引）、kb-scan（知识库 / 规范文档 / 术语表探测，登记补充参考文档）、
+phase（合法边、防空过守卫、知识卡关联关卡）、manifest（章节清单）、status（恢复入口）。"""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 
+from .cards import CARDS_INDEX, cards_gate, cards_status_lines, index_problem, intake_guide, load_index
 from .ledger import (
     ALL_SECTION_IDS, CONTEXT_FILENAMES, CONTEXT_LINK_RE, DDError, EXIT_OK, FEATURE_RE,
     KB_SOURCES, LEDGER_VERSION, MANIFEST_DEFAULTS, PHASES, PHASE_EDGES, SHAPE_PRESETS,
@@ -14,6 +15,11 @@ from .ledger import (
     feature_ledger_path, is_single_mode, ledger_path, list_feature_ledgers, load_ledger,
     now_iso, question_stats, save_ledger, write_active_feature
 )
+
+
+def _guide(repo: Path, ledger: dict) -> str:
+    """下一步：intake 阶段随知识卡关联的状态变（cards.intake_guide），其余阶段查表。"""
+    return intake_guide(repo, ledger) or _phase_guide(ledger)
 
 
 def _detect_docs_root(repo: Path) -> str:
@@ -109,7 +115,7 @@ def cmd_init(args, repo: Path) -> tuple[int, str]:
         print("== 台账已存在（恢复模式，绝不重置） ==")
         print(_brief_status(ledger))
         print(f"台账：{lp}")
-        return EXIT_OK, _phase_guide(ledger)
+        return EXIT_OK, _guide(repo, ledger)
 
     root = _detect_docs_root(repo)
     analysis = args.analysis_doc or f"{root}/design/{feat}/requirements-analysis.md"
@@ -156,8 +162,17 @@ def cmd_init(args, repo: Path) -> tuple[int, str]:
     print(f"台账：{target}")
     if not _agent_ignored(repo):
         print("提醒：.agent/ 尚未被 .gitignore 覆盖，建议添加（台账与日志不随仓库提交）")
-    return EXIT_OK, ("dd.py phase analyzing 进入分析阶段，随后 dd.py kb-scan 探测知识库"
-                     "（有 openwiki MCP 时加 --openwiki）")
+    rows, notes = load_index(repo)
+    ntags = len({t for r in rows or [] for t in r["tags"]})
+    if rows is None:
+        print(f"知识卡片索引：{CARDS_INDEX} 不存在——跳过知识卡关联")
+    elif rows:
+        print(f"知识卡片索引：{CARDS_INDEX}（{len(rows)} 张卡、{ntags} 个标签）")
+    else:
+        print(f"知识卡片索引：{index_problem(rows, notes)}——跳过知识卡关联")
+    for n in notes if rows else []:
+        print(f"  提醒：{n}")
+    return EXIT_OK, _guide(repo, ledger)
 
 
 def _manual_entries(repo: Path, ledger: dict, kb_key: str, paths: list[str] | None, flag: str) -> list[str]:
@@ -194,20 +209,26 @@ def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
     # 规范文档 / 领域术语表 = 自动探测 + 手动登记合并（本次新增；重扫保留既有手动项）
     std_manual = _manual_entries(repo, ledger, "standards_docs", args.standards, "--standards")
     ctx_manual = _manual_entries(repo, ledger, "context_docs", args.context, "--context")
+    ref_manual = _manual_entries(repo, ledger, "ref_docs", args.ref, "--ref")
     std_docs = ([{"path": p, "source": "auto"} for p in detect_standards_docs(repo)]
                 + [{"path": p, "source": "manual"} for p in std_manual])
     ctx_docs = ([{"path": p, "source": "auto"} for p in detect_context_docs(repo)]
                 + [{"path": p, "source": "manual"} for p in ctx_manual])
+    kb = ledger["kb"]
     ledger["kb"] = {
         "detected": detected,
         "openwiki_mcp": bool(args.openwiki),
         "primary": primary,
         "standards_docs": std_docs,
         "context_docs": ctx_docs,
+        "ref_docs": [{"path": p, "source": "manual"} for p in ref_manual],
+        # 知识卡关联由 cards 命令落账（用户确认过的结果）：这里只重建探测项，它原样带过去
+        **({"cards": kb["cards"]} if "cards" in kb else {}),
     }
     add_history(ledger, "kb-scan", f"primary={primary} openwiki={bool(args.openwiki)}"
                 + (f" standards={len(std_docs)}" if std_docs else "")
-                + (f" context={len(ctx_docs)}" if ctx_docs else ""))
+                + (f" context={len(ctx_docs)}" if ctx_docs else "")
+                + (f" ref={len(ref_manual)}" if ref_manual else ""))
     save_ledger(repo, ledger)
 
     print("== kb-scan ==")
@@ -239,13 +260,29 @@ def cmd_kb_scan(args, repo: Path) -> tuple[int, str]:
     else:
         print("领域术语表：未探测到 CONTEXT.md / CONTEXT-MAP.md"
               "（目标库另有术语表时 dd.py kb-scan --context <路径> 登记，可多次）")
+    ref_docs = ledger["kb"]["ref_docs"]
+    confirmed = (ledger["kb"].get("cards") or {}).get("confirmed") or []
+    if ref_docs:
+        print(f"补充参考文档（{len(ref_docs)}）：用户在 intake 给的 PRD / 接口约定等，分析前先通读")
+        for e in ref_docs:
+            print(f"  [{e['source']}] {e['path']}")
+    if confirmed:
+        print(f"已确认关联知识卡（{len(confirmed)}）：分析前先通读相关节（接口 / 数据库表 / 关联）；"
+              "卡片与代码不一致时以代码为准")
+        for e in confirmed:
+            print(f"  · {e['id']} {e['title']} —— {e['path']}")
     print(f"primary：{primary or '（无 → 降级直接读码）'}（默认建议，可按问题性质改用任一可用源）")
     nxt = ("按 primary 做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add"
            if primary else "直接读码做事实调研，对照 references/question-dimensions.md 逐维度 dd.py q-add")
+    if ledger["phase"] == "intake":
+        # intake 阶段也会跑 kb-scan（1b 登记 --ref）：下一步是知识卡 / 输入物确认，不是 q-add（intake 下它会被拒）
+        nxt = _guide(repo, ledger)
     if std_docs:
         nxt += "；规范文档先通读，命名与码值按 references/coding-standards.md（规范文档优先）"
     if ctx_docs:
         nxt += "；术语表先通读，拷问时对照既有定义挑刺"
+    if ref_docs or confirmed:
+        nxt += "；补充参考文档与已确认的关联知识卡先通读"
     return EXIT_OK, nxt
 
 
@@ -276,13 +313,21 @@ def cmd_phase(args, repo: Path) -> tuple[int, str]:
                 and ledger["docs"]["analysis"]["status"] != "confirmed"):
             raise DDError(f"分析文档尚未 confirmed，不能进入 {tgt}",
                           next_="先 dd.py check --doc analysis 到 PASS，用户确认后 dd.py confirm --doc analysis")
+        if tgt == "analyzing":
+            # 候选没经用户确认，从哪条边进 analyzing 都拦；「做过关联」只对 intake → analyzing 要求（见 cards_gate）
+            why = cards_gate(repo, ledger, require_done=(cur == "intake"))
+            if why:
+                raise DDError(f"知识卡关联未完成：{why}",
+                              next_="先 dd.py cards --tags \"<从需求提取的 tag>\"；候选经用户确认后 "
+                                    "dd.py cards --use <id,id> --because \"<原话摘要>\""
+                                    " 或 dd.py cards --none --because \"<原话摘要>\"，再 dd.py phase analyzing")
     reason = (args.reason or "").strip()
     if reason and not (not single and cur == "design-grilling" and tgt == "design-doc"):
         raise DDError("--reason 仅用于 full 模式从 design-grilling 进入 design-doc（无新增设计问题时记录跳过理由）",
                       next_="去掉 --reason 后重试")
     if tgt == cur:
         print(f"== phase ==  已在 {cur}（no-op）")
-        return EXIT_OK, _phase_guide(ledger)
+        return EXIT_OK, _guide(repo, ledger)
     if tgt == "design-doc" and not single:
         stats = question_stats(ledger)
         if stats["open"] > 0 or stats["deferred"] > 0:
@@ -304,7 +349,7 @@ def cmd_phase(args, repo: Path) -> tuple[int, str]:
     add_history(ledger, "phase", f"{cur}→{tgt}")
     save_ledger(repo, ledger)
     print(f"== phase ==  {cur} → {tgt}")
-    return EXIT_OK, _phase_guide(ledger)
+    return EXIT_OK, _guide(repo, ledger)
 
 
 def cmd_manifest(args, repo: Path) -> tuple[int, str]:
@@ -391,6 +436,11 @@ def cmd_status(args, repo: Path) -> tuple[int, str]:
     if ctx_docs:
         print("领域术语表：" + "、".join(e["path"] for e in ctx_docs)
               + "（拷问期对照挑刺，只读不改）")
+    for line in cards_status_lines(repo, ledger):
+        print(line)
+    ref_docs = kb.get("ref_docs") or []
+    if ref_docs:
+        print("补充参考文档：" + "、".join(e["path"] for e in ref_docs) + "（分析前通读）")
     for h in ledger["history"][-5:]:
         print(f"  · {h['at']} {h['event']} {h['detail']}")
     cur_feat = ledger["project"]["feature"]
@@ -405,4 +455,4 @@ def cmd_status(args, repo: Path) -> tuple[int, str]:
             tags.append(f"{f}({ph})")
         print(f"其他特性（{len(others)}）：{'、'.join(tags)}（传 --feature <slug> 切换查看/操作）")
     print(f"台账：{ledger_path(repo, feat or cur_feat)}")
-    return EXIT_OK, _phase_guide(ledger)
+    return EXIT_OK, _guide(repo, ledger)

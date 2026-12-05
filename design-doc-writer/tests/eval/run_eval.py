@@ -173,7 +173,7 @@ def build_repo(root: Path, real: Path | None) -> Path:
     return repo
 
 
-SUBCOMMANDS = ("init", "kb-scan", "q-add", "q-answer", "frontier", "phase", "manifest", "status",
+SUBCOMMANDS = ("init", "kb-scan", "cards", "q-add", "q-answer", "frontier", "phase", "manifest", "status",
                "check", "confirm", "reopen", "finish")
 
 

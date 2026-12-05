@@ -7,6 +7,7 @@
   netcall    网络调用清单 ↔ sequenceDiagram 双向对账
   questions  提问与作答（q-add / q-answer / frontier）
   lifecycle  阶段流转（init / kb-scan / phase / manifest / status）
+  cards      知识卡关联（解析 knowledge/cards/index.md、按 tag 检索、确认落账、intake 关卡）
   confirm    文档确认链（check / confirm / reopen / finish）
   cli        参数解析与轻协议出口
 
