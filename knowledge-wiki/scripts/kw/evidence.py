@@ -13,8 +13,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, READ_CAP, cr_to_lf, fence_state, file_lines, open_fence,
-    read_exact, read_text, to_lf)
+from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, READ_CAP, cr_to_lf, fence_state, file_lines, md_path,
+    open_fence, read_exact, read_text, to_lf)
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
@@ -285,7 +285,12 @@ def card_index(root):
     if not base.is_dir():
         return rows
     for p in sorted(base.rglob("*.md")):
-        head = read_text(p, cap=READ_CAP)                  # 先按替换符读：不是卡的文件（问题清单这类）不必严格整读
+        try:
+            with open(str(p), "rb") as fh:                 # 读不了（权限）与「不是卡」要分得开：悄悄跳过的话索引会少报一张盘上有的卡
+                head = fh.read(READ_CAP).decode("utf-8", "replace")
+        except OSError:
+            rows.append(("", "", [], p.relative_to(root).as_posix()))
+            continue
         m = FRONT_RE.match(head)
         if not m or front_id(head) is None:
             continue
@@ -351,7 +356,7 @@ def relink_pages(text, base, root, moves):
             return m.group(0)
         n += 1
         old, new = path.rsplit("/", 1)[-1][:-3], moves[path].rsplit("/", 1)[-1][:-3]
-        return "[%s](%s%s)" % (new if m.group(1) == old else m.group(1), posixpath.relpath(moves[path], base), m.group(3))
+        return "[%s](%s%s)" % (new if m.group(1) == old else m.group(1), md_path(posixpath.relpath(moves[path], base)), m.group(3))
 
     for raw in (cr_to_lf(text) if cr_only else text).split("\n"):
         fence, tog = fence_state(fence, raw)

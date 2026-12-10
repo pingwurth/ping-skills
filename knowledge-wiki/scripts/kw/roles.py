@@ -206,6 +206,18 @@ def main_decl(decls):
 _DECL_NESTED = re.compile("[ \\t]*" + _DECL.pattern[1:])      # 允许缩进：嵌在类里的也算
 
 
+def decl_supers(lines, name):
+    """叫这个名字的类型声明（含嵌在别的类里的——type_decls 只认顶格的）的祖先名 → [名…]；没有这个声明返回 []。
+    判法与 type_decls 同一套（_supers(_decl_head)），取第一个匹配的声明。"""
+    lines = _no_bom(lines)
+    for i, raw in enumerate(lines):
+        decl = _decl_kind(raw, _DECL_NESTED)
+        if decl is None or decl[1] != name:
+            continue
+        return _supers(_decl_head(lines, i))
+    return []
+
+
 def record_decls(lines, have, path=""):
     """Java / Kotlin 里索引不建节点的类型声明（record、object），含嵌在类里的 → [N]。节点范围到声明头收尾的 { 或 ; 那一行。
 

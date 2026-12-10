@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.15"
+KW_VERSION = "0.3.16"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录

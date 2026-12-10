@@ -90,8 +90,10 @@ def _norm_members(ed, where):
     悄悄滤掉的话这类监听器一条入口都出不来（只剩 extra_entries 手工登记整文件），改了一轮还以为生效了。"""
     em = ed.get("external_members")
     shown = lambda v: json.dumps(v, ensure_ascii=False)[:120]     # noqa: E731
-    if not isinstance(em, dict) or not em:
+    if not isinstance(em, dict):
         raise KwError("%s 的 external_members 要是对象（如 {\"ExecutionListener\": \"notify\"}），现在是 %s" % (where, shown(em)))
+    if not em:
+        return                       # 规则配了、成员还没点名：形状合法，先什么都不收（报错的话术会把写对的人说糊涂）
     for k, v in em.items():
         vals = [v] if isinstance(v, str) else v
         if not isinstance(k, str) or not k or not isinstance(vals, list) or not vals \

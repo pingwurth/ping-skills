@@ -256,13 +256,14 @@ def report(stats):
 
 
 def manual_templates(base):
-    """第一层的人工模板 → [(相对 template 目录的路径, 语言, 字节数)]，按路径排。保留名与点开头的文件不算，子目录里的也列。
+    """第一层的人工模板 → [(相对 template 目录的路径, 语言, 字节数)]，按路径排。保留名（只在第一层）与点开头的文件（每一层，
+    .DS_Store 这类系统的东西）不算，子目录里的也列。
     目录列不了（权限）回 None：照实说，不裸崩，也不悄悄当没有。"""
     found = []
 
     def gather(folder):
         for p in sorted(folder.iterdir()):              # PermissionError 从这里冒到下面的 except
-            if folder == base and (p.name in RESERVED or p.name.startswith(".")):
+            if (folder == base and p.name in RESERVED) or p.name.startswith("."):
                 continue
             if p.is_dir() and not p.is_symlink():
                 gather(p)

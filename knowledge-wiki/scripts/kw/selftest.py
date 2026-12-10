@@ -19,11 +19,11 @@ from types import SimpleNamespace
 
 from .pages import boundary_tags, build_page, first_para, openapi_index, proto_rpc_index
 from .cards import (ID_RE, by_route, check_registry, entry_index, index_page, index_stale, missing_page, propose_registry, propose_rows,
-                    ref_of, resolve_ref, stable_ref, write_index)
+                    ref_of, registry_impact, resolve_ref, stable_ref, write_index)
 from .cli import main
-from .brief import upstream
+from .brief import known_tags, upstream
 from .codegraph import Graph, N, annotated_nodes, decorates_of, open_graph
-from .doctor import check_links, doctor, has_tool
+from .doctor import check_links, doctor, has_tool, written_by
 from .entries import (_abstract_member, _assign_pages, _extras, _is_feign, chain_moves, diff_entries, explain_gone, feign_triggers,
                        indexer_skipped, moved_pages, scan_entries)
 from .evidence import (SECTIONS, TAG_NOTE, apply_drift, card_index, evidence_of, find_window, front_id, front_tags, heal_labels, inspect,
@@ -1456,6 +1456,15 @@ def _t_evidence(ok):
                 ok(index_stale(d), "cards: 索引读不了（权限）当作落后——write_index 会说出原因，index_stale 自己不裸崩")
             finally:
                 (d / INDEX_NAME).chmod(0o644)
+            (d / "knowledge/cards/locked.md").write_text(
+                "---\nkind: feature_card\ncard: lk\ntitle: 锁\n---\n正文\n", encoding="utf-8")
+            (d / "knowledge/cards/locked.md").chmod(0o000)
+            try:
+                ok(any(r[3] == "knowledge/cards/locked.md" and r[:3] == ("", "", []) for r in card_index(d)),
+                   "evidence: 读不了的卡（权限）位置照列——索引不少报一张盘上有的卡（%s）"
+                   % [r[3] for r in card_index(d)])
+            finally:
+                (d / "knowledge/cards/locked.md").chmod(0o644)
     LINE_CACHE.clear()
 
 
@@ -2975,6 +2984,80 @@ def _t_calls(ok):
            "entries: 兜底正则（索引不可用）不把 @FeignClient 契约接口记成服务端路由；没有兜底正则的 feign/override 入口"
            "在 skipped 里点名——http_route 仍由 route 入口的兜底正则出，feign 的整类静默消失要能看出来（%s / %s）"
            % (fb_fake, skfb))
+        # ---- feign 的祖先遍历按广度：直接父级全认完才轮到祖父——同名方法时近的声明优先（与 Java 自己的解析顺序一致），
+        #      深度优先 + setdefault 先写者胜会让祖父的旧路由压过直接父级
+        (d / "x/P1.java").write_text(
+            "package p;\n\npublic interface P1 {\n\n    @GetMapping(\"/v1/item\")\n"
+            "    CommonResult<String> getItem(@RequestParam(\"id\") Long id);\n}\n", encoding="utf-8")
+        (d / "x/P0.java").write_text(
+            "package p;\n\npublic interface P0 {\n\n    @GetMapping(\"/v0/legacy\")\n"
+            "    CommonResult<String> getItem(@RequestParam(\"id\") Long id);\n}\n", encoding="utf-8")
+        (d / "x/P2.java").write_text("package p;\n\npublic interface P2 extends P0 {\n}\n", encoding="utf-8")
+        (d / "x/WideApi.java").write_text(
+            "package p;\n\n@FeignClient(name = \"x-server\")\npublic interface WideApi extends P1, P2 {\n}\n", encoding="utf-8")
+        (d / "x/WideApiImpl.java").write_text(
+            "package p;\n\n@RestController\npublic class WideApiImpl implements WideApi {\n\n"
+            "    @Override\n    public CommonResult<String> getItem(Long id) {\n        BIZ\n    }\n}\n", encoding="utf-8")
+        for row in (("c:P1", "interface", "P1", "p.P1", "x/P1.java", 3, 6),
+                    ("m:p1-item", "method", "getItem", "P1::getItem", "x/P1.java", 5, 5),
+                    ("c:P0", "interface", "P0", "p.P0", "x/P0.java", 3, 6),
+                    ("m:p0-item", "method", "getItem", "P0::getItem", "x/P0.java", 5, 5),
+                    ("c:P2", "interface", "P2", "p.P2", "x/P2.java", 3, 3),
+                    ("c:WideApi", "interface", "WideApi", "p.WideApi", "x/WideApi.java", 4, 5),
+                    ("c:WideApiImpl", "class", "WideApiImpl", "p.WideApiImpl", "x/WideApiImpl.java", 4, 9),
+                    ("m:wide-impl-item", "method", "getItem", "WideApiImpl::getItem", "x/WideApiImpl.java", 7, 9)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        for src, dst in (("c:WideApiImpl", "c:WideApi"), ("c:WideApi", "c:P1"), ("c:WideApi", "c:P2"), ("c:P2", "c:P0")):
+            conn.execute("insert into edges values (?, ?, 'implements', NULL, 4, 1, NULL)", (src, dst))
+        gwd, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                 {"ignore_globs": [], "modules": [{"path": "x", "stacks": ["java-spring"]}]}, REG, Graph(conn, d))
+        went = [(e["file"], e["trigger"]) for g in gwd for e in g["entries"] if e["file"] == "x/WideApiImpl.java"]
+        ok(went == [("x/WideApiImpl.java", "GET /v1/item")],
+           "entries: feign 祖先按广度认——直接父级（P1）的映射压过更远祖先（P0 经 P2）的同名方法（%s）" % went)
+        # ---- 忽略目录里的契约祖先（vendored 的公共包）不贡献触发词、也不替它登记 default 方法入口
+        (d / "x/gen").mkdir()
+        (d / "x/gen/VendCommonApi.java").write_text(
+            "package p;\n\npublic interface VendCommonApi {\n\n    @GetMapping(\"/vend/abs\")\n"
+            "    CommonResult<String> abs(@RequestParam(\"id\") Long id);\n\n"
+            "    @GetMapping(\"/vend/def\")\n    default CommonResult<String> def() {\n        return null;\n    }\n}\n",
+            encoding="utf-8")
+        (d / "x/VendApi.java").write_text(
+            "package p;\n\n@FeignClient(name = \"x-server\")\npublic interface VendApi extends VendCommonApi {\n}\n", encoding="utf-8")
+        (d / "x/VendApiImpl.java").write_text(
+            "package p;\n\n@RestController\npublic class VendApiImpl implements VendApi {\n\n"
+            "    @Override\n    public CommonResult<String> abs(Long id) {\n        BIZ\n    }\n}\n", encoding="utf-8")
+        for row in (("c:VendCommonApi", "interface", "VendCommonApi", "p.VendCommonApi", "x/gen/VendCommonApi.java", 3, 11),
+                    ("m:vend-abs", "method", "abs", "VendCommonApi::abs", "x/gen/VendCommonApi.java", 5, 5),
+                    ("m:vend-def", "method", "def", "VendCommonApi::def", "x/gen/VendCommonApi.java", 8, 10),
+                    ("c:VendApi", "interface", "VendApi", "p.VendApi", "x/VendApi.java", 4, 4),
+                    ("c:VendApiImpl", "class", "VendApiImpl", "p.VendApiImpl", "x/VendApiImpl.java", 4, 9),
+                    ("m:vendimpl-abs", "method", "abs", "VendApiImpl::abs", "x/VendApiImpl.java", 7, 9)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        for src, dst in (("c:VendApiImpl", "c:VendApi"), ("c:VendApi", "c:VendCommonApi")):
+            conn.execute("insert into edges values (?, ?, 'implements', NULL, 4, 1, NULL)", (src, dst))
+        gvg, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                 {"ignore_globs": ["x/gen/**"], "modules": [{"path": "x", "stacks": ["java-spring"]}]},
+                                 REG, Graph(conn, d))
+        vent = [(e["file"], e["trigger"]) for g in gvg for e in g["entries"]
+                if "Vend" in e["file"] or e["file"].startswith("x/gen/")]
+        ok(vent == [],
+           "entries: 忽略目录里的契约祖先（vendored 公共包）不贡献触发词、也不替它登记 default 方法入口（%s）" % vent)
+        # ---- 嵌在别的类里的监听器类（type_decls 只认顶格的声明）也认得出 implements 的仓库外接口
+        (d / "x/BatchListener.java").write_text(
+            "package p;\n\npublic class BatchListener {\n\n"
+            "    public static class InnerExecutionListener implements ExecutionListener {\n\n"
+            "        @Override\n        public void notify(DelegateExecution execution) {\n            BIZ\n        }\n    }\n}\n",
+            encoding="utf-8")
+        for row in (("c:BatchListener", "class", "BatchListener", "p.BatchListener", "x/BatchListener.java", 3, 10),
+                    ("c:InnerExecL", "class", "InnerExecutionListener", "p.BatchListener.InnerExecutionListener",
+                     "x/BatchListener.java", 5, 9),
+                    ("m:inner-notify", "method", "notify", "InnerExecutionListener::notify", "x/BatchListener.java", 7, 9)):
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, '', '', '[]')", row)
+        gnl, _, _ = scan_entries(d, sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()),
+                                 {"ignore_globs": [], "modules": [{"path": "x", "stacks": ["java-spring"]}]}, REG, Graph(conn, d))
+        nent = [(e["kind"], e["trigger"], e["handler"]) for g in gnl for e in g["entries"] if e["file"] == "x/BatchListener.java"]
+        ok(nent == [("event_listener", "ExecutionListener notify", "InnerExecutionListener::notify")],
+           "entries: 嵌在别的类里的监听器类也认得出仓库外的监听接口（external_members 点名）——不再静默消失（%s）" % nent)
 
         # ---- 一行写两条路由（两个索引路由节点同一行）按路径对号；组件符号用多行 / 命名空间 import 导入也解析得出页面文件
         (d / "ui/router").mkdir(parents=True, exist_ok=True)
@@ -6927,6 +7010,18 @@ def _repo_refresh(ok, st):
                and steps[3].startswith("render：") and steps[4].startswith("cards：") and page_moves(st.d) == {old_page: page},
                "refresh --write: 依次重生成入口、索引页、模板、接线、卡片，每步一行汇总（卡片那一步的要人处理就全文带出来，退出码带出来）；"
                "页迁移的记录还在（rc=%s；%s）" % (rc, " ⏎ ".join(l[:120] for l in steps)))
+            doc2 = json.loads((st.d / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
+            idx2 = entry_index(doc2["groups"])
+            skips = {stable_ref(e, idx2): "不立卡" for g in doc2["groups"] for e in g["entries"]
+                     if e["id"] != ent["id"]}      # 其余入口全进 skip：cards 那步才能退 0（没归功能的入口本来就拦）
+            (st.d / CARDS_NAME).write_text(stable_json({"tiers": [], "features": [
+                {"id": "rl", "title": "改指", "entries": [ref_of(ent, idx2)]}], "skip": skips}), encoding="utf-8")
+            keep_card = (st.d / card).read_text(encoding="utf-8")
+            (st.d / card).unlink()             # 卡被手删：索引落后、功能缺卡——cards 那步退出码 0 时这两句提醒不能被汇总吞掉
+            rc, out = _run(["refresh", "--write"], st.d)
+            ok(rc == 0 and "卡片索引落后" in out and "缺卡 1 张" in out,
+               "refresh --write: cards 那一步没事时只留几行汇总——「卡片索引落后」「缺卡」的提醒照留，不静默吞掉（rc=%s）" % rc)
+            (st.d / card).write_text(keep_card, encoding="utf-8")
         finally:
             LINE_CACHE.clear()
             shutil.rmtree(str(K), ignore_errors=True)
@@ -7898,10 +7993,11 @@ def _t_refresh_parts(ok):
         why = ["%s→%s" % (e["handler"] or e["file"], w) for e, w in explain_gone(d, None, gone_old, gone_new)]
         ok(why == ["Ctl::moved→还在，换了文件、类或页：Ctl2::moved（Ctl2.java）",
                    "Ctl::still→源码里这个位置还有入口的写法，只是入口规则不再认它",
-                   "Ctl::bye→源码里没了（文件或这个入口删掉了）",
-                   "ui/views/Bye.vue→源码里没了（文件或这个入口删掉了）",
+                   "Ctl::bye→文件还在，但源码里这个入口的写法没找到——入口删掉了，或文件被 wiki.json 的 ignore_globs 忽略、不再索引",
+                   "ui/views/Bye.vue→源码里没了（文件删掉了）",
                    "svc/Ctl.java→文件还在，只是不再当入口登记（多半是 wiki.json 的 extra_entries 去掉了，或登记规则变了）"],
-           "entries: 移除的入口每条给一个解释——还在（换了类）、源码里还有写法只是规则不再认、源码里没了；文件型入口看文件在不在（%s）" % why)
+           "entries: 移除的入口每条给一个解释——还在（换了类）、源码里还有写法只是规则不再认、文件删掉了与入口删掉了分开说"
+           "（被忽略的文件也落在后一条，不再说成代码删了）；文件型入口看文件在不在（%s）" % why)
         node = N()
         node.name, node.kind = "still", "method"
         helper = SimpleNamespace(by_file={"svc/Ctl.java": [node]})
@@ -7945,14 +8041,136 @@ def _t_refresh_parts(ok):
         ok(n2 == 2 and "\n" not in cr and cr.count("\r") == 5, "evidence: 只有 CR 的旧式行尾改完还是只有 CR（%r）" % cr[:60])
         ok(dead_page_links(text, base, d) == sorted({O, "knowledge/entries/backend/svc/Nope.md"}),
            "evidence: dead_page_links 与改指用同一个口径找入口索引页链接（围栏里的不算）")
+        # 改指写出的链接也走 md_path 转义：档名（wiki.json 的 tiers[].id）里可以有空格、中文——裸写出去的链接引擎自己都解析不了
+        (d / "knowledge/entries/backend/svc/新 页.md").write_text("# 新页\n", encoding="utf-8")
+        got3, n3 = relink_pages(text, base, d, {O: "knowledge/entries/backend/svc/新 页.md"})
+        ok(n3 == 2 and "[新 页](../../entries/backend/svc/%E6%96%B0%20%E9%A1%B5.md)" in got3,
+           "evidence: 自动改指写出的相对链接百分号编码（与 index_page / pages 同一个口径）——空格不裸写（%s）"
+           % [ln for ln in got3.split("\n") if "新" in ln])
+
+    # ---- 触发词的回退只对路由类的入口种类：scheduled 的 cron 文本、event_listener 的「祖先名+方法名」会撞车——
+    #      两条不同的入口共用一个触发词时，删掉的页不能被幸存者「继承」（cards --write 会照着假映射把卡改指过去）
+    CRON = '@Scheduled(cron = "0 0 0 * * ?")'
+    ok(moved_pages([grp(P + "OldJob.md", ent("scheduled", CRON, "OldJob::run", "job/OldJob.java", 1))],
+                   [grp(P + "NewJob.md", ent("scheduled", CRON, "NewJob::run", "job/NewJob.java", 2))]) == {},
+       "entries: 相同 cron 的两条定时入口——触发词不唯一，删掉的页不指到不相干的幸存页（%s）"
+       % moved_pages([grp(P + "OldJob.md", ent("scheduled", CRON, "OldJob::run", "job/OldJob.java", 1))],
+                     [grp(P + "NewJob.md", ent("scheduled", CRON, "NewJob::run", "job/NewJob.java", 2))]))
+    ok(moved_pages([grp(P + "AListener.md", ent("event_listener", "TaskListener notify", "AListener::notify", "x/A.java", 1))],
+                   [grp(P + "BListener.md", ent("event_listener", "TaskListener notify", "BListener::notify", "x/B.java", 2))]) == {},
+       "entries: 同一监听接口的两个实现共用触发词（TaskListener notify）——不记迁移（%s）"
+       % moved_pages([grp(P + "AListener.md", ent("event_listener", "TaskListener notify", "AListener::notify", "x/A.java", 1))],
+                     [grp(P + "BListener.md", ent("event_listener", "TaskListener notify", "BListener::notify", "x/B.java", 2))]))
+    fmv = moved_pages([grp(P + "F.md", ent("migration", "db/V1__x.sql", "", "db/V1__x.sql", 1))],
+                      [grp(P + "G.md", ent("migration", "db/V1__x.sql", "", "db/V1__x.sql", 1))])
+    ok(fmv == {P + "F.md": P + "G.md"},
+       "entries: 没有处理函数的入口按文件本身对——文件还在、只是归到了别的页，照记迁移（%s）" % fmv)
+    ok(moved_pages([grp(P + "F.md", ent("migration", "V1__x.sql", "", "a/V1__x.sql", 1))],
+                   [grp(P + "G.md", ent("migration", "V1__x.sql", "", "b/V1__x.sql", 1))]) == {},
+       "entries: 不同目录下的同名文件（文件型入口的触发词只是文件名，会撞车）——不算同一个入口，不记迁移（%s）"
+       % moved_pages([grp(P + "F.md", ent("migration", "V1__x.sql", "", "a/V1__x.sql", 1))],
+                     [grp(P + "G.md", ent("migration", "V1__x.sql", "", "b/V1__x.sql", 1))]))
+    with _tmp("kw-selftest-clash-") as d:
+        why = [w for _, w in explain_gone(d, None,
+                                          [grp(P + "OldJob.md", ent("scheduled", CRON, "OldJob::run", "job/OldJob.java", 1))],
+                                          [grp(P + "NewJob.md", ent("scheduled", CRON, "NewJob::run", "job/NewJob.java", 2))])]
+        ok(why == ["源码里没了（文件删掉了）"],
+           "entries: 删除审计不凭会撞车的触发词说「还在」——同 cron 的另一条入口不算这条的归宿（%s）" % why)
+
+    # ---- refresh 的登记表影响：盘上的 entries.json 手改坏了当没有上一份（不拦 refresh，与 read_index 同一个口径）；
+    #      停止门比问题集不比总数——等量交换（一条旧的认出来了、另一条新的断了）也要停下
+    def sent(handler, file, n):
+        return {"id": "http_route|%d" % n, "kind": "http_route", "trigger": "GET /x%d" % n, "title": "", "file": file,
+                "line": 3, "end_line": 4, "handler": handler, "handler_id": "", "signature": "", "has_doc": False,
+                "container": False, "source": "codegraph"}
+
+    def sgrp(page, *es):
+        return {"id": "java-spring|m|%s" % page, "stack": "java-spring", "module": "m", "group": "g", "group_name": "g",
+                "title": "", "file": es[0]["file"], "entries": list(es), "files": [], "page": page}
+
+    with _tmp("kw-selftest-impact-") as d:
+        (d / ENTRIES_DIR).mkdir(parents=True)
+        (d / CARDS_NAME).parent.mkdir(parents=True, exist_ok=True)
+        (d / CARDS_NAME).write_text(json.dumps(
+            {"features": [{"id": "f1", "title": "F1", "entries": ["gone"]},
+                          {"id": "f2", "title": "F2", "entries": ["A.java::x"]}], "skip": {}, "tiers": []}), encoding="utf-8")
+        new_groups = [sgrp("knowledge/entries/m/B.md", sent("B::gone", "m/B.java", 1))]
+        (d / ENTRIES_NAME).write_text("not json", encoding="utf-8")
+        lines, worse = registry_impact(d, new_groups, [], {})
+        ok(isinstance(lines, list) and worse,
+           "cards: 盘上的 entries.json 手改坏了——registry_impact 当没有上一份照常算，refresh 不被它拦住（%s / %s）" % (lines, worse))
+        (d / ENTRIES_NAME).write_text(json.dumps(
+            {"kw_version": "0.3.15", "index": "codegraph",
+             "groups": [sgrp("knowledge/entries/m/A.md", sent("A::x", "m/A.java", 1))]}), encoding="utf-8")
+        lines2, worse2 = registry_impact(d, new_groups, [], {})
+        ok(worse2,
+           "cards: refresh 的停止门比问题集不比总数——一条旧的认出来了、另一条新的断了（1↔1 等量交换）也要停（%s）" % lines2)
+
+    _, unc = check_registry({"features": [], "skip": {}}, groups, [])
+    ok(unc["uncovered"] == sorted(["Ctl.java::get", "A.java::x", "B.java::x", "Other.java::create", "ui/views/X.vue"]),
+       "cards: 没归功能的入口建议写成 stable_ref（一律带文件名）——照抄进登记表，以后别处出现同名入口也不会写坏（%s）"
+       % unc["uncovered"])
+    pipe = index_page([("f", "T", ["a"], "knowledge/cards/mod|x/f.md")])
+    ok("[mod\\|x/f.md](mod%7Cx/f.md)" in pipe,
+       "cards: 索引页位置单元格的链接文字也转义竖线——卡目录名里的 | 不拆表格（%s）"
+       % [ln for ln in pipe.split("\n") if "mod" in ln])
+
+    # ---- 卡片索引不换掉手写的同名文件；标签建议池只收合规的；版本尾窗兜底；挪走索引页的提示说清只改功能卡
+    with _tmp("kw-selftest-indexown-") as d:
+        (d / "knowledge/cards").mkdir(parents=True)
+        (d / "knowledge/cards/a.md").write_text(
+            "---\nkind: feature_card\ncard: a\ntitle: A\ntags: [人事, 考勤]\n---\n正文\n", encoding="utf-8")
+        (d / "knowledge/cards/b.md").write_text(
+            "---\nkind: feature_card\ncard: b\ntitle: B\ntags: [非常非常非常长的超过三十个字符的标签字, 〈主题词〉]\n---\n正文\n",
+            encoding="utf-8")
+        ok(known_tags(d) == ["人事", "考勤"],
+           "brief: 已有标签的建议池只收合规的——太长的、占位符的标签不荐给写卡的 agent（%s）" % known_tags(d))
+        (d / INDEX_NAME).write_text("# 我手写的索引\n\n内容\n", encoding="utf-8")
+        ok("不是引擎生成的卡片索引" in _err(write_index, d) and (d / INDEX_NAME).read_text(encoding="utf-8").startswith("# 我手写的"),
+           "cards: 手写的 cards/index.md 不被静默换掉——报一句话让人先改名挪走（%s）" % _err(write_index, d))
+    with _tmp("kw-selftest-version-") as d:
+        moves = {"knowledge/entries/o%03d.md" % i: "knowledge/entries/n%03d.md" % i for i in range(120)}
+        (d / "entries.json").write_text(json.dumps(
+            {"groups": [], "index": "codegraph", "kw_version": "0.3.9", "page_moves": moves}, indent=2, sort_keys=True),
+            encoding="utf-8")
+        ok(written_by(d / "entries.json") == "0.3.9" and written_by(d / "没有.json") is None,
+           "doctor: page_moves 攒多了把 kw_version 挤出 4KB 尾窗——兜底整读，版本比对不悄悄失效（%r）"
+           % written_by(d / "entries.json"))
+    with _tmp("kw-selftest-movedhint-") as d:
+        (d / "knowledge/entries/backend").mkdir(parents=True)
+        (d / "knowledge/cards/backend").mkdir(parents=True)
+        (d / "openwiki").mkdir()
+        (d / "knowledge/entries/backend/New.md").write_text("# New\n", encoding="utf-8")
+        (d / "knowledge/cards/backend/f.md").write_text("[Old](../../entries/backend/Old.md)\n", encoding="utf-8")
+        (d / "openwiki/o.md").write_text("[Old](../knowledge/entries/backend/Old.md)\n", encoding="utf-8")
+        hs = {f["file"]: f["hint"] for f in check_links(
+            d, ["knowledge", "openwiki"], moves={"knowledge/entries/backend/Old.md": "knowledge/entries/backend/New.md"})}
+        ok(len(hs) == 2 and all("本页的要手改" in h for h in hs.values()),
+           "doctor: 挪走的索引页——提示说清 cards --write 只自动改功能卡，本页（openwiki 叙事页这类）要手改（%s）" % hs)
+
+    # ---- resolve 的 report 一个词只整读一遍 entries.json：不逐功能重读重校验几 MB 的索引
+    from . import resolve as _rz
+    calls = []
+    _orig_pm, _rz.page_moves = _rz.page_moves, (lambda root: calls.append(1) or {})
+    try:
+        feats2 = [{"id": "f%d" % i, "title": "T", "picked": [], "card": "knowledge/cards/f%d.md" % i, "wrong": []}
+                  for i in (1, 2)]
+        report(d, {}, "q", "feature", feats2, [], feats2, entry_index([]),
+               {"unknown": [], "ambiguous": [], "dup": []}, {})
+        ok(len(calls) == 1, "resolve: 一个词的 report 只整读一遍 entries.json 的 page_moves——不逐功能重读（%d 次）" % len(calls))
+    finally:
+        _rz.page_moves = _orig_pm
 
     from .stacks import _norm_members
     shaped = {"external_members": {"ExecutionListener": "notify"}}
     _norm_members(shaped, "stacks/x.json")
+    empty = {"external_members": {}}
+    _norm_members(empty, "stacks/x.json")       # 规则配了、成员还没点名：合法，先什么都不收
     bad = _err(_norm_members, {"external_members": {"ExecutionListener": 3}}, "stacks/x.json")
-    ok(shaped["external_members"] == {"ExecutionListener": ["notify"]} and "external_members 每一项要是" in bad
+    ok(shaped["external_members"] == {"ExecutionListener": ["notify"]} and empty["external_members"] == {}
+       and "external_members 每一项要是" in bad
        and "要是对象" in _err(_norm_members, {"external_members": ["notify"]}, "stacks/x.json"),
-       "stacks: external_members 写成单个字符串也认、归成列表；别的形状读进来就报一句话（%s）" % bad)
+       "stacks: external_members 写成单个字符串也认、归成列表；空对象合法（先什么都不收）；别的形状读进来就报一句话（%s）" % bad)
 
 
 def _t_manual_templates(ok):
@@ -7960,14 +8178,15 @@ def _t_manual_templates(ok):
     box = Path(tempfile.mkdtemp(prefix="kw-selftest-manual-"))
     try:
         for rel in ("README.md", "manifest.json", "NOTES.md", "roles/svc/controller.java.tmpl", ".DS_Store", "统一响应.java.tmpl",
-                    "规范.md", "custom/x.ts.tmpl", "custom/deep/y.vue.tmpl"):
+                    "规范.md", "custom/x.ts.tmpl", "custom/deep/y.vue.tmpl", "custom/.DS_Store", "custom/deep/.gitkeep"):
             (box / rel).parent.mkdir(parents=True, exist_ok=True)
             (box / rel).write_text("xyz", encoding="utf-8")
         (box / "custom/空目录").mkdir()
         got = manual_templates(box)
         ok(got == [("custom/deep/y.vue.tmpl", "vue", 3), ("custom/x.ts.tmpl", "ts", 3), ("统一响应.java.tmpl", "java", 3),
                    ("规范.md", "—", 3)],
-           "manual_templates: 第一层的保留名与点开头的文件不算、子目录里的也列、语言去掉 .tmpl 再认（认不出写 —）、按路径排（%s）" % got)
+           "manual_templates: 第一层的保留名与点开头的文件不算（每一层——子目录里的 .DS_Store 也不算）、子目录里的也列、"
+           "语言去掉 .tmpl 再认（认不出写 —）、按路径排（%s）" % got)
         ok(manual_templates(box / "没有这个目录") == [], "manual_templates: 目录还没有（第一次生成之前）当没有，不报错")
         locked = box / "锁着的"
         locked.mkdir()

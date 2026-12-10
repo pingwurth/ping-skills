@@ -213,7 +213,7 @@ def check_registry(reg, groups, tiers=()):
             continue
         for e in g["entries"]:
             if e["id"] not in covered:
-                problems["uncovered"].append(ref_of(e, index))
+                problems["uncovered"].append(stable_ref(e, index))   # 与提议同一个写法：以后别处出现同名入口，登记表不会因此写坏
     problems["uncovered"] = sorted(set(problems["uncovered"]))
     return features, problems
 
@@ -370,7 +370,7 @@ def index_page(rows):
     位置是从索引出发的相对链接（md_path 转义）：档名、模块名里有中文或空格也点得开；没有标签的卡写「—」，也不进反查。
     行按路径排（card_index 给的）、反查按标签排：跑两遍字节相同。"""
     def link(text, rel):
-        return "[%s](%s)" % (text, md_path(rel[len(CARDS_DIR) + 1:]))
+        return "[%s](%s)" % (_cell(text), md_path(rel[len(CARDS_DIR) + 1:]))   # 链接文字也过 _cell：卡路径里的 | 会拆开单元格
 
     L = ["# 知识卡片 · 索引", "",
          "每张卡开头的标签（功能 id、标题、tags）与卡片的位置，一张一行；文末按标签反查。本页由 `kw.py cards --write` 生成，勿手改；"
@@ -399,6 +399,9 @@ def write_index(root):
         except OSError as e:
             raise KwError("删不了 %s（%s）" % (INDEX_NAME, e))
     else:
+        head = read_text(path, cap=64) if had else ""
+        if head and not head.startswith("# 知识卡片 · 索引"):
+            raise KwError("%s 已存在、且不是引擎生成的卡片索引（手写的同名文件会被整个换掉）：先把它改名挪走，再 --write" % INDEX_NAME)
         write_if_changed(path, index_page(rows))
     return len(rows), had
 
@@ -590,7 +593,11 @@ def registry_impact(root, groups, tiers, moves):
     if reg is None:
         return None
     blank = {"unknown": [], "ambiguous": [], "uncovered": []}
-    was_feats, was = check_registry(reg, entry_groups(root), tiers) if (root / ENTRIES_NAME).exists() else ([], blank)
+    try:
+        # 盘上的索引手改坏了当没有上一份（与 read_index 同一个口径）：refresh 要照样预演，不能反过来被它拦住
+        was_feats, was = check_registry(reg, entry_groups(root), tiers) if (root / ENTRIES_NAME).exists() else ([], blank)
+    except KwError:
+        was_feats, was = [], dict(blank)
     feats, probs = check_registry(reg, groups, tiers)
     live = {g["page"] for g in groups}
     lines = []
@@ -616,7 +623,10 @@ def registry_impact(root, groups, tiers, moves):
     if moved:
         lines.append("  %d 张卡要挪位置（入口归的模块变了）：%s" % (
             len(moved), "、".join("%s %s → %s" % (f["id"], a["card"].rsplit("/", 1)[-1], f["card"]) for a, f in moved)))
-    worse = len(probs["unknown"]) + len(probs["ambiguous"]) > len(was["unknown"]) + len(was["ambiguous"])
+    # 比的是问题集不是总数：等量交换（一条旧的认出来了、另一条新的断了）也会让 --write 半途死在 cards 那步——那违背
+    # refresh「--write 会停下，一个文件不写」的承诺
+    _ref = lambda probs: {p.rsplit(" → ", 1)[-1] for key in ("unknown", "ambiguous") for p in probs[key]}    # noqa: E731
+    worse = bool(_ref(probs) - _ref(was))
     return lines, worse
 
 

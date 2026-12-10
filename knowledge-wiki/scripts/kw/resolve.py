@@ -128,10 +128,11 @@ def id_hint(label):
     return re.sub(r"[^0-9a-z]+", "-", _kebab(label.rsplit("::", 1)[-1].rsplit("/", 1)[-1].rsplit(".", 1)[0])).strip("-")[:59] or "feature"
 
 
-def feature_lines(root, evidence, feat):
-    """一个功能两行：入口清单；卡的位置与状态。登记表在这个功能上写错了的再带一行（认不出的入口、拼错的档）。"""
+def feature_lines(root, evidence, feat, moves=None):
+    """一个功能两行：入口清单；卡的位置与状态。登记表在这个功能上写错了的再带一行（认不出的入口、拼错的档）。
+    moves 由调用方一次算好传进来：一个词对上十几个功能时不该每个功能都整读一遍 entries.json。"""
     state, _, _, note = inspect(root, feat["card"], feat["id"], evidence.get(feat["id"]),
-                                moves=page_moves(root))
+                                moves=page_moves(root) if moves is None else moves)
     names = "、".join(entry_label(e) for _, e in feat["picked"])
     lines = ["%s「%s」｜ 入口 %d 条：%s" % (feat["id"], feat["title"], len(feat["picked"]), names[:200] + ("…" if len(names) > 200 else "")),
              "卡 %s：%s%s" % (feat["card"], LABEL[state], "（%s）" % note if note else "")]
@@ -200,6 +201,7 @@ def _refs(entries, index):
 def report(root, evidence, query, kind, feats, hits, features, index, problems, skips):
     """一个词的结果 → 若干行。"""
     L = ["【%s】" % query]
+    mv = page_moves(root)          # 一词一份：下面每个功能的行都复用它，不逐功能整读 entries.json
     if kind == "none":
         return L + ["  登记表和入口索引里都没有。",
                     "  新写的代码先重扫入口：python3 %s entries --repo . --write，再 python3 %s pages --repo . --write，然后重新点"
@@ -225,7 +227,7 @@ def report(root, evidence, query, kind, feats, hits, features, index, problems, 
         elif not hits and feats[0]["id"] != query.strip():
             L.append("  标题或 id 里带「%s」的功能只有这一个：" % query)
         for f in feats[:LISTED]:
-            L += ["  " + line for line in feature_lines(root, evidence, f)]
+            L += ["  " + line for line in feature_lines(root, evidence, f, moves=mv)]
         L += _more(len(feats), "个")
         dup = sorted(set(problems["dup"]) & {f["id"] for f in feats if f["id"]})
         if dup:                                 # id 重复的两段长得一模一样，用户无从点名：说清是登记表写错了

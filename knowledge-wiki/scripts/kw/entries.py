@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .codegraph import N, annotated_nodes, decorates_of
-from .roles import type_decls
+from .roles import decl_supers
 from .routes import page_file, pages_json, resolve_import, route_table
 from .scan import annot_block, annot_text, body_start, node_doc
 from .stacks import open_context, pad
@@ -740,11 +740,11 @@ def scan_entries(root, files, cfg, registry, graph):
                         f = graph.nodes.get(pid)
                         if f is None or f.kind != "interface" or not _is_feign(root, f.path) or not usable(f.path, cfg, graph):
                             continue
-                        trig, stack, seen_if = {}, [f.id], {f.id}
-                        while stack:
-                            a = graph.nodes.get(stack.pop())
-                            if a is None or a.kind != "interface":
-                                continue
+                        trig, queue, seen_if = {}, [f.id], {f.id}
+                        while queue:
+                            a = graph.nodes.get(queue.pop(0))     # 广度：直接父级全认完才轮到祖父——setdefault 先写者胜，深度的会倒过来
+                            if a is None or a.kind != "interface" or not usable(a.path, cfg, graph):
+                                continue                          # 忽略目录/生成物里的祖先接口不该贡献触发器与 default 方法入口
                             ta = feign_triggers(root, a, graph, ctx_consts)
                             for name, t in ta.items():
                                 trig.setdefault(name, t)
@@ -756,7 +756,7 @@ def scan_entries(root, files, cfg, registry, graph):
                             for qid in graph.extends.get(a.id, ()):
                                 if qid not in seen_if:
                                     seen_if.add(qid)
-                                    stack.append(qid)
+                                    queue.append(qid)
                         for m in graph.members(c):
                             if m.name in trig:
                                 add(st, ed, kind, trig[m.name], m, m.path, m.start, m.end, "codegraph:feign")
@@ -1025,12 +1025,19 @@ def read_index(root):
     return doc
 
 
+# 触发词全局唯一、光凭 (kind, trigger) 就对得上同一条入口的入口种类：路由与 RPC 方法。
+# scheduled（cron 文本）、event_listener（祖先名+方法名）这类会撞车——两条不同的入口共用一个触发词，凭它认页/认「还在」会认错。
+TRIGGER_UNIQUE = frozenset(("http_route", "grpc_method"))
+
+
 def moved_pages(old, new):
-    """消失的索引页 → 它的入口都挪到了哪一页。只认三种：处理函数还在（同一文件同一函数，只是归到了别的页），
-    触发词一点没变（同一条路由换了个类来应答），或契约接口的页挪到了实现类的页（XxxApi → XxxApiImpl，方法名都对得上——
-    端点从契约接口改记到实现类的那一轮，路由的写法也跟着变，前两种都对不上）；对不上的、散到了几页的都不猜。"""
+    """消失的索引页 → 它的入口都挪到了哪一页。只认这几种：处理函数还在（同一文件同一函数，只是归到了别的页），
+    触发词一点没变（同一条路由换了个类来应答——只对路由类的入口种类：cron 文本、祖先名+方法名这类触发词会撞车，
+    凭它认页会把删掉的页错指到不相干的页上），没有处理函数的入口按文件本身对（文件型入口一条就是一个文件），
+    或契约接口的页挪到了实现类的页（XxxApi → XxxApiImpl，方法名都对得上——端点从契约接口改记到实现类的那一轮，
+    路由的写法也跟着变，前面的都对不上）；对不上的、散到了几页的都不猜。"""
     live = {g["page"] for g in new}
-    where, impl = {}, {}
+    where, wtrig, wfile, impl = {}, {}, {}, {}
     for g in new:
         on = g["page"].rsplit("/", 1)[-1][:-3]
         for e in g["entries"]:
@@ -1038,7 +1045,10 @@ def moved_pages(old, new):
                 where.setdefault((e["kind"], e["file"], e["handler"]), set()).add(g["page"])
                 if on.endswith("Impl"):
                     impl.setdefault((e["kind"], e["handler"].rsplit("::", 1)[-1]), set()).add(on)   # 实现类的页，按页名存
-            where.setdefault((e["kind"], e["trigger"]), set()).add(g["page"])
+            if e["kind"] in TRIGGER_UNIQUE:
+                wtrig.setdefault((e["kind"], e["trigger"]), set()).add(g["page"])
+            elif not e["handler"]:
+                wfile.setdefault((e["kind"], e["file"]), set()).add(g["page"])
     out = {}
     for g in old:
         homes = set()
@@ -1047,7 +1057,12 @@ def moved_pages(old, new):
         stem = g["page"].rsplit("/", 1)[-1][:-3]
         for e in g["entries"]:
             name = e["handler"].rsplit("::", 1)[-1]
-            hit = (where.get((e["kind"], e["file"], e["handler"])) if name else None) or where.get((e["kind"], e["trigger"]))
+            if name:
+                hit = where.get((e["kind"], e["file"], e["handler"]))
+                if not hit and e["kind"] in TRIGGER_UNIQUE:
+                    hit = wtrig.get((e["kind"], e["trigger"]))
+            else:
+                hit = wtrig.get((e["kind"], e["trigger"])) if e["kind"] in TRIGGER_UNIQUE else wfile.get((e["kind"], e["file"]))
             if not hit and name and stem + "Impl" in impl.get((e["kind"], name), ()):
                 hit = {g2["page"] for g2 in new if g2["page"].rsplit("/", 1)[-1][:-3] == stem + "Impl"}    # 同名的实现在几页里就不猜
             if not hit or len(homes | hit) != 1:
@@ -1094,9 +1109,13 @@ def explain_gone(root, graph, old, new):
         for e in g["entries"]:
             ids.add(e["id"])
             name = e["handler"] or e["trigger"]
-            now.setdefault((e["kind"], e["trigger"]), "%s（%s）" % (name, e["file"].rsplit("/", 1)[-1]))
+            shown = "%s（%s）" % (name, e["file"].rsplit("/", 1)[-1])
             if e["handler"]:
-                now.setdefault((e["kind"], e["file"], e["handler"]), "%s（%s）" % (name, e["file"].rsplit("/", 1)[-1]))
+                now.setdefault((e["kind"], e["file"], e["handler"]), shown)
+            if e["kind"] in TRIGGER_UNIQUE:
+                now.setdefault((e["kind"], e["trigger"]), shown)
+            if not e["handler"]:
+                now.setdefault((e["kind"], e["file"]), shown)     # 文件型入口：文件本身就是身份，触发词只是文件名、会撞车
     if graph is not None:
         for path, ns in graph.by_file.items():
             handlers[path] = {n.name for n in ns if n.kind in FUNC_KINDS}
@@ -1106,14 +1125,19 @@ def explain_gone(root, graph, old, new):
             if e["id"] in ids:
                 continue
             name = e["handler"].rsplit("::", 1)[-1]
-            hit = (now.get((e["kind"], e["file"], e["handler"])) if name else None) or now.get((e["kind"], e["trigger"]))
+            hit = now.get((e["kind"], e["file"], e["handler"])) if name else None
+            if not hit:
+                hit = (now.get((e["kind"], e["trigger"])) if e["kind"] in TRIGGER_UNIQUE
+                       else (None if name else now.get((e["kind"], e["file"]))))
             if hit:
                 why = "还在，换了文件、类或页：" + hit
             elif name and name in handlers.get(e["file"], ()):
                 why = "源码里这个处理函数还在，只是入口规则不再认它"
             else:
                 declared = _still_declared(root, e)
-                why = ("源码里没了（文件或这个入口删掉了）" if not declared else
+                why = ("源码里没了（文件删掉了）" if not (Path(root) / e["file"]).is_file() else
+                       "文件还在，但源码里这个入口的写法没找到——入口删掉了，或文件被 wiki.json 的 ignore_globs 忽略、不再索引"
+                       if not declared else
                        "文件还在，只是不再当入口登记（多半是 wiki.json 的 extra_entries 去掉了，或登记规则变了）" if not name else
                        "源码里这个位置还有入口的写法，只是入口规则不再认它")
             out.append((e, why))
@@ -1141,9 +1165,10 @@ def index_entries(root, files, cfg, registry, graph):
 
 def _outer_listeners(root, cls, table, indexed):
     """类声明里 extends / implements、却不在仓库索引里的祖先（框架的监听接口，索引里没有它的节点）：看声明原文认，
-    回调成员由登记表的 external_members 点名 → [(祖先名, [成员名…])]，按声明顺序。"""
+    回调成员由登记表的 external_members 点名 → [(祖先名, [成员名…])]，按声明顺序。
+    嵌在别的类里的监听器类也认（decl_supers 允许缩进的声明——type_decls 只认顶格的）。"""
     try:
-        supers = [s for d in type_decls(file_lines(root, cls.path)) if d["name"] == cls.name for s in d["supers"]]
+        supers = decl_supers(file_lines(root, cls.path), cls.name)
     except KwError:
         return []
     return [(s, list(table[s])) for s in supers if s in table and s not in indexed and table[s]]

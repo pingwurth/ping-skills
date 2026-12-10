@@ -110,10 +110,11 @@ def check_links(root, rel_dirs, moves=None):
                 if path and not target.exists() and not _outside(decoded):
                     target = (f.parent / unquote(path)).resolve()
                 if path and not target.exists():
-                    # 卡片链到已经挪走的入口索引页、旧页又对得到新页的（moves = entries.json 的 page_moves）：cards --write 自己改指
+                    # 卡片链到已经挪走的入口索引页、旧页又对得到新页的（moves = entries.json 的 page_moves）：功能卡由 cards --write 改指；
+                    # 这张卡以外的页面（openwiki 叙事页、README）不会被改写——提示要说清，不然照方抓药永远好不了
                     out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
-                                "hint": "目标不存在（索引页已挪走：kw.py cards --write 自动改指）" if moves and decoded in moves
-                                else "目标不存在"})
+                                "hint": "目标不存在（索引页已挪走：功能卡里的链接 kw.py cards --write 自动改指，本页的要手改）"
+                                if moves and decoded in moves else "目标不存在"})
                     continue
                 if anchor and target.is_file() and target.suffix == ".md" and not re.match(r"^L\d+", anchor):   # 同页锚点（#x）：目标就是本页
                     if target not in heads_of:
@@ -124,6 +125,21 @@ def check_links(root, rel_dirs, moves=None):
                         out.append({"file": rel, "line": no, "url": url, "kind": "missing-anchor",
                                     "hint": "目标里没有这个标题"})
     return out
+
+
+def written_by(path):
+    """生成物（entries.json / manifest.json）是哪个版本的引擎写的；读不了或没写版本返回 None。
+    kw_version 按字母序排在 page_moves 前面、groups 后面：先只看文件尾（不为取版本号整读，入口索引动辄几 MB），
+    尾窗没找见（page_moves 攒多了会把版本挤出去）再整读兜底——版本比对不能悄悄失效。"""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:                           # 读不了（权限）：版本比不出就不比，这一项不乱说
+        return None
+    rx = r'"kw_version":\s*"([^"]+)"'
+    m = re.search(rx, data[-4096:].decode("utf-8", "replace"))
+    if not m and len(data) > 4096:
+        m = re.search(rx, data.decode("utf-8", "replace"))
+    return m.group(1) if m else None
 
 
 def has_tool(name):
@@ -262,16 +278,9 @@ def doctor(root, preflight=False, at=None):
                              ("代码模板", mf, "kw.py template --write")):
         if not path.is_file():
             continue
-        # kw_version 是这两个文件按字母序的最后一个顶层键：只看文件尾——不为取版本号整读（入口索引动辄几 MB，
-        # 按默认上限读还会把它截掉：版本比对悄悄失效）
-        try:
-            tail = path.read_bytes()[-4096:]
-        except OSError:                           # 读不了（权限）：版本比不出就不比，这一项不乱说
-            continue
-        m = re.search(r'"kw_version":\s*"([^"]+)"',
-                      tail.decode("utf-8", "replace"))
-        if m and m.group(1) != KW_VERSION:
-            stale_gen.append("%s是 kw %s 写的：%s" % (label, m.group(1), fix))
+        ver = written_by(path)
+        if ver and ver != KW_VERSION:
+            stale_gen.append("%s是 kw %s 写的：%s" % (label, ver, fix))
     if stale_gen:
         add("warn", "引擎版本", "当前引擎是 kw %s；%s" %
             (KW_VERSION, "；".join(stale_gen)))

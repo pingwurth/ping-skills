@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from .entries import usable
-from .evidence import TAGS_RULE, card_index
+from .evidence import TAGS_RULE, card_index, tags_problem
 from .pages import code, first_para
 from .scan import node_doc
 from .util import (FUNC_KINDS, KW_HOME, READ_CAP, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
@@ -160,12 +160,18 @@ def head_note(root, rel):
     return ""
 
 
+def known_tags(root):
+    """别的卡已用的标签 → 排序去重（brief 的「能沿用就沿用」就从这取）。只收合规的：杂散卡、手改坏的标签
+    （太长、第 6 个、占位符）不进建议池——agent 沿用会写出 inspect 拦下的卡。"""
+    return sorted({t for _, _, tags, _ in card_index(root) if not tags_problem(tags) for t in tags})
+
+
 def brief(root, files, cfg, graph, features, feat, problems):
     """一个功能的 brief（Markdown，打到标准输出）。graph 必须非 None——cmd_cards 调用前已拦。"""
     ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
     # 登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让 agent 照抄的围栏块和 H1 被它弄坏
     title = " ".join(str(feat["title"]).split()).replace("`", "'")
-    known = sorted({t for _, _, tags, _ in card_index(root) for t in tags})    # 让标签收敛：写卡的人看得到别的卡用了哪些词，反查才聚得拢
+    known = known_tags(root)
     known_line = (("- 本仓库已有的标签（能沿用就沿用，别另造同义词）："
                    + "、".join(known[:KNOWN_CAP]) + (" …共 %d 个" % len(known) if len(known) > KNOWN_CAP else ""))
                   if known else "- 本仓库已有的标签：还没有别的卡带标签——你起的词是后来者沿用的参照")
