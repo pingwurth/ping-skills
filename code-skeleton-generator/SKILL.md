@@ -26,7 +26,7 @@ tools: Read, Write, Edit, Glob, Grep, Bash
 
 ## 硬约束（全程有效，逐条编号）
 
-1. **设计文档必须由用户提供**，而且是已确认的（`状态: Confirmed`，或头部区一个状态行都没有的外部文档——状态行写成小写、中文「草稿」、加粗等不认识的样子一律按 Draft 拦，宁可多拦）。
+1. **设计文档必须由用户提供**，而且是已确认的（`状态: Confirmed`，或头部区一个状态行都没有的外部文档——状态行的值写成小写、中文「草稿」这类不认识的值一律按 Draft 拦，头部区出现过一个 Draft 就按 Draft；加粗、`Status` 键都认得；宁可多拦）。
 2. **只写计划里的文件**。计划外的既有文件一个都不碰；`pom.xml`、`package.json`、构建配置一律不改，也不往宿主仓库写测试。
 3. **计划先批后写**：`plan --batch` 的表原样给用户看，得到明确同意后 `plan --approve --because`，之后才能写文件、才能 `check`。
 4. **骨架只写声明 + 桩 + 一条 TODO**：类 / 字段 / 方法签名 / 注解 / Javadoc，方法体是一条 `// TODO 主干逻辑` 加一个桩，不写实现。骨架必须能直接编译。
@@ -98,9 +98,11 @@ sk.py status                                 # 中断恢复入口
 sk.py init --design <doc> [--compile-cmd ..] [--rules a.json] [--accept-draft --because ".."] [--reset]
 sk.py plan --batch <plan.json>               # 登记并校验文件计划
 sk.py plan --approve --because "<原话摘要>"   # 记录用户批准
-sk.py check [--waive shape,rules,compile,arch --because ".."] [--timeout 秒] [--classes <target/classes>] [--reset-rounds]
+sk.py check [--waive shape,rules,compile,arch --because ".."] [--timeout 秒] [--classes <target/classes>] [--compile-cmd "<命令>"] [--reset-rounds]
 sk.py rules --files <a.java> <b.vue> [--profile skeleton|impl] [--rules a.json] [--classes <target/classes>]
-# check --classes "" 清除自定义的编译产物目录；rules 不传 --rules 时沿用 init 登记的项目覆盖
+# check --classes "" 清除自定义的编译产物目录；--compile-cmd 记进台账、之后的 check 沿用，传 "" 清除
+# （init 已建台账后再改编译命令走这里：init 要 --reset 才能重来，会作废已批准的计划）
+# rules 不传 --rules 时沿用 init 登记的项目覆盖
 # plan 的 --batch 与 --approve 不能同时给：先登记、给用户看过，再单独批准
 # 全局参数：--repo <path>（默认 CWD）、--log <path>；子命令前后均可传
 ```

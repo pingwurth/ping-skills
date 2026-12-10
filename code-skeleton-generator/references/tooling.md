@@ -61,11 +61,11 @@ SKIPPED 不算过：`check` 会以退出码 1 停下，补上工具，或由用�
 | 规矩 SKIPPED：没找到 ESLint 工具链 | node 没装，或缓存与当前 `rules/ts/package.json` 的钉子不一致 | `sk.py tools --install`（需要 node 与 npm；钉子不一致时会重装） |
 | 规矩 FAIL：某个文件报 PARSE，Checkstyle 解析不了 | 这个 Java 文件有语法错误 | 修它；其余文件的发现照常列在同一个清单里 |
 | 规矩 ERROR：有文件没被 ESLint 检查 | 配置没生效 | 看 `gen/eslint.log` 与工具链目录里的 `eslint.config.*.mjs` |
-| 编译 SKIPPED：没找到 mvn / mvnw | 没装 Maven | 装上，或 `init` 时用 `--compile-cmd` 指定编译命令（`tools --install` 装不了 mvn） |
-| 编译 SKIPPED：没找到 vue-tsc / tsc | Vue 2 项目没有类型检查器 | `.vue` 只过了语法解析；要真编译就在 `init` 时给 `--compile-cmd "npm run build"` |
-| 编译 SKIPPED：TS / Vue 文件上面没有 package.json | 计划里的文件不属于任何一个前端包 | 挪到包里，或用 `--compile-cmd` 指定编译命令 |
-| 编译 SKIPPED：有 .vue 但没有 vue-tsc | 纯 tsc 不解析 `.vue`，装了它任务也会过——技能不建这种任务 | 装 vue-tsc，或 `init` 时用 `--compile-cmd` 指定前端构建 |
-| 编译 SKIPPED：计划文件不在 tsconfig 程序里 | include / exclude 之外的文件 tsc 根本不看（任务带 `--listFiles` 核对） | 把文件挪进 include，或改 tsconfig |
+| 编译 SKIPPED：没找到 mvn / mvnw | 没装 Maven | 装上，或 `sk.py check --compile-cmd "<命令>"` 指定编译命令（记进台账；`tools --install` 装不了 mvn） |
+| 编译 SKIPPED：没找到 vue-tsc / tsc | Vue 2 项目没有类型检查器 | `.vue` 只过了语法解析；要真编译就 `sk.py check --compile-cmd "npm run build"` |
+| 编译 SKIPPED：TS / Vue 文件上面没有 package.json | 计划里的文件不属于任何一个前端包 | 挪到包里，或 `sk.py check --compile-cmd "<命令>"` 指定编译命令 |
+| 编译 SKIPPED：有 .vue 但没有 vue-tsc | 纯 tsc 不解析 `.vue`，装了它任务也会过——技能不建这种任务 | 装 vue-tsc，或 `sk.py check --compile-cmd "<命令>"` 指定前端构建 |
+| 编译 SKIPPED：计划文件不在 tsconfig 程序里 | include / exclude 之外的文件 tsc 根本不看；`.js` / `.jsx` 要开了 allowJs / checkJs 才进程序（任务带 `--listFiles` 核对，一并点名） | 把文件挪进 include、开 allowJs / checkJs，或改 tsconfig |
 | 编译 SKIPPED：测试源文件 | `src/test/` 下的计划文件不在编译范围（本技能本就不该写测试） | 从计划里去掉 |
 | 编译 ERROR：依赖拉不下来 | 私服 / 镜像 / 网络不通，或离线模式 | 修 Maven 环境；日志在 `gen/compile-N.log` |
 | 编译 ERROR：超过 N 秒没编完 | 大仓库首次 `-am` 很慢 | `check --timeout 1800`，或先把依赖模块 install 一遍；超时的进程树会被整个杀掉 |

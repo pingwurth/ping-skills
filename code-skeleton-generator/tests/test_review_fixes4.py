@@ -27,7 +27,8 @@ PASS, FAIL, SKIPPED, ERROR = skm.PASS, skm.FAIL, skm.SKIPPED, skm.ERROR
 
 
 def test_U1_U8_U13_listfiles_reconciliation_matches_whole_paths_only(repo, monkeypatch):
-    """include 核对按整条路径比（a.ts 不被 a.tsx 命中）、两边归一化分隔符、只核 tsc 管的扩展名（.js 不核）。"""
+    """include 核对按整条路径比（a.ts 不被 a.tsx 命中）、两边归一化分隔符。.js 没开 allowJs 时同样不在程序里：
+    第六轮起一并核（W11），不再因为「tsc 不看 .js」而放过。"""
     write(repo, "fe/package.json", "{}")
     write(repo, "fe/tsconfig.json", json.dumps({"include": ["src/**/*"]}))
     write(repo, "fe/node_modules/vue-tsc/bin/vue-tsc.js", "")
@@ -39,7 +40,7 @@ def test_U1_U8_U13_listfiles_reconciliation_matches_whole_paths_only(repo, monke
     write(repo, "fe/config.js", "module.exports = 1\n")
     g = skm.compile_gate(repo, RULES, ["fe/src/a.ts", "fe/src/a.tsx", "fe/config.js"], None, 30)
     assert g.status == SKIPPED and "a.ts" in g.note and "a.tsx" not in g.note
-    assert "config.js" not in g.note            # .js 不归 tsc 的 include 管，不核
+    assert "config.js" in g.note and "a.tsx" not in g.note      # .js 没在清单里：没被类型检查，一并点名；在清单里的 a.tsx 不点名
 
 
 def test_U2_tsconfig_error_with_no_plan_findings_is_an_error(repo, monkeypatch):

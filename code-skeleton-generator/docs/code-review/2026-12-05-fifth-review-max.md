@@ -3,7 +3,31 @@
 - 怎么审的：第四轮 23 条回修之后再跑一轮 `/code-review max code-skeleton-generator`（28 分钟；审的是工作区未提交改动：第三、四轮回修 + `test_review_fixes3.py` / `test_review_fixes4.py`）。6 个 finder 角度（2 个被限流，由审查主线程补做并逐条真机验证）→ 逐条验证 → 补漏扫描。
 - 结果：13 条 = 5 important + 1 pre_existing + 7 nit。
 - 主会话复核：**13 条全部属实**——11 条本地复现（纯 Python 的直接调函数；编译关卡三条按 tsc 输出形状喂数），2 条（#4 SCOPE 计数、#6 数组接口）代码走查认可、未重跑 javac + ArchUnit。审查时全套 151 条用例绿。
-- **处置：待定（用户尚未决定回修范围）。**
+- **处置：2026-12-05 当日 13 条全部回修**，每条一个用例（`tests/test_review_fixes5.py`，编号同下表；修之前跑一遍，#6 以外的用例全红）。全套 **175 条用例绿**。#6 实测复现不了（写法照建议加固，见文末）；编译关卡的三条另用真 tsc 5.9.3 复核过。
+
+逐条怎么修的：
+
+| # | 修法 |
+|---|---|
+| 1 | `rules_gate` 过滤到新增行之后重算每个部件的状态（唯一的硬发现在历史行上 → PASS）；行 0 的发现（Checkstyle 的 PARSE）不随新增行过滤 |
+| 2 | `--listFiles` 对账不再看退出码：既有代码有类型错误时照样对账，include 外的计划文件是 SKIPPED |
+| 3 | `_design_status` 恢复 HEAD 的保守不变量：头部区出现过一个不是精确 Confirmed 的状态行就按 Draft；列表标记后是空格或 tab 都算列表行（`_STATUS_LIST_RE`） |
+| 4 | ArchGate 的 SCOPE 改数「进了范围的不同顶层类」（嵌套类、匿名类跟着外层算一个），没进范围的计划类每个打一行 `MISS`；`arch_gate` 把名字写进说明 |
+| 5 | 编译分诊用 `rules.json` 的 ts 扩展名（含 `.js`）判「错误落在源码上」 |
+| 6 | 见文末：数组类那种依赖显式跳过，不再靠 JVM 描述符结尾的 `;` 碰巧不命中 |
+| 7 | 引擎自己的行号只数 `\n`（`shape_gate`、`collect_todos`）；规矩关卡只在文件里有 U+2028 / U+2029（ESLint 当换行、git 不当，实测）时放弃按行过滤 |
+| 8 | 宽认形态要求值像个状态值（Confirmed / Draft / 草稿 / 已确认 …），前言里的 `Status of this specification: …` 不再被当状态行 |
+| 9 | 新增 `check --compile-cmd "<命令>"`（记进台账、之后的 check 沿用，传 `""` 清除）；`compile_jobs` 的提示与 `tooling.md` 的四行改指它；测试里的 `or True` 去掉 |
+| 10 | 「通过」只写给真过了的关卡 |
+| 11 | SKILL.md 硬约束 1 改成代码的真实行为（加粗、`Status` 键认得；拦的是不认识的值） |
+| 12 | `node_toolchain` 读 `.pinned` 多接 `UnicodeDecodeError` |
+| 13 | `_ts_errors` 两种形状统一走一处，代码框行（行号栏 + 空格 + 源码）不收 |
+
+跟审查建议不一样的地方：
+
+- **#6 实测复现不了**：ArchUnit 对数组字段给两种依赖——「depends on component type <X>」（目标是元素类型，接口 / 枚举判定是对的）与「has type <[LX;>」（目标是数组类）。审查说的后一种确实在数组类上判接口 / 枚举（永远 false），但它的名字是 JVM 描述符 `[Lcom.x.X;`，`elementName()` 的 `[]$` 剥不掉，名字判断本来就不命中——以 Impl 结尾的接口数组一直没被报过。仍然照建议的意图改了写法：数组类那种依赖显式 `continue`（不再靠 `;` 的巧合），`elementName` 按描述符剥（`getBaseComponentType`）；`test_V6` 是回归锁，修前修后都绿。第一遍照字面改成「名字与接口 / 枚举都判在 `getBaseComponentType` 上」，真跑 ArchUnit 才发现同一个字段会报两遍，已改回只判元素类型那一种。
+- **#7 的规矩关卡**：审查点名的是 `\f`。实测 Checkstyle 13.7 与 ESLint 10 对 `\f`、`\v`、`\x85`、孤 `\r`、CRLF 的行号都与 git 一致，只有 U+2028 / U+2029 是 ESLint 多数一行——所以只对这两个字符放弃按行过滤；`\f` 照旧只看新增行（整文件查会把旧账卡在登记式修改上，正是第四轮修掉的问题）。
+  - **更正（第六轮 #1）**：孤 `\r` 也要算——上面那句「与 git 一致」是探针造错了样本（`"\n" + "\r" + "\n"` 其实是 CRLF），真 ESLint 与真 Checkstyle 都把孤 CR 当换行、行号多一。已回修，见 `2026-12-06-sixth-review-max.md`。
 
 ## important（5 条）
 

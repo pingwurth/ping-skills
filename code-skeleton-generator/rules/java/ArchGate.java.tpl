@@ -31,7 +31,8 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
  * 由 sk.py 按 rules/rules.json 渲染到 <repo>/.agent/code-skeleton-generator/gen/ArchGate.java，
  * 用 ArchUnit 的 Plain Java 用法跑在编译产物上，不改宿主仓库的 pom，也不往里写测试：
  *   java -cp archunit.jar:slf4j-api.jar ArchGate.java <classes 目录,逗号分隔> <计划内的类,全限定名,逗号分隔> <启用的规则 id,逗号分隔>
- * 输出：每条违规一行 VIOL\t<规则 id>\t<说明>，一条规则没违规时一行 PASS\t<规则 id>，末行 SUMMARY\t<违规数>；
+ * 输出：没进范围的计划类每个一行 MISS\t<包名.类名>（有才出，先于 SCOPE）；SCOPE\t<导入的类数>\t<进了范围的计划类数（不同的顶层类）>；
+ * 每条违规一行 VIOL\t<规则 id>\t<说明>，一条规则没违规时一行 PASS\t<规则 id>，末行 SUMMARY\t<违规数>；
  * 自己写的规则在说明末尾带「 @ 包名.类名」（违规所在的那个类），sk.py 拿它对回计划里的文件；
  * 一个类都导入不到、或计划内的类一个都不在编译产物里时只输出一行 ERROR\t<原因>。
  * 退出码：0 = 没有违规，1 = 有违规，2 = 出错（绝不能把「什么都没查到」报成通过）。说明文字里的 (Xxx.java:12) 由 sk.py 对回计划里的文件。
@@ -76,8 +77,14 @@ public class ArchGate {
         return name.substring(name.lastIndexOf('.') + 1).split("\\$")[0];
     }
 
-    /** 数组形态归到元素类型：XxxImpl[] 的名字是 com.x.XxxImpl[]，去掉方括号才好比。 */
+    /**
+     * 数组类的名字归到元素类型。ArchUnit 给数组类的名字是 JVM 描述符（[Lcom.x.X;、[[Lcom.x.X;），
+     * 不是 com.x.X[]：按描述符剥，老写法也兼容。
+     */
     static String elementName(JavaClass jc) {
+        if (jc.isArray()) {
+            return jc.getBaseComponentType().getName();
+        }
         return jc.getName().replaceAll("\\[\\]+$", "");
     }
 
@@ -117,6 +124,11 @@ public class ArchGate {
                 JavaClass target = dependency.getTargetClass();
                 // 自身代理（@Lazy private XxxServiceImpl self;）是 Spring 事务自调用的惯用写法，不算违规。
                 // 「自身」按全限定名比：不同包里的同名 Impl（各模块各有一份 XxxServiceImpl）互相依赖是真的违规
+                // 数组字段有两种依赖：「depends on component type <X>」（目标是元素类型）与「has type <[LX;>」（目标是数组类，
+                // 接口 / 枚举判定在它身上永远是 false）。只判前一种：每个数组字段必有它，一个字段也只报一次
+                if (target.isArray()) {
+                    continue;
+                }
                 String element = elementName(target);
                 // 以 Impl 结尾的接口 / 枚举不是「具体实现类」，不报
                 if (element.substring(element.lastIndexOf('.') + 1).endsWith(IMPL_SUFFIX)
@@ -277,7 +289,20 @@ public class ArchGate {
                     : "计划内的类一个都不在编译产物里（" + args[0] + "）：先过编译关卡，或用 --classes 指对输出目录"));
             System.exit(2);
         }
-        System.out.println("SCOPE\t" + all.size() + "\t" + scope.size());
+        // 对账口径：SCOPE 的「计划内 N 个」数的是进了范围的不同顶层类（嵌套类、匿名类跟着外层算一个），
+        // sk.py 拿它比计划条数——不然一个计划类的嵌套类能顶替一个真缺的计划类。没进范围的逐个点名（MISS），先于 SCOPE
+        Set<String> present = new HashSet<>();
+        for (JavaClass jc : scope) {
+            present.add(topQualifiedName(jc));
+        }
+        List<String> wanted = new ArrayList<>(names);
+        Collections.sort(wanted);
+        for (String name : wanted) {
+            if (!present.contains(name)) {
+                System.out.println("MISS\t" + name);
+            }
+        }
+        System.out.println("SCOPE\t" + all.size() + "\t" + present.size());
 
         Map<String, List<ArchRule>> rules = new LinkedHashMap<>();
         List<ArchRule> dip1 = new ArrayList<>();
