@@ -25,5 +25,5 @@ def test_可执行文件只按PATH解析_不搜当前目录(tmp_path, monkeypatc
     assert gitops.run_argv(["gh", "pr", "view"], repo) == (True, "gh")     # gh 同样只认 PATH 上的
     assert gitops._on_path("bin/tool") == "bin/tool"      # 自带目录的不动
     monkeypatch.setenv("PATH", str(tmp_path / "not-on-disk"))
-    assert gitops._on_path("gh") == "gh"
+    assert gitops._on_path("gh") is None                            # PATH 上没有: 不退回裸名
     assert gitops.run_argv(["gh", "pr", "view"], repo) == (False, "")      # PATH 上没有: 由调用方按失败处理
