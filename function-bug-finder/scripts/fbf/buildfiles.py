@@ -107,8 +107,8 @@ def _pom(path: Path, rel: str) -> list:
 
 
 def _package_json(path: Path, rel: str) -> list:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+    try:                                  # utf-8-sig: 构建文件是人手编辑的, 存成带 BOM 很常见
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return []
     if not isinstance(data, dict):
@@ -233,7 +233,7 @@ def _gradle(path: Path, rel: str) -> list:
 
 def _composer(path: Path, rel: str) -> list:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return []
     block = data.get("require") if isinstance(data, dict) else None

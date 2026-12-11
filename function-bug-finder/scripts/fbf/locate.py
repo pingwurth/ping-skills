@@ -198,8 +198,14 @@ def enclosing_type(lines: list, family: str, index: int) -> str:
 # --------------------------------------------------------------------------- #
 # 全仓扫描
 # --------------------------------------------------------------------------- #
+def _encodable(rel: str) -> bool:
+    """文件名能不能原样进提示词与 state.json: 名字里有解不出的字节(os 给的代理字符, 或 git 输出里被
+    替换成的 U+FFFD)的文件不扫 —— 扫到了也锚不了、写不进 state。"""
+    return not any(chr(0xD800) <= ch <= chr(0xDFFF) or ch == chr(0xFFFD) for ch in rel)
+
+
 def _iter_files(root: Path) -> list:
-    files = gitops.ls_files(root)
+    files = [rel for rel in gitops.ls_files(root) if _encodable(rel)]
     if files:
         return files
     found = []
@@ -207,7 +213,9 @@ def _iter_files(root: Path) -> list:
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for filename in filenames:
             rel = os.path.relpath(os.path.join(dirpath, filename), root)
-            found.append(rel.replace(os.sep, "/"))
+            rel = rel.replace(os.sep, "/")
+            if _encodable(rel):
+                found.append(rel)
     return sorted(found)
 
 
@@ -247,6 +255,7 @@ def scan(root: Path, name: str, qualifier: Optional[str] = None) -> dict:
     type_hits = []
     type_re = re.compile(r"(?<![\w$.])(?:class|interface|enum|record|struct|object|trait|type)\s+"
                          + re.escape(name) + r"(?![\w$])")
+    inside = root.resolve()
     for rel in _iter_files(root):
         family = EXT_FAMILY.get(Path(rel).suffix.lower())
         if not family:
@@ -254,6 +263,8 @@ def scan(root: Path, name: str, qualifier: Optional[str] = None) -> dict:
         text = _read_text(root / rel)
         if text is None or name not in text:
             continue
+        if not (root / rel).resolve().is_relative_to(inside):
+            continue                  # 仓库内的软链指向仓库外: 不算仓库里的文件(chain.norm_rel 同样会拒)
         lines = split_lines(text)
         is_decl = compile_matchers(family, name)
         for idx, line in enumerate(lines):

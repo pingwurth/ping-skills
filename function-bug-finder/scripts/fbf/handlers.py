@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -17,8 +18,8 @@ from typing import Optional
 
 from . import buildfiles, chain, config, gitops, knowledge, ledger, locate, report, router, submits
 from .models import Decision, Route, State
-from .state import StateStore, create_run_dir, resolve_run_dir
-from .words import mask_banned
+from .state import StateStore, create_run_dir, resolve_run_dir, runs_home
+from .words import banned_hits, mask_banned
 
 MAX_ERRORS_SHOWN = 15
 
@@ -173,6 +174,21 @@ def _anchor(state: State, candidate: dict) -> None:
     state.chain = {"tech": [], "files": {}}
 
 
+def _note_candidate_hashes(candidates: list, root: Path) -> None:
+    """记下扫描时各候选文件的哈希: 追问可能挂很久, 选编号时拿它核对文件变没变。"""
+    hashes: dict = {}
+    for candidate in candidates:
+        rel = candidate["file"]
+        if rel not in hashes:
+            hashes[rel] = chain.sha256_file(root / rel)
+        candidate["sha256"] = hashes[rel]
+
+
+def _undecodable(text: str) -> bool:
+    """路径里有按 UTF-8 解不出的字节(os 用代理字符表示它们)。"""
+    return any(chr(0xD800) <= ch <= chr(0xDFFF) for ch in text)
+
+
 def _progress(state: State) -> dict:
     cov = state.coverage or {}
     kn = state.knowledge or {}
@@ -194,6 +210,17 @@ def cmd_start(args) -> tuple:
     cwd = Path(args.repo).resolve() if args.repo else Path.cwd()
     if not cwd.is_dir():
         raise StepError(state_error(f"--repo 不是目录: {cwd}"))
+    if _undecodable(str(cwd)):
+        # 路径会写进提示词与 state.json: 解不出的字节写不进 UTF-8, 与其跑到一半崩, 不如一开始就说清楚
+        raise StepError(state_error(
+            "仓库路径里有不是合法 UTF-8 的字符, 本技能处理不了: "
+            f"{os.fsencode(str(cwd))!r}。把仓库放到路径全是 UTF-8 的位置再试"))
+    run_dir_text = str(Path(args.run_dir).resolve()) if args.run_dir else str(runs_home())
+    if banned_hits(run_dir_text):
+        # 运行目录的路径原样进协议块的 instructions, 出口处撞上禁用词就是每一步都 exit 2
+        raise StepError(state_error(
+            "运行目录的路径里有提示词禁用词(它会原样进协议块的指令)。"
+            + ("换一个 --run-dir 目录" if args.run_dir else "把 FBF_HOME 指到路径不含这个词的目录")))
     try:
         qualifier, name = locate.parse_target(args.function or "", cwd)
     except locate.LocateError as exc:
@@ -241,6 +268,7 @@ def cmd_start(args) -> tuple:
         raise StepError(state_error(
             f"『{args.function}』有 {len(candidates)} 处同名声明，太多了。请用 Class.method 限定到一处后再开始。"))
     else:
+        _note_candidate_hashes(candidates, root)
         state.anchor["candidates"] = candidates
         state.phase = "locate"
         state.pending_question = {"key": "locate", "at": now()}
@@ -407,6 +435,31 @@ def cmd_submit(args) -> tuple:
     return decision, EmitContext(run_dir, state)
 
 
+def _relocate(state: State, store: StateStore, run_dir: Path, root: Path) -> tuple:
+    """追问挂着的时候目标文件变了: 按最新内容重扫、刷新候选, 再问一遍(追问保持未决)。
+
+    过期的行号不能锚 —— 锚上去之后 chain 提交永远被拒, 运行却没有出口。
+    """
+    anchor = state.anchor
+    candidates = locate.scan(root, anchor["name"], anchor.get("qualifier") or None)["candidates"]
+    if not candidates:
+        raise StepError(state_error(
+            "目标文件在追问期间变更过, 按名字已经找不到它的声明(被改名或删除); 这场运行只能终止: "
+            "--choice terminate"))
+    if len(candidates) > config.MAX_LOCATE_CHOICES:
+        raise StepError(state_error(
+            f"目标文件在追问期间变更过, 现在有 {len(candidates)} 处同名声明, 太多了。"
+            "请终止后用 Class.method 限定到一处再开始"))
+    _note_candidate_hashes(candidates, root)
+    anchor["candidates"] = candidates
+    state.updated_at = now()
+    store.save(state)
+    decision = router.ask_decision(state, run_dir)
+    decision.summary = "目标文件在追问期间变更过, 候选已按最新内容刷新; " + decision.summary
+    decision.question += "\n（目标文件在追问期间变更过，上面的候选是按最新内容重新扫出来的，请按新的编号选择。）"
+    return decision, EmitContext(run_dir, state)
+
+
 # --------------------------------------------------------------------------- #
 # answer
 # --------------------------------------------------------------------------- #
@@ -429,6 +482,8 @@ def cmd_answer(args) -> tuple:
                 raise StepError(state_error(
                     f"locate 追问的 --choice 只能是 pick 或 terminate, 收到 {args.choice!r}"))
             candidate = _pick(state.anchor.get("candidates") or [], args.value, "--value")
+            if chain.sha256_file(root / candidate["file"]) != candidate.get("sha256"):
+                return _relocate(state, store, run_dir, root)     # 追问挂着的时候文件变了: 过期的行号不能锚
             _anchor(state, candidate)
             state.phase = "chain"
             note = f"已选定 {candidate['file']}:{candidate['line']}"

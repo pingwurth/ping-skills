@@ -101,6 +101,8 @@ def test_文档写的上限与常量一致():
     assert f"最多 {config.MAX_ROUNDS} 轮" in _read("SKILL.md")
     assert f"超过 {config.MAX_LOCATE_CHOICES} 处" in _read("SKILL.md")
     assert f"{config.CONFIDENCE_FLOOR}" in _read("references/calibration.md")
+    assert f"最多留 {config.MAX_EXAMINED_KEPT} 处" in _read("SKILL.md")
+    assert f"最多列 {config.MAX_EXAMINED_KEPT} 处" in _read("references/submissions.md")
     for key, _ in config.CATEGORIES:
         assert key in text, key
 

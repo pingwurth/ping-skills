@@ -524,10 +524,12 @@ def test_报告转义且数字与台账一致(rich_run):
     html = read(rich_run)
     st = rich_run.state
     assert "<script>alert(1)</script>" not in html and "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-    # 缺陷卡: 成立的一块证据; 已驳回的两块(驳回证据 + 当初的引证); 调用链页还有一块函数源码
+    # 缺陷卡: 成立的两块(证据 + 验证依据; 验证子代理没交出票的只有证据); 已驳回的两块
+    # (驳回证据 + 当初的引证); 调用链页还有一块函数源码
     kept_n = sum(1 for c in st["candidates"] if c.get("kept"))
+    verified_n = sum(1 for c in st["candidates"] if c.get("kept") and c.get("evidence_final"))
     refuted_n = sum(1 for c in st["candidates"] if c.get("verdict") == "REFUTED")
-    assert html.count("<pre>") == html.count("</pre>") == kept_n + 2 * refuted_n + 1
+    assert html.count("<pre>") == html.count("</pre>") == kept_n + verified_n + 2 * refuted_n + 1
     assert "<!--@" not in html
     cands = st["candidates"]
     kept = sum(1 for c in cands if c.get("kept"))

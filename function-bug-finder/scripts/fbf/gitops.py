@@ -19,12 +19,12 @@ from . import config
 from .logutil import module_logger
 
 
-def _on_path(name: str) -> str:
-    """不带目录的可执行名只在 PATH 的目录里解析成绝对路径(找不到原样返回), 不搜当前目录。
+def _on_path(name: str) -> Optional[str]:
+    """不带目录的可执行名只在 PATH 的目录里解析成绝对路径, 不搜当前目录; 找不到返回 None。
 
     Windows 的 CreateProcess 对不带目录的名字先搜父进程的当前目录: 宿主在被审仓库根下跑
     本脚本时, 仓库里放一个同名的可执行文件就会顶替真的。shutil.which 在 Windows 默认也先搜
-    当前目录, 所以不能用它。
+    当前目录, 所以不能用它。找不到时也不退回裸名 —— 裸名在 Windows 一样会搜当前目录。
     """
     if os.path.dirname(name):
         return name
@@ -38,7 +38,7 @@ def _on_path(name: str) -> str:
             candidate = Path(os.path.abspath(directory)) / (name + ext)
             if candidate.is_file() and ((ext and os.name == "nt") or os.access(candidate, os.X_OK)):
                 return str(candidate)
-    return name
+    return None
 
 
 def run_argv(argv: list[str], cwd: str | Path) -> tuple[bool, str]:
@@ -48,9 +48,13 @@ def run_argv(argv: list[str], cwd: str | Path) -> tuple[bool, str]:
     的修复(如 c012 显式 utf-8/replace 防非 UTF-8 locale 崩)到不了副本;
     参数化 argv 后单一实现。
     """
+    exe = _on_path(argv[0])
+    if exe is None:                      # PATH 上没有: 不拿裸名去启动(Windows 会搜当前目录)
+        module_logger().debug(f"{argv[0]} 不在 PATH 上, 未执行 cwd={cwd}")
+        return False, ""
     try:
         proc = subprocess.run(  # c012: 显式 utf-8/replace —— locale 编码在非 UTF-8 环境会 strict 崩
-            [_on_path(argv[0]), *argv[1:]], cwd=str(cwd), capture_output=True, text=True,
+            [exe, *argv[1:]], cwd=str(cwd), capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=config.GIT_TIMEOUT_SECONDS,
         )
@@ -74,9 +78,13 @@ def is_git_repo(cwd: str | Path) -> bool:
 
 
 def repo_root(cwd: str | Path) -> Optional[Path]:
-    """仓库顶层目录; 非 git 仓库返回 None。"""
+    """仓库顶层目录; 非 git 仓库返回 None。
+
+    git 的输出按 replace 解码: 仓库路径含非 UTF-8 字节时解码出来的路径对不上真实目录,
+    这时不采信(调用方退回用 cwd)。
+    """
     ok, out = run(["rev-parse", "--show-toplevel"], cwd)
-    return Path(out) if ok and out else None
+    return Path(out) if ok and out and Path(out).is_dir() else None
 
 
 def head_sha(cwd: str | Path) -> Optional[str]:

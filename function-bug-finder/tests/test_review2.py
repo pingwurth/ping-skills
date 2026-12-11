@@ -120,8 +120,8 @@ def test_R03_可执行文件只按PATH解析_不搜当前目录(tmp_path, monkey
     assert gitops._on_path("git") == str(tmp_path / "bin" / "git")
     assert gitops.run(["rev-parse", "--is-inside-work-tree"], repo) == (True, "real")
     assert gitops._on_path("bin/tool") == "bin/tool"                # 自带目录的不动
-    monkeypatch.setenv("PATH", str(tmp_path / "not-on-disk"))       # PATH 上没有: 原样返回, 由调用方按失败处理
-    assert gitops._on_path("git") == "git"
+    monkeypatch.setenv("PATH", str(tmp_path / "not-on-disk"))       # PATH 上没有: 不退回裸名, 由调用方按失败处理
+    assert gitops._on_path("git") is None
     assert gitops.run(["rev-parse"], repo) == (False, "")
 
 

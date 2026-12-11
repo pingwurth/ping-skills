@@ -128,7 +128,7 @@
         },
         "resume": {
           "type": "array",
-          "description": "type=ask_user 时的用户选项恢复指引。用户答复后, 调用方选取匹配的选项: 有 script 者逐字执行其 script+params(占位符表示需替换为用户给定的值); terminate 选项无命令, 直接结束任务",
+          "description": "type=ask_user 时的用户选项恢复指引。用户答复后, 调用方选取匹配的选项并逐字执行其 script+params(占位符表示需替换为用户给定的值); terminate 选项同样带命令(answer --choice terminate), 执行后运行才进入 aborted, 不能直接结束任务",
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -145,7 +145,7 @@
               },
               "script": {
                 "type": "string",
-                "description": "恢复脚本绝对路径(恒为 fbf.py); terminate 选项无此项"
+                "description": "恢复脚本绝对路径(恒为 fbf.py); 每个选项都带, terminate 也是"
               },
               "params": {
                 "type": "array",

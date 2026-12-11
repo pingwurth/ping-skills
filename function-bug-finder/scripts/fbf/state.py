@@ -148,7 +148,7 @@ def repo_slug(cwd: str | Path) -> str:
     目录名只留 ASCII 安全字符: slug 会进运行目录路径, 而路径会进提示词。
     """
     root = gitops.repo_root(cwd) or Path(cwd).resolve()
-    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8]
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip("-.") or "repo"
     return f"{name}-{digest}"
 

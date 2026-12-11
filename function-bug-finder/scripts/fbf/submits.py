@@ -1,7 +1,8 @@
 """提交物校验与应用(八种提交)。
 
 全有或全无: 一处不合形状整份拒收(exit 3), 不截断、不静默修补。任何提交里的字符串
-含提示词禁用词同样整份拒收 —— 这些文本会原样进后面的提示词与报告。
+含提示词禁用词同样整份拒收 —— 这些文本会原样进后面的提示词与报告。仓库相对路径
+(file / where)是标识符, 例外: 见 words.PATH_KEYS。
 
 validate_* 只读 state、返回错误列表; apply_* 在校验通过后落账并推进相位。
 """
@@ -13,7 +14,7 @@ import re
 from pathlib import Path
 
 from . import chain, config, knowledge, ledger
-from .words import BANNED_HINT, scan_banned, split_fences
+from .words import BANNED_HINT, PATH_KEYS, scan_banned, split_fences, unmask_banned
 
 KINDS = ("chain", "check", "stack", "pitfalls", "brief", "candidates", "verdicts", "details")
 CHECK_STATUSES = ("found", "clean", "agent_failed")
@@ -44,10 +45,21 @@ def load_submission(path: Path, kind: str) -> object:
         body = re.sub(r"\A```[a-zA-Z]*\s*\n?", "", body)
         body = re.sub(r"\n?```\s*\Z", "", body)
     try:
-        return json.loads(body)
+        data = json.loads(body)
     except ValueError as exc:
         raise SubmissionError(
             f"提交文件不是合法 JSON: {path} ({exc})。子代理的输出要原样保存, 不要改写或截断") from exc
+    return _restore_paths(data)
+
+
+def _restore_paths(value):
+    """file / where 是仓库路径(标识符): 提示词里遮蔽显示的写法在这里还原成真实路径。"""
+    if isinstance(value, dict):
+        return {key: (unmask_banned(item) if key in PATH_KEYS and isinstance(item, str)
+                      else _restore_paths(item)) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_restore_paths(item) for item in value]
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -181,7 +193,7 @@ def validate(state, kind: str, data: object, root, ctx: dict) -> list:
 
     if not isinstance(data, dict):
         return [f"{kind} 提交必须是 JSON 对象"]
-    errs = scan_banned(data, kind)
+    errs = scan_banned(data, kind, skip=PATH_KEYS)      # 仓库路径是标识符: 真实路径里带禁用词也照收
     if errs:
         errs.append(BANNED_HINT)
     if kind == "chain":
@@ -352,12 +364,17 @@ def _validate_draft(state, data: dict, errs: list) -> None:
     uncovered_keys: set = set()
     for item in uncovered:
         uncovered_keys |= knowledge.item_keys(item)
+    seen: set = set()
     for i, entry in enumerate(items):
         errs.extend(knowledge.validate_entry("pitfalls", entry, f"items[{i}]"))
         if not isinstance(entry, dict):
             continue
-        if entry.get("id") in existing:
-            errs.append(f"items[{i}].id 与已有条目重复: {entry.get('id')}")
+        identifier = entry.get("id")
+        if identifier in existing:
+            errs.append(f"items[{i}].id 与已有条目重复: {identifier}")
+        elif identifier in seen:
+            errs.append(f"items[{i}].id 与本次提交里的另一条重复: {identifier}")
+        seen.add(identifier)
         if not (knowledge.tech_keys(entry) & uncovered_keys):
             errs.append(f"items[{i}]: 只给列出的无条目技术起草, tech 要写这些技术的名字: "
                         f"{[it.get('name') for it in uncovered]}")
@@ -401,14 +418,21 @@ def _validate_details(state, data: dict, errs: list) -> None:
     existing = {entry["id"] for entry in (state.knowledge or {}).get("checklist") or []}
     existing |= {entry["id"] for entry in pitfall_pool(state)}
     existing |= {p["entry"]["id"] for p in (state.knowledge or {}).get("proposals") or []}
+    seen_new: set = set()
     for i, item in enumerate(new):
         w = f"new_knowledge[{i}]"
         if not isinstance(item, dict) or item.get("for") not in ("checklist", "pitfalls"):
             errs.append(f"{w} 必须是 {{for: checklist|pitfalls, entry}}")
             continue
         errs.extend(knowledge.validate_entry(item["for"], item.get("entry"), f"{w}.entry"))
-        if isinstance(item.get("entry"), dict) and item["entry"].get("id") in existing:
-            errs.append(f"{w}.entry.id 与已有条目重复: {item['entry'].get('id')}")
+        if not isinstance(item.get("entry"), dict):
+            continue
+        identifier = item["entry"].get("id")
+        if identifier in existing:
+            errs.append(f"{w}.entry.id 与已有条目重复: {identifier}")
+        elif identifier in seen_new:
+            errs.append(f"{w}.entry.id 与本次提交里的另一条重复: {identifier}")
+        seen_new.add(identifier)
 
 
 # --------------------------------------------------------------------------- #
@@ -462,9 +486,10 @@ def _apply_check(state, data: dict, root, round_name: str, item_id: str) -> str:
     state.chain["tech"] = chain.merge_tech(state.chain.get("tech") or [], data.get("tech"))
     result = ledger.ingest(state, data.get("candidates") or [], root,
                            {"round": round_name, "item": item_id})
-    examined = data.get("examined") or []
+    examined = _validate_examined(data, "examined", [])      # 已通过校验: 这里只取归一化后的位置清单
     state.coverage.setdefault(round_name, {})[item_id] = {
         "status": data.get("status"), "examined": len(examined),
+        "examined_list": examined[:config.MAX_EXAMINED_KEPT],
         "fresh": len(result["fresh_ids"]), "dup": len(result["dup_ids"]), "ids": result["fresh_ids"],
         "note": str(data.get("note") or "")[:config.MAX_LIST_NOTE_CHARS]}
     if data.get("status") == "agent_failed":
@@ -503,8 +528,10 @@ def _apply_candidates(state, data: dict, root) -> str:
     key = angle if phase == "sweep" else f"GAP-{round_no}"
     result = ledger.ingest(state, data.get("candidates") or [], root,
                            {"round": FINAL_SOURCE[phase], "item": angle}, round_no)
+    examined = _validate_examined(data, "examined", [])
     state.coverage.setdefault("final", {})[key] = {
-        "status": data.get("status"), "examined": len(data.get("examined") or []),
+        "status": data.get("status"), "examined": len(examined),
+        "examined_list": examined[:config.MAX_EXAMINED_KEPT],
         "fresh": len(result["fresh_ids"]), "dup": len(result["dup_ids"]), "ids": result["fresh_ids"],
         "note": str(data.get("note") or "")[:config.MAX_LIST_NOTE_CHARS]}
     if data.get("status") == "agent_failed":

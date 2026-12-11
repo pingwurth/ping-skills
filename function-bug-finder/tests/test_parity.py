@@ -28,11 +28,12 @@ def test_共享用例集与_code_review_p_逐字节相同(name):
 
 
 def _normalized(path: Path) -> str:
-    """摘掉模块说明与禁用词那一段之后的发射器源码。"""
+    """摘掉模块说明、禁用词与协议标记中和那两段之后的发射器源码。"""
     text = path.read_text(encoding="utf-8")
     text = text[text.index("from __future__"):]                          # 模块说明各自成文, 不比
     text = re.sub(r"(?m)^from \.words import .*\n", "", text)
     text = re.sub(r"(?ms)^def guard_text\(.*?\n\n\n", "", text)
+    text = re.sub(r"(?ms)^def _no_markers\(.*?\n\n\n", "", text)         # 协议标记中和: 同属 fbf 独有的出口处理
     text = re.sub(r"(?ms)^    # --- fbf:.*?# --- fbf end ---\n", "", text)
     return text
 

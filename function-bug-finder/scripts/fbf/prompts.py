@@ -315,7 +315,7 @@ def angle_prompt(state, root, angle: str, index: int, total: int) -> str:
 def _candidate_line(c: dict) -> str:
     """候选在提示词里的一条: 字段压成一行, 交回的原文顶不出新的标题。"""
     via = f"\n  - 对目标函数的影响: {_inline(c.get('via'))}" if c.get("via") else ""
-    return (f"- {c.get('id')} ｜ {_inline(c.get('file'))}:{c.get('line')} ｜ "
+    return (f"- {c.get('id')} ｜ {mask_banned(_inline(c.get('file')))}:{c.get('line')} ｜ "
             f"{c.get('severity_final') or c.get('severity')} {c.get('verdict') or ''}\n"
             f"  - 结论: {_inline(c.get('summary'))}\n  - 失败场景: {_inline(c.get('failure_scenario'))}{via}")
 
@@ -329,7 +329,7 @@ def gap_prompt(state, root) -> str:
     refuted = [c for c in state.candidates if c.get("verdict") == "REFUTED"]
     if refuted:
         listing.append("\n## 已被驳回的（换个说法再报也会被去重，不要再报）\n")
-        listing += [f"- {_inline(c.get('file'))}:{c.get('line')} ｜ {_inline(c.get('summary'))[:80]}" for c in refuted]
+        listing += [f"- {mask_banned(_inline(c.get('file')))}:{c.get('line')} ｜ {_inline(c.get('summary'))[:80]}" for c in refuted]
     return _prompt(
         f"终审补漏（第 {state.cursor.get('round', 2)} 轮）",
         agent_rules(config.AGENT_INSPECTOR),
@@ -402,12 +402,18 @@ def stack_prompt(state, root) -> str:
             continue
         seen.add(name.lower())
         hint_lines.append(f"- {name}（{_inline(hint.get('where'))}）")
+    declared_block = "## 构建文件里声明的依赖\n\n" + ("\n".join(
+        f"- {_inline(d.get('name'))}（{_inline(d.get('version')) or '版本未知'}，{_inline(d.get('scope')) or 'compile'}，"
+        f"{_inline(d.get('source'))}）"
+        for d in declared) or "（没有扫到构建文件依赖）")
+    if config.BANNED_WORD_MASK in declared_block:
+        # 依赖名或构建文件路径里带禁用词: 主会话会去读构建文件、看到的是原词 —— 不说明就照原词写, 提交被拒
+        declared_block += (f"\n\n（上面出现『{config.BANNED_WORD_MASK}』这样中间带空格的词，是依赖名或构建文件路径里的"
+                           "提示词禁用词被遮蔽了；你交代这些依赖时照这个遮蔽后的样子写名字，不要照构建文件里的写法还原。）")
     return _prompt(
         "任务: 盘点这场运行涉及的技术栈",
         context_packet(state, root, with_source=False),
-        "## 构建文件里声明的依赖\n\n" + ("\n".join(
-            f"- {_inline(d.get('name'))}（{_inline(d.get('version')) or '版本未知'}，{d.get('scope') or 'compile'}，{_inline(d.get('source'))}）"
-            for d in declared) or "（没有扫到构建文件依赖）"),
+        declared_block,
         "## 调用链与审查项交回的技术线索\n\n" + ("\n".join(hint_lines) or "（无）"),
         "## 已有踩坑条目的技术名（对齐这些名字，匹配才准）\n\n" + ("\n".join(
             "- " + "、".join(_inline(t) for t in (e.get("tech") or [])) for e in (state.knowledge or {}).get("pitfalls") or [])

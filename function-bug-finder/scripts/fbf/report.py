@@ -104,9 +104,11 @@ def _card(cand: dict) -> str:
         body = (f'<section><h5>驳回证据</h5><pre>{esc(cand.get("evidence_final"))}</pre></section>'
                 f'<section><h5>当初的引证</h5><pre>{esc(cand.get("evidence"))}</pre></section>')
     else:
+        verified = (f'<section><h5>验证依据</h5><pre>{esc(cand.get("evidence_final"))}</pre></section>'
+                    if cand.get("evidence_final") else "")      # 对抗验证的引证与判定依据, 不能只留在台账里
         body = (f'<section><h5>失败场景</h5><p>{esc(cand.get("failure_scenario"))}</p></section>'
-                f'<section><h5>证据</h5><pre>{esc(cand.get("evidence"))}</pre></section>'
-                f'<section><h5>修法</h5><p>{esc(cand.get("fix"))}</p></section>')
+                f'<section><h5>证据</h5><pre>{esc(cand.get("evidence"))}</pre></section>' + verified
+                + f'<section><h5>修法</h5><p>{esc(cand.get("fix"))}</p></section>')
     return (f'<article class="defect" id="{esc(cand["id"])}" data-verdict="{esc(verdict)}">'
             f'<header><span class="sev sev-{esc(sev)}">{esc(sev)}</span>'
             f'<span class="verdict"><span class="dot {VERDICT_DOT.get(verdict, "dim")}"></span>{esc(VERDICT_LABEL.get(verdict, "未裁定"))}</span>'
@@ -235,6 +237,22 @@ def _group_table(entries: dict, expected: list, titles: dict) -> str:
     return _table(["编号", "条目 / 角度", "状态", "核查位置", "新候选", "重复", "备注"], rows, numeric=(3, 4, 5))
 
 
+def _examined(entries: dict, expected: list, titles: dict) -> str:
+    """各条目 / 角度核查过的位置(折叠在覆盖表下面): 覆盖要留痕, 不能只留一个条数。"""
+    blocks = []
+    for key in expected:
+        items = (entries.get(key) or {}).get("examined_list") or []
+        if not items:
+            continue
+        lines = "".join(
+            f"<li><code>{esc(item.get('where'))}</code>"
+            f"{' — ' + esc(item.get('note')) if item.get('note') else ''}</li>" for item in items)
+        blocks.append(f"<h5>{esc(titles.get(key, key))}</h5><ul class=\"plain\">{lines}</ul>")
+    if not blocks:
+        return ""
+    return "<details><summary>各条目核查过的位置</summary>" + "".join(blocks) + "</details>"
+
+
 def _coverage(state, t: dict) -> str:
     cov = state.coverage or {}
     titles = _titles(state)
@@ -246,7 +264,8 @@ def _coverage(state, t: dict) -> str:
                       _segmented([(label, sum(1 for e in entries.values() if e.get("status") == status), css)
                                   for status, label, css in (("found", "有发现", "s1"), ("clean", "未发现", "dim"),
                                                              ("agent_failed", "失败", "crit"))], "清单排查结果")
-                      + _group_table(entries, [e["id"] for e in checklist], titles)))
+                      + _group_table(entries, [e["id"] for e in checklist], titles)
+                      + _examined(entries, [e["id"] for e in checklist], titles)))
     selected = kn.get("selected") or []
     entries = cov.get("pitfalls") or {}
     body = ""
@@ -255,7 +274,7 @@ def _coverage(state, t: dict) -> str:
     body += _segmented([(label, sum(1 for e in entries.values() if e.get("status") == status), css)
                         for status, label, css in (("found", "有发现", "s1"), ("clean", "未发现", "dim"),
                                                    ("agent_failed", "失败", "crit"))], "踩坑排查结果")
-    body += _group_table(entries, selected, titles)
+    body += _group_table(entries, selected, titles) + _examined(entries, selected, titles)
     if kn.get("uncovered"):
         body += "<h5>用到了、但知识库里没有任何踩坑条目的技术</h5>" + _list(kn["uncovered"])
     parts.append(_box(f"第二轮 · 踩坑排查（{len(entries)} / {len(selected)} 项）", body))
@@ -268,7 +287,7 @@ def _coverage(state, t: dict) -> str:
                       _segmented([(label, sum(1 for e in entries.values() if e.get("status") == status), css)
                                   for status, label, css in (("found", "有发现", "s1"), ("clean", "未发现", "dim"),
                                                              ("agent_failed", "失败", "crit"))], "终审结果")
-                      + _group_table(entries, expected, titles)))
+                      + _group_table(entries, expected, titles) + _examined(entries, expected, titles)))
     units = state.cursor.get("verify_units") or []
     rows = [[u.get("key"), "、".join(u.get("ids") or []), u.get("lens"),
              "失败" if u.get("failed") else ("已验证" if u.get("done") else "未执行"),

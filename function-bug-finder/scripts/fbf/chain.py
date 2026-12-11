@@ -28,7 +28,7 @@ _line_cache: dict = {}
 # 路径与文件读取
 # --------------------------------------------------------------------------- #
 def norm_rel(path: object, root: Path) -> str:
-    """仓库相对路径(正斜杠)。绝对路径必须落在仓库内, 相对路径不得逃出仓库。"""
+    """仓库相对路径(正斜杠)。绝对路径必须落在仓库内, 相对路径不得逃出仓库(经仓库内的软链逃出去的同样算)。"""
     text = str(path or "").strip()
     if not text:
         raise ValueError("路径为空")
@@ -46,6 +46,8 @@ def norm_rel(path: object, root: Path) -> str:
         raise ValueError(f"路径逃出被审仓库: {path}")
     if not parts or not text:
         raise ValueError("路径为空")
+    if root is not None and not (root / text).resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"路径经软链逃出被审仓库: {path}")
     return text
 
 
@@ -271,6 +273,7 @@ def apply_chain(state, data: dict, root: Path) -> str:
     """把通过校验的 chain 提交落进 state(锚点行范围 + 链路 + 冻结的文件清单)。"""
     anchor = state.anchor
     anchor["range"] = {"start": data["anchor_range"]["start"], "end": data["anchor_range"]["end"]}
+    anchor.pop("range_stale", None)        # chain 是对着当前内容测绘的: 落账后行范围以它为准, 不再是「重估」
     nodes = []
     for node in data.get("nodes") or []:
         rel = norm_rel(node.get("file"), root)
@@ -366,7 +369,9 @@ def acknowledge_drift(state, root: Path, changed: list) -> None:
     for cand in state.candidates:
         if cand.get("file") in changed:
             cand["stale"] = True
-    state.drift["note"] = f"{len(record)} 个被审文件在运行期间变更过, 其上的候选已标记待复核"
+    state.drift["note"] = (f"{len(record)} 个被审文件在调用链测绘之前变更过, 已按新内容重新测绘"
+                           if state.phase == "chain"
+                           else f"{len(record)} 个被审文件在运行期间变更过, 其上的候选已标记待复核")
     if (state.anchor or {}).get("file") in changed:
         refresh_anchor(state, root)
 

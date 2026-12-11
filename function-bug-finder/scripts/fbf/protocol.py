@@ -97,6 +97,17 @@ def guard_text(label: str, text: object) -> None:
         raise ValueError(f"{label} 含提示词禁用词(共 {len(hits)} 处), 拒绝下发")
 
 
+def _no_markers(value):
+    """被审仓库的原文可能带着协议标记本身(比如审的就是实现了这套协议的代码): 在标记后补一个空格,
+    调用方按标记截取协议块时才不会截在半截 JSON 上。非字符串原样返回。"""
+    if not isinstance(value, str) or not value:
+        return value
+    for marker in (config.NEXT_STEP_BEGIN_MARKER, config.NEXT_STEP_END_MARKER):
+        if marker in value:
+            value = value.replace(marker, marker[:3] + " " + marker[3:])
+    return value
+
+
 def emit(payload: dict) -> None:
     """在 stdout 末尾输出标记包裹的协议 JSON 块; 输出后不应再打印任何内容。"""
     self_check(payload)
@@ -104,10 +115,12 @@ def emit(payload: dict) -> None:
     next_step = payload.get("next_step") or {}
     for key in ("instructions", "question", "message"):
         guard_text(f"next_step.{key}", next_step.get(key))
+        if next_step.get(key):
+            next_step[key] = _no_markers(next_step[key])
     # 摘要与报告混着仓库原文(文件路径): 遮蔽后下发, 不拦
-    payload["summary"] = mask_banned(payload.get("summary"))
+    payload["summary"] = _no_markers(mask_banned(payload.get("summary")))
     if next_step.get("report"):
-        next_step["report"] = mask_banned(next_step["report"])
+        next_step["report"] = _no_markers(mask_banned(next_step["report"]))
     # --- fbf end ---
     try:
         body = json.dumps(payload, ensure_ascii=False, indent=2)

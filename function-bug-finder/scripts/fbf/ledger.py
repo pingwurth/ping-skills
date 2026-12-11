@@ -20,7 +20,7 @@ from typing import Optional
 
 from . import config
 from .chain import WHERE_ANCHOR, add_file, line_limit, line_ok, norm_rel, where as where_of
-from .words import scan_banned
+from .words import PATH_KEYS, scan_banned
 
 ROUNDS_OF_RESULT = ("checklist", "pitfalls", "final", "gap")
 
@@ -156,7 +156,7 @@ def validate_candidate(c: object, root, state, where: str) -> list:
         if place != WHERE_ANCHOR:
             label = {"class": "所在类", "chain": "调用链上", "outside": "文件清单之外"}.get(place, place)
             errs.append(f"{where}.via 必填: 位置在{label}, 要写一句目标函数如何受它影响")
-    errs.extend(scan_banned(c, where))
+    errs.extend(scan_banned(c, where, skip=PATH_KEYS))      # file / where 是仓库路径(标识符), 不是措辞
     return errs
 
 

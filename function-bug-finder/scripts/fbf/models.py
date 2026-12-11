@@ -42,7 +42,8 @@ class ResumeOption:
     """ask_user 的一个选项及其恢复动作。
 
     script 为 scripts/ 下的入口文件名(本引擎恒为 fbf.py); params 携带完整参数。
-    空串 script 表示无命令(terminate)。需要用户填值时用占位符并在 note 里说明。
+    本引擎的每个选项都带命令, terminate 也是: 执行 answer --choice terminate 之后运行才进入
+    aborted。需要用户填值时用占位符并在 note 里说明。
     """
 
     option: str

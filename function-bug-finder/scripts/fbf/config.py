@@ -97,6 +97,7 @@ OVERLAP_CAP = 3
 # --------------------------------------------------------------------------- #
 MAX_CANDIDATES_PER_ITEM = 8   # 单个子代理的候选上限
 MAX_EXAMINED = 200            # "核查过的位置"条数上限(查得越认真条数越多, 上限只防失控)
+MAX_EXAMINED_KEPT = 60        # 其中留在覆盖页与台账导出里的前多少处(state.json 每一步都重写, 不能无限留)
 MAX_SUMMARY_CHARS = 500
 MAX_SCENARIO_CHARS = 2000
 MAX_EVIDENCE_CHARS = 4000
