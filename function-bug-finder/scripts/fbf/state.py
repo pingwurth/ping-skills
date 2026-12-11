@@ -15,6 +15,7 @@ state.json 必须原子写入(临时文件 + os.replace + fsync), 避免半截�
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -29,11 +30,27 @@ from . import config, gitops
 from .logutil import module_logger
 from .models import State
 
+# msvcrt 用这两个 errno 表示「锁被别的进程占着」
+_BUSY_ERRNOS = (errno.EDEADLK, errno.EACCES)
+
+
+def _retry_while_busy(lock) -> None:
+    """lock() 因锁被占用而失败就一直重试, 其余错误上抛。"""
+    while True:
+        try:
+            lock()
+            return
+        except OSError as exc:
+            if exc.errno not in _BUSY_ERRNOS:
+                raise
+
+
 if sys.platform == "win32":
     import msvcrt
 
     def _lock_file(fp) -> None:
-        msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+        # LK_LOCK 重试 10 次(每次约 1 秒)后抛 OSError; 持锁方要跑十几秒时得接着等, 与 POSIX 的无限等待对齐
+        _retry_while_busy(lambda: msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1))
 
     def _unlock_file(fp) -> None:
         msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
@@ -208,6 +225,54 @@ def resolve_run_dir(explicit: Optional[str], cwd: str | Path,
     return None
 
 
+@contextlib.contextmanager
+def file_locked(lock_path: Path):
+    """获取独占文件锁(跨进程), 保护 load → 修改 → save 的原子性。
+
+    使用独立的 .lock 文件。POSIX 用 fcntl.flock, Windows 用 msvcrt.locking。
+    锁文件常驻不删。同线程重入变 no-op。
+
+    运行目录的 state.json 与用户级知识文件共用这一把实现(各有自己的 .lock 文件)。
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(lock_path, "a", encoding="utf-8")
+    key = _lock_key(lock_path, lock_path.parent)
+    keys = _held_keys()
+    if key in keys:
+        fp.close()
+        yield
+        return
+
+    if lock_path.exists():
+        try:
+            lock_age = time.time() - lock_path.stat().st_mtime
+            if lock_age > 24 * 3600 and _lock_held(lock_path):
+                module_logger().warning(
+                    f"锁文件 {lock_path} 超过 24 小时未刷新且仍被进程持有 "
+                    f"(疑似挂起进程); 本进程将等待获锁")
+        except OSError:
+            pass
+
+    try:
+        _lock_file(fp)
+        keys.add(key)
+        try:
+            try:
+                os.utime(lock_path)
+            except OSError:
+                pass
+            yield
+        finally:
+            keys.discard(key)
+    finally:
+        try:
+            _unlock_file(fp)
+        except OSError as exc:
+            module_logger().warning(f"解锁失败(fd 可能从未上锁, POSIX 为 no-op): {exc}")
+        finally:
+            fp.close()
+
+
 class StateStore:
     """围绕单个运行目录的状态读写。"""
 
@@ -235,49 +300,9 @@ class StateStore:
 
     @contextlib.contextmanager
     def locked(self):
-        """获取独占文件锁(跨进程), 保护 load → 修改 → save 的原子性。
-
-        使用独立的 .lock 文件。POSIX 用 fcntl.flock, Windows 用 msvcrt.locking。
-        锁文件常驻不删。同线程重入变 no-op。
-        """
-        lock_path = self.path.with_name(config.STATE_FILENAME + ".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fp = open(lock_path, "a", encoding="utf-8")
-        key = _lock_key(lock_path, self.run_dir)
-        keys = _held_keys()
-        if key in keys:
-            fp.close()
+        """state.json 旁边的 .lock 文件上的独占锁(语义见 file_locked)。"""
+        with file_locked(self.path.with_name(config.STATE_FILENAME + ".lock")):
             yield
-            return
-
-        if lock_path.exists():
-            try:
-                lock_age = time.time() - lock_path.stat().st_mtime
-                if lock_age > 24 * 3600 and _lock_held(lock_path):
-                    module_logger().warning(
-                        f"锁文件 {lock_path} 超过 24 小时未刷新且仍被进程持有 "
-                        f"(疑似挂起进程); 本进程将等待获锁")
-            except OSError:
-                pass
-
-        try:
-            _lock_file(fp)
-            keys.add(key)
-            try:
-                try:
-                    os.utime(lock_path)
-                except OSError:
-                    pass
-                yield
-            finally:
-                keys.discard(key)
-        finally:
-            try:
-                _unlock_file(fp)
-            except OSError as exc:
-                module_logger().warning(f"解锁失败(fd 可能从未上锁, POSIX 为 no-op): {exc}")
-            finally:
-                fp.close()
 
     def load(self) -> Optional[State]:
         """读取并反序列化状态; 文件缺失或损坏返回 None(绝不静默重建)。"""

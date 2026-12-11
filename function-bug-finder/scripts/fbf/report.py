@@ -184,9 +184,17 @@ def _defects(state, t: dict) -> str:
     refuted = [c for c in state.candidates if c.get("verdict") == "REFUTED"]
     cats = [(key, label, [c for c in kept if c.get("category") == key]) for key, label in config.CATEGORIES]
     cats = [item for item in cats if item[2]]
-    tabs = "".join(f'<button class="subtab" role="tab" data-cat="{key}" aria-selected="{"true" if i == 0 else "false"}">{esc(label)} {len(cards)}</button>'
-                   for i, (key, label, cards) in enumerate(cats))
-    tabs += (f'<button class="subtab" role="tab" data-cat="refuted" aria-selected="false">已驳回 {len(refuted)}</button>'
+    current = cats[0][0] if cats else "refuted"       # 默认选中的子标签: 没有成立的缺陷时就是「已驳回」
+
+    def on(key: str) -> str:
+        return "true" if key == current else "false"
+
+    def off(key: str) -> str:
+        return "" if key == current else " hidden"
+
+    tabs = "".join(f'<button class="subtab" role="tab" data-cat="{key}" aria-selected="{on(key)}">{esc(label)} {len(cards)}</button>'
+                   for key, label, cards in cats)
+    tabs += (f'<button class="subtab" role="tab" data-cat="refuted" aria-selected="{on("refuted")}">已驳回 {len(refuted)}</button>'
              if refuted else "")
     if not tabs:
         return _box("缺陷", '<p class="empty">三轮审查与终审之后没有成立的缺陷。没查清的地方见概览页。</p>')
@@ -194,9 +202,9 @@ def _defects(state, t: dict) -> str:
                '<button class="fbtn on" data-verdict="all">全部</button>'
                '<button class="fbtn" data-verdict="CONFIRMED"><span class="dot s1"></span>已确认</button>'
                '<button class="fbtn" data-verdict="PLAUSIBLE"><span class="dot s2"></span>待定</button></div>')
-    groups = "".join(f'<div class="cat" data-cat="{key}"{" hidden" if i else ""}><h3>{esc(label)}</h3>'
-                     + "".join(_card(c) for c in cards) + "</div>" for i, (key, label, cards) in enumerate(cats))
-    groups += ('<div class="cat" data-cat="refuted" hidden><h3>已驳回</h3>' + "".join(_card(c) for c in refuted) + "</div>"
+    groups = "".join(f'<div class="cat" data-cat="{key}"{off(key)}><h3>{esc(label)}</h3>'
+                     + "".join(_card(c) for c in cards) + "</div>" for key, label, cards in cats)
+    groups += (f'<div class="cat" data-cat="refuted"{off("refuted")}><h3>已驳回</h3>' + "".join(_card(c) for c in refuted) + "</div>"
                if refuted else "")
     return f'<div class="subtabs" role="tablist" aria-label="缺陷类别">{tabs}</div>{filters}<div class="cats">{groups}</div>'
 
@@ -208,8 +216,11 @@ def _titles(state) -> dict:
         titles[entry["id"]] = entry["title"]
     for entry in (state.knowledge or {}).get("pitfalls") or []:
         titles[entry["id"]] = entry["title"]
+    merged = set(((state.knowledge or {}).get("decision") or {}).get("merged") or [])
     for proposal in (state.knowledge or {}).get("proposals") or []:
-        titles.setdefault(proposal["entry"]["id"], proposal["entry"]["title"] + "（本轮起草，未入库）")
+        # 覆盖页在收尾批准之后才渲染: 已入库的不能再写「未入库」
+        status = "" if proposal["entry"]["id"] in merged else "，未入库"
+        titles.setdefault(proposal["entry"]["id"], proposal["entry"]["title"] + f"（本轮起草{status}）")
     return titles
 
 

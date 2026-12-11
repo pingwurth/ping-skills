@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from . import config
-from .locate import EXT_FAMILY, compile_matchers
+from .locate import EXT_FAMILY, compile_matchers, split_lines
 from .words import mask_banned
 
 ROLES = ("entry", "caller", "anchor", "callee", "sibling", "class-member", "leaf", "other")
@@ -60,6 +60,7 @@ def sha256_file(path: Path) -> str:
 def file_lines(path: Path) -> list:
     """按行读取(utf-8, 容错解码); 不存在/二进制/过大返回空列表。
 
+    行按 LF 数(locate.split_lines), 与定位得到的锚点行号同一口径。
     结果按 (路径, mtime, 大小) 缓存 —— 同一进程内文件被改写后不会读到旧行。
     """
     try:
@@ -78,7 +79,7 @@ def file_lines(path: Path) -> list:
     if b"\0" in data[:8192]:
         _line_cache[key] = []
         return []
-    lines = data.decode("utf-8", errors="replace").splitlines()
+    lines = split_lines(data.decode("utf-8", errors="replace"))
     _line_cache[key] = lines
     return lines
 
@@ -193,7 +194,7 @@ def validate_chain(state, data: object, root: Path) -> list:
         errors.append(f"nodes 条数超上限 {config.MAX_NODES}")
         nodes = nodes[:config.MAX_NODES]
     labels: set = set()
-    has_anchor = False
+    anchors = 0
     for i, node in enumerate(nodes):
         where = f"nodes[{i}]"
         if not isinstance(node, dict):
@@ -230,9 +231,9 @@ def validate_chain(state, data: object, root: Path) -> list:
         if not line_ok(root / rel, line):
             errors.append(f"{where}.line 必须是不超过文件行数的正整数(超过 8 MiB 的文件不核对行号)")
         if node.get("role") == "anchor" and rel == anchor_file:
-            has_anchor = True
-    if nodes and not has_anchor:
-        errors.append(f"nodes 里必须有一个 role=anchor、file 为锚点文件的节点({anchor_file})")
+            anchors += 1
+    if nodes and anchors != 1:      # 「恰有一个」: 两个节点都自称锚点, 之后的提示词与报告里就有两个目标函数
+        errors.append(f"nodes 里必须恰有一个 role=anchor、file 为锚点文件的节点({anchor_file}), 收到 {anchors} 个")
 
     edges = data.get("edges")
     if edges is None:
@@ -351,6 +352,9 @@ def acknowledge_drift(state, root: Path, changed: list) -> None:
         return
     files = state.chain.setdefault("files", {})
     for rel in changed:
+        if state.phase == "chain" and rel == (state.anchor or {}).get("file"):
+            state.anchor["sha256"] = sha256_file(root / rel)     # 清单冻结前: 锚点文件的基线哈希记在锚点上
+            continue
         info = files.setdefault(rel, {"roles": [], "reason": ""})
         info["sha256"] = sha256_file(root / rel)
         info["lines"] = line_count(root / rel)
@@ -386,6 +390,17 @@ def estimate_range(lines: list, start: int, family: str) -> int:
     return len(lines)
 
 
+def decl_hits(state, root: Path) -> list:
+    """锚点文件里现在匹配目标函数声明的行号(只读; 文件不存在或语言不认识返回空列表)。"""
+    anchor = state.anchor or {}
+    name, rel = anchor.get("name") or "", anchor.get("file") or ""
+    family = EXT_FAMILY.get(Path(rel).suffix.lower(), "")
+    if not name or not family:
+        return []
+    is_decl = compile_matchers(family, name)
+    return [number for number, line in enumerate(file_lines(root / rel), 1) if is_decl(line)]
+
+
 def refresh_anchor(state, root: Path) -> bool:
     """锚点文件变更后: 按函数名重新找声明行, 并按语法重估函数体行范围(标 range_stale)。
 
@@ -394,11 +409,10 @@ def refresh_anchor(state, root: Path) -> bool:
     """
     anchor = state.anchor
     anchor["range_stale"] = True
-    name, rel = anchor.get("name") or "", anchor.get("file") or ""
+    rel = anchor.get("file") or ""
     family = EXT_FAMILY.get(Path(rel).suffix.lower(), "")
     lines = file_lines(root / rel)
-    is_decl = compile_matchers(family, name) if name and family else (lambda line: False)
-    hits = [number for number, line in enumerate(lines, 1) if is_decl(line)]
+    hits = decl_hits(state, root)
     if not hits:
         anchor["range"], anchor["missing"] = {}, True
         return False

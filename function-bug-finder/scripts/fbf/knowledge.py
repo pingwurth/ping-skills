@@ -125,7 +125,7 @@ def validate_file(kind: str, data: object, where: str) -> list:
 
 def _read_validated(path: Path, kind: str) -> list:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))     # 用户级文件是手编的: 容忍 BOM
     except FileNotFoundError:
         raise KnowledgeError(f"知识库文件缺失: {path}")
     except (OSError, ValueError) as exc:
@@ -221,23 +221,28 @@ def select_pitfalls(pitfalls: list, used_items: list) -> tuple:
 # 合并(用户批准后)
 # --------------------------------------------------------------------------- #
 def merge_learned(kind: str, entries: list, origin: dict) -> Path:
-    """把批准的条目并进用户级知识文件(同 id 覆盖), 返回文件路径。"""
+    """把批准的条目并进用户级知识文件(同 id 覆盖), 返回文件路径。
+
+    这个文件由所有仓库的运行共用, 各场运行目录上的锁管不到它: 读-改-写全程持有它自己的
+    文件锁, 并行收尾的两场才不会互相覆盖。
+    """
+    from .state import file_locked
     path = learned_path(kind)
-    existing = []
-    if path.is_file():
-        existing = list(_read_validated(path, kind))
-    by_id = {entry["id"]: entry for entry in existing}
-    for entry in entries:
-        errors = validate_entry(kind, entry, "待合并条目")
-        if errors:
-            raise KnowledgeError("待合并条目不合形状:\n" + "\n".join(f"- {e}" for e in errors[:10]))
-        merged = dict(entry)
-        merged["origin"] = dict(origin)
-        by_id[entry["id"]] = merged
-    ordered = sorted(by_id.values(), key=lambda e: e["id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    payload = {"version": 1, LIST_KEY[kind]: ordered}
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with file_locked(path.with_name(path.name + ".lock")):
+        existing = []
+        if path.is_file():
+            existing = list(_read_validated(path, kind))
+        by_id = {entry["id"]: entry for entry in existing}
+        for entry in entries:
+            errors = validate_entry(kind, entry, "待合并条目")
+            if errors:
+                raise KnowledgeError("待合并条目不合形状:\n" + "\n".join(f"- {e}" for e in errors[:10]))
+            merged = dict(entry)
+            merged["origin"] = dict(origin)
+            by_id[entry["id"]] = merged
+        ordered = sorted(by_id.values(), key=lambda e: e["id"])
+        tmp = path.with_name(path.name + ".tmp")
+        payload = {"version": 1, LIST_KEY[kind]: ordered}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
     return path

@@ -223,6 +223,19 @@ def _read_text(path: Path) -> Optional[str]:
     return data.decode("utf-8", errors="replace")
 
 
+def split_lines(text: str) -> list:
+    """按换行符(LF)切行, 每行去掉尾随的回车(CR); 结尾的换行不多算一行。
+
+    行号的唯一口径: 与宿主的读取工具、git、编辑器一致 —— 它们都只认 LF。str.splitlines()
+    还会把换页符、垂直制表符、U+2028、孤立的回车当换行, 数出来的行号会偏。定位(locate.scan)
+    与调用链(chain.file_lines)都走这里, 两边的行号才是同一套。
+    """
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def scan(root: Path, name: str, qualifier: Optional[str] = None) -> dict:
     """扫全仓找函数声明点。
 
@@ -241,7 +254,7 @@ def scan(root: Path, name: str, qualifier: Optional[str] = None) -> dict:
         text = _read_text(root / rel)
         if text is None or name not in text:
             continue
-        lines = text.splitlines()
+        lines = split_lines(text)
         is_decl = compile_matchers(family, name)
         for idx, line in enumerate(lines):
             hit_type = bool(type_re.search(line)) and not line.strip().startswith(("//", "*", "/*"))

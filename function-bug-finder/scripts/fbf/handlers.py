@@ -126,8 +126,11 @@ def _drift_gate(store: StateStore, state: State, run_dir: Path, root: Path) -> t
 
     返回 (追问的 Decision 或 None, 给下一步摘要带的一句话说明)。
     """
-    if state.is_done or state.phase == "locate" or state.pending_question \
-            or not (state.chain or {}).get("files"):
+    if state.is_done or state.phase == "locate" or state.pending_question:
+        return None, ""
+    if state.phase == "chain":          # 文件清单要到 chain 落账才冻结: 这之前只核对锚点文件
+        return _chain_drift(state, run_dir, root)
+    if not (state.chain or {}).get("files"):
         return None, ""
     changed = chain.check_drift(state, root)
     if not changed:
@@ -141,6 +144,19 @@ def _drift_gate(store: StateStore, state: State, run_dir: Path, root: Path) -> t
     return None, note
 
 
+def _chain_drift(state: State, run_dir: Path, root: Path) -> tuple:
+    """chain 落账前清单还没冻结: 只核对锚点文件(定位时记下的哈希)。
+
+    不核对的话, 目标函数在这段时间被改名或删除后 chain 提交永远被拒, 运行却没有出口。
+    """
+    rel = (state.anchor or {}).get("file") or ""
+    recorded = (state.anchor or {}).get("sha256")
+    if not rel or not recorded or chain.sha256_file(root / rel) == recorded:
+        return None, ""
+    state.pending_question = {"key": "drift", "at": now(), "changed": [rel], "before_chain": True}
+    return router.ask_decision(state, run_dir), ""
+
+
 def _anchor(state: State, candidate: dict) -> None:
     """锚定目标函数并扫出构建文件里声明的依赖。"""
     root = Path(state.repo["root"])
@@ -152,6 +168,7 @@ def _anchor(state: State, candidate: dict) -> None:
     if not anchor.get("qualifier") and candidate.get("type"):
         anchor["qualifier"] = candidate["type"]     # 用户只给了函数名: 记下声明所在的类型
     anchor.pop("candidates", None)
+    anchor["sha256"] = chain.sha256_file(root / anchor["file"])     # chain 落账前, 漂移闸比对的基线
     state.stack = {"declared": buildfiles.declared(root, anchor["file"]), "items": [], "ignored": []}
     state.chain = {"tech": [], "files": {}}
 
@@ -408,14 +425,24 @@ def cmd_answer(args) -> tuple:
             state.phase = "aborted"
             note = "运行已终止"
         elif args.key == "locate":
+            if args.choice != "pick":
+                raise StepError(state_error(
+                    f"locate 追问的 --choice 只能是 pick 或 terminate, 收到 {args.choice!r}"))
             candidate = _pick(state.anchor.get("candidates") or [], args.value, "--value")
             _anchor(state, candidate)
             state.phase = "chain"
             note = f"已选定 {candidate['file']}:{candidate['line']}"
         elif args.key == "drift":
             if args.choice == "continue_stale":
+                before_chain = bool(pending.get("before_chain"))
+                if before_chain and not chain.decl_hits(state, root):
+                    # chain 落账前函数被改名或删除: 之后交上来的 chain 只会被拒, 不能让它「继续」
+                    raise StepError(state_error(
+                        "目标函数所在文件变更后按名字已经找不到它的声明(被改名或删除), 这场运行只能终止: "
+                        "--choice terminate"))
                 chain.acknowledge_drift(state, root, pending.get("changed") or [])
-                note = "锚点文件已变更: 其上的候选标为待复核, 按新内容继续"
+                note = ("锚点文件已变更: 按函数名重新定位目标函数" if before_chain
+                        else "锚点文件已变更: 其上的候选标为待复核, 按新内容继续")
             else:
                 raise StepError(state_error(
                     f"drift 追问的 --choice 只能是 continue_stale 或 terminate, 收到 {args.choice!r}"))

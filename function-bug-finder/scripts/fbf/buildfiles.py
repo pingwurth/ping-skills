@@ -12,6 +12,8 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .words import mask_banned
+
 # 往上找的构建文件(每种取离函数最近的一份)
 BUILD_FILES = ("pom.xml", "build.gradle", "build.gradle.kts", "package.json", "go.mod",
                "requirements.txt", "pyproject.toml", "Cargo.toml", "composer.json", "Gemfile")
@@ -48,7 +50,10 @@ def nearest_build_files(root: Path, anchor_rel: str) -> dict:
 
 
 def _entry(name: str, source: str, group: str = "", version: str = "", scope: str = "") -> dict:
-    return {"name": name, "group": group, "version": version, "scope": scope, "source": source}
+    # 依赖名、版本、构建文件路径都是仓库原文。主会话要把它们写回 stack 提交, 校验时与这里的名目
+    # 对账 —— 入库时就遮蔽禁用词, 提示词里显示的、交回来的、比对过的才是同一份
+    return {"name": mask_banned(name), "group": mask_banned(group), "version": mask_banned(version),
+            "scope": mask_banned(scope), "source": mask_banned(source)}
 
 
 def _pom(path: Path, rel: str) -> list:

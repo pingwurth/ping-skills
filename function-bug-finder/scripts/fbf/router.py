@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
-from . import config, ledger, prompts, report, submits
+from . import chain, config, ledger, prompts, report, submits
 from .locate import describe
 from .models import Decision, NextCommand, ResumeOption, Route
 from .words import mask_banned
@@ -110,17 +111,30 @@ def ask_decision(state, run_dir) -> Decision:
 
     if key == "drift":
         changed = pending.get("changed") or []
+        files = "\n".join(f"- {mask_banned(p)}" for p in changed)      # 仓库路径是原文
+        go_on = ResumeOption("continue_stale", "继续，受影响的候选标为待复核",
+                             config.ENTRY_FILENAME, answer("continue_stale"))
+        stop = ResumeOption("terminate", "终止本次运行", config.ENTRY_FILENAME, answer("terminate"))
         question = ("目标函数所在文件在运行期间被修改，已有候选的行号与结论可能对不上。\n变更的文件:\n"
-                    + "\n".join(f"- {mask_banned(p)}" for p in changed)      # 仓库路径是原文
+                    + files
                     + "\n继续: 按函数名重新定位目标函数、重估函数体行范围，把这些文件上的候选标为待复核，"
                       "接着查; 终止: 结束本次运行，已有结果保留在运行目录。")
+        summary, options = "目标文件在运行期间变更，等待决定", [go_on, stop]
+        if pending.get("before_chain"):          # chain 落账前还没有候选可标
+            summary = "目标文件在测绘调用链之前变更，等待决定"
+            go_on.label = "继续，按新内容重新测绘调用链"
+            question = (f"目标函数所在文件在调用链测绘完成之前被修改。\n变更的文件:\n{files}\n"
+                        "继续: 按函数名重新定位目标函数、重估函数体行范围，重新测绘调用链; "
+                        "终止: 结束本次运行。")
+            if not chain.decl_hits(state, Path((state.repo or {}).get("root") or "")):
+                summary, options = "目标函数已找不到，等待决定", [stop]     # 被改名或删除: 继续也测绘不了
+                question = ("目标函数所在文件在调用链测绘完成之前被修改，按函数名已经找不到它的声明"
+                            f"（被改名或删除）。\n变更的文件:\n{files}\n这场运行只能终止；要审查新的名字，"
+                            "终止后用 start --function <新名字> 重新开始。")
         return Decision(status="needs_input", exit_code=config.EXIT_CONTINUE,
-                        summary="目标文件在运行期间变更，等待决定", route=Route.ASK_USER,
+                        summary=summary, route=Route.ASK_USER,
                         reason="锚点文件漂移", question=question,
-                        resume=[ResumeOption("continue_stale", "继续，受影响的候选标为待复核",
-                                             config.ENTRY_FILENAME, answer("continue_stale")),
-                                ResumeOption("terminate", "终止本次运行", config.ENTRY_FILENAME,
-                                             answer("terminate"))])
+                        resume=options)
 
     if key == "knowledge":
         proposals = state.knowledge.get("proposals") or []
