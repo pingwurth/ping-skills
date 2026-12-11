@@ -8,12 +8,35 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from . import config
 from .logutil import module_logger
+
+
+def _on_path(name: str) -> str:
+    """不带目录的可执行名只在 PATH 的目录里解析成绝对路径(找不到原样返回), 不搜当前目录。
+
+    Windows 的 CreateProcess 对不带目录的名字先搜父进程的当前目录: 宿主在被审仓库根下跑
+    本脚本时, 仓库里放一个同名的 git.exe / gh.exe 就会顶替真的。shutil.which 在 Windows
+    默认也先搜当前目录, 所以不能用它。
+    """
+    if os.path.dirname(name):
+        return name
+    exts = [""]
+    if os.name == "nt":      # PATHEXT 缺省值同 cmd.exe
+        exts += [ext for ext in (os.environ.get("PATHEXT") or ".EXE;.CMD;.BAT").split(os.pathsep) if ext]
+    for directory in os.get_exec_path():
+        if directory in ("", "."):
+            continue
+        for ext in exts:
+            candidate = Path(os.path.abspath(directory)) / (name + ext)
+            if candidate.is_file() and ((ext and os.name == "nt") or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return name
 
 
 def run_argv(argv: list[str], cwd: str | Path) -> tuple[bool, str]:
@@ -25,7 +48,7 @@ def run_argv(argv: list[str], cwd: str | Path) -> tuple[bool, str]:
     """
     try:
         proc = subprocess.run(  # c012: 显式 utf-8/replace —— locale 编码在非 UTF-8 环境会 strict 崩
-            argv, cwd=str(cwd), capture_output=True, text=True,
+            [_on_path(argv[0]), *argv[1:]], cwd=str(cwd), capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=config.GIT_TIMEOUT_SECONDS,
         )
