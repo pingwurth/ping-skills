@@ -1,0 +1,554 @@
+{
+  "version": 1,
+  "pitfalls": [
+    {
+      "id": "jdk-bigdecimal-from-double",
+      "title": "用 new BigDecimal(double) 得到的是二进制浮点的精确展开",
+      "pitfall": "new BigDecimal(0.1) 得到 0.1000000000000000055511151231257827…，不是 0.1；用它做金额计算或判等会出错。",
+      "check": [
+        "找出所有 new BigDecimal(…) 的调用，看参数是 double 还是字符串",
+        "对经过构造的值做判等与精度比较的地方，代入 0.1 这类十进制小数看结果",
+        "确认由小数构造 BigDecimal 用的是 BigDecimal.valueOf(double) 或字符串构造"
+      ],
+      "category": "data",
+      "source": "JDK API 文档 java.math.BigDecimal 构造器 BigDecimal(double val)（The results of this constructor can be somewhat unpredictable）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-bigdecimal-divide-unscaled",
+      "title": "BigDecimal.divide 不带精度与舍入方式会抛异常",
+      "pitfall": "divide(BigDecimal) 在商无法精确表示时（如 1 除以 3）抛 ArithmeticException；商能除尽时才正常返回，所以测试时常常发现不了。",
+      "check": [
+        "找出所有 divide 调用，逐个确认有没有传精度与舍入方式",
+        "对没有传的调用代入除不尽的操作数",
+        "检查 divide 之后的值的小数位是否满足业务要求"
+      ],
+      "category": "data",
+      "source": "JDK API 文档 java.math.BigDecimal#divide(BigDecimal)（if the exact quotient cannot be represented … an ArithmeticException is thrown）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-bigdecimal-equals-precision",
+      "title": "BigDecimal.equals 连精度一起比，数值相等也可能不等",
+      "pitfall": "new BigDecimal(「1.0」).equals(new BigDecimal(「1.00」)) 是 false，compareTo 才返回 0。把 BigDecimal 放进 Set、Map 的键或用 equals 判等，数值相同而精度不同的值会被当成两个。",
+      "check": [
+        "找出对 BigDecimal 调用 equals 的地方",
+        "找出 BigDecimal 作为 Set 元素或 Map 键的地方",
+        "确认数值比较用的是 compareTo 或比较器"
+      ],
+      "category": "data",
+      "source": "code-review/references/angles.md Angle D（Java/C#：BigDecimal.equals 与 compareTo）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-boxed-identity-compare",
+      "title": "包装类型与字符串用 == 比较的是引用",
+      "pitfall": "Integer、Long、Boolean 的包装对象以及字符串用 == 比较，比的是不是同一个对象：小整数有缓存所以碰巧相等，超出缓存范围就不等。",
+      "check": [
+        "找出包装类型之间的 == 与 != 比较",
+        "找出字符串与 ==、!= 的比较",
+        "确认这些比较改用 equals 或 compareTo 之后结果不变"
+      ],
+      "category": "logic",
+      "source": "code-review/references/angles.md Angle D（Java/C#：包装类型或字符串用 ==）",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "jdk-simpledateformat-shared",
+      "title": "SimpleDateFormat 被多线程共用",
+      "pitfall": "SimpleDateFormat 不是线程安全的：作为类字段、静态变量或单例对象的成员被并发请求共用，会出现日期错乱、异常或被改写的值。",
+      "check": [
+        "找出 SimpleDateFormat 的声明位置：是不是字段、静态变量或单例的成员",
+        "检查使用它的方法会不会被多个线程同时执行",
+        "确认要么每次使用都新建，要么换线程安全的 DateTimeFormatter"
+      ],
+      "category": "concurrency",
+      "source": "JDK API 文档 java.text.SimpleDateFormat（Date formats are not synchronized. It is recommended to create separate format instances for each thread）",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "jdk-arrays-aslist-fixed",
+      "title": "Arrays.asList 返回的是定长视图",
+      "pitfall": "Arrays.asList 返回的列表长度固定，不能增删元素（add、remove 抛 UnsupportedOperationException），并且与原数组共享数据，改一边另一边也变。",
+      "check": [
+        "找出 Arrays.asList 的结果被 add、remove、clear 的地方",
+        "找出对它排序、set 之后原数组被继续使用的地方",
+        "确认需要可变列表的地方用的是 new ArrayList<>(…)"
+      ],
+      "category": "boundary",
+      "source": "JDK API 文档 java.util.Arrays#asList（Returns a fixed-size list backed by the specified array）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-string-tolowercase-locale",
+      "title": "不带区域的 toLowerCase、toUpperCase 随环境变化",
+      "pitfall": "String.toLowerCase()、toUpperCase() 不带 Locale 参数时用系统默认区域设置：土耳其语环境下大写 I 转小写得到不带点的 ı，标识符、协议键、编码比较就对不上。",
+      "check": [
+        "找出不带 Locale 的 toLowerCase、toUpperCase 调用",
+        "判断被转换的内容是不是标识符、编码、协议键、HTML 标签这类与语言无关的文本",
+        "确认这些调用带了 Locale.ROOT 或用了区域无关的比较方式"
+      ],
+      "category": "data",
+      "source": "JDK API 文档 java.lang.String#toLowerCase()（This method is locale sensitive … 'TITLE'.toLowerCase() in a Turkish locale returns 'tıtle'）",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "jdk-string-split-trailing-empty",
+      "title": "String.split 会丢掉末尾的空串",
+      "pitfall": "「a,b,,」.split(「,」) 得到长度为 2 的数组，末尾的空字符串被丢弃；按固定列数解析逗号分隔串的代码会少列或下标越界。",
+      "check": [
+        "找出 String.split 调用，逐个确认对结果做下标访问时是否要求列数固定",
+        "代入末尾为空的输入：末尾连续分隔符、整串为空",
+        "确认需要保留末尾空值的地方用了带 limit 参数的 split 或专用解析"
+      ],
+      "category": "boundary",
+      "source": "JDK API 文档 java.lang.String#split（If the limit is zero … trailing empty strings will be discarded）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-list-remove-overload",
+      "title": "List.remove 传整数时按下标删",
+      "pitfall": "List<Integer> 上的 remove(1) 调用的是 remove(int index)，删的是下标为 1 的元素，不是值为 1 的元素；列表长度不足时抛 IndexOutOfBoundsException。",
+      "check": [
+        "找出元素类型为整数、长整型包装类的列表上的 remove 调用",
+        "确认调用方想删的是值还是下标",
+        "确认删值的地方写的是 remove(Integer.valueOf(x)) 这类传对象的形式"
+      ],
+      "category": "logic",
+      "source": "JDK API 文档 java.util.List（remove(int index) 与 remove(Object o) 两个重载）",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "jdk-default-charset",
+      "title": "不指定字符集的编解码用平台默认字符集",
+      "pitfall": "String.getBytes()、new String(byte[]) 不指定字符集时用平台默认字符集：JDK 17 及更早版本随操作系统与区域设置变化，同一份代码在不同环境读出不同的中文。",
+      "check": [
+        "找出不带字符集参数的 getBytes、new String、InputStreamReader、FileReader 调用",
+        "确认项目的运行时版本与部署环境",
+        "确认对外的字节与字符串转换显式指定了 UTF-8 等字符集"
+      ],
+      "category": "data",
+      "source": "JDK API 文档 java.lang.String#getBytes()（platform's default charset）；JEP 400: UTF-8 by Default（JDK 17 及更早版本的默认字符集在启动时由环境决定）",
+      "versions": "JDK 17 及更早版本受环境影响；JDK 18 起默认 UTF-8",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "jdk-concurrent-modification",
+      "title": "遍历集合时修改集合",
+      "pitfall": "用 for-each 或迭代器遍历 ArrayList、HashMap 时直接调用集合的 add、remove，会抛 ConcurrentModificationException。",
+      "check": [
+        "找出 for-each 循环体内对被遍历集合的 add、remove、put 调用",
+        "找出把遍历结果写回同一集合的代码",
+        "确认删除用的是迭代器的 remove、removeIf，或先收集再处理"
+      ],
+      "category": "concurrency",
+      "source": "code-review/references/angles.md Angle D（Java/C#：ConcurrentModificationException）",
+      "tech": ["java", "jdk", "kotlin"]
+    },
+    {
+      "id": "jdk-autoboxing-null",
+      "title": "自动拆箱遇到 null 抛空指针",
+      "pitfall": "包装类型为 null 时赋给基本类型、参与算术运算或比较，自动拆箱抛 NullPointerException；三元运算里混合基本类型与包装类型时也会触发。",
+      "check": [
+        "找出包装类型赋值给基本类型、参与算术与比较的地方",
+        "检查这些包装类型的取值能不能为 null",
+        "检查三目表达式中一个分支是基本类型、另一个是包装类型的情况"
+      ],
+      "category": "boundary",
+      "source": "code-review/references/angles.md Angle D（Java/C#：autoboxing NPE）",
+      "tech": ["java", "jdk"]
+    },
+    {
+      "id": "spring-tx-self-invocation",
+      "title": "同类内部调用 @Transactional 方法不走代理",
+      "pitfall": "@Transactional 靠代理生效：默认的代理模式下只有从外部经代理进来的调用会被拦截，同一个类里 a() 直接调用带 @Transactional 的 b()，b() 的事务不生效。",
+      "check": [
+        "找出目标函数所在类里对同类其它 @Transactional 方法的直接调用",
+        "确认事务方法是不是只被同类内部调用",
+        "确认调用经过的是注入的代理对象或自注入，而不是 this"
+      ],
+      "category": "transaction",
+      "source": "Spring Framework Reference《Using @Transactional》（In proxy mode … only external method calls coming in through the proxy are intercepted … self-invocation … does not lead to an actual transaction）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-tx"]
+    },
+    {
+      "id": "spring-tx-checked-exception",
+      "title": "受检异常默认不回滚",
+      "pitfall": "@Transactional 默认只在抛出 RuntimeException 与 Error 时回滚，抛出受检异常时照样提交。方法里 catch 后吞掉异常再正常返回，同样不会回滚。",
+      "check": [
+        "列出事务方法会抛出的异常类型",
+        "确认抛出受检异常的地方配置了 rollbackFor，或全局改成了对所有异常回滚",
+        "找出事务方法里 catch 后正常返回的分支"
+      ],
+      "category": "transaction",
+      "source": "Spring Framework Reference《Using @Transactional》（Any RuntimeException or Error triggers rollback, and any checked Exception does not）",
+      "versions": "Spring Framework 6.2 起可用 @EnableTransactionManagement(rollbackOn=ALL_EXCEPTIONS) 改默认",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-tx"]
+    },
+    {
+      "id": "spring-tx-method-visibility",
+      "title": "@Transactional 标在不被代理拦截的方法上",
+      "pitfall": "代理模式下事务方法有可见性要求：5.3 及更早版本只认 public 方法；6.0 起类代理可以用 protected 与包级方法，接口代理仍要求 public 且方法声明在接口上。标在不满足的方法上，事务不生效也不报错。",
+      "check": [
+        "找出非 public 的 @Transactional 方法",
+        "确认项目用的代理方式是类代理还是接口代理，以及方法是否声明在接口上",
+        "确认 @Transactional 标在具体类的方法上，而不是只标在接口上"
+      ],
+      "category": "transaction",
+      "source": "Spring Framework Reference《Using @Transactional》（Method visibility and @Transactional in proxy mode）",
+      "versions": "Spring Framework 5.3 及更早只认 public；6.0 起类代理支持 protected 与包级方法",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-tx"]
+    },
+    {
+      "id": "spring-tx-initialization-phase",
+      "title": "初始化阶段调用事务方法时代理还没就绪",
+      "pitfall": "Bean 初始化过程中（如 @PostConstruct 方法里）调用事务方法，此时代理没有完全初始化，事务不生效。",
+      "check": [
+        "找出 @PostConstruct、构造器、afterPropertiesSet 里调用的方法",
+        "确认其中有没有事务方法或依赖其它 Bean 初始化完成的方法",
+        "确认初始化阶段不做需要事务与远程调用的业务"
+      ],
+      "category": "transaction",
+      "source": "Spring Framework Reference《Using @Transactional》（the proxy must be fully initialized … you should not rely on this feature in your initialization code — for example, in a @PostConstruct method）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-tx"]
+    },
+    {
+      "id": "spring-transactional-event-no-tx",
+      "title": "@TransactionalEventListener 在没有事务时不执行",
+      "pitfall": "默认绑定到事务提交阶段的 @TransactionalEventListener，在发布事件时没有活动事务就不会被调用，事件被静默丢弃。",
+      "check": [
+        "找出发布事件的地方，确认发布时是否处在活动事务里",
+        "确认事件监听器绑定的事务阶段与业务预期一致",
+        "确认没有事务时也要执行的地方配置了 fallbackExecution = true"
+      ],
+      "category": "transaction",
+      "source": "Spring Framework Reference《Transaction-bound Events》（If no transaction is running, the listener is not invoked at all … You can, however, override that behavior by setting the fallbackExecution attribute … to true）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-tx"]
+    },
+    {
+      "id": "spring-cache-self-invocation",
+      "title": "同类内部调用 @Cacheable 方法不经过缓存",
+      "pitfall": "声明式缓存同样靠代理生效：同类内部直接调用 @Cacheable、@CachePut、@CacheEvict 方法，缓存注解不生效，会直接查库，或者该清的缓存没清。",
+      "check": [
+        "找出同类内部对带缓存注解方法的直接调用",
+        "确认 @CacheEvict、@CachePut 的方法都会经代理被调用",
+        "确认缓存键的生成与调用方传入的参数一致"
+      ],
+      "category": "io",
+      "source": "Spring Framework Reference《Declarative Annotation-based Caching》（In proxy mode … self-invocation … does not lead to actual caching at runtime）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-cache"]
+    },
+    {
+      "id": "spring-async-self-invocation",
+      "title": "同类内部调用 @Async 方法不会异步执行",
+      "pitfall": "@Async 默认走代理，只有经代理进来的调用才会被放到异步线程执行；同类内部直接调用会在当前线程同步执行，调用方以为已经异步，实际被阻塞。",
+      "check": [
+        "找出同类内部对 @Async 方法的直接调用",
+        "确认 @Async 方法的返回类型与调用方的用法一致",
+        "确认异步调用的异常有地方处理"
+      ],
+      "category": "concurrency",
+      "source": "Spring Framework Reference《Task Execution and Scheduling》（The default advice mode for processing @Async annotations is proxy … Local calls within the same class cannot get intercepted）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-core"]
+    },
+    {
+      "id": "spring-async-void-exception",
+      "title": "返回 void 的 @Async 方法抛出的异常传不回调用方",
+      "pitfall": "返回 Future 的异步方法，异常在调用 get 时抛出；返回 void 的异步方法，异常没有人接，调用方完全不知道任务失败了。",
+      "check": [
+        "找出返回 void 的 @Async 方法",
+        "确认方法内部的异常有日志与补偿",
+        "确认配置了 AsyncUncaughtExceptionHandler，或把返回类型改成能拿到结果的类型"
+      ],
+      "category": "error-resource",
+      "source": "Spring Framework Reference《Task Execution and Scheduling》（With a void return type, however, the exception is uncaught and cannot be transmitted. You can provide an AsyncUncaughtExceptionHandler …）",
+      "tech": ["spring", "spring-framework", "spring-boot", "spring-core"]
+    },
+    {
+      "id": "spring-singleton-shared-field",
+      "title": "单例 Bean 的可变成员变量被所有请求共用",
+      "pitfall": "Spring 管理的 Bean 默认是单例，整个容器只有这一个共享实例：Controller、Service、Component 里声明可变成员变量并在方法里赋值，并发请求会互相覆盖。",
+      "check": [
+        "列出目标函数所在类的全部非 final 成员变量",
+        "找出方法里对这些成员变量赋值、自增、累加的地方",
+        "确认可变状态没有放在单例的成员变量上（放到局部变量、线程本地变量或并发容器）"
+      ],
+      "category": "concurrency",
+      "source": "Spring Framework Reference《Bean Scopes》（Only one shared instance of a singleton bean is managed …）",
+      "tech": ["spring", "spring-framework", "spring-boot"]
+    },
+    {
+      "id": "spring-jackson-unknown-property",
+      "title": "Spring 管理的 Jackson 忽略未知字段，手工 new 的 ObjectMapper 不忽略",
+      "pitfall": "Jackson 默认遇到 JSON 里映射不到的属性会抛异常；Spring 的 Jackson2ObjectMapperBuilder 把 FAIL_ON_UNKNOWN_PROPERTIES 关掉了。于是接口入参能容忍多出来的字段，而手工 new ObjectMapper() 解析同一份数据会失败。",
+      "check": [
+        "找出手工 new ObjectMapper() 或自行配置 ObjectMapper 的地方",
+        "对照 Spring 容器里的 ObjectMapper 的配置，确认两边反序列化行为一致",
+        "确认调用方多传字段、服务端少定义字段时两边都按预期处理"
+      ],
+      "category": "contract",
+      "source": "Spring Framework API 文档 org.springframework.http.converter.json.Jackson2ObjectMapperBuilder（DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES is disabled）；Jackson API 文档 com.fasterxml.jackson.databind.DeserializationFeature#FAIL_ON_UNKNOWN_PROPERTIES",
+      "tech": ["jackson", "spring-boot", "spring-web", "spring-webmvc", "json"]
+    },
+    {
+      "id": "mybatis-dollar-substitution",
+      "title": "MyBatis 的 ${} 是字符串拼接",
+      "pitfall": "#{} 生成预编译参数，${} 把内容原样拼进 SQL：把外部可控的值用 ${} 传进去就是 SQL 注入；排序字段、表名这类只能拼接的地方没有白名单，同样是注入点。",
+      "check": [
+        "找出映射文件与注解 SQL 里所有的 ${}",
+        "逐个确认 ${} 的值不来自请求参数、请求体、请求头",
+        "确认必须拼接的地方（表名、列名、排序字段）用了白名单或枚举"
+      ],
+      "category": "security",
+      "source": "MyBatis Documentation《Mapper XML》String Substitution（#{} … set the values safely against the PreparedStatement parameters；${} … It's not safe to accept input from a user and supply it to a statement unmodified in this way. This leads to potential SQL Injection attacks）",
+      "tech": ["mybatis", "mybatis-plus", "mybatis-spring"]
+    },
+    {
+      "id": "mybatis-plus-update-null-field",
+      "title": "MyBatis-Plus 的更新默认跳过 null 字段",
+      "pitfall": "MyBatis-Plus 的插入与更新默认只在字段值不为 null 时才把字段写进 SQL：调用 updateById 想把某个字段清成 null，这个字段不会出现在语句里，库里的旧值原样保留。",
+      "check": [
+        "找出 updateById、update(entity, wrapper) 与 saveOrUpdate 调用",
+        "确认业务上需要清空的字段有没有被设成 null 后指望更新生效",
+        "确认这类字段配置了 updateStrategy = FieldStrategy.ALWAYS，或改用显式 set 的更新方式"
+      ],
+      "category": "io",
+      "source": "MyBatis-Plus 文档《注解》（TableField.updateStrategy，默认 FieldStrategy.DEFAULT：遵循全局配置的策略，全局配置未指定时仅在字段值不为 NULL 时才包含该字段）",
+      "tech": ["mybatis-plus", "mp"]
+    },
+    {
+      "id": "mybatis-plus-logic-delete-unique",
+      "title": "逻辑删除的记录仍占着唯一索引",
+      "pitfall": "逻辑删除只是给记录打标记，行还在表里：表上有唯一索引（用户名、手机号、编码）时，记录被逻辑删除后再插入相同的值会报唯一约束冲突；把唯一索引改成 (业务列, 删除标记) 也不够，标记只有 0 和 1 时第二次删除同名记录就冲突。",
+      "check": [
+        "找出带 @TableLogic 的实体，确认对应表的唯一索引",
+        "确认唯一索引里包含逻辑删除字段，且已删除记录的删除字段取值各不相同",
+        "找出删除后重新插入同一业务值的流程"
+      ],
+      "category": "io",
+      "source": "MyBatis-Plus 文档《逻辑删除》常见问题：逻辑删除与唯一索引冲突怎么办",
+      "tech": ["mybatis-plus", "mp"]
+    },
+    {
+      "id": "redis-lock-release-other",
+      "title": "释放分布式锁时删掉了别人的锁",
+      "pitfall": "加锁后直接 DEL 释放：持锁期间业务超过有效期，锁过期后被别的客户端拿走，这时 DEL 删掉的是别人的锁。释放时必须核对锁值是不是自己写入的，并且用原子操作完成核对与删除。",
+      "check": [
+        "找出加锁与解锁的代码",
+        "确认加锁用的是一条带过期时间的 SET 命令，而不是先加锁再单独设过期",
+        "确认锁值是每次加锁唯一的标识，释放时先核对锁值再用 Lua 脚本或等价的原子命令删除"
+      ],
+      "category": "concurrency",
+      "source": "Redis Documentation《Distributed Locks with Redis》（Using just DEL is not safe as a client may remove another client's lock … the lock will be removed only if it is still the one that was set by the client trying to remove it）",
+      "tech": ["redis", "redisson", "jedis", "lettuce", "spring-data-redis"]
+    },
+    {
+      "id": "redis-lock-expiry-during-work",
+      "title": "业务没做完锁就过期了",
+      "pitfall": "互斥只在锁的有效期内成立：持锁的业务执行时间超过锁的过期时间，别的客户端就能拿到同一把锁，两个请求同时进入临界区。",
+      "check": [
+        "估算持锁期间业务的最长执行时间（含远程调用与数据库操作）",
+        "对比锁的过期时间，确认留有余量",
+        "确认过长的业务有续期机制，或临界区缩小到过期时间以内"
+      ],
+      "category": "concurrency",
+      "source": "Redis Documentation《Distributed Locks with Redis》（mutual exclusion … is guaranteed only as long as the client holding the lock terminates its work within the lock validity time）",
+      "tech": ["redis", "redisson", "jedis", "lettuce", "spring-data-redis"]
+    },
+    {
+      "id": "mysql-string-column-number-compare",
+      "title": "字符串列与数字比较用不上索引",
+      "pitfall": "字符串列与数字比较时 MySQL 按浮点数比较，索引用不上：WHERE str_col = 1 会全表扫描，而 '1'、' 1'、'1a' 都可能被当成等于 1。",
+      "check": [
+        "找出查询条件里字符串类型的列与数值比较的地方（含映射参数类型与实体字段类型不一致）",
+        "确认比较两边的类型一致：入参转成字符串，或列的类型本就该是数值型",
+        "确认等值判断没有被隐式转换放宽"
+      ],
+      "category": "io",
+      "source": "MySQL 8.0 Reference Manual《Type Conversion in Expression Evaluation》（For comparisons of a string column with a number, MySQL cannot use an index on the column to look up the value quickly）",
+      "tech": ["mysql", "mariadb", "jdbc", "mybatis", "mybatis-plus", "jpa", "hibernate"]
+    },
+    {
+      "id": "mysql-unique-index-null",
+      "title": "唯一索引拦不住多个 NULL",
+      "pitfall": "MySQL 的唯一索引允许多个 NULL 值：靠唯一索引防重的列如果能为 NULL，多行 NULL 可以同时存在，应用层的查重再有空档就会产生重复数据。",
+      "check": [
+        "找出靠唯一索引防重的业务列",
+        "确认这些列有 NOT NULL 约束",
+        "确认应用层写入前把空值归一成确定的值"
+      ],
+      "category": "io",
+      "source": "MySQL 8.0 Reference Manual《CREATE INDEX Statement》（A UNIQUE index permits multiple NULL values for columns that can contain NULL）",
+      "tech": ["mysql", "mariadb", "mybatis", "mybatis-plus", "jpa", "hibernate"]
+    },
+    {
+      "id": "spring-cloud-openfeign-no-retry",
+      "title": "Spring Cloud OpenFeign 默认不重试",
+      "pitfall": "Spring Cloud OpenFeign 默认注册的 Retryer 是 NEVER_RETRY，重试被关掉；Feign 原生的默认行为相反，会自动重试。以为有重试而没有，瞬时的网络抖动直接变成失败；自己开了重试，非幂等的写接口又可能被重复提交。",
+      "check": [
+        "确认项目里 Feign 的 Retryer 与负载均衡重试的配置",
+        "找出没有重试的调用，确认调用方对瞬时失败有处理",
+        "找出开了重试的调用，确认被调接口幂等"
+      ],
+      "category": "io",
+      "source": "Spring Cloud OpenFeign Reference（A bean of Retryer.NEVER_RETRY … is created by default, which will disable retrying. Notice this retrying behavior is different from the Feign default one）",
+      "tech": ["feign", "openfeign", "spring-cloud-openfeign", "spring-cloud"]
+    },
+    {
+      "id": "vue-reactive-destructure",
+      "title": "解构 reactive 对象会丢失响应性",
+      "pitfall": "把 reactive 对象的属性解构成局部变量，或把属性值直接传给函数，得到的是解构那一刻的值，之后不再随源数据变化；视图、计算属性、侦听器都读不到更新。",
+      "check": [
+        "找出对 reactive 对象、state 对象的解构赋值",
+        "找出把响应式属性作为参数传给普通函数的地方",
+        "确认需要保持响应的地方保持对象访问形式，或改用 ref、toRefs、computed"
+      ],
+      "category": "logic",
+      "source": "Vue.js Guide《Reactivity Fundamentals》（when we destructure a reactive object's primitive type property into local variables … we will lose the reactivity connection）",
+      "tech": ["vue", "vue3", "vue2"]
+    },
+    {
+      "id": "vue-vfor-key",
+      "title": "v-for 的 key 缺失或不唯一导致节点错位复用",
+      "pitfall": "v-for 不写 key 或 key 不唯一时，Vue 按位置复用节点：列表顺序变化或增删之后，带状态的子节点（输入框的值、选中态、组件内部状态）会显示到另一条数据上。",
+      "check": [
+        "找出所有 v-for，确认都写了 key",
+        "确认 key 用的是稳定且唯一的业务标识，而不是会随渲染变化的值",
+        "找出列表会排序、过滤、增删且子节点带有自身状态的地方"
+      ],
+      "category": "logic",
+      "source": "Vue.js Guide《List Rendering》（To give Vue a hint so that it can track each node's identity, and thus reuse and reorder existing elements, you need to provide a unique key attribute for each item）",
+      "tech": ["vue", "vue3", "vue2"]
+    },
+    {
+      "id": "js-falsy-zero",
+      "title": "把 0 和空串当成缺失",
+      "pitfall": "if (x)、x || 默认值、!x 这类写法把 0、空串、false、NaN 都当成没有值：数量为 0、金额为 0 的合法输入被替换成默认值或走了另一个分支。",
+      "check": [
+        "找出用 || 给默认值、用 !x 或 if (x) 判断有无值的写法",
+        "对每个被判断的值代入 0 与空串，看分支是否正确",
+        "确认只排除 null 与 undefined 的地方用了 ?? 或显式比较"
+      ],
+      "category": "boundary",
+      "source": "code-review/references/angles.md Angle D（JavaScript / TypeScript：把 0 或空串判成缺失）",
+      "tech": ["javascript", "js", "typescript", "ts", "node", "nodejs", "vue", "react", "frontend"]
+    },
+    {
+      "id": "js-loose-equality",
+      "title": "== 的隐式类型转换",
+      "pitfall": "== 与 != 比较不同类型的值时先做隐式转换，'0' == false、'' == false、null == undefined 都成立，判断结果与字面含义不符。",
+      "check": [
+        "找出所有 == 与 != 比较（与 null、undefined 的判断除外）",
+        "代入类型不一致的操作数看比较结果",
+        "确认比较用的是 === 与 !=="
+      ],
+      "category": "logic",
+      "source": "code-review/references/angles.md Angle D（JavaScript / TypeScript：== coercion）",
+      "tech": ["javascript", "js", "typescript", "ts", "node", "nodejs", "vue", "react", "frontend"]
+    },
+    {
+      "id": "js-missing-await",
+      "title": "漏写 await 与悬空的 Promise",
+      "pitfall": "异步函数调用前面漏了 await，得到的是 Promise 而不是结果；错误变成未处理的 rejection，后续代码在异步操作完成之前就执行；循环里的异步回调不会被等待。",
+      "check": [
+        "找出调用返回 Promise 的函数却没有 await、也没有处理结果的地方",
+        "找出 forEach、map 回调里的 async 函数",
+        "确认异步错误有 catch，rejection 有人处理"
+      ],
+      "category": "concurrency",
+      "source": "code-review/references/angles.md Angle D（JavaScript / TypeScript：missing await、floating promises、unhandled rejection）",
+      "tech": ["javascript", "js", "typescript", "ts", "node", "nodejs", "vue", "react", "frontend"]
+    },
+    {
+      "id": "js-nan-and-sort",
+      "title": "NaN 的比较与数组默认排序",
+      "pitfall": "NaN 与任何值（包括它自己）比较都是 false，用 === 判不出 NaN；Array.prototype.sort 不传比较函数时把元素转成字符串再排，数字数组 [10, 9, 1] 排出来是 [1, 10, 9]。",
+      "check": [
+        "找出对可能是 NaN 的值做 ===、!== 比较的地方，确认判 NaN 用的是 Number.isNaN",
+        "找出不传比较函数的 sort 调用",
+        "确认数字、日期、对象数组的排序传了比较函数"
+      ],
+      "category": "logic",
+      "source": "code-review/references/angles.md Angle D（JavaScript / TypeScript：NaN comparisons、default Array.sort lexicographic on numbers）",
+      "tech": ["javascript", "js", "typescript", "ts", "node", "nodejs", "vue", "react", "frontend"]
+    },
+    {
+      "id": "js-json-parse-and-merge",
+      "title": "JSON.parse 没有保护与对象合并的原型污染",
+      "pitfall": "JSON.parse 遇到非法 JSON 抛 SyntaxError，解析本地存储、接口返回、cookie 里的字符串时不捕获会让整段代码中断；把外部输入合并进对象时，键名 __proto__ 会污染原型。",
+      "check": [
+        "找出 JSON.parse 调用，确认来源可信或包了 try/catch",
+        "找出把外部输入合并进对象的代码（Object.assign、展开运算、深合并函数）",
+        "确认合并前过滤了 __proto__、constructor 这类键，或用 Object.create(null) 承接"
+      ],
+      "category": "security",
+      "source": "code-review/references/angles.md Angle D（JavaScript / TypeScript：JSON.parse without guard、prototype pollution via merge）",
+      "tech": ["javascript", "js", "typescript", "ts", "node", "nodejs", "vue", "react", "frontend"]
+    },
+    {
+      "id": "py-mutable-default-arg",
+      "title": "可变对象做默认参数",
+      "pitfall": "默认参数在函数定义时求值一次：def f(x, acc=[]) 里的列表在所有调用之间共享，一次调用里 append 的数据会带到下一次调用。",
+      "check": [
+        "找出默认值是列表、字典、集合的参数",
+        "确认函数体会不会修改这个默认值",
+        "确认需要每次独立时用 None 做默认值并在函数体内创建"
+      ],
+      "category": "boundary",
+      "source": "code-review/references/angles.md Angle D（Python：mutable default arguments）",
+      "tech": ["python"]
+    },
+    {
+      "id": "py-late-binding-closure",
+      "title": "循环里的闭包晚绑定",
+      "pitfall": "循环里定义的 lambda 与内部函数捕获的是变量本身而不是它当时的值：循环结束后再调用，拿到的都是最后一轮的值。",
+      "check": [
+        "找出循环体内定义的 lambda、内部函数、回调",
+        "确认它们是不是在循环结束后才被调用",
+        "确认用默认参数或 functools.partial 固定了当时的值"
+      ],
+      "category": "logic",
+      "source": "code-review/references/angles.md Angle D（Python：late-binding closures in loops）",
+      "tech": ["python"]
+    },
+    {
+      "id": "py-is-vs-eq-and-bare-except",
+      "title": "用 is 比较值与裸 except",
+      "pitfall": "is 比较的是对象身份而不是值，用它比较字符串与数字的结果随解释器的缓存策略变化；裸 except: 与 except BaseException 把 KeyboardInterrupt、SystemExit 也一起吞掉。",
+      "check": [
+        "找出用 is、is not 比较字符串、数字的代码（与 None 的比较除外）",
+        "找出裸 except: 与 except BaseException",
+        "确认比较值用 ==，捕获用 except Exception 或更具体的异常"
+      ],
+      "category": "error-resource",
+      "source": "code-review/references/angles.md Angle D（Python：is 与 ==、bare except:）",
+      "tech": ["python"]
+    },
+    {
+      "id": "py-mutate-while-iterating",
+      "title": "遍历时增删与浅拷贝",
+      "pitfall": "遍历字典、集合时增删元素抛 RuntimeError: dictionary changed size during iteration；copy() 与列表切片都是浅拷贝，嵌套的列表、字典仍然共享。",
+      "check": [
+        "找出遍历字典、集合时对它的增删",
+        "找出 copy()、dict(x)、列表切片之后的修改",
+        "确认需要独立副本的嵌套结构用了深拷贝或新建容器"
+      ],
+      "category": "boundary",
+      "source": "code-review/references/angles.md Angle D（Python：mutating a dict while iterating it、shallow copy of nested structures）",
+      "tech": ["python"]
+    },
+    {
+      "id": "py-class-attribute-shared",
+      "title": "可变的类属性被所有实例共享",
+      "pitfall": "定义在类体上的可变属性（列表、字典、集合）由全部实例共享：一个实例改了它，其它实例读到的也是改过的值。",
+      "check": [
+        "找出类体上直接定义的列表、字典、集合",
+        "找出方法里原地修改这些属性的代码（append、update、下标赋值）",
+        "确认每个实例自己的状态在 __init__ 里创建"
+      ],
+      "category": "concurrency",
+      "source": "code-review/references/angles.md Angle D（Python：mutable class attributes shared across instances）",
+      "tech": ["python"]
+    }
+  ]
+}

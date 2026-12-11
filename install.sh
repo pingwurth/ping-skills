@@ -27,6 +27,7 @@ INSTALLABLE_SKILLS=(
     "design-doc-writer"
     "knowledge-wiki"
     "code-skeleton-generator"
+    "function-bug-finder"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────

@@ -1,0 +1,210 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.com/skills/function-bug-finder/protocol/next-step.schema.json",
+  "title": "NEXT_STEP protocol payload",
+  "description": "function-bug-finder 确定性引擎(fbf.py)的协议驱动子命令(start / resume / submit / answer)每次调用在 stdout 末尾输出的唯一协议块(被 :::NEXT_STEP_BEGIN::: / :::NEXT_STEP_END::: 包裹的 JSON)。调用方只解析标记块中的 JSON。status / runs / report 直接打印、不发协议块。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "script",
+    "status",
+    "exit_code",
+    "summary",
+    "artifacts",
+    "next_step"
+  ],
+  "properties": {
+    "protocol_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "script": {
+      "type": "string",
+      "description": "产出本协议块的入口标识, 如 fbf.py resume"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["success", "empty", "failed", "needs_input"]
+    },
+    "exit_code": {
+      "type": "integer",
+      "description": "0=运行结束(finish); 1=等待 LLM/用户工作(正常流转信号, 非失败); 2=脚本执行错误; 3=输入或状态/提交错误",
+      "enum": [0, 1, 2, 3]
+    },
+    "summary": {
+      "type": "string",
+      "description": "面向调用方的一句话结论(可多行)"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["path", "kind"],
+        "properties": {
+          "path": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "description": "产物类型",
+            "examples": ["prompt", "report", "ledger"]
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "description": "可选的量化指标",
+      "additionalProperties": true
+    },
+    "next_step": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["type", "reason"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["run_script", "do_work", "ask_user", "finish", "abort"]
+        },
+        "reason": { "type": "string" },
+        "script": {
+          "type": "string",
+          "description": "type=run_script 时, 下一个脚本的绝对路径(恒为 fbf.py)"
+        },
+        "params": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "type=run_script 时的命令行参数(含子命令与 --run-dir)"
+        },
+        "instructions": {
+          "type": "string",
+          "description": "type=do_work 时的工作说明: 读哪份提示词文件、谁来执行(子代理 / 主会话内联)、结果写到哪里、失败时写什么"
+        },
+        "context": {
+          "type": "object",
+          "description": "type=do_work 时的紧凑上下文",
+          "additionalProperties": true,
+          "properties": {
+            "prompt": { "type": "string", "description": "提示词文件绝对路径" },
+            "output": { "type": "string", "description": "结果文件的绝对路径" },
+            "agent": { "type": ["string", "null"], "description": "执行的子代理类型; null = 主会话内联" },
+            "kind": { "type": "string", "description": "提交种类" },
+            "on_fail": { "type": "object", "description": "子代理失败时照抄提交的形状" }
+          }
+        },
+        "output": {
+          "type": "string",
+          "description": "type=do_work 时, 结果应写入的文件绝对路径"
+        },
+        "shape": {
+          "type": "string",
+          "description": "type=do_work 时的提交种类或 markdown(brief), 形状见 references/submissions.md"
+        },
+        "submit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["script", "params"],
+          "description": "type=do_work 时由脚本给出的提交命令; 调用方写完 output 文件后逐字执行 script+params, 不得增删参数",
+          "properties": {
+            "script": {
+              "type": "string",
+              "description": "提交命令绝对路径(恒为 fbf.py)"
+            },
+            "params": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "命令行参数(submit --kind … --file … --run-dir … [--round … --item …])"
+            }
+          }
+        },
+        "question": {
+          "type": "string",
+          "description": "type=ask_user 时, 向用户逐字转述的问题"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "type=abort 时须逐字转述给用户的中止说明。"
+        },
+        "resume": {
+          "type": "array",
+          "description": "type=ask_user 时的用户选项恢复指引。用户答复后, 调用方选取匹配的选项: 有 script 者逐字执行其 script+params(占位符表示需替换为用户给定的值); terminate 选项无命令, 直接结束任务",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["option", "label"],
+            "properties": {
+              "option": {
+                "type": "string",
+                "description": "选项标识",
+                "enum": ["pick", "continue_stale", "use_all", "none", "select", "terminate"]
+              },
+              "label": {
+                "type": "string",
+                "description": "人读选项名"
+              },
+              "script": {
+                "type": "string",
+                "description": "恢复脚本绝对路径(恒为 fbf.py); terminate 选项无此项"
+              },
+              "params": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "恢复脚本命令行参数(已含 answer --run-dir … --key … --choice …; 占位符表示需替换为用户给定的值)"
+              },
+              "note": {
+                "type": "string",
+                "description": "占位符的含义说明"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "option": { "not": { "const": "terminate" } }
+                  }
+                },
+                "then": { "required": ["script", "params"] }
+              }
+            ]
+          }
+        },
+        "deliverables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["path", "kind"],
+            "properties": {
+              "path": { "type": "string" },
+              "kind": { "type": "string", "enum": ["report", "ledger"] }
+            }
+          },
+          "description": "type=finish 时的交付物(HTML 报告与台账导出)"
+        },
+        "report": {
+          "type": "string",
+          "description": "type=finish 时由引擎渲染的聊天用摘要; 调用方须逐字转述, 不得改写任何数字、路径。"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "run_script" } } },
+          "then": { "required": ["script", "params"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "do_work" } } },
+          "then": { "required": ["instructions", "output", "submit"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ask_user" } } },
+          "then": { "required": ["question"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "finish" } } },
+          "then": { "required": ["report"] }
+        }
+      ]
+    }
+  }
+}
