@@ -1,0 +1,42 @@
+{
+  "env_name": "test",
+  "base_url": "http://127.0.0.1:8080",
+  "api_base_url": "http://127.0.0.1:8080",
+  "allow_hosts": [
+    "127.0.0.1",
+    "localhost"
+  ],
+  "business_ok": {
+    "field": "code",
+    "equals": 0
+  },
+  "login": {
+    "endpoint": "POST /api/auth/login",
+    "body_template": {
+      "username": "{{username}}",
+      "password": "{{password}}"
+    },
+    "token_path": "data.accessToken",
+    "header_name": "Authorization",
+    "header_prefix": "Bearer ",
+    "browser_token_storage": {
+      "type": "localStorage",
+      "key": "ACCESS_TOKEN"
+    }
+  },
+  "accounts": {
+    "admin": {
+      "username": "smoke_admin",
+      "password_env": "SMOKE_ADMIN_PASSWORD"
+    },
+    "user": {
+      "username": "smoke_user",
+      "password_env": "SMOKE_USER_PASSWORD"
+    }
+  },
+  "limits": {
+    "max_steps_per_ui_case": 15,
+    "case_timeout_sec": 60,
+    "max_consecutive_infra_errors": 3
+  }
+}

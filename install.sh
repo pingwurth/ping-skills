@@ -28,6 +28,8 @@ INSTALLABLE_SKILLS=(
     "knowledge-wiki"
     "code-skeleton-generator"
     "function-bug-finder"
+    "test-case-generator"
+    "smoke-tester"
     "release-prep"
 )
 
