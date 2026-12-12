@@ -93,7 +93,7 @@ _TS_ERR_RE = re.compile(r"^(.+?)\((\d+),(\d+)\):\s*error\s+(TS\d+)\s*:\s*(.*)", 
 # pretty 形态（tsconfig 设 pretty、或自定义编译命令的输出）的文件名可能带缩进（包在别的工具输出里）
 _TS_PRETTY_RE = re.compile(r"(?m)^\s*(.+?):(\d+):(\d+)\s*-\s*error\s+(TS\d+):\s*(.*)$")
 _GUTTER_RE = re.compile(r"\d+\s")      # pretty 输出代码框里的行：行号栏 + 空格 + 源码（里面可能引了错误形的字符串）
-_ODD_BREAK_RE = re.compile("[  ]|\\r(?!\\n)")     # ESLint 与 Checkstyle 当换行、git 不当的字符：U+2028 / U+2029、孤 \r。
+_ODD_BREAK_RE = re.compile(f"[{chr(0x2028)}{chr(0x2029)}]|\\r(?!\\n)")     # ESLint 与 Checkstyle 当换行、git 不当的字符：U+2028 / U+2029、孤 \r。
                                                # 实测（Checkstyle 13.7、ESLint 10）：\f、\v、x85、CRLF 两边行号一致，不在其内
 _ENV_RE = re.compile(
     r"Could not (?:not )?resolve|Non-resolvable|offline mode|PKIX|Unknown host|"
