@@ -45,7 +45,7 @@ def test_baseline_isolates_preexisting_dirty_files(git_repo: Path):
     assert "src/helper.py" in diff2["modified"]
 
     # 残留扫描只报新增的 DEBUG-NEW，不误报基线已有的 DEBUG-OLD
-    residues = scan_debug_residue(git_repo, baseline, diff2)
+    residues, _too_large = scan_debug_residue(git_repo, baseline, diff2)
     assert len(residues) == 1
     assert "DEBUG-NEW" in residues[0]["snippet"]
 
@@ -83,5 +83,5 @@ def test_debug_residue_catches_breakpoint_and_debugger(git_repo: Path):
         encoding="utf-8",
     )
     diff = diff_since_baseline(git_repo, baseline)
-    hits = scan_debug_residue(git_repo, baseline, diff)
+    hits, _too_large = scan_debug_residue(git_repo, baseline, diff)
     assert any(h["kind"] == "py-debugger" for h in hits)

@@ -10,6 +10,7 @@ from .git_guard import (
     all_changed_files,
     compute_changes_fingerprint,
     diff_since_baseline,
+    git_status_error,
     is_high_risk_path,
     is_test_file,
     scan_debug_residue,
@@ -34,7 +35,9 @@ GATE_CODES = (
 )
 
 UNRESOLVED_RE = re.compile(r"待排查|待定|待确认|待验证|待补充|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME)(?![A-Za-z0-9_])")
-_VERDICT_HEAD_RE = re.compile(r"^\s*(?:\*\*)*(?:结论|排查结论)?\s*[:：]?\s*")
+# 「**结论**：」「排查结论:」这类前置标签（加粗、冒号都可能有）
+_VERDICT_HEAD_RE = re.compile(r"^\s*(?:\*\*)*(?:结论|排查结论)?(?:\*\*)?\s*[:：]?\s*")
+_HEAD_SEP_RE = re.compile(r"^(?:\*\*)*[:：，,、\s]*")
 # 排查结论以判定词开头才算数：否定词里的「成立 / 命中 / 根因 / 定位」不能反过来当成证实
 CONFIRMED_PREFIX_RE = re.compile(r"^(?:已)?(?:证实|确认|认定|命中|成立|是根因|为根因|根因(?:是|为|[:：])|定位到?)")
 REFUTED_PREFIX_RE = re.compile(
@@ -51,13 +54,36 @@ class GateItem:
 
 
 def verdict_kind(verdict: str) -> str:
-    """候选根因的排查结论属于哪一类：confirmed / refuted / unclear（看不出定论）。"""
+    """候选根因的排查结论属于哪一类：confirmed / refuted / unclear（看不出定论）。
+
+    否定词打头算排除；「确认排除」「证实不成立」这种否定词跟在证实动词后面的，同样算排除。
+    """
     head = _VERDICT_HEAD_RE.sub("", verdict).strip("`* ")
     if REFUTED_PREFIX_RE.match(head):
         return "refuted"
-    if CONFIRMED_PREFIX_RE.match(head):
-        return "confirmed"
-    return "unclear"
+    confirmed = bool(CONFIRMED_PREFIX_RE.match(head))
+    if confirmed:
+        rest = _HEAD_SEP_RE.sub("", CONFIRMED_PREFIX_RE.sub("", head, count=1))
+        if REFUTED_PREFIX_RE.match(rest):
+            return "refuted"
+    return "confirmed" if confirmed else "unclear"
+
+
+def keep_files(state: dict) -> set[str]:
+    """永不当作运行产物的路径：修复白名单与登记的复现测试（它们要照常进变更集和指纹）。"""
+    repro = state.get("repro") or {}
+    return set(state.get("allowed_files") or []) | set(repro.get("repro_tests") or [])
+
+
+def changed_since_baseline(repo: Path, state: dict) -> dict[str, list[str]]:
+    """本次排障的变更集；git 状态读不到时直接中止——当成「没有改动」等于把所有门禁关掉。"""
+    diff_info = diff_since_baseline(repo, state.get("baseline") or {}, keep_files(state))
+    if diff_info is None:
+        raise BdError(
+            f"git 状态不可读，无法核对本次改动：{git_status_error(repo)}",
+            "处理占用 .git 的操作（残留的 .git/index.lock、正在跑的 git 进程、损坏的仓库）后重试；读不到真实状态时不继续",
+        )
+    return diff_info
 
 
 def exempt_files(state: dict) -> set[str]:
@@ -108,7 +134,8 @@ def run_gates(
     phase = state.get("phase") or "repro"
     baseline = state.get("baseline") or {}
     repro = state.get("repro") or {}
-    diff_info = diff_since_baseline(repo, baseline)
+    keep = keep_files(state)
+    diff_info = changed_since_baseline(repo, state)
     changed_all = all_changed_files(diff_info)
     repo_res = repo.resolve()
 
@@ -172,15 +199,15 @@ def run_gates(
                 )
             ev_files = repro.get("evidence_files") or []
             sym_body = rca_doc.section_bodies.get("故障现象与复现证据", "")
-            if ev_files and sym_body:
-                if not any(Path(ef).name in sym_body or ef in sym_body for ef in ev_files):
-                    items.append(
-                        GateItem(
-                            "rca-sections",
-                            "FAIL",
-                            f"「## 故障现象与复现证据」未引用已落盘的复现证据（如 `{ev_files[-1]}`）",
-                        )
+            # 章节被清空同样算没引用：不能因为正文为空就跳过检查
+            if ev_files and not any(Path(ef).name in sym_body or ef in sym_body for ef in ev_files):
+                items.append(
+                    GateItem(
+                        "rca-sections",
+                        "FAIL",
+                        f"「## 故障现象与复现证据」未引用已落盘的复现证据（章节为空或没写证据文件名，应引用如 `{ev_files[-1]}`）",
                     )
+                )
 
             # 候选根因表：>= 2 条、每条有以判定词开头的结论、至少 1 条证实
             if len(rca_doc.candidates) < 2:
@@ -307,7 +334,8 @@ def run_gates(
     effective_allowed = list(state.get("allowed_files") or norm_allowed)
 
     # 5. 修复后 diff 审计与调试残留检查
-    need_fix_audit = stage in ("verify", "finish") or (strict and phase in ("fix", "verified", "done"))
+    # 进入 fix 之后的只读 check 也要照常审越界与漂移，不能只在 --strict 时才看
+    need_fix_audit = stage in ("verify", "finish") or phase in ("fix", "verified", "done")
     if need_fix_audit:
         if not changed_all:
             items.append(
@@ -331,7 +359,7 @@ def run_gates(
                         "若是排障期间其他会话/他人的提交，先与用户确认）",
                     )
                 )
-            residues = scan_debug_residue(repo, baseline, diff_info)
+            residues, too_large = scan_debug_residue(repo, baseline, diff_info)
             if residues:
                 sample = "；".join(f"{r['file']}({r['kind']})" for r in residues[:5])
                 items.append(
@@ -341,9 +369,20 @@ def run_gates(
                         f"变更中残留临时调试探针：{sample}（清理后重新验证）",
                     )
                 )
+            if too_large:
+                items.append(
+                    GateItem(
+                        "debug-residue",
+                        "WARN",
+                        "以下文件超过扫描上限，没检查调试残留（请人工确认没留探针）：" + "、".join(too_large[:6]),
+                    )
+                )
 
     # 6. 验证完成与指纹防漂移检查
-    need_verify_fresh = stage == "finish" or (strict and phase in ("fix", "verified", "done"))
+    # verify 自己就是在产出新的验证记录：那一刻不拿旧记录的指纹拦它
+    need_verify_fresh = stage != "verify" and (
+        stage == "finish" or phase in ("verified", "done") or bool(state.get("verification"))
+    )
     if need_verify_fresh:
         ver = state.get("verification") or {}
         if not ver or not ver.get("passed"):
@@ -355,7 +394,7 @@ def run_gates(
                 )
             )
         else:
-            cur_fp = compute_changes_fingerprint(repo, baseline)
+            cur_fp = compute_changes_fingerprint(repo, baseline, keep)
             if cur_fp != ver.get("diff_sha256"):
                 items.append(
                     GateItem(

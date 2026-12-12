@@ -29,12 +29,13 @@ tools: Read, Write, Edit, Glob, Grep, Bash
 
 1. **禁止未定位根因即修改生产源码（`premature-edit`）**：`init` 会拍摄目标仓库工作区基线（自动隔离排障前已有的脏改动，运行产物与构建输出不计入变更）；进入 `fix` 之前，除 `repro --repro-test <测试文件>` 显式登记的最小复现测试外，任何代码改动都会被拦截。`--repro-test` 只收测试文件：测试目录下的文件、带测试后缀的文件（`foo_test.py`、`foo.test.ts`、`FooTest.java`）或 `test_*.py`；`src/order_service.py` 这类生产代码会被拒收，测试目录外的 `test_*.py` 也不会被自动豁免（改动必须显式登记或进白名单）。排查期如加过临时调试探针，必须先还原回基线再 `rca --submit`。
    **非 git 目录**下降级为白名单哈希模式：只跟踪白名单、复现测试与测试文件，定位前改动的生产代码拦不住，也无法做全仓越界扫描——向用户说明这一限制。
-2. **禁止口头宣称复现（`repro-missing`）**：默认由 `bd.py repro --cmd "<命令>"` 亲自实跑并断言红灯——命令须以非 0 退出码失败；给了 `--expect-error <正则>` 时以命中输出特征为准（退出码不限，用于命令本身返回 0 的故障），特征按原始输出匹配。确因环境/权限无法本地复现时，仅允许附静态证据并经用户确认 `--unreproducible --evidence <文件> --because "<用户原话>"` 降级放行。含凭据的复现命令与报错特征只落盘脱敏文本与指纹，`verify` 时须用 `--repro-cmd "<原命令>"` / `--expect-error "<原特征>"` 原样重传（指纹须一致）。
+   目录是 git 仓库但 git 用不了（容器 `safe.directory`、没装 git、`.git` 损坏）时 `init` 直接报错，须经用户确认 `init --allow-no-git --because "<原话>"` 才按非 git 目录继续；排障中途 git 状态读不了（如残留的 `.git/index.lock`）时，所有依赖变更集的命令一律中止，不会当成「没有改动」。进行中的任务 `init --reset` 会被未还原的改动拦住（重置会把它们洗成排障前就有的改动）。
+2. **禁止口头宣称复现（`repro-missing`）**：默认由 `bd.py repro --cmd "<命令>"` 亲自实跑并断言红灯——命令须以非 0 退出码失败；给了 `--expect-error <正则>` 时以命中输出特征为准（退出码不限，用于命令本身返回 0 的故障），特征按原始输出匹配。确因环境/权限无法本地复现时，仅允许附静态证据并经用户确认 `--unreproducible --evidence <文件> --because "<用户原话>"` 降级放行。含凭据的复现命令与报错特征只落盘脱敏文本与指纹，`verify` 时须用 `--repro-cmd "<原命令>"` / `--expect-error "<原特征>"` 原样重传（指纹须一致）。登记过实跑红灯的任务不能再改成「无法复现」（`reopen --to rca` 后 `--unreproducible` 会被拒）。
 3. **分级放行改码**：
    - 本地已实跑红灯 ∧ 最小修复白名单 ≤ 3 个文件 ∧ 未触及高危路径（构建/配置/DDL/公共核心目录）→ `rca --submit` 自动放行进入 `fix`；
-   - 降级模式 / 修复超 3 文件 / 触及高危路径 / 传 `--require-approval` → 暂停于 `await_approval`，向用户汇报根因与风险后以 `bd.py approve --because "<用户原话>"` 放行（等待审批期间改动 RCA 白名单会被 `approve` 拦下，须重新 `rca --submit`）。
+   - 降级模式 / 修复超 3 文件 / 触及高危路径 / 传 `--require-approval` → 暂停于 `await_approval`，向用户汇报根因与风险后以 `bd.py approve --because "<用户原话>"` 放行（等待审批期间改动 RCA 白名单会被 `approve` 拦下，须重新 `rca --submit`）。`reopen --to fix` 只对已放行过修复的任务有效，不能拿它跳过审批。放行过修复后 `reopen --to rca` 再提交，白名单只增不减，不会丢掉 `scope --add` 批准过的扩围。
 4. **禁止顺手重构越界改动（`scope-creep`）**：生产源码变更必须严格落在白名单内；确需增补文件须执行 `bd.py scope --add <path> --reason "<原因>"` 显式留痕（扩后超 3 文件或触高危路径同样须用户 `--because` 同意）。
-5. **禁止跳过回归验证或验证后二次偷改（`verify-stale` / `debug-residue`）**：`bd.py verify` 亲自重跑**同一条**原复现命令断言转绿（`--repro-cmd` 只能原样重传、指纹须一致，换不成别的命令）并跑绿全部 `--regression-cmd`（`true`/`echo` 这类不执行检查的命令会被拒收；降级模式强制要求**新增或修改**回归测试文件且跑绿，删旧测试不算），清扫残留调试探针（`[DEBUG-`、`breakpoint()` 等），锁死变更指纹；验绿后若再次改码，必须重跑 `bd.py verify` 后才能 `finish`。
+5. **禁止跳过回归验证或验证后二次偷改（`verify-stale` / `debug-residue`）**：`bd.py verify` 亲自重跑**同一条**原复现命令断言转绿（`--repro-cmd` 只能原样重传、指纹须一致，换不成别的命令）并跑绿全部 `--regression-cmd`（`true`/`echo` 这类不执行检查的命令，以及 `|| true`、`; echo ok`、`| tee` 这类会吞掉退出码的命令，都会被拒收；没给 `--timeout` 时原复现命令沿用 `repro` 当时的超时；降级模式强制要求**新增或修改**回归测试文件且跑绿，删旧测试不算），清扫残留调试探针（`[DEBUG-`、`breakpoint()` 等），锁死变更指纹；验绿后若再次改码，必须重跑 `bd.py verify` 后才能 `finish`。
 6. **排查文案禁止使用留余地的推诿词**：写 RCA 候选排查与导出提案时，直接列出可证伪的候选根因与预期表现（“若成立则…”），不要用含糊措辞；脚本 `banned-word` 门禁会拦截。
 
 ## 阶段 0 — 恢复检查（每次会话首先执行）
@@ -74,8 +75,8 @@ $BD status --repo <repo> -o "$OUT_DIR" [--case <slug>]
 ## 阶段 3 — 根因排查与证据链提交（rca → 可选 approve）
 
 结合探测到的知识库（`.codegraph/` / `.repowise/` / `knowledge/cards/`）与源码，填写 `"$OUT_DIR/rca/<slug>.md"` 四个必备章节：
-1. `## 故障现象与复现证据`（必须引用已落盘的证据文件名）
-2. `## 候选根因排查`（至少 2 条对比候选，每条写明“若成立则…”证伪/证实预期；**排查结论以判定词开头**——`证实：` / `确认：` 或 `排除：` / `否定：` / `不成立`——至少一行证实，不留待排查/TBD）
+1. `## 故障现象与复现证据`（必须引用已落盘的证据文件名；章节为空同样不放行）
+2. `## 候选根因排查`（至少 2 条对比候选，每条写明“若成立则…”证伪/证实预期；**排查结论以判定词开头**——`证实：` / `确认：` 或 `排除：` / `否定：` / `不成立`——至少一行证实，不留待排查/TBD；否定词打头、或跟在证实动词后面的「确认排除」「证实不成立」都算排除）
 3. `## 确认根因`（`- 源码定位:` 写目标仓库内真实存在的 `path:line`，可多条；行号在提交时校验。另写因果链）
 4. `## 最小修复方案`（`- 允许修改文件:` 逐个列出**具体文件**路径，不支持目录或通配符；再写修复思路与回归验证计划）
 
@@ -118,7 +119,7 @@ $BD finish --case <slug> [--export pitfall|test-case|all] --repo <repo> -o "$OUT
 - RCA 提交通过后才允许导出；草案仅落盘到 `"$OUT_DIR/exports/"`（不自动改动下游目录），供用户审阅：
   - `<slug>-pitfall.json`：对齐 `function-bug-finder` `tech-pitfalls.json` 规范，润色后可用 `$BD export --validate <file> --repo <repo> -o "$OUT_DIR"` 复检；
   - `<slug>-tc.md`：对齐 `test-case-generator` 用例格式的回归用例块（预留编号 `TC-901`，并入目标用例集时顺延编号并同步追溯矩阵）。
-- 已结单后若需继续调整，先执行 `$BD reopen --case <slug> --reason "<原因>" [--to rca|fix] --repo <repo> -o "$OUT_DIR"`。`--to rca` 重新定位时，已放行过的白名单修复不必回退（白名单外的改动仍会拦）。
+- 已结单后若需继续调整，先执行 `$BD reopen --case <slug> --reason "<原因>" [--to rca|fix] --repo <repo> -o "$OUT_DIR"`。`--to rca` 重新定位时，已放行过的白名单修复不必回退（白名单外的改动仍会拦）；`--to fix` 只对已放行过修复的任务有效。
 
 ## 命令速查与退出码
 
@@ -131,9 +132,9 @@ $BD finish --case <slug> [--export pitfall|test-case|all] --repo <repo> -o "$OUT
 | `bd.py approve` | 批准高风险方案放行进入 `fix` |
 | `bd.py scope --add` | 修复期显式扩充白名单并留痕 |
 | `bd.py verify` | 审计 diff/白名单/探针残留，实跑复现转绿 + 回归测试，锁定变更指纹 |
-| `bd.py check [--strict]` | 只读执行全部适用门禁 |
+| `bd.py check [--strict]` | 只读执行全部适用门禁（进入 fix 后不带 `--strict` 也照常审越界与漂移） |
 | `bd.py finish` | 终态门禁 + 指纹防漂移校验，输出报告与可选回流草案 |
 | `bd.py export` | 独立导出回流草案（`--kind`）或校验避坑提案（`--validate`） |
-| `bd.py reopen` | 重开任务（回退 `rca` 或 `fix`），清空验证指纹 |
+| `bd.py reopen` | 重开任务（回退 `rca` 或 `fix`），清空验证指纹；`--to fix` 须已放行过修复 |
 
 退出码：`0` = 终态完成或验证全过；`1` = 正常流转信号（进行中 / 门禁拦截 / 等待审批）；`2` = 输入/协议/IO 错误。

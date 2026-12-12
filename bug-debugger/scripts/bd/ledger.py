@@ -15,10 +15,10 @@ _ACTIVE_OUT_DIR: Path | None = None
 def resolve_output_dir(output_dir: str | Path | None = None) -> Path:
     """解析执行产物目录：-o/--output-dir > BD_OUTPUT_DIR > <当前工作空间>/docs/agentspace/bug-debugger。"""
     if output_dir:
-        return Path(output_dir).resolve()
+        return Path(os.path.expanduser(str(output_dir))).resolve()
     env_dir = os.environ.get("BD_OUTPUT_DIR")
     if env_dir:
-        return Path(env_dir).resolve()
+        return Path(os.path.expanduser(env_dir)).resolve()
     return Path.cwd().resolve() / DEFAULT_OUTPUT_REL
 
 

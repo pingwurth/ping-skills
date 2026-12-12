@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 
@@ -29,7 +30,8 @@ EXIT_ERR = 2
 LOG = logging.getLogger(SKILL_NAME)
 
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# 结尾用 \Z 而不是 $：$ 能匹配末尾换行之前的位置，编号里就会混进换行
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 
 # 提示词禁用词：与 function-bug-finder 的 BANNED_PROMPT_WORDS 逐项一致（导出的避坑提案要并进它的知识库，
 # 它不拦的词这里也不能拦）。用 chr 构造，免得这份源码自己命中。
@@ -153,9 +155,12 @@ def ledger_lock(lock_path: Path):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-    except OSError:
-        yield None
-        return
+    except OSError as exc:
+        # 拿不到锁不能「无锁继续」：两个进程同时读改写台账，后写的会把先写的整份覆盖
+        raise BdError(
+            f"无法打开台账锁文件（{lock_path.name}）：{exc}",
+            "检查产物目录权限后重试",
+        )
     try:
         if not _lock_fd(fd):
             raise BdError(
@@ -257,6 +262,17 @@ def _coerce_text(val: object) -> str:
     return str(val)
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """超时后连子进程一起杀：shell=True 只杀 sh 的话，mvn/java 这些孙进程会继续跑并改写工作区。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)   # 起进程时开了新会话，pid 就是进程组组长
+    except OSError:
+        proc.kill()
+
+
 def run_shell_cmd(cmd: str, cwd: Path, timeout: int = 120) -> dict:
     """在目标目录执行命令，返回退出码与原始输出。
 
@@ -264,24 +280,29 @@ def run_shell_cmd(cmd: str, cwd: Path, timeout: int = 120) -> dict:
     """
     t0 = time.monotonic()
     timed_out = False
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=(os.name != "nt"),
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
         exit_code = proc.returncode
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = "", "（输出未取回：进程树未能及时结束）"
         timed_out = True
         exit_code = 124
-        stdout = _coerce_text(exc.stdout)
-        stderr = _coerce_text(exc.stderr) + f"\n[TIMEOUT after {timeout}s]"
+        stderr = (stderr or "") + f"\n[TIMEOUT after {timeout}s]"
     duration_ms = int((time.monotonic() - t0) * 1000)
     return {
         "cmd": cmd,

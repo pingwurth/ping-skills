@@ -24,13 +24,11 @@ FBF_CATEGORY_KEYS = (
     "contract",
 )
 # 与 function-bug-finder/scripts/fbf/knowledge.py 的上限保持一致（tests 里有与它逐条对拍的用例）
-_FBF_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+_FBF_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}\Z")
 _MAX_TEXT = {"title": 120, "category": 40, "source": 600, "pitfall": 2000, "versions": 160}
 _MAX_LIST_ITEMS = 12
 _MAX_ITEM_CHARS = 800
 _PITFALL_CHECK_RANGE = (3, 6)
-# fbf 的 scan_banned 不扫这两个标识符字段
-_PATH_KEYS = ("file", "where")
 
 # 回归用例草案的预留编号：test-case-generator 只认 ### TC-NNN:（纯数字），并入目标用例集时再顺延
 REGRESSION_TC_ID = "TC-901"
@@ -57,9 +55,7 @@ def _scan_banned_obj(val: object, path: str = "$") -> list[str]:
             hits.append(f"{path}(含提示词禁用词)")
     elif isinstance(val, dict):
         for k, v in val.items():
-            if k in _PATH_KEYS:
-                continue
-            hits.extend(_scan_banned_obj(v, f"{path}.{k}"))
+            hits.extend(_scan_banned_obj(v, f"{path}.{k}"))   # fbf 的 scan_banned 不豁免任何字段，这里也一样
     elif isinstance(val, list):
         for i, item in enumerate(val):
             hits.extend(_scan_banned_obj(item, f"{path}[{i}]"))
@@ -208,11 +204,33 @@ def build_pitfall_draft(slug: str, state: dict, rca_doc: RcaDoc) -> dict:
     }
 
 
-def write_pitfall_draft(out_path: Path, slug: str, state: dict, rca_doc: RcaDoc) -> tuple[Path, list[str]]:
-    payload = build_pitfall_draft(slug, state, rca_doc)
-    errs = validate_pitfall_payload(payload, out_path.name)
-    atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    return out_path, errs
+def build_exports(
+    edir: Path, kind: str, slug: str, state: dict, rca_doc: RcaDoc
+) -> list[tuple[Path, str, list[str]]]:
+    """在内存里备好全部草案，返回 [(落盘路径, 文本, 校验待补正项)]。
+
+    任何一份有问题都在落盘前抛出：不会出现「避坑提案写出了一半、回归用例报错、报告没出」的半截状态。
+    """
+    plan: list[tuple[Path, str, list[str]]] = []
+    if kind in ("pitfall", "all"):
+        payload = build_pitfall_draft(slug, state, rca_doc)
+        name = f"{slug}-pitfall.json"
+        errs = validate_pitfall_payload(payload, name)
+        if any("含提示词禁用词" in e for e in errs):
+            raise BdError(
+                "避坑提案里出现提示词禁用词（来自 RCA 根因/现象）",
+                "改写 `rca/<slug>.md` 与 `--symptom` 中的相关措辞后再导出",
+            )
+        plan.append((edir / name, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", errs))
+    if kind in ("test-case", "all"):
+        text = build_regression_case_draft(slug, state, rca_doc)
+        if has_banned_word(text):
+            raise BdError(
+                "回归用例草案里出现提示词禁用词（来自 RCA 根因/现象或导入的冒烟步骤）",
+                "改写 `rca/<slug>.md`、`--symptom` 或来源用例文档中的相关措辞后再导出",
+            )
+        plan.append((edir / f"{slug}-tc.md", text, []))
+    return plan
 
 
 def _indent(text: str) -> str:
@@ -283,15 +301,6 @@ def build_regression_case_draft(slug: str, state: dict, rca_doc: RcaDoc) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_regression_case_draft(out_path: Path, slug: str, state: dict, rca_doc: RcaDoc) -> Path:
-    text = build_regression_case_draft(slug, state, rca_doc)
-    if has_banned_word(text):
-        raise BdError(
-            "回归用例草案里出现提示词禁用词（来自 RCA 根因/现象或导入的冒烟结论）",
-            "改写 `rca/<slug>.md` 与 `--symptom` 中的相关措辞后再导出",
-        )
-    atomic_write_text(out_path, text)
-    return out_path
 
 
 def render_final_report(

@@ -170,18 +170,25 @@ def test_f19_redaction_covers_quoted_values_and_json_keys():
     assert redact_secrets('File "app/authorization.py", line 10') == 'File "app/authorization.py", line 10'
 
 
-# F26：机器上没有 git 时走非 git 降级，而不是抛内部错误
-def test_f26_missing_git_binary_degrades_to_non_git(git_repo: Path, monkeypatch):
+# F26：git 用不了不能再变成「内部错误」——没有 .git 的目录照常走非 git 降级；
+# 真 git 仓库则要明说并经确认（第二轮 R06 收紧了这一条）
+def test_f26_missing_git_binary_degrades_to_non_git(git_repo: Path, tmp_path: Path, monkeypatch):
+    from bd.common import BdError
+
     def boom(*args, **kwargs):
         raise FileNotFoundError(2, 'No such file or directory', 'git')
 
     monkeypatch.setattr(git_guard.subprocess, 'run', boom)
-    assert git_guard.capture_baseline(git_repo)['is_git'] is False
-    assert git_guard.diff_since_baseline(git_repo, {'is_git': False}) == {
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+    assert git_guard.capture_baseline(plain)['is_git'] is False
+    assert git_guard.diff_since_baseline(plain, {'is_git': False}) == {
         'added': [],
         'modified': [],
         'deleted': [],
     }
+    with pytest.raises(BdError):
+        git_guard.capture_baseline(git_repo)
 
 
 # F27：读不了的文件按「无哈希」降级，不让整条命令崩掉

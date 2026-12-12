@@ -92,6 +92,7 @@ def make_smoke_run(
     status: str = 'FAIL',
     with_shot: bool = False,
     http_spec: dict | None = None,
+    steps: str | None = None,
 ) -> Path:
     """构造一份 smoke-tester 运行目录（state.json + 证据 JSON + 可选截图）。"""
     (dir_ / 'evidence').mkdir(parents=True)
@@ -114,6 +115,7 @@ def make_smoke_run(
         'entry': 'POST /api/calc/divide',
         'source': '需规#R01 | 代码:`src/calc.py:2`',
         'verdict_reason': 'HTTP 500 divide by zero',
+        'steps': steps or '',
         'evidence_file': str(dir_ / 'evidence' / f'{tc_id}.json'),
         'http_spec': http_spec,
     }

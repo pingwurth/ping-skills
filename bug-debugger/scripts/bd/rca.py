@@ -13,9 +13,9 @@ REQUIRED_SECTIONS = (
     "最小修复方案",
 )
 
-# `path/to/file.py:42`、`path/file.py:L42`、`path/file.py#L42`、`Dockerfile:7`（扩展名可省）
+# `path/to/file.py:42`、`path/file.py:L42`、`path/file.py#L42`、`Dockerfile:7`（扩展名可省）、`C:\\src\\a.py:12`（盘符）
 _LOC_RE = re.compile(
-    r"(?<![A-Za-z0-9_/:.\\#-])([A-Za-z0-9_][A-Za-z0-9_.\-/\\]*?)(?::L?|#L)(\d+)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_/:.\\#-])((?:[A-Za-z]:)?[A-Za-z0-9_.\-/\\]+?)(?::L?|#L)(\d+)(?![A-Za-z0-9_])"
 )
 _FIELD_RE = re.compile(r"^-\s+(?:\*\*)?([^:*：]+?)(?:\*\*)?\s*[:：]\s*(.*)$")
 _SEP_ROW_RE = re.compile(r"^[\s|:\-]+$")
@@ -114,7 +114,7 @@ def _split_row(s: str) -> list[str]:
 def _extract_paths(raw: str, errors: list[str]) -> list[str]:
     """从允许修改文件字段值提取路径列表（支持反引号、逗号、顿号、分号、空白分隔）。"""
     backticked = re.findall(r"`([^`]+)`", raw)
-    tokens = backticked if backticked else re.split(r"[,，、;；\s]+", raw)
+    tokens = backticked if backticked else re.split(r"[,，、;；]+", raw)
     out: list[str] = []
     for tok in tokens:
         text = _BOLD_RE.sub(r"\1", tok.strip()).strip("`").strip()
@@ -122,7 +122,11 @@ def _extract_paths(raw: str, errors: list[str]) -> list[str]:
             continue
         if text.startswith("<") and text.endswith(">"):
             continue
-        text = re.sub(r":L?\d+$", "", text)
+        if not backticked and re.search(r"\s", text):
+            # 不按空白硬拆：带空格的路径拆开就是两个不存在的文件，后面只会报成越界
+            errors.append(f"白名单条目 `{text}` 含空格：请用反引号逐个包住路径（如 `src/my file.py`）")
+            continue
+        text = re.sub(r"[:#]L?\d+$", "", text)   # 从源码定位行抄来的 `a.py:L3` / `a.py#L3` 锚点去掉
         if not text:
             continue
         if any(ch in text for ch in "*?["):

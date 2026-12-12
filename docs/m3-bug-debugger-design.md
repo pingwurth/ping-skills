@@ -102,11 +102,11 @@ init ─▶ repro ─▶ rca ─┬─(低风险：本地红灯 ∧ ≤3 文件 
 | `bd.py rca` | `--submit [--require-approval]`。运行 RCA 与防乱改门禁：校验 `repro` 已完成、相对基线无未豁免的生产源码改动（`premature-edit`）、`rca/<slug>.md` 章节/候选/源码定位/修复白名单全部合规。通过后按分级规则直接切 `fix` 或切 `await_approval`。 |
 | `bd.py approve` | `--because "<用户原话>"`。批准处于 `await_approval` 的高风险 RCA 方案，冻结修复白名单并进入 `fix`。 |
 | `bd.py scope` | `--add <path>... --reason "<原因>" [--because "<用户原话>"]`。修复期确需增补生产文件白名单时的显式留痕通道；若扩完总数 > 3 或新增高危路径，强制要求 `--because`（用户确认）。 |
-| `bd.py verify` | `[--regression-cmd "<shell>"...] [--repro-cmd "<原命令>"] [--expect-error "<原特征>"] [--manual-verify --evidence <smoke run_dir> --because "<说明>"] [--timeout 120]`。校验 diff 非空、生产变更全在白名单内、无调试探针残留；降级模式强制存在**新增/修改**的测试文件且至少一条 `--regression-cmd` 转绿（`true`/`echo` 这类空命令拒收）；正常模式由脚本重跑**同一条**原红灯命令断言转绿（`exit_code == 0` 且不命中 `expect_error`；`--repro-cmd` / `--expect-error` 只能在原命令含敏感信息、台账只存指纹时原样重传，指纹须一致，换不成别的命令）并跑绿全部 `--regression-cmd`。`--manual-verify` 只是补充证据：仅限 `--from-smoke` 导入的用例，证据须是重跑后的 smoke 运行目录且同一用例为 PASS，不顶替脚本实跑。命令跑完再审计一次工作区。全绿后记录变更指纹并切 `verified`。 |
+| `bd.py verify` | `[--regression-cmd "<shell>"...] [--repro-cmd "<原命令>"] [--expect-error "<原特征>"] [--manual-verify --evidence <smoke run_dir> --because "<说明>"] [--timeout N]`。校验 diff 非空、生产变更全在白名单内、无调试探针残留；降级模式强制存在**新增/修改**的测试文件且至少一条 `--regression-cmd` 转绿（`true`/`echo` 这类空命令，以及 `|| true`、`; echo ok`、`| tee` 这类会吞掉退出码的命令一律拒收）；正常模式由脚本重跑**同一条**原红灯命令断言转绿（没给 `--timeout` 时沿用 `repro` 当时的超时；`--repro-cmd` / `--expect-error` 只能原样重传且指纹须一致）。`--manual-verify` 只是补充证据：仅限 `--from-smoke` 导入的用例，证据须是重跑后的 smoke 运行目录且同一用例为 PASS，不顶替脚本实跑。命令跑完再审计一次工作区。全绿后记录变更指纹并切 `verified`。 |
 | `bd.py check` | `[--strict]`。只读跑当前阶段全部适用门禁并打印明细，不修改台账。 |
 | `bd.py finish` | `[--export pitfall\|test-case\|all]`。校验终态全部门禁且 `verified_diff_sha256` 未漂移，渲染 `reports/<slug>.md`，按需产出下游回流草案并自校验，台账切 `done`。 |
 | `bd.py export` | `--kind pitfall\|test-case\|all` 或 `--validate <pitfall.json>`。独立产出或校验回流草案（供 LLM 补完细节后二次验真）。 |
-| `bd.py reopen` | `--reason "<原因>" [--to rca\|fix]`。重开已结单或需修正根因的 case，清空验证指纹。 |
+| `bd.py reopen` | `--reason "<原因>" [--to rca|fix]`。重开已结单或需修正根因的 case，清空原确认/验证指纹；`--to fix` 只对已放行过修复（`fix_released_at`）的任务有效，不能用它跳过 `approve`。 |
 
 ---
 
@@ -172,14 +172,14 @@ init ─▶ repro ─▶ rca ─┬─(低风险：本地红灯 ∧ ≤3 文件 
 | `fence-unclosed` | FAIL | rca / check / finish | RCA 文档存在未闭合代码围栏 |
 | `repro-missing` | FAIL | rca / check / finish | 未完成红灯复现也未登记受控 `--unreproducible` |
 | `premature-edit` | FAIL | rca / check | 进入 `fix` 前修改了非 `--repro-test` 豁免的生产源码 |
-| `rca-sections` | FAIL | rca / check / finish | 缺少 4 个必备章节，或现象章节未引用已落盘的证据文件 |
-| `rca-candidates` | FAIL | rca / check / finish | 候选根因表少于 2 行、结论为空/含未决词（待定/待排查/TODO/TBD）、结论不以判定词开头（证实/确认 或 排除/否定/不成立），或没有任何一行证实 |
+| `rca-sections` | FAIL | rca / check / finish | 缺少 4 个必备章节，或现象章节为空/未引用已落盘的证据文件 |
+| `rca-candidates` | FAIL | rca / check / finish | 候选根因表少于 2 行、结论为空/含未决词（待定/待排查/TODO/TBD）、结论不以判定词开头（证实/确认 或 排除/否定/不成立；「确认排除」「证实不成立」算排除），或没有任何一行证实 |
 | `rca-location` | FAIL | rca / check / finish | 「源码定位」字段未给出 `path:line`，或路径不在仓库内；文件存在与行号范围只在提交 RCA（`rca --submit` / `approve`）时校验，修复后不拿修复后的行数重判 |
 | `rca-scope` | FAIL | rca / check / finish | 允许修改文件为空、不在仓库内或路径越界 |
 | `scope-creep` | FAIL | verify / finish | 实际改动的生产文件超出 `allowed_files` 白名单 |
 | `no-fix-diff` | FAIL | verify / finish | 相对基线无任何实质代码变更 |
 | `debug-residue` | FAIL | verify / finish | diff 新增行残留调试探针标记 |
-| `verify-stale` | FAIL | finish / check | 未执行 `verify`，或 `verify` 后代码指纹漂移，或降级模式缺少测试文件增量 |
+| `verify-stale` | FAIL | finish / check | 未执行 `verify`，或 `verify` 后代码变更指纹漂移，或降级模式缺少测试文件增量；进入 fix 后不带 `--strict` 的 `check` 也照常审 |
 | `banned-word` | FAIL | rca / export / check | RCA 文档或导出避坑提案含提示词禁用词（与 `function-bug-finder/scripts/fbf/config.py` `BANNED_PROMPT_WORDS` 对齐） |
 
 ### 4.5 `export.py` 下游知识回流格式

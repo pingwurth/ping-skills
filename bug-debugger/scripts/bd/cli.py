@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -28,18 +29,20 @@ from .common import (
     tail_lines,
     validate_slug,
 )
-from .export import (
-    render_final_report,
-    validate_pitfall_payload,
-    write_pitfall_draft,
-    write_regression_case_draft,
+from .export import build_exports, render_final_report, validate_pitfall_payload
+from .gates import (
+    AUTO_APPROVE_MAX_FILES,
+    GateItem,
+    changed_since_baseline,
+    evaluate_approval_risk,
+    exempt_files,
+    keep_files,
+    run_gates,
 )
-from .gates import AUTO_APPROVE_MAX_FILES, GateItem, evaluate_approval_risk, exempt_files, run_gates
 from .git_guard import (
     all_changed_files,
     capture_baseline,
     compute_changes_fingerprint,
-    diff_since_baseline,
     is_high_risk_path,
     is_test_file,
     is_test_named,
@@ -110,12 +113,27 @@ def _hint_for_phase(state: dict) -> str:
     return f"执行 `bd.py status --case {slug}` 查看状态"
 
 
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise BdError(
+            f"文档不是 UTF-8 编码，读不了：{path}（{exc.reason}）",
+            "用 UTF-8 另存该文档后重试",
+        )
+
+
 def _read_doc(repo: Path, rel_or_abs: str | None) -> str | None:
     if not rel_or_abs:
         return None
     p = Path(rel_or_abs)
     full = p if p.is_absolute() else repo.resolve() / p
-    return full.read_text(encoding="utf-8") if full.is_file() else None
+    return _read_text(full) if full.is_file() else None
+
+
+def _clean(text: str) -> str:
+    """用户自由文本（--because / --reason）进台账与报告前先脱敏：里面常粘着带凭据的链接。"""
+    return redact_secrets(str(text or "").strip())
 
 
 def _print_gates(items: list[GateItem]) -> None:
@@ -238,6 +256,8 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             "init 必须提供 --symptom 或 --from-smoke 之一",
             '提供故障现象 `--symptom "..."` 或导入冒烟现场 `--from-smoke <run_dir>`',
         )
+    if args.allow_no_git and not (args.because or "").strip():
+        raise BdError("--allow-no-git 必须提供 --because（用户确认按非 git 目录排障的原话）", "补充 --because 后重试")
 
     cp = case_path(repo, slug)
     if cp.is_file():
@@ -249,11 +269,21 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             existing = load_ledger(repo, slug)
         except BdError:
             existing = None
-        if existing is not None and existing.get("phase") == "done":
-            raise BdError(
-                f"排障任务 `{slug}` 已处于 done 终态，禁止直接 --reset 绕开 reopen 生命周期",
-                f'先执行 `bd.py reopen --case {slug} --reason "<原因>"` 再按需 --reset',
-            )
+        if existing is not None:
+            if existing.get("phase") == "done":
+                raise BdError(
+                    f"排障任务 `{slug}` 已处于 done 终态，禁止直接 --reset 绕开 reopen 生命周期",
+                    f'先执行 `bd.py reopen --case {slug} --reason "<原因>"` 再按需 --reset',
+                )
+            # 进行中的任务：重置会拿现在的文件状态重拍基线，排障期间没还原的改动就被洗成「排障前就有的」
+            diff_info = changed_since_baseline(repo, existing)
+            illegal = [f for f in all_changed_files(diff_info) if f not in exempt_files(existing)]
+            if illegal:
+                raise BdError(
+                    f"排障期间还有未还原的改动，不能重置 `{slug}`（重置会把它们当成排障前就有的改动）："
+                    + "、".join(illegal[:6]),
+                    "先还原这些文件再重置；要带着当前进度继续，按上一次的 next_step 续跑即可，不要 --reset",
+                )
 
     ev_dir = evidence_dir(repo, slug)
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -278,7 +308,7 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         ev_abs = _resolve_existing_file(repo, raw_ev, "初始证据文件")
         initial_evidence.append(format_artifact_path(ev_abs, repo))
 
-    baseline = capture_baseline(repo)
+    baseline = capture_baseline(repo, allow_no_git=args.allow_no_git)
     kb = scan_kb(repo)
     rca_path = rca_doc_path(repo, slug)
     rca_disp = format_artifact_path(rca_path, repo)
@@ -313,6 +343,8 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         save_ledger(repo, slug, state, update_active=True)
 
     print(f"已初始化排障任务 `{slug}` | 产物目录: {work_dir(repo)}")
+    if baseline.get("git_unavailable"):
+        print(f"警告: 目标目录是 git 仓库但 git 不可用，已按确认降级：{baseline['git_unavailable']}")
     print(
         f"基线: {'git ' + baseline['head'][:8] if baseline['is_git'] else '非 git 目录（白名单哈希模式）'} "
         f"| 初始脏文件: {len(baseline.get('dirty') or {})}"
@@ -328,21 +360,26 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 
 
 def _sync_evidence_in_rca(repo: Path, state: dict, new_disp: str, prev_disp: str | None) -> None:
-    """让 RCA 脚手架的「复现证据」跟上最新一次红灯日志（旧日志仍留在证据清单里，文档引用它照样有效）。"""
+    """让 RCA 脚手架的「复现证据」行跟上最新一次红灯日志。
+
+    只动 `- 复现证据:` 这一行；旧日志仍留在证据清单里，用户写在候选结论、因果链里的引用一个字都不改。
+    """
     p = Path(state["rca_doc"])
     full = p if p.is_absolute() else repo.resolve() / p
     if not full.is_file():
         return
-    txt = full.read_text(encoding="utf-8")
+    txt = _read_text(full)
     new_name = Path(new_disp).name
     if _EVIDENCE_PLACEHOLDER in txt:
         txt = txt.replace(_EVIDENCE_PLACEHOLDER, f"`{new_disp}`", 1)
     elif prev_disp and Path(prev_disp).name != new_name:
         old_name = Path(prev_disp).name
-        if old_name in txt and new_name not in txt:
-            txt = txt.replace(old_name, new_name)
-        else:
+        lines = txt.split("\n")
+        hits = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("- 复现证据")]
+        if not hits or new_name in lines[hits[0]] or old_name not in lines[hits[0]]:
             return
+        lines[hits[0]] = lines[hits[0]].replace(old_name, new_name)
+        txt = "\n".join(lines)
     else:
         return
     atomic_write_text(full, txt)
@@ -364,6 +401,12 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             )
 
         prev = state.get("repro") or {}
+        if args.unreproducible and (prev.get("mode") == "cmd" or prev.get("cmd_sha256")):
+            raise BdError(
+                "本任务已登记过实跑红灯复现，不能再降级成「无法复现」",
+                "降级会跳过「原复现命令重跑转绿」这道校验；确要从头再来，换一个 --case 重新 init",
+            )
+
         # 本次新登记的 + 之前登记过的复现测试文件都豁免（重跑 repro 不必每次重复 --repro-test）
         repro_tests = list(prev.get("repro_tests") or [])
         for raw_t in args.repro_test or []:
@@ -377,7 +420,7 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             if rel not in repro_tests:
                 repro_tests.append(rel)
 
-        diff_info = diff_since_baseline(repo, state.get("baseline") or {})
+        diff_info = changed_since_baseline(repo, state)
         exempt = exempt_files(state) | set(repro_tests)
         illegal = [f for f in all_changed_files(diff_info) if f not in exempt]
         if illegal:
@@ -395,7 +438,8 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         prev_log = prev.get("log_file")
 
         if args.unreproducible:
-            if not (args.because or "").strip():
+            because = _clean(args.because)
+            if not because:
                 raise BdError("--unreproducible 必须提供 --because（用户批准与阻断原因）", "补充 --because 后重试")
             for raw_ev in args.evidence or []:
                 ev_abs = _resolve_existing_file(repo, raw_ev, "静态现场证据")
@@ -411,7 +455,7 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
                 "status": "recorded",
                 "mode": "unreproducible",
                 "recorded_at": now_iso(),
-                "because": args.because.strip(),
+                "because": because,
                 "evidence_files": ev_list,
                 "repro_tests": repro_tests,
             }
@@ -427,7 +471,7 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         log_disp = res["log_disp"]
         _print_tail(res)
         if res["timed_out"]:
-            print("拦截: 复现命令执行超时，尚未获得稳定红灯信号。")
+            print(f"拦截: 复现命令超过 {args.timeout}s 未结束，尚未获得稳定红灯信号（进程树已终止）。")
             return EXIT_FLOW, "收敛复现脚本缩短耗时，或调大 `--timeout` 后重跑 `bd.py repro`"
 
         expect_re = args.expect_error or ""
@@ -461,6 +505,7 @@ def cmd_repro(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             "expect_redacted": expect_tainted,
             "exit_code": res["exit_code"],
             "duration_ms": res["duration_ms"],
+            "timeout": args.timeout,
             "log_file": log_disp,
             "recorded_at": now_iso(),
             "evidence_files": ev_list,
@@ -501,6 +546,13 @@ def cmd_rca(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         if _has_fail(items):
             return EXIT_FLOW, f"修正上述 FAIL 项（编辑 `{state['rca_doc']}` 或还原越界修改）后重跑 `bd.py rca --submit --case {slug}`"
 
+        if state.get("fix_released_at"):
+            # 放行过修复（含 scope --add 扩围）后重新提交：白名单只增不减，不丢用户批准过的扩围
+            merged = list(norm_allowed)
+            for rel in state.get("allowed_files") or []:
+                if rel not in merged:
+                    merged.append(rel)
+            norm_allowed = merged
         state["allowed_files"] = norm_allowed
         if not (state.get("baseline") or {}).get("is_git"):
             _snapshot_non_git(repo, state, norm_allowed + list((state.get("repro") or {}).get("repro_tests") or []))
@@ -556,7 +608,7 @@ def cmd_approve(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         pending = state.get("pending_approval") or {}
         state["approval"] = {
             "reasons": pending.get("reasons") or [],
-            "because": args.because.strip(),
+            "because": _clean(args.because),
             "at": now_iso(),
         }
         state["pending_approval"] = None
@@ -570,7 +622,8 @@ def cmd_approve(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 def cmd_scope(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     if not args.add:
         raise BdError("scope 需要提供 --add <文件路径>...", '示例：`bd.py scope --add src/b.py --reason "需同步调整调用方"`')
-    if not (args.reason or "").strip():
+    reason = _clean(args.reason)
+    if not reason:
         raise BdError("scope --add 必须提供 --reason 说明扩围原因", '补充 `--reason "<原因>"` 后重试')
     slug = resolve_case(repo, getattr(args, "case", None))
     with ledger_lock(lock_path(repo, slug)):
@@ -594,29 +647,27 @@ def cmd_scope(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             print("指定路径均已在修复白名单内，无需扩围。")
             return EXIT_FLOW, _hint_for_phase(state)
 
+        because = _clean(args.because)
         merged = list(state["allowed_files"]) + new_files
         hit_high = [f for f in new_files if is_high_risk_path(f)]
-        if (len(merged) > AUTO_APPROVE_MAX_FILES or hit_high) and not (args.because or "").strip():
+        if (len(merged) > AUTO_APPROVE_MAX_FILES or hit_high) and not because:
             reason_txt = []
             if len(merged) > AUTO_APPROVE_MAX_FILES:
                 reason_txt.append(f"扩围后共 {len(merged)} 个文件超过 {AUTO_APPROVE_MAX_FILES}")
             if hit_high:
                 reason_txt.append(f"新增高危路径：{', '.join(hit_high)}")
             print(f"拦截: 本次扩围触发风险升级（{'；'.join(reason_txt)}），须获用户同意后补 `--because \"<用户原话>\"`。")
+            # 提示里的命令要能原样执行：用户文本与路径都按 shell 规则加引号
+            quoted = " ".join(shlex.quote(f) for f in new_files)
             return (
                 EXIT_FLOW,
-                f'征得用户同意后执行 `bd.py scope --case {slug} --add {" ".join(new_files)} '
-                f'--reason "{args.reason}" --because "<用户原话>"`',
+                f"征得用户同意后执行 `bd.py scope --case {slug} --add {quoted} "
+                f"--reason {shlex.quote(reason)} --because \"<用户原话>\"`",
             )
 
         state["allowed_files"] = merged
         state.setdefault("scope_history", []).append(
-            {
-                "at": now_iso(),
-                "added": new_files,
-                "reason": args.reason.strip(),
-                "because": (args.because or "").strip(),
-            }
+            {"at": now_iso(), "added": new_files, "reason": reason, "because": because}
         )
         if not (state.get("baseline") or {}).get("is_git"):
             _snapshot_non_git(repo, state, new_files)
@@ -643,14 +694,17 @@ def _resolve_repro_cmd(repro: dict, override: str | None) -> str | None:
 
 
 def _resolve_expect_error(repro: dict, override: str | None) -> str | None:
-    """verify 用的报错特征：默认用台账登记的；含敏感信息的只存了指纹，须用 --expect-error 原样重传。"""
-    if not repro.get("expect_redacted"):
+    """verify 用的报错特征：默认用台账登记的；传了 --expect-error 就必须与登记的一致。
+
+    含敏感信息的特征只存了指纹，必须用 --expect-error 原样重传。
+    """
+    if override is None:
+        if repro.get("expect_redacted"):
+            print("拦截: 复现时的 `--expect-error` 含敏感信息、台账只存指纹，须用 `--expect-error \"<原特征>\"` 原样重传。")
+            return None
         return repro.get("expect_error") or ""
-    if not override:
-        print("拦截: 复现时的 `--expect-error` 含敏感信息、台账只存指纹，须用 `--expect-error \"<原特征>\"` 原样重传。")
-        return None
     if repro.get("expect_sha256") and sha256_text(override) != repro.get("expect_sha256"):
-        print("拦截: `--expect-error` 与 `bd.py repro` 登记的报错特征不一致（指纹不同）。")
+        print("拦截: `--expect-error` 与 `bd.py repro` 登记的报错特征不一致（指纹不同）：verify 只认复现时登记的那条特征。")
         return None
     return override
 
@@ -658,16 +712,70 @@ def _resolve_expect_error(repro: dict, override: str | None) -> str | None:
 _NOOP_CMDS = {"true", ":", "false", "echo", "printf", "exit", "pwd", "ls", "cd", "pass"}
 
 
+_NOOP_CMDS = {"true", ":", "false", "echo", "printf", "exit", "pwd", "ls", "cd", "pass"}
+# 只做转发的命令：不开 pipefail 时，管道前面那条命令的退出码会被它们吞掉
+_PASSTHROUGH_CMDS = {"cat", "tee", "tail", "head", "more", "less"}
+_SEG_OPERATORS = {"||", "&&", ";", "|", "(", ")"}
+
+
+def _segments(cmd: str) -> list[tuple[str | None, list[str]]]:
+    """把命令拆成 [(前置操作符或 None, [词…])]；引号不配对抛 ValueError。"""
+    lex = shlex.shlex(cmd.replace("\n", ";"), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""   # 命令里的 # 多半是路径或参数的一部分，不当注释截断
+    segments: list[tuple[str | None, list[str]]] = []
+    prev: str | None = None
+    words: list[str] = []
+    for token in lex:
+        if token in _SEG_OPERATORS:
+            if words:
+                segments.append((prev, words))
+            prev = token
+            words = []
+        else:
+            words.append(token)
+    if words:
+        segments.append((prev, words))
+    return segments
+
+
 def _is_noop_cmd(cmd: str) -> bool:
-    """整条命令只有 true / echo / exit 这类不执行任何检查的片段，不能拿来充当回归验证。"""
-    for seg in re.split(r"&&|\|\||;|\|", cmd):
-        try:
-            parts = shlex.split(seg.strip(), posix=True)
-        except ValueError:
-            return False
-        if parts and parts[0].rsplit("/", 1)[-1] not in _NOOP_CMDS:
-            return False
-    return True
+    """这条命令能不能充当回归验证。
+
+    只看命令末尾那条（可能带 | 管道）：它的退出码就是整条命令的退出码。末尾是空命令（`|| true`、`; echo ok`），
+    或者管道末端是 cat/tee 这类转发命令又没开 pipefail，前面的测试失败都会被吞掉。
+    """
+    try:
+        segments = _segments(cmd)
+    except ValueError:
+        return True   # 引号不配对，判断不了就当它不合格
+    if not segments:
+        return True
+
+    def base_name(words: list[str]) -> str:
+        return words[0].rsplit("/", 1)[-1] if words else ""
+
+    def noop(words: list[str]) -> bool:
+        name = base_name(words)
+        if words and words[-1] == "&":
+            return True   # 放后台：命令立刻返回 0
+        if name == "exit":
+            return len(words) == 1 or words[1] == "0"
+        return name in _NOOP_CMDS or name.startswith(">")
+
+    tail = []
+    for op, words in reversed(segments):
+        tail.insert(0, (op, words))
+        if op != "|":
+            break
+    lead_op, lead = tail[0]
+    if noop(lead):
+        return True
+    if len(tail) > 1 and base_name(tail[-1][1]) in _PASSTHROUGH_CMDS:
+        first = segments[0][1]
+        pipefail = bool(first) and first[0] == "set" and "pipefail" in first
+        return not pipefail
+    return False
 
 
 def _has_test_diff(diff_info: dict[str, list[str]], declared: set[str]) -> bool:
@@ -702,13 +810,17 @@ def cmd_verify(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
                 print("拦截: 降级模式验证必须传至少一条 `--regression-cmd` 实跑回归单测转绿。")
                 return EXIT_FLOW, f'传入 `--regression-cmd "<单测命令>"` 重跑 `bd.py verify --case {slug}`'
 
+        # 没给 --timeout 时：原复现命令沿用 repro 当时登记的超时（同一条命令不该第二次才超时），回归命令用默认值
+        repro_timeout = args.timeout if args.timeout is not None else int(repro.get("timeout") or 120)
+        reg_timeout = args.timeout if args.timeout is not None else 120
         ev_dir = evidence_dir(repo, slug)
         repro_recheck: dict | None = None
         manual_verify: dict | None = None
 
         # 活环境验绿只是补充证据：只认「init --from-smoke 导入的那条用例在重跑的冒烟里是 PASS」
         if args.manual_verify:
-            if not args.evidence or not (args.because or "").strip():
+            because = _clean(args.because)
+            if not args.evidence or not because:
                 raise BdError(
                     "--manual-verify 必须同时提供 --evidence <重跑后的 smoke 运行目录或 state.json> 与 --because <说明>",
                     '示例：`bd.py verify --manual-verify --evidence <runs/<run_id>> --because "重跑冒烟 PASS"`',
@@ -726,7 +838,7 @@ def cmd_verify(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             ev_abs = _resolve_existing_path(repo, args.evidence, "活环境验绿证据")
             manual_verify = {
                 "evidence": format_artifact_path(ev_abs, repo),
-                "because": args.because.strip(),
+                "because": because,
                 "at": now_iso(),
             }
             print(f"已登记活环境验绿证据: `{tc_id}` PASS（{manual_verify['evidence']}）")
@@ -739,10 +851,16 @@ def cmd_verify(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             expect_re = _resolve_expect_error(repro, args.expect_error)
             if expect_re is None:
                 return EXIT_FLOW, f'用 `--expect-error "<原报错特征>"` 原样重传后重跑 `bd.py verify --case {slug}`'
-            res = _run_and_log(cmd_to_run, repo, ev_dir, "verify-repro", args.timeout, "[复现转绿校验]")
+            res = _run_and_log(cmd_to_run, repo, ev_dir, "verify-repro", repro_timeout, "[复现转绿校验]")
             raw_out = f"{res['stdout']}\n{res['stderr']}"
             still_err = bool(expect_re and re.search(expect_re, raw_out))
-            if res["timed_out"] or res["exit_code"] != 0 or still_err:
+            if res["timed_out"]:
+                print(
+                    f"拦截: 原复现命令重跑超时（超过 {repro_timeout}s 未结束；复现时登记的 --timeout 为 "
+                    f"{repro.get('timeout') or 120}s），进程树已终止，尚不能判断是否转绿。"
+                )
+                return EXIT_FLOW, f'用 `bd.py verify --case {slug} --timeout <更长的秒数>` 重试'
+            if res["exit_code"] != 0 or still_err:
                 _print_tail(res)
                 print("拦截: 原复现命令尚未转绿（退出码非 0 或仍命中原报错特征）。")
                 return EXIT_FLOW, f"继续定位修复后再执行 `bd.py verify --case {slug}`"
@@ -756,12 +874,16 @@ def cmd_verify(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         reg_runs: list[dict] = []
         for idx, rcmd in enumerate(reg_cmds, 1):
             if _is_noop_cmd(rcmd):
-                print(f"拦截: 回归命令 #{idx} `{redact_secrets(rcmd)}` 不执行任何检查，不能充当回归验证。")
-                return EXIT_FLOW, f'换成真正跑单测/构建的 `--regression-cmd "<命令>"` 后重跑 `bd.py verify --case {slug}`'
-            res = _run_and_log(rcmd, repo, ev_dir, f"verify-reg-{idx}", args.timeout, f"[回归校验 {idx}/{len(reg_cmds)}]")
+                print(
+                    f"拦截: 回归命令 #{idx} `{redact_secrets(rcmd)}` 不执行任何检查，或会吞掉前面命令的退出码"
+                    "（如 `|| true`、`; echo ok`、`| tee`），不能充当回归验证。"
+                )
+                return EXIT_FLOW, f'换成真正跑单测/构建、且退出码不被吞的 `--regression-cmd "<命令>"` 后重跑 `bd.py verify --case {slug}`'
+            res = _run_and_log(rcmd, repo, ev_dir, f"verify-reg-{idx}", reg_timeout, f"[回归校验 {idx}/{len(reg_cmds)}]")
             if res["timed_out"] or res["exit_code"] != 0:
                 _print_tail(res)
-                print(f"拦截: 回归命令 #{idx} 执行失败，禁止放行结单。")
+                what = f"超过 {reg_timeout}s 未结束" if res["timed_out"] else "执行失败"
+                print(f"拦截: 回归命令 #{idx} {what}，禁止放行结单。")
                 return EXIT_FLOW, f"修复回归失败后重跑 `bd.py verify --case {slug}`"
             reg_runs.append(
                 {
@@ -778,7 +900,7 @@ def cmd_verify(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             _print_gates(items)
             return EXIT_FLOW, f"验证命令运行后工作区出现门禁 FAIL（如命令改写了白名单外文件或留下调试输出）：处理后重跑 `bd.py verify --case {slug}`"
 
-        diff_fp = compute_changes_fingerprint(repo, state.get("baseline") or {})
+        diff_fp = compute_changes_fingerprint(repo, state.get("baseline") or {}, keep_files(state))
         changed_all = all_changed_files(diff_info)
         state["verification"] = {
             "passed": True,
@@ -807,25 +929,24 @@ def cmd_check(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 
 
 def _run_exports(repo: Path, state: dict, rca_doc, kind: str) -> list[str]:
+    """导出回流草案：先把要导出的每一份都在内存里备好、过完检查，再一起落盘。"""
     slug = state["case"]
-    edir = exports_dir(repo)
-    edir.mkdir(parents=True, exist_ok=True)
+    plan = build_exports(exports_dir(repo), kind, slug, state, rca_doc)
+    exports_dir(repo).mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-    if kind in ("pitfall", "all"):
-        p_out, errs = write_pitfall_draft(edir / f"{slug}-pitfall.json", slug, state, rca_doc)
-        disp = format_artifact_path(p_out, repo)
+    for path, text, errs in plan:
+        atomic_write_text(path, text)
+        disp = format_artifact_path(path, repo)
         written.append(disp)
-        if errs:
-            print(f"避坑提案已写出（需补正 {len(errs)} 项）：{disp}")
-            for e in errs:
-                print(f"  - {e}")
+        if path.name.endswith("-pitfall.json"):
+            if errs:
+                print(f"避坑提案已写出（需补正 {len(errs)} 项）：{disp}")
+                for e in errs:
+                    print(f"  - {e}")
+            else:
+                print(f"已导出 function-bug-finder 兼容避坑提案（校验 PASS）：{disp}")
         else:
-            print(f"已导出 function-bug-finder 兼容避坑提案（校验 PASS）：{disp}")
-    if kind in ("test-case", "all"):
-        tc_out = write_regression_case_draft(edir / f"{slug}-tc.md", slug, state, rca_doc)
-        disp = format_artifact_path(tc_out, repo)
-        written.append(disp)
-        print(f"已导出 test-case-generator 兼容回归用例草案：{disp}")
+            print(f"已导出 test-case-generator 兼容回归用例草案：{disp}")
     return written
 
 
@@ -868,7 +989,7 @@ def cmd_export(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             print(f"避坑提案校验 FAIL（{len(errs)} 项）：")
             for e in errs:
                 print(f"  - {e}")
-            return EXIT_FLOW, f"修正 `{args.validate}` 后重跑 `bd.py export --validate {args.validate}`"
+            return EXIT_FLOW, f"修正 `{args.validate}` 后重跑 `bd.py export --validate {shlex.quote(args.validate)}`"
         print(f"避坑提案校验 PASS：{target.name}（可直接交给用户确认并入 function-bug-finder）")
         return EXIT_OK, "将提案呈给用户审阅，确认后再合入 function-bug-finder 知识库"
 
@@ -895,14 +1016,19 @@ def cmd_export(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 
 
 def cmd_reopen(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
-    if not (args.reason or "").strip():
+    reason = _clean(args.reason)
+    if not reason:
         raise BdError("reopen 必须提供 --reason 说明重开原因", '补充 `--reason "<原因>"` 后重试')
     slug = resolve_case(repo, getattr(args, "case", None))
     with ledger_lock(lock_path(repo, slug)):
         state = load_ledger(repo, slug)
         target_phase = args.to or "rca"
-        if target_phase == "fix" and not state.get("allowed_files"):
-            raise BdError("尚未完成首次 RCA 白名单锁定，不能直接 reopen 到 fix", "改用 `--to rca` 重开")
+        if target_phase == "fix" and not state.get("fix_released_at"):
+            # 白名单在 rca --submit 时就冻结了，待审批的任务也有：放行与否只认 fix_released_at
+            raise BdError(
+                f"任务还没放行过修复（当前阶段 `{state['phase']}`），不能 reopen 到 fix 绕过审批",
+                f'待审批的任务先执行 `bd.py approve --case {slug} --because "<用户原话>"`；要重新定位用 `--to rca`',
+            )
         prev = state["phase"]
         state["phase"] = target_phase
         state["verification"] = None
@@ -910,10 +1036,10 @@ def cmd_reopen(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         if target_phase == "rca":
             state["pending_approval"] = None
         state.setdefault("reopen_history", []).append(
-            {"at": now_iso(), "from": prev, "to": target_phase, "reason": args.reason.strip()}
+            {"at": now_iso(), "from": prev, "to": target_phase, "reason": reason}
         )
         save_ledger(repo, slug, state)
-        print(f"已重开排障任务 `{slug}`：{prev} → {target_phase}（原因：{args.reason.strip()}）")
+        print(f"已重开排障任务 `{slug}`：{prev} → {target_phase}（原因：{reason}）")
         return EXIT_FLOW, _hint_for_phase(state)
 
 
@@ -948,6 +1074,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--smoke-tc", dest="smoke_tc", help="当 smoke-tester 有多条失败用例时指定 TC 编号")
     p_init.add_argument("--evidence", action="append", default=[], help="附带初始现场证据文件（可多次指定）")
     p_init.add_argument("--reset", action="store_true", help="重置未结单的同名任务台账")
+    p_init.add_argument(
+        "--allow-no-git", dest="allow_no_git", action="store_true",
+        help="目标目录是 git 仓库但 git 不可用时，经用户确认后按非 git 目录排障（防乱改门禁会失效）",
+    )
+    p_init.add_argument("--because", help="--allow-no-git 的用户确认原话")
 
     p_repro = subs.add_parser("repro", parents=[common_parent], help="实跑复现命令断言红灯，或登记受控降级")
     p_repro.add_argument("--cmd", help="在 --repo 下实跑的复现命令")
@@ -997,7 +1128,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ver.add_argument("--evidence", help="--manual-verify 附带的 smoke-tester 运行目录或 state.json")
     p_ver.add_argument("--because", help="--manual-verify 验绿说明")
-    p_ver.add_argument("--timeout", type=int, default=120, help="单条验证命令超时秒数（默认 120）")
+    p_ver.add_argument(
+        "--timeout", type=int, default=None,
+        help="单条验证命令超时秒数（不给时：原复现命令沿用 repro 的 --timeout，回归命令 120）",
+    )
 
     p_chk = subs.add_parser("check", parents=[common_parent], help="只读检查当前适用门禁")
     p_chk.add_argument("--strict", action="store_true", help="按终态严格口径检查")
@@ -1039,7 +1173,9 @@ def run_argv(argv: list[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else EXIT_ERR
         return EXIT_OK if code == 0 else EXIT_ERR
 
-    repo = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    repo = (
+        Path(os.path.expanduser(str(args.repo))).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    )
     if not repo.is_dir():
         print(f"错误: 目标仓库目录不存在：{repo}")
         next_step("传入存在的 --repo 目录后重试")
