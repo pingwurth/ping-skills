@@ -1,6 +1,6 @@
 ---
 name: code-skeleton-generator
-description: 把已确认的详细设计文档落成可直接编译的代码骨架。用于：用户给出设计文档后生成骨架代码（声明 + 桩，每个方法一条 TODO 写主干逻辑）、按知识库模板（knowledge/template/）起新文件、给新代码过编码规矩关卡（单一职责 / 开闭 / 依赖倒置等硬指标，Checkstyle + ArchUnit + ESLint）。典型触发："生成代码骨架"、"写骨架"、"根据设计文档生成代码"、"搭骨架"、"给这几个文件跑一下编码规矩"。不要触发于：需求分析与设计文档（用 design-doc-writer）、往骨架里填实现逻辑、代码评审（用 code-review-p）、生成仓库 wiki（用 pwiki / knowledge-wiki）。
+description: 把已确认的详细设计文档落成可直接编译的代码骨架。用于：用户给出设计文档后生成骨架代码（声明 + 桩，每个方法一条 TODO 写主干逻辑）、按知识库模板（knowledge/template/）起新文件、给新代码过编码规矩关卡（单一职责 / 开闭 / 依赖倒置等硬指标，Checkstyle + ArchUnit + ESLint）。典型触发："生成代码骨架"、"写骨架"、"根据设计文档生成代码"、"搭骨架"、"给这几个文件跑一下编码规矩"。不要触发于：需求分析与设计文档（用 design-doc-writer）、往骨架里填实现逻辑、代码评审（用 diff-review）、生成仓库 wiki（用 pwiki / knowledge-wiki）。
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

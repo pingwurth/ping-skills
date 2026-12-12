@@ -1,6 +1,6 @@
 ---
 name: test-case-generator
-description: 基于需规/设计文档与真实代码生成测试案例，经两轮正交复核（需规反向追溯 + 代码实证与对抗边界）并由人工审核确认，输出可直接喂给 smoke-tester 的 Confirmed Markdown 用例集。用于："生成测试案例"、"写测试用例"、"根据需规和代码出测试案例"、"整理冒烟测试用例"、"核对需规与代码偏差"。不要触发于：写 JUnit 单元测试代码（用 java-unit-test-generator / batch-unit-test-generator）、直接对活环境执行冒烟测试（用 smoke-tester）、写设计文档（用 design-doc-writer）、代码审查（用 code-review-p / function-bug-finder）。
+description: 基于需规/设计文档与真实代码生成测试案例，经两轮正交复核（需规反向追溯 + 代码实证与对抗边界）并由人工审核确认，输出可直接喂给 smoke-tester 的 Confirmed Markdown 用例集。用于："生成测试案例"、"写测试用例"、"根据需规和代码出测试案例"、"整理冒烟测试用例"、"核对需规与代码偏差"。不要触发于：写 JUnit 单元测试代码（用 java-unit-test-generator / batch-unit-test-generator）、直接对活环境执行冒烟测试（用 smoke-tester）、写设计文档（用 design-doc-writer）、代码审查（用 diff-review / function-bug-finder）。
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

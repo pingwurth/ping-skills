@@ -1,6 +1,6 @@
 ---
 name: release-prep
-description: 投产准备工作自动复核：通过分析当前分支相对 main/master 的 git diff 差异，按人易读易改的 TOML 规则集确定性生成/更新项目根目录的投产准备 TODO 清单（未完成与已完成分开列，保留手工勾选与二次变更复核提醒），并按需联动模板目录与可扩展生成器脚本自动产出物料。用于："投产准备复核"、"生成投产 todo 清单"、"检查发版需要准备哪些物料"、"commit 后更新上线清单"、"投产物料检查"、"安装投产清单 post-commit 钩子"。不要触发于：代码缺陷审查（用 code-review-p / diff-review / function-bug-finder）、敏感日志审计（用 sensitive-log-review）、写设计文档（用 design-doc-writer）、写测试案例（用 test-case-generator）。
+description: 投产准备工作自动复核：通过分析当前分支相对 main/master 的 git diff 差异，按人易读易改的 TOML 规则集确定性生成/更新项目根目录的投产准备 TODO 清单（未完成与已完成分开列，保留手工勾选与二次变更复核提醒），并按需联动模板目录与可扩展生成器脚本自动产出物料。用于："投产准备复核"、"生成投产 todo 清单"、"检查发版需要准备哪些物料"、"commit 后更新上线清单"、"投产物料检查"、"安装投产清单 post-commit 钩子"。不要触发于：代码缺陷审查（用 diff-review / claude-review / function-bug-finder）、敏感日志审计（用 sensitive-log-review）、写设计文档（用 design-doc-writer）、写测试案例（用 test-case-generator）。
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

@@ -1,6 +1,6 @@
 # ping-skills
 
-一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 15 个），覆盖软件研发的常见关键环节：代码知识库建设、需求与详细设计、代码骨架生成、单元测试生成、代码审查与函数级缺陷定位、专项合规与埋点审计、测试案例生成与自动冒烟、投产准备复核。
+一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 13 个），覆盖软件研发的常见关键环节：代码知识库建设、需求与详细设计、代码骨架生成、单元测试生成、代码审查与函数级缺陷定位、专项合规与埋点审计、测试案例生成与自动冒烟、投产准备复核。
 
 本仓库没有统一应用入口——每个包含 `SKILL.md` 的顶层目录都是一个独立技能，通过 `./install.sh` 安装到目标项目中使用。
 
@@ -25,9 +25,7 @@
 
 | 技能 | 形态 | 用途 |
 |---|---|---|
-| [`code-review-p`](code-review-p/SKILL.md) | NEXT_STEP 协议 (`crp.py`) + Workflow/Subagent | 协议驱动的多角度代码审查（工作区 / 分支 / PR / 路径 / 全仓）：定向简报 → 12 角度扫描 → 对抗验证 → 补漏 → 排序报告，支持并行扇出与 `--fix` |
 | [`diff-review`](diff-review/SKILL.md) | 纯提示词 (`recipes/`) | 按投入档位（`low`/`medium`/`high`/`xhigh`/`max`）审查 diff / PR / MR，支持 `--fix`、`--comment` 与 `--max-findings` |
-| [`code-review`](code-review/SKILL.md) | 纯提示词 | 轻量多角度 diff 审查（`quick`/`standard`/`deep` + `--fix`），`code-review-p` 的无脚本前身 |
 | [`claude-review`](claude-review/SKILL.md) | 纯提示词 | 多角度、证据核验的代码审查，输出按严重度排序的 JSON 缺陷清单 |
 | [`function-bug-finder`](function-bug-finder/SKILL.md) | NEXT_STEP 协议 (`fbf.py`) + 串行 Subagent | 针对单个函数（`name` 或 `Class.method`）做三轮深度找 bug（固定审查项 → 技术踩坑项 → 终审），产出分类标签页 HTML 报告，知识库条目经用户批准后沉淀 |
 
@@ -75,7 +73,7 @@
 - **运行测试**：无根目录统一 runner，进入对应技能目录执行：
 
 ```bash
-# 带 pytest 套件的 11 个技能
+# 带 pytest 套件的 10 个技能
 cd <skill-dir>
 python3 -m pytest tests/
 
@@ -84,7 +82,7 @@ cd knowledge-wiki
 python3 scripts/kw.py selftest
 ```
 
-其中 `code-review`、`claude-review`、`diff-review` 为纯提示词技能，无 `tests/` 目录。
+其中 `claude-review`、`diff-review` 为纯提示词技能，无 `tests/` 目录。
 
 ## 仓库约定与开发指南
 

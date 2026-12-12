@@ -1,6 +1,6 @@
 ---
 name: smoke-tester
-description: 消费已人工确认（Confirmed）的 Markdown 测试案例集，对已有测试环境执行全自动登录、前后端混合冒烟（HTTP 接口直发 + agent-browser / playwright-mcp 浏览器 UI 冒烟）、防假绿校验、LIFO 数据清理并产出证据化冒烟报告。用于："跑冒烟测试"、"自动冒烟"、"执行测试案例"、"按这份用例做一轮冒烟"、"smoke test"。不要触发于：生成测试案例（用 test-case-generator）、编写 JUnit 单元测试（用 java-unit-test-generator）、静态代码审查（用 code-review-p / function-bug-finder）。
+description: 消费已人工确认（Confirmed）的 Markdown 测试案例集，对已有测试环境执行全自动登录、前后端混合冒烟（HTTP 接口直发 + agent-browser / playwright-mcp 浏览器 UI 冒烟）、防假绿校验、LIFO 数据清理并产出证据化冒烟报告。用于："跑冒烟测试"、"自动冒烟"、"执行测试案例"、"按这份用例做一轮冒烟"、"smoke test"。不要触发于：生成测试案例（用 test-case-generator）、编写 JUnit 单元测试（用 java-unit-test-generator）、静态代码审查（用 diff-review / claude-review / function-bug-finder）。
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
