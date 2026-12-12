@@ -444,7 +444,7 @@ def test_27_compile_skipped_hint_does_not_point_at_tools_install(sk, repo, tmp_p
 
 
 def test_31_ledger_commands_on_a_wrong_repo_create_nothing(sk, tmp_path):
-    """--repo 拼错时 plan / check 也不该在别人目录里建出 .agent/。"""
+    """--repo 拼错时 plan / check 也不该在别人目录里建出产物目录。"""
     for args in (("check",), ("plan", "--approve", "--because", "x"), ("status",)):
         code, out = sk(*args, "--repo", str(tmp_path / "typo"), cwd=tmp_path)
         assert code == 2, args

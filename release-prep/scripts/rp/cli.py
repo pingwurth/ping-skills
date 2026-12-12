@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import SKILL_NAME, VERSION
+from . import common as common_mod
 from .common import (
     EXIT_ERR,
     EXIT_FLOW,
@@ -18,12 +19,17 @@ from .common import (
     PROJECT_TEMPLATES_REL,
     SLUG_RE,
     RpError,
+    agent_dir,
     atomic_write_text,
+    format_artifact_path,
     log_path,
+    norm_artifact_path,
     norm_repo_rel,
     now_iso,
     repo_lock,
-    safe_path_under,
+    resolve_artifacts_dir,
+    resolve_output_dir,
+    resolve_todo_path,
     sanitize_inline_text,
     setup_logging,
 )
@@ -180,7 +186,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     matches = evaluate_rules(ruleset, diff)
 
     with repo_lock(repo):
-        todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+        todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
         parsed = parse_existing_todo(todo_path)
         state = load_state(repo)
         merge_scan_into_state(
@@ -205,9 +211,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
             f"diff 超过行级解析上限已截断（涉及 {len(t_files)} 个文件），部分靠后变更的正则规则可能未覆盖，请人工复核"
         )
 
-    rel_todo = todo_path.resolve().relative_to(repo.resolve()).as_posix()
+    rel_todo = format_artifact_path(todo_path, repo)
     payload = {
         "repo": str(repo),
+        "out_dir": str(agent_dir(repo)),
         "todo_file": rel_todo,
         "branch": diff.branch,
         "base_ref": diff.base_ref,
@@ -299,7 +306,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             EXIT_FLOW,
         )
 
-    todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+    todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
     parsed = parse_existing_todo(todo_path)
     # status 只读，但在内存中反映 MD 最新勾选
     sync_markdown_checks(state, parsed, last.get("head_sha", ""))
@@ -333,10 +340,12 @@ def cmd_status(args: argparse.Namespace) -> int:
                 }
             )
 
+    rel_todo = format_artifact_path(todo_path, repo)
     payload = {
         "initialized": True,
         "repo": str(repo),
-        "todo_file": ruleset.settings.todo_file,
+        "out_dir": str(agent_dir(repo)),
+        "todo_file": rel_todo,
         "last_scan": last,
         "counts": {
             "unfinished": len(unfinished),
@@ -447,7 +456,7 @@ def cmd_add_item(args: argparse.Namespace) -> int:
             diff_for_fp = None
 
     with repo_lock(repo):
-        todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+        todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
         parsed = parse_existing_todo(todo_path)
         state = load_state(repo)
         head = (state.get("last_scan") or {}).get("head_sha", "")
@@ -499,14 +508,16 @@ def cmd_add_item(args: argparse.Namespace) -> int:
         save_state(repo, state)
         todo_path, tpl_available = write_todo_file(repo, state, ruleset, custom_block=parsed.custom_block)
 
+    rel_todo = format_artifact_path(todo_path, repo)
     payload = {
         "added_id": mid,
-        "todo_file": ruleset.settings.todo_file,
+        "out_dir": str(agent_dir(repo)),
+        "todo_file": rel_todo,
         "template_available": tpl_available,
     }
     return _emit(
         payload,
-        [f"已将物料 [{mid}] 写入 {ruleset.settings.todo_file}"],
+        [f"已将物料 [{mid}] 写入 {rel_todo}"],
         "继续补充或向用户汇报更新后的投产清单",
         args.json,
         EXIT_OK,
@@ -523,10 +534,10 @@ def cmd_done_or_undo(args: argparse.Namespace, mark_done: bool) -> int:
     if mark_done and getattr(args, "artifact", None):
         for art in args.artifact:
             if art.strip():
-                norm_artifacts.append(norm_repo_rel(repo, art, "--artifact"))
+                norm_artifacts.append(norm_artifact_path(repo, art, "--artifact"))
 
     with repo_lock(repo):
-        todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+        todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
         parsed = parse_existing_todo(todo_path)
         state = load_state(repo)
         head = (state.get("last_scan") or {}).get("head_sha", "")
@@ -565,13 +576,14 @@ def cmd_done_or_undo(args: argparse.Namespace, mark_done: bool) -> int:
         item["updated_at"] = ts
 
         save_state(repo, state)
-        write_todo_file(repo, state, ruleset, custom_block=parsed.custom_block)
+        todo_path, _ = write_todo_file(repo, state, ruleset, custom_block=parsed.custom_block)
 
     verb = "已完成" if mark_done else "待完成"
-    payload = {"material_id": mid, "status": "done" if mark_done else "pending"}
+    rel_todo = format_artifact_path(todo_path, repo)
+    payload = {"material_id": mid, "status": "done" if mark_done else "pending", "out_dir": str(agent_dir(repo)), "todo_file": rel_todo}
     return _emit(
         payload,
-        [f"物料 [{mid}] 已标记为{verb}，已刷新 {ruleset.settings.todo_file}"],
+        [f"物料 [{mid}] 已标记为{verb}，已刷新 {rel_todo}"],
         "检查剩余待完成项或结束本次复核",
         args.json,
         EXIT_OK,
@@ -616,7 +628,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         include_uncommitted=args.include_uncommitted,
     )
     out_dir_rel = args.out_dir or ruleset.settings.output_dir
-    out_dir = safe_path_under(repo, out_dir_rel, "输出目录", forbid_root=True)
+    out_dir = resolve_artifacts_dir(repo, out_dir_rel)
 
     state = load_state(repo)
     item_state = dict(state.get("items", {}).get(mid) or {})
@@ -666,7 +678,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     marked_done = False
     if not args.dry_run and result.auto_complete and not args.no_auto_done:
         with repo_lock(repo):
-            todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+            todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
             parsed = parse_existing_todo(todo_path)
             st = load_state(repo)
             sync_markdown_checks(st, parsed, diff.head_sha)
@@ -731,6 +743,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     payload = {
         "material_id": mid,
+        "out_dir": str(agent_dir(repo)),
         "generator": gen_source,
         "template": tpl.display_path,
         "dry_run": args.dry_run,
@@ -741,12 +754,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
     }
     lines = [
         f"生成器 `{gen_source}` 执行完成: {result.summary}",
+        f"产物目录: {agent_dir(repo)}",
         f"模板: {tpl.display_path}",
     ]
     if rel_outputs:
         lines.append("生成产物: " + "、".join(rel_outputs))
     if marked_done:
-        lines.append(f"已自动将 [{mid}] 移入 {ruleset.settings.todo_file} 的「已完成」区")
+        lines.append(f"已自动将 [{mid}] 移入 {format_artifact_path(resolve_todo_path(repo, ruleset.settings.todo_file), repo)} 的「已完成」区")
     return _emit(payload, lines, "核对生成产物内容，或继续处理其他待完成项", args.json, EXIT_OK)
 
 
@@ -832,12 +846,13 @@ def cmd_rules(args: argparse.Namespace) -> int:
 def cmd_hook(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     rp_script = Path(__file__).resolve().parents[1] / "rp.py"
+    explicit_out = Path(args.output_dir).resolve() if getattr(args, "output_dir", "") else None
     if args.action == "install":
-        res = install_hook(repo, rp_script)
+        res = install_hook(repo, rp_script, output_dir=explicit_out)
         lines = [
             f"已安装 post-commit 钩子 ({res['action']}): {res['hook_path']}",
-            "提示: 每次 git commit 后将自动以零 token 确定性脚本刷新根目录投产 TODO 清单。",
-            "若不希望清单进入版本库，可将 RELEASE_TODO.md 与 .agent/ 加入 .gitignore 或 .git/info/exclude。",
+            f"提示: 每次 git commit 后将自动以零 token 确定性脚本刷新投产 TODO 清单（默认位于 docs/agentspace/{SKILL_NAME}/RELEASE_TODO.md）。",
+            "若不希望产物进入版本库，可将 docs/agentspace/ 加入 .gitignore 或 .git/info/exclude。",
         ]
         return _emit(res, lines, "完成下次 commit 时自动生效", args.json, EXIT_OK)
     if args.action == "uninstall":
@@ -862,10 +877,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_common(p: argparse.ArgumentParser, repo_required: bool = False) -> None:
         p.add_argument("--repo", default="." if not repo_required else None, required=repo_required, help="目标 Git 仓库路径")
+        p.add_argument(
+            "-o", "--output-dir", default="",
+            help=f"执行产物目录（默认 <当前工作空间>/docs/agentspace/{SKILL_NAME}）",
+        )
         p.add_argument("--rules", default="", help="显式指定附加规则覆盖 TOML 文件路径")
         p.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
-    p_scan = sub.add_parser("scan", help="分析 diff main/master 并更新根目录 RELEASE_TODO.md")
+    p_scan = sub.add_parser("scan", help=f"分析 diff main/master 并更新 docs/agentspace/{SKILL_NAME}/RELEASE_TODO.md")
     add_common(p_scan)
     p_scan.add_argument("--base", default="", help="显式指定对比基线分支或 commit（默认自动探测 main/master）")
     p_scan.add_argument("--include-uncommitted", action="store_true", help="同时纳入未提交的工作区变更")
@@ -905,12 +924,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_gen)
     p_gen.add_argument("--base", default="", help="显式指定对比基线")
     p_gen.add_argument("--include-uncommitted", action="store_true", help="纳入未提交工作区变更")
-    p_gen.add_argument("--out-dir", default="", help="覆盖输出目录（相对仓库路径）")
+    p_gen.add_argument("--out-dir", default="", help="覆盖生成物子目录（相对产物目录，默认 release-artifacts）")
     p_gen.add_argument("--dry-run", action="store_true", help="仅执行数据提取预览，不落盘且不标记完成")
     p_gen.add_argument("--no-auto-done", action="store_true", help="生成产物后不自动标记对应 TODO 完成")
 
     p_rules = sub.add_parser("rules", help="查看、校验规则集或初始化项目扩展目录")
     p_rules.add_argument("--repo", default="", help="目标仓库路径（可选；省略则只校验内置规则）")
+    p_rules.add_argument("-o", "--output-dir", default="", help=f"执行产物目录（默认 <当前工作空间>/docs/agentspace/{SKILL_NAME}）")
     p_rules.add_argument("--rules", default="", help="附加规则覆盖 TOML 文件路径")
     p_rules.add_argument("--list", action="store_true", help="列出合并后的全部物料规则")
     p_rules.add_argument("--validate", action="store_true", help="校验规则集语法、正则与引用")
@@ -920,6 +940,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook = sub.add_parser("hook", help="管理可选的 git post-commit 自动刷新钩子")
     p_hook.add_argument("action", choices=("install", "uninstall", "status"), help="操作")
     p_hook.add_argument("--repo", default=".", help="目标 Git 仓库路径")
+    p_hook.add_argument("-o", "--output-dir", default="", help="安装钩子时透传给 scan 的显式产物目录")
     p_hook.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     return parser
@@ -954,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
     quiet_hook = bool(getattr(args, "quiet_hook", False))
+    prev_out_dir = common_mod._ACTIVE_OUT_DIR
+    common_mod._ACTIVE_OUT_DIR = resolve_output_dir(getattr(args, "output_dir", "") or None)
     try:
         cmd = args.command
         if cmd == "scan":
@@ -984,7 +1007,9 @@ def main(argv: list[str] | None = None) -> int:
         LOG.exception("未捕获异常")
         return _emit_error(
             f"运行异常 ({type(exc).__name__}): {exc}",
-            "请检查 .agent/release-prep/rp.log 日志或修正环境后重试",
+            f"请检查 docs/agentspace/{SKILL_NAME}/rp.log 日志或修正环境后重试",
             as_json,
             quiet_hook,
         )
+    finally:
+        common_mod._ACTIVE_OUT_DIR = prev_out_dir

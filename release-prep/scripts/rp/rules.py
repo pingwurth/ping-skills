@@ -23,7 +23,8 @@ from .gitdiff import ChangedFile, DiffResult
 MAX_EVIDENCE_SNIPPETS = 12
 # 引擎自管路径：即使项目覆写 default_exclude_globs = [] 也强制排除，防止自触发
 ENGINE_INTERNAL_EXCLUDES = (
-    ".agent/release-prep/**",
+    "docs/agentspace/release-prep/**",
+    "docs/agentspace/**",
     ".release-prep/**",
 )
 # TOML 双引号写 \b / \f 等会静默转义为控制字符，校验时显式告警

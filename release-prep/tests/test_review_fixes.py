@@ -77,7 +77,7 @@ def test_imp02_diff_truncation_surfaced_and_digest_covers_past_300_lines(make_re
     assert out["truncated"] is True
     assert "src/big.java" in out["truncated_files"]
     assert any("截断" in w for w in out["warnings"])
-    todo = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    todo = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
     assert "截断" in todo
 
 
@@ -341,7 +341,7 @@ def test_imp10_and_nit11_note_sanitization_and_needs_review_stale_preserve(make_
     # release_plan 绝不能被注入成已完成
     assert any(x["id"] == "release_plan" for x in out["unfinished"])
     assert not any(x["id"] == "release_plan" for x in out["done"])
-    todo = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    todo = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
     assert "第一行 - [x] 假项" in todo
 
     # Nit #11 (Angle C): 先改 SQL 让 sql_scripts 变 needs_review，再撤回 SQL，必须保留已完成历史而非硬删
@@ -356,7 +356,7 @@ def test_imp10_and_nit11_note_sanitization_and_needs_review_stale_preserve(make_
     rp_main(["scan", "--repo", str(r.path), "--json"])
     out_reverted = json.loads(capsys.readouterr().out)
     assert any(x["id"] == "sql_scripts" for x in out_reverted["done"])
-    todo_rev = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    todo_rev = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
     assert "[当前 diff 已无对应变更]" in todo_rev
     assert "<!-- rp:id=sql_scripts -->" in todo_rev
 
@@ -453,14 +453,14 @@ def render(ctx, data):
     assert rp_main(["generate", "release_plan", "--dry-run", "--repo", str(r.path), "--json"]) == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry["output_files"] == []
-    assert not (r.path / "release-artifacts/release_plan.md").exists()
+    assert not (r.out_dir / "release-artifacts/release_plan.md").exists()
 
     # Nit #16 + #17: 未先 scan（台账为空）直接 generate api_doc，走函数对插件并自动落入 RELEASE_TODO.md 已完成区
     assert rp_main(["generate", "api_doc", "--repo", str(r.path), "--json"]) == 0
     gen_out = json.loads(capsys.readouterr().out)
     assert gen_out["auto_completed"] is True
-    assert (r.path / "release-artifacts/api_doc.md").read_text(encoding="utf-8") == "API FROM_FUNC_PAIR"
-    todo_txt = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    assert (r.out_dir / "release-artifacts/api_doc.md").read_text(encoding="utf-8") == "API FROM_FUNC_PAIR"
+    todo_txt = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
     _, done_sec = todo_txt.split("## 已完成", 1)
     assert "<!-- rp:id=api_doc -->" in done_sec
 
@@ -513,11 +513,11 @@ def test_nit21_23_24_paths_templates_and_docs(make_repo, capsys, tmp_path):
     rp_main(["scan", "--repo", str(r.path), "--json"])
     capsys.readouterr()
 
-    in_repo_abs = str((r.path / "release-artifacts" / "plan.xlsx").resolve())
+    in_repo_abs = str((r.out_dir / "release-artifacts" / "plan.xlsx").resolve())
     assert rp_main(["done", "release_plan", "--artifact", in_repo_abs, "--repo", str(r.path), "--json"]) == 0
     capsys.readouterr()
-    todo = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
-    assert "`release-artifacts/plan.xlsx`" in todo
+    todo = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    assert "`docs/agentspace/release-prep/release-artifacts/plan.xlsx`" in todo
 
     out_repo_abs = str((tmp_path / "outside.xlsx").resolve())
     rc_bad = rp_main(["done", "release_plan", "--artifact", out_repo_abs, "--repo", str(r.path), "--json"])

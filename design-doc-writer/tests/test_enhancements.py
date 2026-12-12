@@ -126,8 +126,8 @@ def test_q_answer_batch_atomic_and_adr_numbering(dd, grilling, tmp_path):
     code, out = dd("q-answer", "--batch", f)
     assert code == 0, out
     qs = read_ledger(grilling)["questions"]
-    assert qs[0]["status"] == "answered" and qs[0]["adr"]["path"] == "docs/adr/0001-scope-min.md"
-    assert qs[1]["status"] == "answered" and qs[1]["adr"]["path"] == "docs/adr/0002-async-job.md"
+    assert qs[0]["status"] == "answered" and qs[0]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0001-scope-min.md"
+    assert qs[1]["status"] == "answered" and qs[1]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0002-async-job.md"
     assert qs[2]["status"] == "dropped"
     assert "0001-scope-min.md" in out and "0002-async-job.md" in out
 
@@ -181,8 +181,8 @@ def test_feature_path_traversal_rejected(dd, booted):
 
 
 def test_legacy_ledger_json_compat_and_coexistence(dd, repo):
-    """存量 .agent/design-doc-writer/ledger.json 无 active 时可读可写，新建特性不破坏旧台账。"""
-    legacy_dir = repo / ".agent" / "design-doc-writer"
+    """存量单文件 ledger.json 无 active 时可读可写，新建特性不破坏旧台账。"""
+    legacy_dir = repo / "docs" / "agentspace" / "design-doc-writer"
     legacy_dir.mkdir(parents=True, exist_ok=True)
     legacy_data = {
         "version": ddmod.LEDGER_VERSION,

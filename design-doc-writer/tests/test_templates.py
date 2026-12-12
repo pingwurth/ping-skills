@@ -116,9 +116,10 @@ def test_design_skeleton_passes_its_own_gate(dd, repo, shape):
                     if "详细设计" in b.splitlines()[0])
     skeleton = re.sub(r"### <子域 \d：如 (.+)>", r"### \1", skeleton).replace("<特性名>", "订单导出")
     _boot_single_with_adr(dd, shape)
-    (repo / "docs" / "adr").mkdir(parents=True, exist_ok=True)
-    (repo / "docs" / "adr" / "0001-async-export.md").write_text("# 导出走异步任务\n\n一段说明。\n",
-                                                                 encoding="utf-8")
+    adr_dir = repo / "docs" / "agentspace" / "design-doc-writer" / "adr"
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    (adr_dir / "0001-async-export.md").write_text("# 导出走异步任务\n\n一段说明。\n",
+                                                  encoding="utf-8")
     write_doc(repo, skeleton, analysis=False)
     code, out = dd("check", "--doc", "design")
     assert code == 0, out
@@ -147,8 +148,9 @@ def test_example_docs_pass_gates_end_to_end(dd, repo, tmp_path):
     assert dd("phase", "analyzing")[0] == 0
     assert dd("q-add", "--batch", qs)[0] == 0
     assert dd("q-answer", "--batch", answers)[0] == 0
-    (repo / "docs" / "adr").mkdir(parents=True, exist_ok=True)
-    (repo / "docs" / "adr" / "0001-async-export.md").write_text(adr_doc, encoding="utf-8")
+    adr_dir = repo / "docs" / "agentspace" / "design-doc-writer" / "adr"
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    (adr_dir / "0001-async-export.md").write_text(adr_doc, encoding="utf-8")
     assert dd("phase", "analysis-doc")[0] == 0
     write_doc(repo, analysis_doc)
     code, out = dd("check", "--doc", "analysis")

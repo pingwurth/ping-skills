@@ -10,7 +10,7 @@ from .gates import (
 )
 from .ledger import (
     DDError, EXIT_FLOW, EXIT_OK, _arg_feature, _atomic_write_text, _phase_guide, add_history,
-    is_single_mode, ledger_path, load_ledger, now_iso, question_stats, save_ledger
+    artifact_dir, is_single_mode, ledger_path, load_ledger, now_iso, question_stats, save_ledger
 )
 
 
@@ -249,5 +249,6 @@ def cmd_finish(args, repo: Path) -> tuple[int, str]:
         print(f"  [adr] {mark}  {a}")
     drop_s = f" / dropped {stats['dropped']}" if stats["dropped"] else ""
     print(f"  问题 {stats['total']}：answered {stats['answered']} / deferred {stats['deferred']}{drop_s}")
-    print(f"  台账：{ledger_path(repo, ledger['project']['feature'])}（在 .agent/ 下，不随仓库提交）")
+    print(f"  产物目录：{artifact_dir(repo)}")
+    print(f"  台账：{ledger_path(repo, ledger['project']['feature'])}")
     return EXIT_OK, "向用户逐文件汇报以上产出路径与状态，流程结束"

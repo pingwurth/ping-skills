@@ -5,18 +5,18 @@
 ## 快速使用
 
 ```bash
-# 增量 Diff 扫描（输出 findings.json + report.html；默认排除 src/test，支持项目根 .slr.json 覆盖）
-python3 scripts/slr.py scan -r /path/to/java-repo -o ./slr-out
+# 增量 Diff 扫描（默认输出到 <工作空间>/docs/agentspace/sensitive-log-review/；默认排除 src/test，支持 .slr.json 覆盖）
+python3 scripts/slr.py scan -r /path/to/java-repo
 
-# 全量扫描（含 --include-tests / --config 可选参数）
-python3 scripts/slr.py scan -r /path/to/java-repo --full-scan -o ./slr-out
+# 全量扫描（含 --include-tests / --config / -o 可选参数）
+python3 scripts/slr.py scan -r /path/to/java-repo --full-scan
 
 # 环境诊断
 python3 scripts/slr.py doctor -r /path/to/java-repo
 
-# 可选：导出待复核包 & 合并 LLM 复核结果
-python3 scripts/slr.py review-export -o ./slr-out
-python3 scripts/slr.py merge-llm --input ./llm-result.json -o ./slr-out
+# 可选：导出待复核包 & 合并 LLM 复核结果（默认读写 <工作空间>/docs/agentspace/sensitive-log-review/）
+python3 scripts/slr.py review-export
+python3 scripts/slr.py merge-llm --input ./docs/agentspace/sensitive-log-review/llm-result.json
 ```
 
 ## 运行测试

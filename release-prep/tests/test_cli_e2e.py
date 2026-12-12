@@ -94,3 +94,37 @@ def test_docs_and_cli_contract_lock():
     rs = load_ruleset()
     assert len(rs.materials) == 8
     assert rs.warnings == []
+
+
+def test_workspace_agentspace_isolation_and_output_dir_flag(make_repo, tmp_path, capsys, monkeypatch):
+    """独立工作空间执行 rp.py：RELEASE_TODO.md、state.json、rp.log 与生成物料全落入工作空间 docs/agentspace/release-prep/。"""
+    r = make_repo(default_branch="main")
+    r.write(".release-prep/templates/sql_scripts.sql", "-- {{branch}}\n")
+    r.commit("add tpl")
+    r.checkout_new("feat/ws-rp")
+    r.write("db/V1__demo.sql", "CREATE TABLE t_demo (id BIGINT);\n")
+    r.commit("add sql")
+
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    ws_out = workspace.resolve() / "docs" / "agentspace" / "release-prep"
+    monkeypatch.chdir(workspace)
+
+    assert rp_main(["scan", "--repo", str(r.path), "--json"]) == 1
+    scan_out = json.loads(capsys.readouterr().out)
+    assert Path(scan_out["out_dir"]) == ws_out
+    assert (ws_out / "RELEASE_TODO.md").is_file()
+    assert (ws_out / "state.json").is_file()
+    assert (ws_out / "rp.log").is_file()
+    assert not (r.path / "RELEASE_TODO.md").exists()
+    assert not (r.path / "docs" / "agentspace").exists()
+    assert not (r.path / ".agent").exists()
+
+    # 切到目标仓内部并显式传 -o 精准指向工作空间产物目录
+    monkeypatch.chdir(r.path)
+    assert rp_main(["generate", "sql_scripts", "--repo", str(r.path), "-o", str(ws_out), "--json"]) == 0
+    gen_out = json.loads(capsys.readouterr().out)
+    assert Path(gen_out["out_dir"]) == ws_out
+    assert (ws_out / "release-artifacts" / "sql_scripts.sql").is_file()
+    assert not (r.path / "release-artifacts").exists()
+    assert not (r.path / "docs" / "agentspace").exists()

@@ -1,6 +1,6 @@
 # ping-skills
 
-一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 13 个），覆盖软件研发的常见关键环节：代码知识库建设、需求与详细设计、代码骨架生成、单元测试生成、代码审查与函数级缺陷定位、专项合规与埋点审计、测试案例生成与自动冒烟、投产准备复核。
+一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 14 个），覆盖软件研发的常见关键环节：代码知识库建设、需求与详细设计、代码骨架生成、详细逻辑实现、单元测试生成、代码审查与函数级缺陷定位、专项合规与埋点审计、测试案例生成与自动冒烟、投产准备复核。
 
 本仓库没有统一应用入口——每个包含 `SKILL.md` 的顶层目录都是一个独立技能，通过 `./install.sh` 安装到目标项目中使用。
 
@@ -13,6 +13,7 @@
 | [`knowledge-wiki`](knowledge-wiki/SKILL.md) | 确定性引擎 (`kw.py`) + LLM | 搭建与保鲜仓库代码知识库（入口索引、模块×角色代码模板、按需功能知识卡、OpenWiki 叙事、依赖台账、共享本体、跨仓库工作区与 6 条架构治理规则） |
 | [`design-doc-writer`](design-doc-writer/SKILL.md) | 轻协议引擎 (`dd.py`) + LLM | 拷问式需求分析与详细设计文档编写：问题台账与 frontier 轮次提问、KB 事实调研、知识卡关联、mermaid 门禁、网络调用↔时序图双向核对、ADR 三重门与 Draft/Confirmed 状态机 |
 | [`code-skeleton-generator`](code-skeleton-generator/SKILL.md) | 轻协议引擎 (`sk.py`) + LLM | 将已确认（Confirmed）的详细设计文档落成可编译的代码骨架（声明 + 桩 + 单条 `// TODO`），按 `knowledge/template/` 起文件，过四道关卡（形态 → Checkstyle/ESLint 编码规矩 → 编译 → ArchUnit 架构） |
+| [`code-implementer`](code-implementer/SKILL.md) | 轻协议引擎 (`im.py`) + 独立复核 Subagent | 基于详设/需规与骨架（`todos.md`）落成完整业务实现：先审查规范与拆解 `D/R` 义务账本 → 拆细与基础设施复用计划（联动 `kw.py infra`）→ 按批切片编写与最小编译 → 独立子代理两轮正交复核（详设一致性 + 需规全覆盖，含硬探针与盘面源码 `quote` 验真及偏差仲裁）→ 零复制调用 `sk.py --profile impl` 跑 5 道门禁多轮纠偏与精修后 `delta` 复核 |
 
 ### 单元测试
 
@@ -73,7 +74,7 @@
 - **运行测试**：无根目录统一 runner，进入对应技能目录执行：
 
 ```bash
-# 带 pytest 套件的 10 个技能
+# 带 pytest 套件的 11 个技能
 cd <skill-dir>
 python3 -m pytest tests/
 

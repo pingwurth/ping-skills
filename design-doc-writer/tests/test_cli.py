@@ -58,16 +58,53 @@ def test_frontier_lists_blocked_and_deferred(dd, grilling):
 
 
 def test_global_repo_after_subcommand(dd, booted, tmp_path):
-    """--repo 允许出现在子命令之后（parents=SUPPRESS 合并）；在别的 cwd 也能定位台账。"""
+    """--repo 与 -o 允许出现在子命令之后（parents=SUPPRESS 合并）；在别的 cwd 也能精准定位产物目录。"""
     neutral = tmp_path.parent / "ddw-neutral-cwd"
     neutral.mkdir(exist_ok=True)
-    code, out = dd("status", "--repo", str(booted), cwd=neutral)
+    out_dir = booted / "docs" / "agentspace" / "design-doc-writer"
+    code, out = dd("status", "--repo", str(booted), "-o", str(out_dir), cwd=neutral)
     assert code == 0 and "phase: intake" in out
+
+
+def test_workspace_agentspace_isolation_and_output_dir_flag(dd, tmp_path):
+    """独立工作空间执行 dd.py：台账、日志、默认设计文档与 ADR 全落在工作空间 docs/agentspace/design-doc-writer/，目标仓零残留。"""
+    target_repo = tmp_path / "service-repo"
+    (target_repo / "src").mkdir(parents=True)
+    (target_repo / "src" / "app.py").write_text("print('x')\n", encoding="utf-8")
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    ws_out = workspace.resolve() / "docs" / "agentspace" / "design-doc-writer"
+
+    # 未初始化时只读 status 不创建目录
+    assert dd("status", "--repo", str(target_repo), cwd=workspace)[0] == 2
+    assert not ws_out.exists()
+
+    # init → q-add → q-answer --adr 全部落在 workspace 下，目标仓内无 docs/agentspace 也无 .agent
+    code, out = dd("init", "--feature", "ws-demo", "--repo", str(target_repo), cwd=workspace)
+    assert code == 0, out
+    assert f"产物目录：{ws_out}" in out
+    assert (ws_out / "features" / "ws-demo.json").is_file()
+    assert (ws_out / "dd.log").is_file()
+    assert not (target_repo / "docs" / "agentspace").exists()
+    assert not (target_repo / ".agent").exists()
+
+    # 从目标仓子目录执行时通过 -o "$OUT_DIR" 精准指向工作空间产物目录
+    assert dd("phase", "analyzing", "--repo", str(target_repo), "-o", str(ws_out), cwd=target_repo / "src")[0] == 0
+    assert dd(
+        "q-add", "--dimension", "technical", "--title", "异步？", "--body", "b", "--recommendation", "异步",
+        "--repo", str(target_repo), "-o", str(ws_out), cwd=target_repo / "src",
+    )[0] == 0
+    code, out = dd(
+        "q-answer", "Q001", "--answer", "异步", "--adr", "--adr-slug", "async-job",
+        "--repo", str(target_repo), "-o", str(ws_out), cwd=target_repo / "src",
+    )
+    assert code == 0 and str(ws_out / "adr" / "0001-async-job.md") in out
+    assert not (target_repo / "src" / "docs").exists()
 
 
 def test_log_file_gets_command_header(dd, booted):
     dd("status")
-    log = booted / ".agent" / "design-doc-writer" / "dd.log"
+    log = booted / "docs" / "agentspace" / "design-doc-writer" / "dd.log"
     assert log.is_file()
     assert "[cmd] dd.py" in log.read_text(encoding="utf-8")
 

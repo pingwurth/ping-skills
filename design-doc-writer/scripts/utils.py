@@ -4,7 +4,7 @@
 original_stderr / _restore_stderr），同源修复可以文件 diff 传播。与镜像源
 的有意差异（待 sensors 侧回修后对齐）：
 - setup_logging 额外接受 create_dirs=False：只读探测（无台账的 status）不
-  创建日志目录，杜绝拼错 --repo 路径被塞进 .agent/ 目录树；
+  创建日志目录，杜绝拼错 --repo 路径被塞进产物目录树；
 - stderr 与日志共用同一文件句柄——两个独立句柄各持各的偏移，后写者会把
   先写者的尾部内容互相覆盖（stderr 诊断被静默销毁）。
 - 日志追加写（mode="a"）：每次调用一行 [cmd]，上一次调用的异常栈不被下一次

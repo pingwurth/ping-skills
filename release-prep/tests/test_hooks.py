@@ -47,7 +47,7 @@ def test_real_git_commit_triggers_post_commit_hook_and_creates_todo(make_repo):
     r.write("db/V10__init.sql", "INSERT INTO sys_dict VALUES (1, 'ok');\n")
     r.commit("commit with hook")
 
-    todo_file = r.path / "RELEASE_TODO.md"
+    todo_file = r.out_dir / "RELEASE_TODO.md"
     assert todo_file.is_file()
     content = todo_file.read_text(encoding="utf-8")
     assert "<!-- rp:id=sql_scripts -->" in content

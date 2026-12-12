@@ -16,8 +16,8 @@ def test_default_has_no_templates_and_generates_only_todo(make_repo, capsys):
     assert rc == 1  # 有未完成项
     data = json.loads(capsys.readouterr().out)
     assert data["template_available"] == []
-    assert (r.path / "RELEASE_TODO.md").is_file()
-    assert not (r.path / "release-artifacts").exists()
+    assert (r.out_dir / "RELEASE_TODO.md").is_file()
+    assert not (r.out_dir / "release-artifacts").exists()
 
 
 def test_text_template_detected_and_generated_with_auto_done(make_repo, capsys):
@@ -49,16 +49,16 @@ def test_text_template_detected_and_generated_with_auto_done(make_repo, capsys):
     assert rc_gen == 0
     gen_out = json.loads(capsys.readouterr().out)
     assert gen_out["auto_completed"] is True
-    assert gen_out["output_files"] == ["release-artifacts/sql_scripts.sql"]
+    assert gen_out["output_files"] == ["docs/agentspace/release-prep/release-artifacts/sql_scripts.sql"]
 
-    out_sql = (r.path / "release-artifacts/sql_scripts.sql").read_text(encoding="utf-8")
+    out_sql = (r.out_dir / "release-artifacts/sql_scripts.sql").read_text(encoding="utf-8")
     assert "-- Branch: feat/sql-gen" in out_sql
     assert "db/V1__user.sql" in out_sql
 
-    todo_text = (r.path / "RELEASE_TODO.md").read_text(encoding="utf-8")
+    todo_text = (r.out_dir / "RELEASE_TODO.md").read_text(encoding="utf-8")
     _, done_sec = todo_text.split("## 已完成", 1)
     assert "<!-- rp:id=sql_scripts -->" in done_sec
-    assert "release-artifacts/sql_scripts.sql" in done_sec
+    assert "docs/agentspace/release-prep/release-artifacts/sql_scripts.sql" in done_sec
 
 
 def test_custom_project_generator_plugin_not_executed_during_scan(make_repo, capsys):
@@ -121,7 +121,7 @@ class Generator(BaseGenerator):
     assert marker.exists()
     assert gen_data["generator"] == "project:config_center"
     assert gen_data["auto_completed"] is True
-    assert "feature_flag: true" in (r.path / "release-artifacts/config_center.csv").read_text(encoding="utf-8")
+    assert "feature_flag: true" in (r.out_dir / "release-artifacts/config_center.csv").read_text(encoding="utf-8")
 
 
 def test_binary_template_without_generator_fails_cleanly_without_corrupting(make_repo, capsys):
@@ -139,4 +139,4 @@ def test_binary_template_without_generator_fails_cleanly_without_corrupting(make
     assert rc == 2
     err = json.loads(capsys.readouterr().out)
     assert "无法解析 xlsx 模板" in err["error"]  # xlsx 有内置生成器：坏文件走解析失败而非"无生成器"
-    assert not (r.path / "release-artifacts").exists()
+    assert not (r.out_dir / "release-artifacts").exists()

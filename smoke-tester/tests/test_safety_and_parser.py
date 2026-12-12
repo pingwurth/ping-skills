@@ -240,3 +240,40 @@ def test_format_version_env_shapes_and_status_traversal_rejected(tmp_path: Path,
     code_st, out_st = _run(capsys, ["status", "--repo", str(tmp_path), "--run", "../../elsewhere"])
     assert code_st == 2
     assert "非法 run_id" in out_st
+
+
+def test_workspace_agentspace_isolation_and_output_dir_flag(tmp_path: Path, capsys, monkeypatch):
+    """独立工作空间执行 sm.py：运行台账与日志全落入工作空间 docs/agentspace/smoke-tester/，目标仓零残留。"""
+    target_repo = tmp_path / "service-repo"
+    target_repo.mkdir()
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    ws_out = workspace.resolve() / "docs" / "agentspace" / "smoke-tester"
+
+    cases_md = workspace / "cases.md"
+    cases_md.write_text(
+        TC_EXAMPLE.read_text(encoding="utf-8")
+        .replace("状态: Draft", "状态: Confirmed", 1),
+        encoding="utf-8",
+    )
+    env_file = ws_out / "env.json"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(json.dumps({"env_name": "test", "base_url": "http://127.0.0.1:8080"}), encoding="utf-8")
+
+    monkeypatch.chdir(workspace)
+    code, out = _run(
+        capsys,
+        ["init", "--repo", str(target_repo), "--cases", str(cases_md), "--env", str(env_file), "--driver", "playwright-mcp"],
+    )
+    assert code == 1, out
+    assert f"产物目录: {ws_out}" in out
+    assert (ws_out / "active").is_file()
+    assert (ws_out / "sm.log").is_file()
+    assert not (target_repo / "docs").exists()
+    assert not (target_repo / ".agent").exists()
+
+    # 切到目标仓子目录并传 -o 精准读取工作空间台账
+    monkeypatch.chdir(target_repo)
+    code, out = _run(capsys, ["status", "--repo", str(target_repo), "-o", str(ws_out)])
+    assert code == 1 and f"产物目录: {ws_out}" in out
+    assert not (target_repo / "docs").exists()

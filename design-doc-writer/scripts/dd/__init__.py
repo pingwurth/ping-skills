@@ -5,8 +5,8 @@
 from .gates import PLACEHOLDERS, _content_fingerprint  # noqa: F401
 from .ledger import (  # noqa: F401
     DDError, DIMENSIONS, LEDGER_VERSION, MANIFEST_DEFAULTS, PHASES, SHAPE_PRESETS,
-    compute_frontier, default_log_path, ledger_path, load_ledger, question_stats, save_ledger,
-    validate_ledger,
+    artifact_dir, compute_frontier, default_log_path, ledger_path, load_ledger, question_stats,
+    resolve_output_dir, save_ledger, validate_ledger,
 )
 from .lifecycle import detect_context_docs, detect_standards_docs  # noqa: F401
 from .questions import _assert_acyclic  # noqa: F401

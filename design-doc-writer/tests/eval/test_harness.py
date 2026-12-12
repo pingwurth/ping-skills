@@ -53,14 +53,14 @@ def test_dd_commands_in_log_finds_subcommand_with_global_flags_first():
 def test_mutation_probe_catches_on_a_finished_repo_and_leaves_it_untouched(dd, tmp_path):
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
-    (repo / ".gitignore").write_text(".agent\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("docs/agentspace/\n", encoding="utf-8")
     assert dd("init", "--feature", "mini", "--mode", "single", cwd=repo)[0] == 0
     assert dd("phase", "analyzing", cwd=repo)[0] == 0
     assert dd("q-add", "--dimension", "scope", "--title", "范围？", "--body", "b", "--recommendation", "最小", cwd=repo)[0] == 0
     assert dd("q-answer", "Q001", "--answer", "最小", cwd=repo)[0] == 0
     assert dd("phase", "design-doc", cwd=repo)[0] == 0
-    led_path = next((repo / ".agent/design-doc-writer/features").glob("*.json"))
-    doc = repo / "docs/design/mini/design.md"
+    led_path = next((repo / "docs/agentspace/design-doc-writer/features").glob("*.json"))
+    doc = repo / "docs/agentspace/design-doc-writer/design/mini/design.md"
     doc.parent.mkdir(parents=True, exist_ok=True)
     doc.write_text(make_design(), encoding="utf-8")
     assert dd("confirm", "--doc", "design", "--because", "ok", cwd=repo)[0] == 0

@@ -125,9 +125,10 @@ def _has_meaningful_code(raw: bytes) -> bool:
     return False
 
 
-def _build_hook_block(rp_script: Path, eol: bytes) -> bytes:
+def _build_hook_block(rp_script: Path, eol: bytes, output_dir: Path | None = None) -> bytes:
     quoted_script = shlex.quote(str(rp_script.resolve()))
     py_hint = shlex.quote(sys.executable) if sys.executable else ""
+    out_flag = f" -o {shlex.quote(str(output_dir.resolve()))}" if output_dir else ""
     lines = [
         MARKER_BEGIN,
         'RP_REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"',
@@ -137,7 +138,7 @@ def _build_hook_block(rp_script: Path, eol: bytes) -> bytes:
         'elif command -v python >/dev/null 2>&1; then RP_PY="python";',
         'elif command -v py >/dev/null 2>&1; then RP_PY="py -3"; fi',
         f'if [ -n "$RP_PY" ] && [ -f {quoted_script} ]; then',
-        f'  $RP_PY {quoted_script} scan --repo "$RP_REPO" --quiet-hook || true',
+        f'  $RP_PY {quoted_script} scan --repo "$RP_REPO"{out_flag} --quiet-hook || true',
         "fi",
         MARKER_END,
     ]
@@ -169,7 +170,7 @@ def hook_status(repo: Path) -> dict[str, Any]:
     }
 
 
-def install_hook(repo: Path, rp_script: Path) -> dict[str, Any]:
+def install_hook(repo: Path, rp_script: Path, output_dir: Path | None = None) -> dict[str, Any]:
     hooks_dir = resolve_hooks_dir(repo)
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_file = hooks_dir / "post-commit"
@@ -178,7 +179,7 @@ def install_hook(repo: Path, rp_script: Path) -> dict[str, Any]:
         existing = hook_file.read_bytes()
         _check_shell_shebang(existing, rp_script)
         eol = _detect_eol(existing)
-        block = _build_hook_block(rp_script, eol)
+        block = _build_hook_block(rp_script, eol, output_dir=output_dir)
         cleaned, had_old = _strip_block_bytes(existing)
         if not cleaned.strip():
             content = b"#!/usr/bin/env sh" + eol + eol + block + eol
@@ -188,7 +189,7 @@ def install_hook(repo: Path, rp_script: Path) -> dict[str, Any]:
         action = "updated" if had_old else "appended"
     else:
         eol = b"\n"
-        block = _build_hook_block(rp_script, eol)
+        block = _build_hook_block(rp_script, eol, output_dir=output_dir)
         content = b"#!/usr/bin/env sh" + eol + eol + block + eol
         action = "created"
 

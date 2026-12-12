@@ -178,6 +178,6 @@ def test_log_records_exit_code_and_gate_codes_per_command(dd, grilling):
     """dd.log 是追加写的：每次调用的退出码与当次门禁的 FAIL / WARN 码都留痕，评估脚本靠它复盘。"""
     code, out = dd("check", "--doc", "analysis")
     assert code == 1
-    log = (grilling / ".agent" / "design-doc-writer" / "dd.log").read_text(encoding="utf-8")
+    log = (grilling / "docs" / "agentspace" / "design-doc-writer" / "dd.log").read_text(encoding="utf-8")
     line = [l for l in log.splitlines() if "[exit] 1" in l][-1]
     assert "'doc-missing'" in line and "'open-questions'" in line and "next=按上述 FAIL" in line

@@ -13,6 +13,7 @@ from .cards import cmd_cards
 from .ledger import cmd_ledger
 from .rules import cmd_rules
 from .template import cmd_template
+from .infra import cmd_infra, infra_drifted
 from .stale import cmd_stale
 from .doctor import cmd_doctor
 from .render import cmd_render
@@ -81,6 +82,11 @@ def main(argv=None):
     p.add_argument("--repo", default=".")
     p.add_argument("--write", action="store_true")
     p.set_defaults(fn="cmd_template")
+    p = sub.add_parser("infra", help="基础设施与公共工具清单：确定性扫描工具类/公共库并合并 infra-notes.md，写 knowledge/infra.json 与 infra.md")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--write", action="store_true")
+    p.set_defaults(fn="cmd_infra")
     p = sub.add_parser("stale", help="叙事层保鲜：比对 OpenWiki 证据指纹，列出过期页")
     p.add_argument("--repo", default=".")
     p.add_argument("--json", action="store_true")
@@ -253,6 +259,7 @@ def cmd_refresh(args):
             ld is None or any(ld[k] for k in ("added", "removed", "changed")))
         render_changed, render_err = _render_drift(root, files, cfg)
         tpl_missing, tpl_err = _template_drift(root)
+        infra_changed = infra_drifted(root, files, cfg)
         cards_state = cards_check_state(root, doc["groups"], tiers, doc["page_moves"], ws=ws, ledger_doc=led)
         cards_drift = bool(
             (impact is not None and impact[0]) or (cards_state is not None and (
@@ -281,6 +288,8 @@ def cmd_refresh(args):
             reasons.append("render_changed")
         if tpl_missing or tpl_err:
             reasons.append("template_missing")
+        if infra_changed:
+            reasons.append("infra_changed")
         if cards_drift:
             reasons.append("cards_attention")
         drifted = bool(reasons)
@@ -318,6 +327,7 @@ def cmd_refresh(args):
                 },
                 "render": {"changed": render_changed, "error": render_err or None},
                 "template": {"missing": tpl_missing, "error": tpl_err or None},
+                "infra": {"changed": infra_changed},
                 "cards": cards_state,
                 "openwiki": ow_summary,
             }
@@ -327,6 +337,8 @@ def cmd_refresh(args):
             out.append("  接线文件：" + (render_err if render_err else "落后（%s）" % "、".join(render_changed)))
         if tpl_missing or tpl_err:
             out.append("  代码模板：" + (tpl_err if tpl_err else "缺 %d 个产物" % len(tpl_missing)))
+        if infra_changed:
+            out.append("  基础设施清单：knowledge/infra.json / infra.md 落后")
         if cards_state is not None and cards_drift:
             cparts = []
             if cards_state["stale"]:
@@ -347,9 +359,11 @@ def cmd_refresh(args):
                    "检查结果：存在漂移（%s），请按需运行 kw.py refresh --write。" % "、".join(reasons))
         sys.stdout.write("\n".join(out) + "\n")
         return 1 if drifted else 0
+    from .util import INFRA_NAME
+    has_infra = (root / INFRA_NAME).is_file()
     if not args.write:
-        out.append("  依次会跑：entries → pages → template → render" + (" → ledger" if run_ledger else "")
-                   + ("" if impact is None else " → cards"))
+        out.append("  依次会跑：entries → pages → template" + (" → infra" if has_infra else "") + " → render"
+                   + (" → ledger" if run_ledger else "") + ("" if impact is None else " → cards"))
         sys.stdout.write("\n".join(out) + "\n")
         return 0
     if impact is not None and impact[1] and not args.force:
@@ -361,8 +375,9 @@ def cmd_refresh(args):
     env = dict(os.environ, PYTHONIOENCODING="utf-8")      # 子进程的输出按 UTF-8 解码：中文系统的管道默认不是 UTF-8
     ws_flag = ["--workspace", args.workspace] if getattr(args, "workspace", None) else []
     # 台账排在 cards 前面：cards 的状态表与盖戳要对着这一轮的台账看——排在后面的话，台账变了的卡要等下一遍才报过期
-    steps = [("entries", ("entries.json：", "与上次比较")), ("pages", ("索引页", "落盘：")), ("template", ("角色模板", "落盘：")),
-             ("render", ("已写入：",))] + ([("ledger", LEDGER_LINES)] if run_ledger else []) \
+    steps = [("entries", ("entries.json：", "与上次比较")), ("pages", ("索引页", "落盘：")), ("template", ("角色模板", "落盘："))] \
+        + ([("infra", ("基础设施清单：", "落盘："))] if has_infra else []) \
+        + [("render", ("已写入：",))] + ([("ledger", LEDGER_LINES)] if run_ledger else []) \
         + ([] if impact is None else [("cards", CARD_LINES)])
     rc, stopped = 0, ""
     for name, keep in steps:
@@ -401,6 +416,7 @@ COMMANDS = {
     "cmd_rules": cmd_rules,
     "cmd_resolve": cmd_resolve,
     "cmd_template": cmd_template,
+    "cmd_infra": cmd_infra,
     "cmd_stale": cmd_stale,
     "cmd_doctor": cmd_doctor,
     "cmd_render": cmd_render,

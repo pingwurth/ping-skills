@@ -96,7 +96,7 @@ def test_T5_replanning_clears_waivers_and_classes(sk, repo, tmp_path):
     env = _stripped(tmp_path)
     sk("check", "--waive", "compile", "--because", "内网", "--classes", "tmp-out", cwd=repo, env=env)
     assert state(repo)["waived"].get("compile") and state(repo)["classes"] == "tmp-out"
-    plan_file = repo / ".agent/code-skeleton-generator/plan.json"
+    plan_file = skm.work_dir(repo) / "plan.json"
     plan_file.write_text(json.dumps({"entries": [entry("Other.java", role="service")]}), encoding="utf-8")
     assert sk("plan", "--batch", str(plan_file), cwd=repo)[0] == 0
     st = state(repo)

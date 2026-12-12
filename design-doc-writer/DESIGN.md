@@ -8,13 +8,13 @@
 | mattpocock `domain-modeling`（grill-with-docs 的实际落盘方） | ADR 三重准入门（难逆转/无上下文会困惑/真实权衡）；NNNN-slug 编号；"一个 ADR 可以只有一段"；CONTEXT.md 术语表格式（`**术语**:` + `_Avoid_:`） | ADR 收进本技能的 docs/adr/ 与决策表联动（check 做 ADR↔文档三向对账）；术语表并入需求分析文档一节而非独立 CONTEXT.md（设计文档特性天然单特性作用域） |
 | Meta muse-code `grill-and-record`（泄露存档） | Draft/Final 两态；已定决策立即落盘不攒批；未决显式标注；仅用户显式接受才转 Final；中断保全绝不自动回滚；遵循目标库既有文档位置 | Draft→Final 变为 Draft→Confirmed 且只能走 `dd.py confirm --because`（脚本门禁 + 审计留痕）；落盘对象从决策记录扩为两份文档 |
 | Hermes `grill-me` v2.0.0 | 提问维度三分支（Understanding/Technical/Edge）+ Pitfalls 清单 | 扩为 12 个 dimension 枚举（+ui/data-model/api/compat/cache/nonfunc/release/ops），每个带跳过条件，与 q-add 校验、manifest 章节联动 |
-| 本仓库 `sensors-analyze` | 轻协议风格：stdout 末行唯一 `next_step:`、日志走 --log、退出码契约（1=正常流转信号）、占位符禁令、人工确认关卡、`.agent/<skill>/` 工作目录、utils 的 stderr 重定向模式 | 无 — 协议风格整体沿用 |
+| 本仓库 `sensors-analyze` | 轻协议风格：stdout 末行唯一 `next_step:`、日志走 --log、退出码契约（1=正常流转信号）、占位符禁令、人工确认关卡、utils 的 stderr 重定向模式 | 产物目录统一迁至 `<WORKSPACE>/docs/agentspace/design-doc-writer/` |
 
 grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档记载为不可靠（skill 委托 skill 常加载失败），故本技能把全部关键指令内联。
 
 ## 设计决策
 
-- **按 feature 隔离台账（向后兼容旧 `ledger.json`）**：新台账存 `<repo>/.agent/design-doc-writer/features/<slug>.json`，`active` 记录当前活跃特性，支持 `--feature <slug>` 全局切换；同一特性重复 `init` 仍进入恢复模式绝不重置，不同特性独立隔离不互相锁死；存量单文件 `ledger.json` 无需迁移仍可无缝读写。
+- **按 feature 隔离台账（向后兼容旧 `ledger.json`）**：新台账存 `<WORKSPACE>/docs/agentspace/design-doc-writer/features/<slug>.json`，`active` 记录当前活跃特性，支持 `--feature <slug>` 全局切换；同一特性重复 `init` 仍进入恢复模式绝不重置，不同特性独立隔离不互相锁死；存量单文件 `ledger.json` 无需迁移仍可无缝读写。
 - **enabled 而非 required**：章节清单用 enabled 开关（manifest 可翻转），门禁只校验启用章节——项目形态差异（有无 UI/缓存/灰度）靠开关表达，不靠多套模板；小特性另提供 `--mode single` 轻量单文档模式（跳过 `analysis-doc`，只交付 `design.md`）。
 - **H2 精确标题匹配**：章节完整性门禁以 `MANIFEST_DEFAULTS` 常量为单一事实源 + `test_templates.py` 断言模板文件同步，双保险防漂移；不用 HTML 注释标记（不污染用户文档）。
 - **design 确认零 open 零 deferred（严格）**：延期问题要么答掉（`q-answer --answer`），要么裁剪掉（`q-answer --drop --reason` 归档进 IN/OUT，不再阻塞下游与门禁）。详细设计里藏未决决策是"谎言工厂"——写下的每个行为都没有隐藏分支。
@@ -29,7 +29,7 @@ grill-with-docs 原版"一行委托另一个 skill"的架构被其官方文档�
 - **已确认文档内容指纹**：`confirm` 时记正文 sha256（围栏外状态行置空、行尾归一——状态行随 confirm/reopen 流转、autocrlf 检出都不算内容改动）；`check` / `confirm` / `finish` 对已 confirmed 的文档比对，漂移即 FAIL `confirmed-drift`，重跑 confirm 不能把静默改动盖成已确认，只能 `reopen` 后修订重确认——硬约束 2「已确认文档只能经 reopen 修订」从口头约定变成门禁。旧台账已确认文档没有指纹：WARN `fingerprint-missing`，reopen 重确认后受保护。
 - **网络调用门禁的宽认**：参与方 id↔别名双向映射（箭头写哪边都算）；```` ``` ```` 与 `~~~` 围栏等价；类型列 `DB` / `Database` / `MySQL` / `数据库`、`Cache` / `Redis` 都按类型认（提示语说「补充 Cache/Redis 目标」，匹配口径跟上）。门禁仍只保证「清单 ⊆ 时序图」，清单本身列没列全靠人。
 - **ADR 编号绑定问题**：重答带 `--adr` 沿用原编号（决策表里的 `ADR-NNNN` 引用不失效），换 slug 时在台账落盘成功后给旧文件改名；`--no-adr` / `--defer` / `--drop` 清除分配时点名已落盘的文件（门禁此后不再对账它，不删就是孤儿）。
-- **批次文件进 `.agent/`**：单题 CLI 参数经 shell 会被展开反引号和 `$()`，含这类字符的文本一律走 `--batch`，文件放 `.agent/design-doc-writer/batch/`（硬约束 1 的写入范围内；题干入库后不能改）。
+- **批次文件进产物目录 `batch/`**：单题 CLI 参数经 shell 会被展开反引号和 `$()`，含这类字符的文本一律走 `--batch`，文件放 `<WORKSPACE>/docs/agentspace/design-doc-writer/batch/`（硬约束 1 的写入范围内；题干入库后不能改）。
 - **dd.log 追加写**：`history[]` 只记成功的状态变更，失败现场（未预期异常的栈）靠日志留痕，`mode="w"` 会被下一次调用清空；与 sensors-analyze 镜像的有意差异见 `scripts/utils.py` docstring。
 - **决策对账（`decision-coverage` / `decision-dangling`）**：台账里每个已答问题都要在对应文档出现——需求问题进需求分析文档的决策表，设计问题进详细设计文档的「决策与 ADR 索引」，`--mode single` 只有设计文档就全归它；反过来，文档里出现的问题编号必须来自台账。待确认文档缺了或多了一律 FAIL，已 confirmed 的只 WARN（含旧台账存量，要改得先 reopen）。这是门禁从「验结构」往「验实质」迈的一步，也是唯一能机械验证的实质：用户拍过的板没在交付物里丢，也没有凭空多出来。
 - **模板指引不算内容（`section-skeleton`）**：章节里只有纯括号指引、「**标签**：（说明）」或没有数据行的空表，按没写处理。doc-templates.md 的设计骨架因此每种 shape 都补了示例行，`test_templates.py` 锁定「骨架替换掉 H1 / H3 的刻意占位后原样过全部门禁」；`<特性名>`、`<子域 N：…>` 与 `……` 一样进门禁占位符。

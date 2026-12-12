@@ -250,7 +250,7 @@ def _apply_one_answer(repo: Path, ledger: dict, spec: dict,
         # 重答沿用原编号：ADR 号绑定问题，决策表里的 ADR-NNNN 引用不失效；换 slug 时旧文件同步改名
         m = ADR_FILE_RE.match(Path(old.get("path", "")).name)
         n = int(m.group(1)) if m else next_adr_number(repo, ledger)
-        adr_path = f"{ledger['adrs_dir']}/{n:04d}-{adr_slug}.md"
+        adr_path = f"{ledger['adrs_dir'].rstrip('/')}/{n:04d}-{adr_slug}.md"
         if old.get("path") and old["path"] != adr_path:
             renames.append((old["path"], adr_path))
         q["adr"] = {"needed": True, "path": adr_path}

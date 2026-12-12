@@ -13,7 +13,7 @@ from .common import (
     atomic_write_text,
     now_iso,
     parse_fences,
-    safe_path_under,
+    resolve_todo_path,
     sanitize_inline_text,
     state_path,
 )
@@ -105,7 +105,7 @@ def load_state(repo: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError) as exc:
         raise RpError(
             f"台账文件损坏或无法读取 ({path}): {exc}",
-            "请检查或备份删除 .agent/release-prep/state.json 后重新执行 scan",
+            f"请检查或备份删除 {path} 后重新执行 scan",
         ) from exc
     if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
         raise RpError(f"台账结构异常: {path}")
@@ -471,7 +471,7 @@ def write_todo_file(
     ruleset: Ruleset,
     custom_block: str | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
-    todo_path = safe_path_under(repo, ruleset.settings.todo_file, "settings.todo_file", forbid_root=True)
+    todo_path = resolve_todo_path(repo, ruleset.settings.todo_file)
     if custom_block is None:
         custom_block = parse_existing_todo(todo_path).custom_block
     md, tpl_available = render_todo_markdown(repo, state, ruleset, custom_block=custom_block)

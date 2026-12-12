@@ -8,21 +8,31 @@ tools: Read, Write, Edit, Glob, Grep, Bash
 
 一句话：**LLM 读设计文档与模板写骨架；`scripts/sk.py` 管登记、计划、关卡、台账；用户是唯一决策者。** 流程 = 登记设计文档 → 文件计划（用户批准）→ 写骨架 → 四道关卡循环到全 PASS → 交付摘要 + 待实现清单。编码规矩的条例与阈值在 [references/coding-rules.md](references/coding-rules.md)，骨架怎么写在 [references/skeleton-rules.md](references/skeleton-rules.md)。
 
-引擎（设一次，全技能统一）：`SK="python3 <技能目录>/scripts/sk.py"`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入）。用法：`$SK <子命令> --repo <仓库>`——`$SK` 已含 `python3`，直接执行。
+引擎与产物目录（设一次，全技能统一）：
+- `SK="python3 <技能目录>/scripts/sk.py"`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入，`$SK` 已含 `python3`）
+- `OUT_DIR="<WORKSPACE>/docs/agentspace/code-skeleton-generator"`（`<WORKSPACE>` = **编程 Agent 本次会话打开时的工作空间根目录**，多仓库工作空间下绝不要替换成某个子工程根目录）
+- 用法：`$SK <子命令> --repo <目标仓库> -o "$OUT_DIR"`。
+
+## 产物目录硬约束（必读）
+
+- **所有技能执行产物与中间文件**（`state.json`、`plan.json`、`gen/`、`todos.md`、`sk.log` 等）**必须**写入 `<WORKSPACE>/docs/agentspace/code-skeleton-generator/`（即 `"$OUT_DIR"`）。
+- **禁止**在调用脚本前 `cd` 进入目标仓库；始终通过 `--repo <目标仓库>` 指定目标仓，并在每次命令中显式传 `-o "$OUT_DIR"`（未传 `-o` 时脚本默认取 `Path.cwd()/docs/agentspace/code-skeleton-generator`，也支持 `SK_OUTPUT_DIR` 覆盖）。
+- 汇报或收工前核对脚本输出的 `产物目录：` 必须等于 `<WORKSPACE>/docs/agentspace/code-skeleton-generator`；若不一致须用正确 `-o "$OUT_DIR"` 重跑并清理误写路径。
 
 ## 权威优先级
 
 冲突时以高者为准：**sk.py 实际行为（退出码 / 关卡结果） > `references/` > 本 SKILL.md > 自行判断**。脚本拒绝的推进不要绕过；发现文档与脚本行为不一致时，以脚本为准并向用户报告。
 
-## 产物文件（目标库下）
+## 产物文件
 
 | 路径 | 由谁产生 | 说明 |
 |---|---|---|
-| `<repo>/.agent/code-skeleton-generator/state.json` | sk.py | 台账（设计文档指纹、文件计划、阶段、放行记录），**禁止手编**，只能经 sk.py 子命令修改 |
-| `<repo>/.agent/code-skeleton-generator/plan.json` | LLM | 文件计划批次文件（用写文件工具生成，格式见 skeleton-rules.md） |
-| `<repo>/.agent/code-skeleton-generator/gen/` | sk.py | 渲染出来的规则配置与各工具的输出日志，排障时看这里 |
-| `<repo>/.agent/code-skeleton-generator/todos.md` | sk.py | 待实现清单，交给「详细逻辑实现」那一步 |
-| 计划里的文件 | LLM | 骨架本体 |
+| `<WORKSPACE>/docs/agentspace/code-skeleton-generator/state.json` | sk.py | 台账（设计文档指纹、文件计划、阶段、放行记录），**禁止手编**，只能经 sk.py 子命令修改 |
+| `<WORKSPACE>/docs/agentspace/code-skeleton-generator/plan.json` | LLM | 文件计划批次文件（用写文件工具生成，格式见 skeleton-rules.md） |
+| `<WORKSPACE>/docs/agentspace/code-skeleton-generator/gen/` | sk.py | 渲染出来的规则配置与各工具的输出日志，排障时看这里 |
+| `<WORKSPACE>/docs/agentspace/code-skeleton-generator/todos.md` | sk.py | 待实现清单，交给「详细逻辑实现」那一步 |
+| `<WORKSPACE>/docs/agentspace/code-skeleton-generator/sk.log` | sk.py | 运行日志 |
+| 计划里的文件（`<repo>` 下） | LLM | 骨架本体 |
 
 ## 硬约束（全程有效，逐条编号）
 
@@ -39,7 +49,8 @@ tools: Read, Write, Edit, Glob, Grep, Bash
 ## 阶段 0 — 恢复检查（每次会话首先执行）
 
 ```bash
-$SK status --repo <repo>
+OUT_DIR="<WORKSPACE>/docs/agentspace/code-skeleton-generator"
+$SK status --repo <repo> -o "$OUT_DIR"
 ```
 
 - 有台账 → 按输出里的 `next_step` 续跑（阶段 init / planned / approved / done 各有各的下一步）。
@@ -50,7 +61,7 @@ $SK status --repo <repo>
 | | |
 |---|---|
 | LLM 做 | 向用户拿到设计文档路径；仓库里已有规范文档 / 自定义阈值就准备项目覆盖文件 |
-| 脚本做 | `$SK init --design <doc> [--compile-cmd ".."] [--rules <覆盖.json>]`：校验文档（必须是 `.md`、状态行）、记指纹、认栈（先 `knowledge/wiki.json`，再认构建文件）、认模板目录并列出第一层的人工模板、工具预检、列出宿主自带的 lint 配置 |
+| 脚本做 | `$SK init --design <doc> --repo <repo> -o "$OUT_DIR" [--compile-cmd ".."] [--rules <覆盖.json>]`：校验文档（必须是 `.md`、状态行）、记指纹、认栈（先 `knowledge/wiki.json`，再认构建文件）、认模板目录并列出第一层的人工模板、工具预检、列出宿主自带的 lint 配置 |
 | 问用户 | 没有构建工具可用时编译命令是什么（`--compile-cmd`）；团队的规矩与默认阈值不一样时要不要覆盖 |
 | 禁止推进 | 设计文档缺失或仍是 Draft（除非用户带 `--accept-draft --because` 明确同意） |
 
@@ -58,8 +69,8 @@ $SK status --repo <repo>
 
 | | |
 |---|---|
-| LLM 做 | 读设计文档（接口设计、核心逻辑、数据库、UI 各节）与 `knowledge/template/README.md`，写 `plan.json`：每条 {path, action, role, template, reason, from}；`$SK plan --batch <plan.json>` 校验；**把打印的计划表原样给用户看** |
-| 脚本做 | 校验（create 的文件必须不存在、modify 的必须存在且写 reason、模板引用必须真在 `knowledge/template/` 里且角色与 `role` 一致、路径不越界）；`$SK plan --approve --because "<用户原话摘要>"` 记批准 |
+| LLM 做 | 读设计文档（接口设计、核心逻辑、数据库、UI 各节）与 `knowledge/template/README.md`，将 `plan.json` 写到 `"$OUT_DIR/plan.json"`：每条 {path, action, role, template, reason, from}；执行 `$SK plan --batch "$OUT_DIR/plan.json" --repo <repo> -o "$OUT_DIR"` 校验；**把打印的计划表原样给用户看** |
+| 脚本做 | 校验（create 的文件必须不存在、modify 的必须存在且写 reason、模板引用必须真在 `knowledge/template/` 里且角色与 `role` 一致、路径不越界）；`$SK plan --approve --because "<用户原话摘要>" --repo <repo> -o "$OUT_DIR"` 记批准 |
 | 问用户 | 计划是否批准（文件清单、哪些套模板哪些手写、要改哪些既有文件） |
 | 禁止推进 | 用户没明确批准；批准后改了计划，批准自动作废，要重新批 |
 
@@ -70,7 +81,7 @@ $SK status --repo <repo>
 ## 阶段 4 — 关卡（check）
 
 ```bash
-$SK check --repo <repo>          # 默认编译超时 900 秒，大仓库可 --timeout 1800
+$SK check --repo <repo> -o "$OUT_DIR"          # 默认编译超时 900 秒，大仓库可 --timeout 1800
 ```
 
 | 关卡 | 查什么 | 谁来查 |
@@ -99,12 +110,12 @@ sk.py init --design <doc> [--compile-cmd ..] [--rules a.json] [--accept-draft --
 sk.py plan --batch <plan.json>               # 登记并校验文件计划
 sk.py plan --approve --because "<原话摘要>"   # 记录用户批准
 sk.py check [--waive shape,rules,compile,arch --because ".."] [--timeout 秒] [--classes <target/classes>] [--compile-cmd "<命令>"] [--reset-rounds]
-sk.py rules --files <a.java> <b.vue> [--profile skeleton|impl] [--rules a.json] [--classes <target/classes>]
+sk.py rules --files <a.java> <b.vue> [--modify-files <c.java>] [--profile skeleton|impl] [--rules a.json] [--compile [--compile-cmd ".."]] [--arch | --classes <target/classes>] [--skip-rules] [--json]
 # check --classes "" 清除自定义的编译产物目录；--compile-cmd 记进台账、之后的 check 沿用，传 "" 清除
 # （init 已建台账后再改编译命令走这里：init 要 --reset 才能重来，会作废已批准的计划）
 # rules 不传 --rules 时沿用 init 登记的项目覆盖
 # plan 的 --batch 与 --approve 不能同时给：先登记、给用户看过，再单独批准
-# 全局参数：--repo <path>（默认 CWD）、--log <path>；子命令前后均可传
+# 全局参数：--repo <path>（默认 CWD）、-o/--output-dir <path>（默认 <当前工作空间>/docs/agentspace/code-skeleton-generator）、--log <path>；子命令前后均可传
 ```
 
 ## 脚本退出码总表（全部子命令一致）
@@ -115,7 +126,7 @@ sk.py rules --files <a.java> <b.vue> [--profile skeleton|impl] [--rules a.json] 
 | 1 | **正常流转信号，非失败**（设计文档是 Draft / 计划待批准 / 关卡有 FAIL、SKIPPED、ERROR / 修复轮次超限） | 按 next_step 处理后重试 |
 | 2 | 执行异常（参数错 / 台账缺失或损坏 / IO 错误） | 读错误信息修正；台账问题只能用子命令修复 |
 
-所有子命令 stdout = 人类可读摘要 + **末行唯一一条** `next_step: <指令>`；详细日志写 `--log`（默认 `<repo>/.agent/code-skeleton-generator/sk.log`）。记录在案的例外：**argparse 参数错误**发生在日志重定向前——usage 打印到 stderr、stdout 为空、exit 2。
+所有子命令 stdout = 人类可读摘要 + **末行唯一一条** `next_step: <指令>`；详细日志写 `--log`（默认 `<out_dir>/sk.log`）。记录在案的例外：**argparse 参数错误**发生在日志重定向前——usage 打印到 stderr、stdout 为空、exit 2。
 
 ## Reference map
 

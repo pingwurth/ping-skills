@@ -329,7 +329,7 @@ def test_status_and_next_step_follow_card_state(dd, dd_json, cardrepo):
 def test_kb_scan_keeps_cards_and_registers_ref_docs(dd, cardrepo):
     dd("cards", "--use", "hrm-employee", "--because", "确认")
     before = cards_of(cardrepo)
-    (cardrepo / "docs").mkdir()
+    (cardrepo / "docs").mkdir(exist_ok=True)
     (cardrepo / "docs" / "prd.md").write_text("# prd", encoding="utf-8")
     code, out = dd("kb-scan", "--ref", "docs/prd.md")
     assert code == 0, out
@@ -513,7 +513,7 @@ def test_review_02_unusable_index_never_overwrites_a_record(dd, cardrepo):
 
 
 def test_review_03_kb_scan_at_intake_points_to_input_confirmation(dd, repo, booted):
-    (booted / "docs").mkdir()
+    (booted / "docs").mkdir(exist_ok=True)
     (booted / "docs" / "prd.md").write_text("# prd", encoding="utf-8")
     code, out = dd("kb-scan", "--ref", "docs/prd.md")            # 1b 登记补充文档时就在 intake（没有索引）
     assert code == 0 and "q-add" not in last_line(out) and "phase analyzing" in last_line(out)

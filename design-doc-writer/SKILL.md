@@ -7,6 +7,17 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 
 一句话：**LLM 负责调研、拷问、写文档；`scripts/dd.py` 负责问题台账、frontier 计算、文档门禁、原子落盘；用户是唯一决策者与确认者。** 流程 = 深度分析 → 需求拷问（grilling）→ 需求分析文档落盘并确认 → 设计拷问（design-grilling）→ 详细设计文档落盘并确认（`--mode single` 单文档模式合并为一次 grilling 后直达设计文档）。
 
+引擎与产物目录（设一次，全技能统一）：
+- `DD="python3 <技能目录>/scripts/dd.py"`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入）
+- `OUT_DIR="<WORKSPACE>/docs/agentspace/design-doc-writer"`（`<WORKSPACE>` = **编程 Agent 本次会话打开时的工作空间根目录**，多仓库工作空间下绝不要替换成某个子工程根目录）
+- 用法：`$DD <子命令> --repo <目标仓库> -o "$OUT_DIR"`。
+
+## 产物目录硬约束（必读）
+
+- **所有技能执行产物与交付文档**（台账 `features/<slug>.json`、`active`、`dd.log`、`batch/`、默认的需求分析文档 `design/<feature>/requirements-analysis.md`、详细设计文档 `design/<feature>/design.md` 与 `adr/NNNN-<slug>.md`）默认统一写入 `<WORKSPACE>/docs/agentspace/design-doc-writer/`（即 `"$OUT_DIR"`；用户明确要求放别的路径时，再通过 `--analysis-doc` / `--design-doc` / `--adrs-dir` 显式覆盖）。
+- **禁止**在调用脚本前 `cd` 进入目标仓库；始终用 `--repo <目标仓库>` 指定目标代码库，并在每次命令中显式传 `-o "$OUT_DIR"`（未传 `-o` 时脚本默认取 `Path.cwd()/docs/agentspace/design-doc-writer`，也支持 `DD_OUTPUT_DIR` 覆盖）。
+- 收尾或汇报前核对脚本输出的 `产物目录：` 必须等于 `<WORKSPACE>/docs/agentspace/design-doc-writer`；若不一致须用正确 `-o "$OUT_DIR"` 重跑并清理误写路径。
+
 ## 权威优先级
 
 冲突时以高者为准：**dd.py 实际行为（退出码/门禁结果） > `references/` > 本 SKILL.md > 自行判断**。脚本拒绝的推进不要绕过；发现文档与脚本行为不一致时，以脚本为准并向用户报告。
@@ -22,20 +33,20 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 | `references/mermaid-uml.md` | 画图之前：图型选型、网络调用必画规约 |
 | `references/cli.md` | 要查某个子命令的参数、或需要 `--json` 机器可读输出时 |
 
-## 产物文件（目标库下）
+## 产物文件
 
 | 路径 | 由谁产生 | 说明 |
 |---|---|---|
-| `<repo>/.agent/design-doc-writer/features/<slug>.json` | dd.py | 按特性隔离的问题台账（`active` 记录活跃特性），**禁止手编** |
-| `<repo>/.agent/design-doc-writer/dd.log` | dd.py | 详细日志，追加写 |
-| `<repo>/.agent/design-doc-writer/batch/` | LLM | `--batch` 用的 JSON 文件 |
-| `docs/design/<feature>/requirements-analysis.md` | LLM | 需求分析文档（默认路径，init 可覆盖；`--mode single` 跳过） |
-| `docs/design/<feature>/design.md` | LLM | 详细设计文档 |
-| `docs/adr/NNNN-<slug>.md` | LLM | ADR-lite（编号与路径由 dd.py 在 `q-answer --adr` 时分配） |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/features/<slug>.json` | dd.py | 按特性隔离的问题台账（`active` 记录活跃特性），**禁止手编** |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/dd.log` | dd.py | 详细日志，追加写 |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/batch/` | LLM | `--batch` 用的 JSON 文件 |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/design/<feature>/requirements-analysis.md` | LLM | 需求分析文档（默认路径，init 可覆盖；`--mode single` 跳过） |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/design/<feature>/design.md` | LLM | 详细设计文档（默认路径，init 可覆盖） |
+| `<WORKSPACE>/docs/agentspace/design-doc-writer/adr/NNNN-<slug>.md` | LLM | ADR-lite（编号与路径由 dd.py 在 `q-answer --adr` 时分配） |
 
 ## 硬约束（全程有效，逐条编号）
 
-1. **绝不修改目标库代码**。只允许写：设计/分析文档、`docs/adr/` 下 ADR 文件、`.agent/design-doc-writer/` 下台账、日志与批次文件。
+1. **绝不修改目标库代码**。只允许写：`<WORKSPACE>/docs/agentspace/design-doc-writer/` 下的台账、日志、批次文件、设计/分析文档与 ADR（或经用户通过 `--analysis-doc` / `--design-doc` / `--adrs-dir` 显式指定的文档路径）。
 2. **Draft → Confirmed 只有一个通道**：用户明确确认后执行 `dd.py confirm --doc <d> --because "<用户确认原话摘要>"`；门禁未过、frontier 未清、用户未表态，禁止推进。
    已确认文档或 `done` 终态的任何修订只能经 `dd.py reopen --reason "<原因>"`——confirm 时脚本记了正文指纹，之后正文一变 `check` 就 FAIL `confirmed-drift`，重跑 confirm 也盖不掉。
 3. **台账只经 dd.py 子命令修改**，任何情况下不得手编台账 JSON。
@@ -48,12 +59,12 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 
 ## 阶段 0 — 恢复检查（每次会话首先执行）
 
-`python3 <skill>/scripts/dd.py status --repo <repo> [--feature <slug>]`：有台账 → 按 phase 续跑（下一步见 status 的 next_step）；无台账（exit 2）→ 全新流程，从阶段 1 开始。
+`OUT_DIR="<WORKSPACE>/docs/agentspace/design-doc-writer"` 后执行 `$DD status --repo <repo> -o "$OUT_DIR" [--feature <slug>]`：有台账 → 按 phase 续跑（下一步见 status 的 next_step）；无台账（exit 2）→ 全新流程，从阶段 1 开始。
 
 ## 阶段 1 — intake（收集输入）
 
-- **LLM 做**：收集需求描述、知识库位置、目标代码库路径；用户没给又查不到的信息**问用户**（文档落盘位置、是否用轻量化单文档 `--mode single`）——尊重目标库既有文档惯例，含糊时给推荐项再问。
-- **脚本做**：`dd.py init` 建台账（参数见命令速查）。同特性已存在则进入恢复模式绝不重置；文档路径须在目标库内且为 `.md`。建完顺带报告目标库有没有知识卡索引 `knowledge/cards/index.md`（有则下一步进阶段 1.5 的 1a）。
+- **LLM 做**：收集需求描述、知识库位置、目标代码库路径；用户没给又查不到的信息**问用户**（文档落盘位置、是否用轻量化单文档 `--mode single`）——默认落在 `<WORKSPACE>/docs/agentspace/design-doc-writer/design/<feature>/`，含糊时给推荐项再问。
+- **脚本做**：`$DD init --feature <slug> --repo <repo> -o "$OUT_DIR"` 建台账（参数见命令速查）。同特性已存在则进入恢复模式绝不重置；文档路径须在产物目录或目标库内且为 `.md`。建完顺带报告目标库有没有知识卡索引 `knowledge/cards/index.md`（有则下一步进阶段 1.5 的 1a）。
 - **问用户**：需求来源与目标、期望文档位置、项目形态（web/api/backend/library）、文档模式（默认 full；小型方案可选 single）、团队规范文档位置（有则 `kb-scan --standards` 登记）。
 - **禁止推进**：需求目标仍空白时不得进入分析。
 
@@ -92,7 +103,7 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 2. 目标代码库：`<repo>`
 3. 关联知识卡片：`hrm-employee` 员工档案详情（`knowledge/cards/backend/hrm-employee.md`）——没有就写「无」
 4. 已有的参考 / 规范 / 术语文档：<用户给过的路径>——没有写「无」（分析阶段 kb-scan 还会自动探测）
-5. 文档模式与落点：`<full|single>` · `docs/design/<feature>/`
+5. 文档模式与落点：`<full|single>` · `<WORKSPACE>/docs/agentspace/design-doc-writer/design/<feature>/`
 
 ➡️ 推荐不补充就直接开始：回「开始」即可
 ```
@@ -169,7 +180,7 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 
 ## 阶段 6 — 终确认与收尾
 
-`dd.py confirm --doc design --because "<用户确认原话摘要>"` → `dd.py finish`（校验双文档 confirmed 后置 phase=done 并打印交付摘要）。最后向用户**逐文件汇报**产出路径与 Draft/Confirmed 状态；台账在 `.agent/` 下不随仓库提交。
+`$DD confirm --doc design --because "<用户确认原话摘要>" --repo <repo> -o "$OUT_DIR"` → `$DD finish --repo <repo> -o "$OUT_DIR"`（校验双文档 confirmed 后置 phase=done 并打印交付摘要）。最后向用户**逐文件汇报**产出完整路径与 Draft/Confirmed 状态，并核对产物均位于 `<WORKSPACE>/docs/agentspace/design-doc-writer/`（或用户显式指定的覆盖路径）。
 
 ## 命令与退出码（全部子命令一致）
 
@@ -179,10 +190,10 @@ description: 编写需求分析与详细设计文档。用于：根据用户需�
 | 1 | **正常流转信号，非失败**（frontier 有待办 / 知识卡候选待确认 / check 有 FAIL / confirm 被拒 / finish 未双确认） | 按 next_step 修复后重试 |
 | 2 | 执行异常（参数错 / 台账缺失或损坏 / 非法状态流转 / IO 错误） | 读错误信息修正；台账问题只能用子命令修复 |
 
-- 所有子命令 stdout = 人类可读摘要 + **末行唯一一条** `next_step: <指令>`；跑完一条，next_step 就是下一条该执行的命令。完整参数与机器可读输出见 `references/cli.md`。全局参数 `--repo`、`--feature`、`--log`、`--json` 在子命令前后均可传。
+- 所有子命令 stdout = 人类可读摘要 + **末行唯一一条** `next_step: <指令>`；跑完一条，next_step 就是下一条该执行的命令。完整参数与机器可读输出见 `references/cli.md`。全局参数 `--repo`、`-o/--output-dir`、`--feature`、`--log`、`--json` 在子命令前后均可传。
 - 记录在案的例外：**argparse 参数错误**（拼错 flag / 缺失必填参数）发生在日志重定向前——usage 打印到 **stderr**、stdout 为空、exit 2。只读 stdout 的驱动方对此应有兜底。
 
-**批次**：题干、决策、理由里含反引号、`$`、引号或换行时**一律走 `--batch`**，别放进命令行参数（shell 会展开反引号和 `$()`）。JSON 写到 `<repo>/.agent/design-doc-writer/batch/`，或 `--batch -` 读 stdin 配 `<<'EOF'` heredoc：
+**批次**：题干、决策、理由里含反引号、`$`、引号或换行时**一律走 `--batch`**，别放进命令行参数（shell 会展开反引号和 `$()`）。JSON 写到 `<WORKSPACE>/docs/agentspace/design-doc-writer/batch/`，或 `--batch -` 读 stdin 配 `<<'EOF'` heredoc：
 
 ```bash
 dd.py q-add --batch - <<'EOF'

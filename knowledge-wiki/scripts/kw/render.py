@@ -133,7 +133,7 @@ WIRED = ("AGENTS.md", "CLAUDE.md", ".gitignore", "Makefile")
 # ledger.json 与 rules-baseline.json 是机器可读的正本，叙事页用不上
 OPENWIKI_IGNORE = ("knowledge/entries/**", "knowledge/template/**", "knowledge/README.md", "knowledge/wiki.json",
                    "knowledge/cards.json", "knowledge/cards/evidence.json", "knowledge/cards/缺卡清单.md",
-                   "knowledge/ledger.json", "knowledge/rules-baseline.json")
+                   "knowledge/ledger.json", "knowledge/rules-baseline.json", "knowledge/infra.json")
 
 
 def kw_owned(path, heads):

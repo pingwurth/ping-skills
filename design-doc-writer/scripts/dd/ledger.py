@@ -12,7 +12,8 @@ from pathlib import Path
 
 SKILL_NAME = "design-doc-writer"
 LEDGER_VERSION = 1
-ARTIFACT_DIR = ".agent/design-doc-writer"
+DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / SKILL_NAME
+ARTIFACT_DIR = "docs/agentspace/design-doc-writer"
 LEDGER_NAME = "ledger.json"  # 旧单台账兼容路径
 FEATURES_DIR = "features"    # 多特性台账目录：<ARTIFACT_DIR>/features/<slug>.json
 ACTIVE_NAME = "active"       # 当前活跃特性指针
@@ -79,7 +80,7 @@ KB_SOURCES = [
 # 开发规范语素，刻意不命中）
 STANDARDS_NAME_RE = re.compile(r"规范|标准|规约|开发手册|convention|standard|style[-_]?guide", re.I)
 STANDARDS_EXACT_NAMES = {"contributing.md"}
-STANDARDS_SKIP_SUBDIRS = {"design", "adr", "adrs"}
+STANDARDS_SKIP_SUBDIRS = {"design", "adr", "adrs", "agentspace"}
 # 领域术语表探测（只读基线，不修改目标库根目录 CONTEXT.md；不参与 primary 评选）
 CONTEXT_FILENAMES = ("CONTEXT.md", "CONTEXT-MAP.md")
 CONTEXT_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+\.md)\)")
@@ -107,8 +108,32 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+_ACTIVE_OUT_DIR: Path | None = None
+
+
+def resolve_output_dir(output_dir: str | Path | None = None) -> Path:
+    """解析执行产物目录：-o/--output-dir > DD_OUTPUT_DIR > <当前工作空间>/docs/agentspace/design-doc-writer。"""
+    if output_dir:
+        return Path(output_dir).resolve()
+    env_dir = os.environ.get("DD_OUTPUT_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return Path.cwd().resolve() / DEFAULT_OUTPUT_REL
+
+
 def artifact_dir(repo: Path) -> Path:
-    return repo / ARTIFACT_DIR
+    if _ACTIVE_OUT_DIR is not None:
+        return _ACTIVE_OUT_DIR
+    return repo / DEFAULT_OUTPUT_REL
+
+
+def format_artifact_path(path: Path, repo: Path) -> str:
+    """若路径位于 repo 内返回 POSIX 相对路径，否则返回绝对路径（供跨仓库工作空间使用）。"""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(resolved)
 
 
 def legacy_ledger_path(repo: Path) -> Path:

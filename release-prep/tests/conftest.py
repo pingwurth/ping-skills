@@ -30,6 +30,7 @@ class GitRepoHelper:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.out_dir = path / "docs" / "agentspace" / "release-prep"
 
     def write(self, rel: str, content: str) -> Path:
         p = self.path / rel
@@ -56,7 +57,8 @@ class GitRepoHelper:
 
 
 @pytest.fixture
-def make_repo(tmp_path: Path) -> Callable[..., GitRepoHelper]:
+def make_repo(tmp_path: Path, monkeypatch) -> Callable[..., GitRepoHelper]:
+    monkeypatch.delenv("RP_OUTPUT_DIR", raising=False)
     counter = {"n": 0}
 
     def _factory(default_branch: str = "main", initial_files: dict[str, str] | None = None) -> GitRepoHelper:
@@ -71,6 +73,7 @@ def make_repo(tmp_path: Path) -> Callable[..., GitRepoHelper]:
         for rel, body in files.items():
             helper.write(rel, body)
         helper.commit("init")
+        monkeypatch.chdir(repo_dir)
         return helper
 
     return _factory

@@ -16,7 +16,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,20 +28,27 @@ from slr.report import write_html_report  # noqa: E402
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ENV_FAILURE_MARKERS = frozenset({"<env>", "<checkstyle>"})
+DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / "sensitive-log-review"
 
 
-def resolve_output_dir(output_dir: str | None, run_id: str | None = None) -> Path:
+def resolve_output_dir(
+    output_dir: str | None,
+    run_id: str | None = None,
+    *,
+    create: bool = True,
+) -> Path:
     if output_dir:
         base = Path(output_dir).resolve()
     elif os.environ.get("SLR_OUTPUT_DIR"):
         base = Path(os.environ["SLR_OUTPUT_DIR"]).resolve()
     else:
-        base = Path(tempfile.gettempdir()) / "sensitive-log-review"
+        base = Path.cwd().resolve() / DEFAULT_OUTPUT_REL
     if run_id:
         if not _SAFE_RUN_ID_RE.match(run_id) or ".." in run_id:
             raise ValueError(f"非法 run_id: {run_id!r}")
         base = base / run_id
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base
 
 
@@ -59,7 +65,7 @@ def _parse_fail_on(raw: str) -> list[str]:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     try:
-        out_dir = resolve_output_dir(args.output_dir, args.run_id)
+        out_dir = resolve_output_dir(args.output_dir, args.run_id, create=False)
         fail_on = _parse_fail_on(args.fail_on)
         report = run_scan(
             Path(args.repo),
@@ -70,6 +76,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             include_tests=args.include_tests,
             config_path=Path(args.config) if args.config else None,
         )
+        out_dir.mkdir(parents=True, exist_ok=True)
         findings_path = out_dir / "findings.json"
         html_path = out_dir / "report.html"
         report.save(findings_path)
@@ -98,7 +105,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _cmd_review_export(args: argparse.Namespace) -> int:
     try:
-        out_dir = resolve_output_dir(args.output_dir, args.run_id)
+        out_dir = resolve_output_dir(args.output_dir, args.run_id, create=False)
         findings_path = out_dir / "findings.json"
         if not findings_path.is_file():
             print(f"错误: 找不到 {findings_path}，请先运行 scan", file=sys.stderr)
@@ -121,7 +128,7 @@ def _cmd_review_export(args: argparse.Namespace) -> int:
 
 def _cmd_merge_llm(args: argparse.Namespace) -> int:
     try:
-        out_dir = resolve_output_dir(args.output_dir, args.run_id)
+        out_dir = resolve_output_dir(args.output_dir, args.run_id, create=False)
         findings_path = out_dir / "findings.json"
         if not findings_path.is_file():
             print(f"错误: 找不到 {findings_path}，请先运行 scan", file=sys.stderr)
@@ -145,7 +152,7 @@ def _cmd_merge_llm(args: argparse.Namespace) -> int:
 
 def _cmd_render(args: argparse.Namespace) -> int:
     try:
-        out_dir = resolve_output_dir(args.output_dir, args.run_id)
+        out_dir = resolve_output_dir(args.output_dir, args.run_id, create=False)
         findings_path = out_dir / "findings.json"
         report = ReportData.load(findings_path)
         html_path = out_dir / "report.html"
@@ -167,7 +174,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("-r", "--repo", default=".", help="Git 仓库路径（默认当前目录）")
     p_scan.add_argument("-b", "--branch", default=None, help="对比基准分支（默认自动探测 origin/HEAD、main、master）")
     p_scan.add_argument("--full-scan", action="store_true", help="全量扫描所有 Java 文件")
-    p_scan.add_argument("-o", "--output-dir", default=None, help="产物输出目录")
+    p_scan.add_argument(
+        "-o", "--output-dir", default=None,
+        help="产物输出目录（默认 <当前工作空间>/docs/agentspace/sensitive-log-review）",
+    )
     p_scan.add_argument("--run-id", default=None, help="CI 并行运行隔离子目录")
     p_scan.add_argument("--fail-on", default="P0,P1", help="触发门禁拦截的严重级别（P0/P1/P2，逗号分隔；空串关闭）")
     p_scan.add_argument("--strict", action="store_true", help="存在任意文件解析失败时以退出码 2 结束")

@@ -26,7 +26,7 @@ def test_plan_reports_every_problem_at_once(sk, repo):
         entry("c.java", role=""),                               # 缺 role
         "not an object",
     ])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 2
     for want in ("已经存在", "modify 的文件不存在", "必须写 reason", "action 只能是", "路径重复",
                  "越出仓库", "缺 role", "不是对象"):
@@ -37,9 +37,9 @@ def test_plan_reports_every_problem_at_once(sk, repo):
 def test_plan_batch_must_be_non_empty(sk, repo):
     _init(sk, repo)
     plan_file(repo, [])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 2 and "至少一条" in out
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/nope.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/nope.json", cwd=repo)
     assert code == 2 and "读不了" in out
 
 
@@ -54,7 +54,7 @@ def test_template_resolution(sk, repo):
         entry("src/main/java/x/RootController.java", role="controller", template=".::controller"),
         entry("src/main/java/x/B.java", role="bo"),
     ])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 0, out
     a, root, b = state(repo)["files"]
     assert a["tmpl"].endswith("knowledge/template/roles/mod-a/service.java.tmpl") and a["from"] == "接口设计"
@@ -63,7 +63,7 @@ def test_template_resolution(sk, repo):
     assert "手写" in out and "手写（没套模板）的角色：bo" in out
     # 找不到的角色：报错里列出该模块有的角色，并提示 null 手写
     plan_file(repo, [entry("src/main/java/x/C.java", role="service", template="mod-a::nope")])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 2 and "找不到模板 mod-a::nope" in out and "mapper、service" in out and "template 写 null" in out
 
 
@@ -73,7 +73,7 @@ def test_manual_template_in_the_first_level_wins(sk, repo):
     write(repo, "knowledge/template/roles/mod-a/service.java.tmpl", "// auto")
     write(repo, "knowledge/template/service.ts.tmpl", "// manual，别的扩展名")
     write(repo, "knowledge/template/sub/service.java.tmpl", "// manual，子目录里的")
-    plan, a = ".agent/code-skeleton-generator/plan.json", "src/main/java/x/A.java"
+    plan, a = "docs/agentspace/code-skeleton-generator/plan.json", "src/main/java/x/A.java"
 
     def run(ref):
         plan_file(repo, [entry(a, role="service", template=ref)])
@@ -96,18 +96,18 @@ def test_role_must_match_the_template_role(sk, repo):
     _init(sk, repo)
     write(repo, "knowledge/template/roles/mod-a/service.java.tmpl", "// t")
     plan_file(repo, [entry("src/main/java/x/AController.java", role="controller", template="mod-a::service")])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 2 and "role 与模板角色对不上" in out and "'controller'" in out and "'service'" in out
     assert state(repo)["files"] == []                    # 对不上的不进台账
     plan_file(repo, [entry("src/main/java/x/AService.java", role="service", template="mod-a::service")])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 0, out
 
 
 def test_template_ref_without_knowledge_dir_is_an_error(sk, repo):
     _init(sk, repo)                                               # 没有 knowledge/template/
     plan_file(repo, [entry("a.java", template="m::service")])
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 2 and "没有 knowledge/template/" in out
 
 
@@ -118,7 +118,7 @@ def test_approve_is_required_and_replanning_revokes_it(sk, repo):
     assert code == 1 and "计划还没批准" in out
     code, out = sk("plan", "--approve", "--because", "x", cwd=repo)
     assert code == 1 and "计划还没登记" in out
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 0 and state(repo)["phase"] == "planned" and "把计划表原样给用户看" in out
     code, out = sk("check", cwd=repo)
     assert code == 1 and "计划还没批准" in out                     # 登记了但没批准，照样不许 check
@@ -130,6 +130,6 @@ def test_approve_is_required_and_replanning_revokes_it(sk, repo):
     assert st["phase"] == "approved" and st["approved"]["because"] == "测试：计划没问题"
     code, out = sk("plan", "--approve", "--because", "再来", cwd=repo)
     assert code == 1 and "已批准" in out
-    code, out = sk("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 0 and "之前的批准作废" in out
     assert state(repo)["phase"] == "planned" and state(repo)["approved"] is None

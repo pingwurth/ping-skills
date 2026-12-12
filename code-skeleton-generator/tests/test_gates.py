@@ -428,7 +428,7 @@ def test_check_stops_at_first_failure_and_waiver_finishes(sk, repo, tmp_path):
     assert len(re.findall(r"(?m)^\S+\s+WAIVED", out)) == 3 and "交付摘要" in out and "TODO 2 条" in out
     st = state(repo)
     assert st["phase"] == "done" and set(st["waived"]) == {"rules", "compile", "arch"}
-    todos = (repo / ".agent/code-skeleton-generator/todos.md").read_text(encoding="utf-8")
+    todos = (skm.work_dir(repo) / "todos.md").read_text(encoding="utf-8")
     assert "ExportServiceImpl.java:14` TODO 校验订单存在" in todos and "ExportController.java:20` TODO" in todos
 
 

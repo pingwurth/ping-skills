@@ -24,7 +24,7 @@
 {
   "steps_taken": 5,
   "duration_ms": 4200,
-  "screenshot": ".agent/smoke-tester/runs/<run_id>/screenshots/TC-001.png",
+  "screenshot": "<WORKSPACE>/docs/agentspace/smoke-tester/runs/<run_id>/screenshots/TC-001.png",
   "console_errors": [],
   "page_errors": [],
   "network_requests": [

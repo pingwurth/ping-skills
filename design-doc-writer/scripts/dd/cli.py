@@ -15,10 +15,10 @@ from pathlib import Path
 
 from .cards import cmd_cards
 from .confirm import cmd_check, cmd_confirm, cmd_finish, cmd_reopen
-from . import gates, questions
+from . import gates, ledger as ledger_mod, questions
 from .ledger import (
     DDError, EXIT_ERR, MODES, SHAPE_PRESETS, SKILL_NAME, STAGES, _arg_feature,
-    default_log_path, ledger_path, load_ledger, question_stats
+    default_log_path, ledger_path, load_ledger, question_stats, resolve_output_dir
 )
 from .lifecycle import cmd_init, cmd_kb_scan, cmd_manifest, cmd_phase, cmd_status
 from .questions import cmd_frontier, cmd_q_add, cmd_q_answer
@@ -31,14 +31,18 @@ LOG = logging.getLogger(SKILL_NAME)
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--repo", default=argparse.SUPPRESS, help="目标库根目录（默认 CWD）")
-    common.add_argument("--log", default=argparse.SUPPRESS, help="日志文件（默认 <repo>/.agent/design-doc-writer/dd.log）")
+    common.add_argument("-o", "--output-dir", default=argparse.SUPPRESS,
+                        help="执行产物目录（默认 <当前工作空间>/docs/agentspace/design-doc-writer）")
+    common.add_argument("--log", default=argparse.SUPPRESS, help="日志文件（默认 <out_dir>/dd.log）")
     common.add_argument("--feature", default=argparse.SUPPRESS, help="特性 slug（多特性隔离，默认当前活跃特性）")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="stdout 输出一个 JSON 对象（exit / next_step / human + 台账快照）")
 
     p = argparse.ArgumentParser(prog="dd.py", description="design-doc-writer 台账/门禁 CLI（退出码：0 完成/1 流转信号/2 异常）")
     p.add_argument("--repo", default=".", help="目标库根目录（默认 CWD；子命令前后均可传）")
-    p.add_argument("--log", default=None, help="日志文件（默认 <repo>/.agent/design-doc-writer/dd.log）")
+    p.add_argument("-o", "--output-dir", default=None,
+                   help="执行产物目录（默认 <当前工作空间>/docs/agentspace/design-doc-writer；子命令前后均可传）")
+    p.add_argument("--log", default=None, help="日志文件（默认 <out_dir>/dd.log）")
     p.add_argument("--feature", default=None, help="特性 slug（多特性隔离，默认当前活跃特性；子命令前后均可传）")
     p.add_argument("--json", action="store_true",
                    help="stdout 输出一个 JSON 对象：exit、next_step、human（人类可读原文）与台账快照（phase、docs、frontier、items）")
@@ -49,9 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="项目形态，预置章节清单（默认 api）")
     s.add_argument("--mode", choices=list(MODES), default="full",
                    help="文档模式：full=需求分析+详细设计（默认），single=轻量单文档（仅详细设计）")
-    s.add_argument("--analysis-doc", default=None, help="分析文档路径（默认 <docs>/design/<feature>/requirements-analysis.md）")
-    s.add_argument("--design-doc", default=None, help="设计文档路径（默认 <docs>/design/<feature>/design.md）")
-    s.add_argument("--adrs-dir", default=None, help="ADR 目录（默认 <docs>/adr）")
+    s.add_argument("--analysis-doc", default=None, help="分析文档路径（默认 <out_dir>/design/<feature>/requirements-analysis.md）")
+    s.add_argument("--design-doc", default=None, help="设计文档路径（默认 <out_dir>/design/<feature>/design.md）")
+    s.add_argument("--adrs-dir", default=None, help="ADR 目录（默认 <out_dir>/adr）")
     s.set_defaults(func=cmd_init)
 
     s = sub.add_parser("kb-scan", parents=[common], help="探测目标库知识库、规范文档与领域术语表，登记补充参考文档")
@@ -171,54 +175,60 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(getattr(args, "repo", ".")).resolve()
-    log = Path(getattr(args, "log", None) or default_log_path(repo))
-    feat = _arg_feature(args)
-    as_json = bool(getattr(args, "json", False))
-    questions.LAST_FRONTIER = {}   # 同进程多次调用 main（测试）时不带上一次的快照
-    gates.LAST_ITEMS = []
-    # 阶段 0 只读探测：无台账的 status 不创建 .agent/ 目录树（--log 显式指定除外）
+    out_dir = resolve_output_dir(getattr(args, "output_dir", None))
+    prev_out_dir = ledger_mod._ACTIVE_OUT_DIR
+    ledger_mod._ACTIVE_OUT_DIR = out_dir
     try:
-        probe_has_ledger = ledger_path(repo, feat).is_file()
-    except DDError:
-        probe_has_ledger = False
-    probe_only = (args.cmd == "status" and getattr(args, "log", None) is None
-                  and not probe_has_ledger)
+        log = Path(getattr(args, "log", None) or default_log_path(repo))
+        feat = _arg_feature(args)
+        as_json = bool(getattr(args, "json", False))
+        questions.LAST_FRONTIER = {}   # 同进程多次调用 main（测试）时不带上一次的快照
+        gates.LAST_ITEMS = []
+        # 阶段 0 只读探测：无台账的 status 不创建产物目录树（--log 显式指定除外）
+        try:
+            probe_has_ledger = ledger_path(repo, feat).is_file()
+        except DDError:
+            probe_has_ledger = False
+        probe_only = (args.cmd == "status" and getattr(args, "log", None) is None
+                      and not probe_has_ledger)
 
-    human = io.StringIO()
-    # --json 时人类可读文本进 human 字段，否则照常打到 stdout
-    out = human if as_json else sys.stdout
-    try:
-        setup_logging(SKILL_NAME, log, create_dirs=not probe_only)
-    except OSError as e:
-        code, nxt = EXIT_ERR, "检查 --log 路径与权限后重试"
-        with contextlib.redirect_stdout(out):
-            print(f"错误: 日志初始化失败：{e}")
-    else:
-        with contextlib.redirect_stdout(out):
-            try:
-                LOG.info(f"[cmd] dd.py {' '.join(argv)}  repo={repo}")
-                code, nxt = args.func(args, repo)
-            except DDError as e:
-                print(f"错误: {e.msg}")
-                nxt = e.next_ or "按 SKILL.md 工作流修正后重试"
-                code = EXIT_ERR
-            except OSError as e:
-                print(f"错误: IO 失败：{e}")
-                nxt = "检查路径/权限/磁盘后重试"
-                code = EXIT_ERR
-            except Exception as e:  # noqa: BLE001 - 顶层兜底
-                LOG.exception("未预期异常")
-                print(f"错误: 未预期异常：{e}（详见日志 {log}）")
-                nxt = "查看日志定位；这是 bug 请回报"
-                code = EXIT_ERR
-    # 日志里留一份结构化的收尾（评估脚本与排障用）：退出码、这次门禁的 FAIL / WARN 码、下一步
-    LOG.info("[exit] %s fail=%s warn=%s next=%s", code,
-             [i.code for i in gates.LAST_ITEMS if i.level == "FAIL"],
-             [i.code for i in gates.LAST_ITEMS if i.level == "WARN"], nxt[:120])
-    if not as_json:
-        next_step(nxt)   # 日志初始化失败的分支也要收尾这一行（协议：末行唯一 next_step）
-    if as_json:
-        envelope = {"cmd": args.cmd, "exit": code, "next_step": nxt, "human": human.getvalue().strip()}
-        envelope.update(_snapshot(repo, feat))
-        print(json.dumps(envelope, ensure_ascii=False, indent=2))
-    return code
+        human = io.StringIO()
+        # --json 时人类可读文本进 human 字段，否则照常打到 stdout
+        out = human if as_json else sys.stdout
+        try:
+            setup_logging(SKILL_NAME, log, create_dirs=not probe_only)
+        except OSError as e:
+            code, nxt = EXIT_ERR, "检查 --log 路径与权限后重试"
+            with contextlib.redirect_stdout(out):
+                print(f"错误: 日志初始化失败：{e}")
+        else:
+            with contextlib.redirect_stdout(out):
+                try:
+                    LOG.info(f"[cmd] dd.py {' '.join(argv)}  repo={repo}  out_dir={out_dir}")
+                    code, nxt = args.func(args, repo)
+                except DDError as e:
+                    print(f"错误: {e.msg}")
+                    nxt = e.next_ or "按 SKILL.md 工作流修正后重试"
+                    code = EXIT_ERR
+                except OSError as e:
+                    print(f"错误: IO 失败：{e}")
+                    nxt = "检查路径/权限/磁盘后重试"
+                    code = EXIT_ERR
+                except Exception as e:  # noqa: BLE001 - 顶层兜底
+                    LOG.exception("未预期异常")
+                    print(f"错误: 未预期异常：{e}（详见日志 {log}）")
+                    nxt = "查看日志定位；这是 bug 请回报"
+                    code = EXIT_ERR
+        # 日志里留一份结构化的收尾（评估脚本与排障用）：退出码、这次门禁的 FAIL / WARN 码、下一步
+        LOG.info("[exit] %s fail=%s warn=%s next=%s", code,
+                 [i.code for i in gates.LAST_ITEMS if i.level == "FAIL"],
+                 [i.code for i in gates.LAST_ITEMS if i.level == "WARN"], nxt[:120])
+        if not as_json:
+            next_step(nxt)   # 日志初始化失败的分支也要收尾这一行（协议：末行唯一 next_step）
+        if as_json:
+            envelope = {"cmd": args.cmd, "exit": code, "next_step": nxt, "out_dir": str(out_dir), "human": human.getvalue().strip()}
+            envelope.update(_snapshot(repo, feat))
+            print(json.dumps(envelope, ensure_ascii=False, indent=2))
+        return code
+    finally:
+        ledger_mod._ACTIVE_OUT_DIR = prev_out_dir

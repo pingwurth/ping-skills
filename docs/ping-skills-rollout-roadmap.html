@@ -1881,24 +1881,24 @@
     {
       id: "M1",
       shortTitle: "详细逻辑实现",
-      title: "详细逻辑实现（编码闭环）",
-      kind: "复用 sk.py 门禁底座",
+      title: "详细逻辑实现（code-implementer）",
+      kind: "独立技能 + 零复制桥接 sk.py",
       start: 0, end: 6, days: 7,
       dates: "12/14 – 12/22",
-      barNote: "打通 骨架 → 实现 → 单测 断桥",
+      barNote: "详设/需规双轮复核 + 5 关纠偏",
       color: "var(--p0)",
-      summary: "对应 TODO.md 第 22 行：承接 code-skeleton-generator 产出的 // TODO 骨架，强制查存量复用并经多轮自动检查纠正落成完整业务代码。",
+      summary: "对应 TODO.md 第 22 行（本体与首版测试已建成）：承接详设/需规与骨架 todos.md，先查复用并按批切片编写，再由独立子代理完成详设一致性与需规全覆盖两轮复核（含硬探针与盘面 quote 验真），最后过 5 道规范/架构门禁多轮纠偏与精修后增量复核。",
       actions: [
-        { week: "Day 1–2 · 12/14–15", title: "复用清单底座 + 实现协议定稿", text: "在 knowledge-wiki 补齐轻量基础设施/公共工具清单提取（小方法、工具类、业务无关逻辑优先查复用）；复用 sk.py 既有 Checkstyle/ESLint/编译/ArchUnit 四道门禁，不重复造构建底座。" },
-        { week: "Day 3–5 · 12/16–18", title: "多轮检查与自动纠正引擎 + pytest", text: "落地“逐个 // TODO 实现 → 关键逻辑补注释 → rules --profile impl + 编译 + ArchUnit + 关联单测 → 带轮次预算自动纠正”闭环，拦截未清 TODO 与骨架契约漂移。" },
-        { week: "Day 6–7 · 12/21–22", title: "样板仓实跑 + max 审查回修", text: "在样板仓（如 yudao-cloud）跑通 design-doc-writer → code-skeleton-generator → 详细实现 → batch-unit-test-generator 链路，并过 1–2 轮 /code-review max 回修。" }
+        { week: "Day 1–2 · 12/14–15", title: "复用底座 kw.py infra + sk.py --json 桥接（已完成）", text: "已在 knowledge-wiki 落盘 kw.py infra（零索引扫公共工具/已引入库 + infra-notes.md 生效区合并，1177 自检绿），并在 sk.py rules 增量开放 --json/--compile/--arch/--skip-rules 零复制桥接。" },
+        { week: "Day 3–5 · 12/16–18", title: "code-implementer 引擎、双轮独立复核与 pytest（已完成）", text: "已建成 scripts/im.py + agents/impl-reviewer.md：义务账本 D/R 拆解、硬探针、4 重盘面 quote 验真、DOC_CONFLICT 仲裁、R2→R1 脏项回检、5 关防作弊与熔断、精修后 delta 复核及 11 项 pytest 回归。" },
+        { week: "Day 6–7 · 12/21–22", title: "样板仓实跑 + max 审查回修（待执行）", text: "在样板仓（如 yudao-cloud）跑通 design-doc-writer → code-skeleton-generator → code-implementer → batch-unit-test-generator 链路，并过 1–2 轮 /code-review max 回修。" }
       ],
       gates: [
-        { id: "b1-1", text: "knowledge-wiki 基础设施/公共工具清单可确定性产出并被实现阶段消费" },
-        { id: "b1-2", text: "样板仓真实需求零残留 // TODO，sk.py rules --profile impl、编译与 ArchUnit 全过" },
-        { id: "b1-3", text: "pytest 全绿且完成至少 1 轮 /code-review max 回修" }
+        { id: "b1-1", text: "knowledge-wiki kw.py infra 可确定性产出基础设施清单并被 code-implementer 消费（已实现）" },
+        { id: "b1-2", text: "样板仓真实需求跑通详设/需规两轮独立复核 + 5 道规范/架构门禁 + 精修增量复核" },
+        { id: "b1-3", text: "code-implementer pytest 全绿且完成至少 1 轮 /code-review max 回修" }
       ],
-      deliverable: "code-skeleton-generator impl 阶段扩展（或复用 sk.py 底座的轻协议技能）+ knowledge-wiki 复用清单"
+      deliverable: "code-implementer/（scripts/im.py + agents/impl-reviewer.md）+ knowledge-wiki kw.py infra + sk.py rules --json 桥接"
     },
     {
       id: "M2",

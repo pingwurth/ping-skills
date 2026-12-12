@@ -218,7 +218,7 @@ erDiagram
 | — | 导出任务表独立建表 | Q002 |
 ````
 
-## ADR 模板（docs/adr/NNNN-slug.md，路径由 dd.py q-answer --adr 分配）
+## ADR 模板（<out_dir>/adr/NNNN-slug.md，路径由 dd.py q-answer --adr 分配）
 
 ````markdown
 # <短标题>

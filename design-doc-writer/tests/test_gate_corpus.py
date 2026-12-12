@@ -24,7 +24,7 @@ def _materialize(tmp_path: Path, case: Path) -> tuple[Path, dict, str]:
     设计文档状态行改回 Draft。"""
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
-    (repo / ".gitignore").write_text(".agent\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("docs/agentspace/\n", encoding="utf-8")
     led = json.loads((case / "ledger.json").read_text(encoding="utf-8"))
     keep_confirmed = set()      # full 模式：需求分析保持已确认，设计文档回到待确认
     for key, d in led["docs"].items():
@@ -34,7 +34,7 @@ def _materialize(tmp_path: Path, case: Path) -> tuple[Path, dict, str]:
         d.update(status="draft", sha256=None, confirmed_at=None, because=None)
     led["phase"] = "design-doc"
     slug = led["project"]["feature"]
-    art = repo / ".agent" / "design-doc-writer"
+    art = repo / "docs" / "agentspace" / "design-doc-writer"
     (art / "features").mkdir(parents=True)
     (art / "active").write_text(slug + "\n", encoding="utf-8")
     # 台账登记的每份文档，语料目录里有就落到位（状态行改回 Draft）；ADR 原样放进台账登记的目录

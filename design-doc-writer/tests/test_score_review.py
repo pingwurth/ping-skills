@@ -172,9 +172,11 @@ def test_init_rejects_paths_outside_repo_or_non_markdown(dd, repo, tmp_path):
     code, out = dd("init", "--feature", "f", "--design-doc", str(repo / "docs" / "design.md"))
     assert code == 0, out
     # 目标库把 docs 做成指向库外的符号链接：是仓库自己的布局，默认路径照常放行（不过度拦截）
+    sym_repo = repo.parent / "dd-symlink-repo"
+    sym_repo.mkdir(exist_ok=True)
     (repo.parent / "dd-shared-docs").mkdir(exist_ok=True)
-    (repo / "docs").symlink_to(repo.parent / "dd-shared-docs", target_is_directory=True)
-    code, out = dd("init", "--feature", "h")
+    (sym_repo / "docs").symlink_to(repo.parent / "dd-shared-docs", target_is_directory=True)
+    code, out = dd("init", "--feature", "h", "--repo", str(sym_repo), cwd=sym_repo)
     assert code == 0, out
 
 
@@ -183,13 +185,13 @@ def test_init_rejects_paths_outside_repo_or_non_markdown(dd, repo, tmp_path):
 def test_reanswer_with_adr_keeps_number_and_renames_file(dd, grilling):
     _answer_all(dd)
     assert dd("q-answer", "Q001", "--answer", "异步", "--adr", "--adr-slug", "async-export")[0] == 0
-    adr_dir = grilling / "docs" / "adr"
+    adr_dir = grilling / "docs" / "agentspace" / "design-doc-writer" / "adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     (adr_dir / "0001-async-export.md").write_text("# 旧决策\n", encoding="utf-8")
     # 决策反转重答换 slug：沿用 0001（决策表里的 ADR-0001 引用不失效），旧文件同步改名
     code, out = dd("q-answer", "Q001", "--answer", "同步", "--adr", "--adr-slug", "sync-export")
-    assert code == 0 and "docs/adr/0001-sync-export.md" in out
-    assert read_ledger(grilling)["questions"][0]["adr"]["path"] == "docs/adr/0001-sync-export.md"
+    assert code == 0 and "docs/agentspace/design-doc-writer/adr/0001-sync-export.md" in out
+    assert read_ledger(grilling)["questions"][0]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0001-sync-export.md"
     assert (adr_dir / "0001-sync-export.md").read_text(encoding="utf-8") == "# 旧决策\n"
     assert not (adr_dir / "0001-async-export.md").exists()
     # 同 slug 重答：路径不变，不动文件
@@ -198,12 +200,12 @@ def test_reanswer_with_adr_keeps_number_and_renames_file(dd, grilling):
     assert (adr_dir / "0001-sync-export.md").read_text(encoding="utf-8") == "# 新决策\n"
     # 别的问题再分配 ADR 不会撞 0001
     assert dd("q-answer", "Q002", "--answer", "b", "--adr", "--adr-slug", "other")[0] == 0
-    assert read_ledger(grilling)["questions"][1]["adr"]["path"] == "docs/adr/0002-other.md"
+    assert read_ledger(grilling)["questions"][1]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0002-other.md"
 
 
 def test_batch_reanswer_renames_only_after_ledger_save(dd, grilling, tmp_path):
     assert dd("q-answer", "Q001", "--answer", "异步", "--adr", "--adr-slug", "async")[0] == 0
-    adr_dir = grilling / "docs" / "adr"
+    adr_dir = grilling / "docs" / "agentspace" / "design-doc-writer" / "adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     (adr_dir / "0001-async.md").write_text("# 旧\n", encoding="utf-8")
     # 批量中途失败：台账不落盘，文件也不改名（不留半截）
@@ -222,7 +224,7 @@ def test_batch_reanswer_renames_only_after_ledger_save(dd, grilling, tmp_path):
 
 
 def test_clearing_adr_assignment_names_the_orphan_file(dd, grilling):
-    adr_dir = grilling / "docs" / "adr"
+    adr_dir = grilling / "docs" / "agentspace" / "design-doc-writer" / "adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     # --no-adr
     assert dd("q-answer", "Q001", "--answer", "A", "--adr", "--adr-slug", "x")[0] == 0
@@ -252,7 +254,7 @@ def test_log_appends_across_invocations(dd, booted):
     dd("status")
     dd("frontier")
     dd("status")
-    log = (booted / ".agent" / "design-doc-writer" / "dd.log").read_text(encoding="utf-8")
+    log = (booted / "docs" / "agentspace" / "design-doc-writer" / "dd.log").read_text(encoding="utf-8")
     assert log.count("[cmd] dd.py") >= 3  # boot 的 init 也记着；旧引擎只剩最后一条
     assert "[cmd] dd.py frontier" in log
 

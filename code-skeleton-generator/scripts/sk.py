@@ -13,8 +13,8 @@
   1 = 正常流转信号（设计文档未确认 / 计划待批准 / 关卡有 FAIL、SKIPPED、ERROR）
   2 = 执行异常（参数错 / 台账缺失或损坏 / IO 错误）
 
-纯 stdlib。台账在 <repo>/.agent/code-skeleton-generator/：state.json（脚本专属，LLM 不得手编）、
-plan.json（LLM 写的批次文件）、sk.log、gen/（渲染出来的规则配置与日志）。
+纯 stdlib。台账与产物默认在 <WORKSPACE>/docs/agentspace/code-skeleton-generator/：
+state.json（脚本专属，LLM 不得手编）、plan.json（LLM 写的批次文件）、sk.log、todos.md、gen/（渲染出来的规则配置与日志）。
 """
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ from utils import next_step, setup_logging  # noqa: E402
 SKILL_NAME = "code-skeleton-generator"
 STATE_VERSION = 1
 SKILL_HOME = Path(__file__).resolve().parent.parent
+DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / SKILL_NAME
 RULES_FILE = SKILL_HOME / "rules" / "rules.json"
 ARCH_TEMPLATE = SKILL_HOME / "rules" / "java" / "ArchGate.java.tpl"
 LOCAL_RULES = SKILL_HOME / "rules" / "ts" / "local-rules.mjs"
@@ -92,7 +93,7 @@ _TS_ERR_RE = re.compile(r"^(.+?)\((\d+),(\d+)\):\s*error\s+(TS\d+)\s*:\s*(.*)", 
 # pretty 形态（tsconfig 设 pretty、或自定义编译命令的输出）的文件名可能带缩进（包在别的工具输出里）
 _TS_PRETTY_RE = re.compile(r"(?m)^\s*(.+?):(\d+):(\d+)\s*-\s*error\s+(TS\d+):\s*(.*)$")
 _GUTTER_RE = re.compile(r"\d+\s")      # pretty 输出代码框里的行：行号栏 + 空格 + 源码（里面可能引了错误形的字符串）
-_ODD_BREAK_RE = re.compile(r"[  ]|\r(?!\n)")     # ESLint 与 Checkstyle 当换行、git 不当的字符：U+2028 / U+2029、孤 \r。
+_ODD_BREAK_RE = re.compile("[  ]|\\r(?!\\n)")     # ESLint 与 Checkstyle 当换行、git 不当的字符：U+2028 / U+2029、孤 \r。
                                                # 实测（Checkstyle 13.7、ESLint 10）：\f、\v、x85、CRLF 两边行号一致，不在其内
 _ENV_RE = re.compile(
     r"Could not (?:not )?resolve|Non-resolvable|offline mode|PKIX|Unknown host|"
@@ -149,9 +150,23 @@ class Job:
 
 # ==================== 路径与台账 ====================
 
+_ACTIVE_OUT_DIR: Path | None = None
+
+
+def resolve_output_dir(output_dir: str | Path | None = None) -> Path:
+    """解析执行产物目录：-o/--output-dir > SK_OUTPUT_DIR > <当前工作空间>/docs/agentspace/code-skeleton-generator。"""
+    if output_dir:
+        return Path(output_dir).resolve()
+    env_dir = os.environ.get("SK_OUTPUT_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return Path.cwd().resolve() / DEFAULT_OUTPUT_REL
+
 
 def work_dir(repo: Path) -> Path:
-    return repo / ".agent" / SKILL_NAME
+    if _ACTIVE_OUT_DIR is not None:
+        return _ACTIVE_OUT_DIR
+    return repo / DEFAULT_OUTPUT_REL
 
 
 def state_path(repo: Path) -> Path:
@@ -775,7 +790,7 @@ def template_dir(repo: Path) -> Path | None:
 def host_lint_configs(repo: Path) -> list:
     """宿主自带的 lint 配置（只报不跑）：根下三层以内，跳过构建产物与依赖目录。"""
     pats = ("checkstyle*.xml", "pmd-rules*.xml", ".eslintrc*", "eslint.config.*", "detekt*.yml")
-    skip = {"node_modules", "target", "build", "dist", ".git", ".agent", "knowledge"}
+    skip = {"node_modules", "target", "build", "dist", ".git", "agentspace", "knowledge"}
     out, base = [], len(repo.parts)
     for root, dirs, files in os.walk(repo):
         depth = len(Path(root).parts) - base
@@ -821,24 +836,33 @@ def cmd_tools(args, repo: Path) -> tuple:
 
 _NEXT = {
     "init": "读设计文档与 knowledge/template/README.md（没有 knowledge/ 就全部手写），写 plan.json，"
-            "跑 `sk.py plan --batch <repo>/.agent/code-skeleton-generator/plan.json`",
+            "跑 `sk.py plan --batch <plan.json>`",
     "planned": "把计划表原样给用户看，得到明确批准后 `sk.py plan --approve --because \"<原话摘要>\"`",
     "approved": "按计划写骨架（references/skeleton-rules.md），写完跑 `sk.py check`；按输出修到全 PASS",
     "done": "骨架已交付：把交付摘要原样给用户；下一步是详细逻辑实现（todos.md）",
 }
 
 
+def _next_hint(phase: str, repo: Path) -> str:
+    if phase == "init":
+        plan_p = work_dir(repo) / "plan.json"
+        return (f"读设计文档与 knowledge/template/README.md（没有 knowledge/ 就全部手写），写 `{plan_p}`，"
+                f"跑 `sk.py plan --batch {plan_p}`")
+    return _NEXT[phase]
+
+
 def cmd_status(args, repo: Path) -> tuple:
     st = load_state(repo)
     n_create = sum(1 for f in st["files"] if f["action"] == "create")
     print(f"仓库：{repo}")
+    print(f"产物目录：{work_dir(repo)}")
     print(f"设计文档：{st['design']['path']}（状态：{st['design']['status']}）")
     print(f"阶段：{st['phase']}｜计划：新增 {n_create}、修改 {len(st['files']) - n_create}｜check 已跑 {st.get('check_rounds', 0)} 轮")
     if st.get("compile_cmd"):
         print(f"编译关卡用自定义命令：{st['compile_cmd']}")
     for gate, w in sorted(st.get("waived", {}).items()):
         print(f"已放行：{GATE_NAMES[gate]}（{w['because']}）")
-    return EXIT_OK, _NEXT[st["phase"]]
+    return EXIT_OK, _next_hint(st["phase"], repo)
 
 
 def cmd_init(args, repo: Path) -> tuple:
@@ -866,6 +890,7 @@ def cmd_init(args, repo: Path) -> tuple:
                     and not p.name.startswith(".")) if tdir else []
     st = {
         "version": STATE_VERSION, "repo": str(repo),
+        "out_dir": str(work_dir(repo)),
         "design": {"path": str(doc), "status": status, "sha256": digest,
                    "draft_accepted": args.because if (status == "Draft" and args.accept_draft) else None},
         "rules_file": str(Path(args.rules).resolve()) if args.rules else None,
@@ -877,6 +902,7 @@ def cmd_init(args, repo: Path) -> tuple:
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     save_state(repo, st)
+    print(f"产物目录：{work_dir(repo)}")
     print(f"设计文档：{doc}（状态：{status}{'，用户同意拿草稿开工' if st['design']['draft_accepted'] else ''}）")
     print(f"技术栈：{'、'.join(st['stacks']) or '没认出来'}")
     if tdir:
@@ -891,7 +917,7 @@ def cmd_init(args, repo: Path) -> tuple:
         print(f"{name:<22}{s:<4}{where}")
     if st["compile_cmd"]:
         print(f"编译关卡用自定义命令：{st['compile_cmd']}")
-    return EXIT_OK, _NEXT["init"]
+    return EXIT_OK, _next_hint("init", repo)
 
 
 # ==================== 子命令：plan ====================
@@ -1734,7 +1760,7 @@ def _print_summary(repo: Path, st: dict, todos: list) -> None:
     print(f"  TODO {len(todos)} 条 → {work_dir(repo) / 'todos.md'}")
 
 
-def _blocked_hint(g: Gate) -> str:
+def _blocked_hint(g: Gate, repo: Path) -> str:
     key = next(k for k, v in GATE_NAMES.items() if v == g.name)
     if g.status == FAIL:
         return "按上面的清单修骨架后重跑 `sk.py check`"
@@ -1745,7 +1771,7 @@ def _blocked_hint(g: Gate) -> str:
                if key == "compile" else "补齐用 `sk.py tools --install`")
         return (f"{g.name}关卡没法查：{how}；补不了、用户同意跳过时"
                 f"`sk.py check --waive {key} --because \"<原话摘要>\"`")
-    return f"{g.name}关卡是环境问题：看 .agent/code-skeleton-generator/gen/ 里的日志，修好环境后重跑 `sk.py check`"
+    return f"{g.name}关卡是环境问题：看 {work_dir(repo) / 'gen'} 里的日志，修好环境后重跑 `sk.py check`"
 
 
 def _drop_dead_waivers(st: dict, gates: list) -> None:
@@ -1824,7 +1850,7 @@ def cmd_check(args, repo: Path) -> tuple:
     save_state(repo, st)
     blocked = [g for g in gates if g.status not in (PASS, WAIVED)]     # 放行的不算卡住
     if blocked:
-        return EXIT_FLOW, _blocked_hint(blocked[0]) + f"（第 {st['check_rounds']}/{MAX_ROUNDS} 轮）"
+        return EXIT_FLOW, _blocked_hint(blocked[0], repo) + f"（第 {st['check_rounds']}/{MAX_ROUNDS} 轮）"
     todos = collect_todos(repo, st["files"])
     try:
         _atomic_write_text(work_dir(repo) / "todos.md",                  # 先写清单：写不出来（磁盘满、没权限）就不算交付
@@ -1841,16 +1867,31 @@ def cmd_check(args, repo: Path) -> tuple:
     return EXIT_OK, _NEXT["done"]
 
 
+def _gate_to_dict(key: str, g: Gate) -> dict:
+    return {
+        "key": key,
+        "name": g.name,
+        "status": g.status,
+        "note": g.note,
+        "items": [{"file": i.file, "line": i.line, "rule": i.rule, "warn": i.warn, "msg": i.msg} for i in g.items],
+    }
+
+
 def cmd_rules(args, repo: Path) -> tuple:
-    """单独跑规矩与架构关卡（给详细逻辑实现那一步和 CI 复用）：不依赖台账，只看送检的文件。"""
+    """单独跑规矩 / 编译 / 架构关卡（给详细逻辑实现与 CI 复用）：不依赖台账，只看送检的文件。"""
     override, where = args.rules, "--rules"
-    if not override and state_path(repo).is_file():
-        try:          # init 登记过的项目覆盖要沿用，不然实现期复查会悄悄退回默认阈值
-            override, where = load_state(repo).get("rules_file"), "台账里登记的"
+    st_cmd, st_classes = None, None
+    if state_path(repo).is_file():
+        try:          # init 登记过的项目覆盖与环境参数沿用，不然实现期复查会悄悄退回默认阈值
+            st = load_state(repo)
+            if not override:
+                override, where = st.get("rules_file"), "台账里登记的"
+            st_cmd, st_classes = st.get("compile_cmd"), st.get("classes")
         except SkError:
             pass                                     # 台账坏了不该挡住单独复查
     rules = load_rules(override)
-    if override:
+    as_json = bool(getattr(args, "json", False))
+    if override and not as_json:
         print(f"项目规矩覆盖（{where}）：{override}")
     files = []
     for f in args.files:
@@ -1859,20 +1900,58 @@ def cmd_rules(args, repo: Path) -> tuple:
             raise SkError(f"文件不存在：{f}")
         files.append(rel)
     files = list(dict.fromkeys(files))            # 重复路径会让 ESLint 的结果数对不上送检数
-    g = rules_gate(repo, rules, args.profile, files)
-    print_gate(g)
-    if args.classes:
-        a = arch_gate(repo, rules, args.profile, files, args.classes)
-        print_gate(a)
-        _worse(g, a.status)
-    if g.status == PASS:
-        return EXIT_OK, (f"规矩全过（profile={args.profile}）" if args.classes else
-                         f"规矩全过（profile={args.profile}）；架构关卡没跑——ArchUnit 查的是编译产物，要跑得带 --classes <target/classes>")
-    return EXIT_FLOW, {
-        FAIL: "按上面的清单修文件后重跑 `sk.py rules`",
-        SKIPPED: "有工具没就绪：补齐用 `sk.py tools --install`",
-        ERROR: "环境或配置问题：看 .agent/code-skeleton-generator/gen/ 里的日志",
-    }[g.status]
+    modify_set = set()
+    for mf in (getattr(args, "modify_files", None) or []):
+        modify_set.add(_rel_inside(repo, mf))
+    file_entries = [{"path": f, "action": "modify" if f in modify_set else "create"} for f in files]
+
+    ran: list[tuple[str, Gate]] = []
+    overall = Gate("总计")
+    if not getattr(args, "skip_rules", False):
+        g = rules_gate(repo, rules, args.profile, file_entries)
+        ran.append(("rules", g))
+        _worse(overall, g.status)
+    if getattr(args, "compile", False) and overall.status not in (FAIL, ERROR):
+        ccmd = getattr(args, "compile_cmd", None)
+        effective_cmd = st_cmd if ccmd is None else (ccmd or None)
+        c = compile_gate(repo, rules, file_entries, effective_cmd, getattr(args, "timeout", DEFAULT_TIMEOUT))
+        ran.append(("compile", c))
+        _worse(overall, c.status)
+    want_arch = bool(args.classes) or bool(getattr(args, "arch", False))
+    if want_arch and overall.status not in (FAIL, ERROR):
+        cls = args.classes if args.classes is not None else st_classes
+        a = arch_gate(repo, rules, args.profile, files, cls)
+        ran.append(("arch", a))
+        _worse(overall, a.status)
+
+    if not as_json:
+        for _, g in ran:
+            print_gate(g)
+
+    if overall.status == PASS:
+        nxt = (f"规矩全过（profile={args.profile}）" if want_arch else
+               f"规矩全过（profile={args.profile}）；架构关卡没跑——ArchUnit 查的是编译产物，要跑得带 --classes <target/classes> 或 --arch")
+        code = EXIT_OK
+    else:
+        nxt = {
+            FAIL: "按上面的清单修文件后重跑 `sk.py rules`",
+            SKIPPED: "有工具没就绪：补齐用 `sk.py tools --install`",
+            ERROR: f"环境或配置问题：看 {work_dir(repo) / 'gen'} 里的日志",
+        }[overall.status]
+        code = EXIT_FLOW
+
+    if as_json:
+        payload = {
+            "exit": code,
+            "status": overall.status,
+            "profile": args.profile,
+            "rules_file": override,
+            "out_dir": str(work_dir(repo)),
+            "gates": [_gate_to_dict(k, g) for k, g in ran],
+            "next_step": nxt,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code, nxt
 
 
 # ==================== 参数解析与出口 ====================
@@ -1883,12 +1962,15 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sk.py",
         description="code-skeleton-generator 台账 / 关卡 CLI（退出码：0 完成/1 流转信号/2 异常）")
     p.add_argument("--repo", default=".", help="目标库根目录（默认 CWD；子命令前后均可传）")
-    p.add_argument("--log", default=None, help="日志文件（默认 <repo>/.agent/code-skeleton-generator/sk.log）")
+    p.add_argument("-o", "--output-dir", default=None,
+                   help="执行产物目录（默认 <当前工作空间>/docs/agentspace/code-skeleton-generator；子命令前后均可传）")
+    p.add_argument("--log", default=None, help="日志文件（默认 <out_dir>/sk.log）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, help_: str, func) -> argparse.ArgumentParser:
         s = sub.add_parser(name, help=help_)
         s.add_argument("--repo", default=argparse.SUPPRESS, help="目标库根目录")
+        s.add_argument("-o", "--output-dir", default=argparse.SUPPRESS, help="执行产物目录")
         s.add_argument("--log", default=argparse.SUPPRESS, help="日志文件")
         s.set_defaults(func=func)
         return s
@@ -1920,53 +2002,82 @@ def build_parser() -> argparse.ArgumentParser:
                    help="自定义编译命令（shell，cwd=仓库根），记进台账、之后的 check 沿用；传空串 --compile-cmd \"\" 清除")
     s.add_argument("--reset-rounds", action="store_true", help=f"修复轮次清零（上限 {MAX_ROUNDS} 轮）")
 
-    s = add("rules", "单独跑规矩（与架构）关卡：给详细逻辑实现和 CI 复用，不依赖台账", cmd_rules)
+    s = add("rules", "单独跑规矩（与编译/架构）关卡：给详细逻辑实现和 CI 复用，不依赖台账", cmd_rules)
     s.add_argument("--files", nargs="+", required=True, help="送检文件（相对仓库根）")
+    s.add_argument("--modify-files", nargs="*", default=None, help="其中属于修改既有文件的路径（规矩关卡仅查新增行）")
     s.add_argument("--profile", choices=("skeleton", "impl"), default="impl", help="skeleton=骨架期（含 SKEL），impl=实现期（默认）")
     s.add_argument("--rules", default=None, help="项目规矩覆盖文件（JSON）")
-    s.add_argument("--classes", default=None, help="ArchUnit 用的编译产物目录，逗号分隔；不给就不跑架构关卡")
+    s.add_argument("--classes", default=None, help="ArchUnit 用的编译产物目录，逗号分隔；不给且未传 --arch 就不跑架构关卡")
+    s.add_argument("--arch", action="store_true", help="跑架构关卡（未传 --classes 时自动探测各模块 target/classes）")
+    s.add_argument("--compile", action="store_true", help="一并运行编译关卡")
+    s.add_argument("--compile-cmd", default=None, help="配合 --compile 使用的自定义编译命令")
+    s.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"编译超时秒数（默认 {DEFAULT_TIMEOUT}）")
+    s.add_argument("--skip-rules", action="store_true", help="跳过 Checkstyle/ESLint（仅跑 --compile 或 --arch 时使用）")
+    s.add_argument("--json", action="store_true", help="stdout 仅输出结构化 JSON（供 code-implementer / CI 消费）")
     return p
 
 
 def main(argv: list | None = None) -> int:
+    global _ACTIVE_OUT_DIR
     argv = list(sys.argv[1:] if argv is None else argv)
     # argparse 错误发生在日志重定向前：usage 走 stderr、stdout 为空、exit 2（协议记录在案的例外）
     args = build_parser().parse_args(argv)
+    as_json = bool(getattr(args, "json", False))
     repo = Path(getattr(args, "repo", ".")).resolve()
-    log = Path(getattr(args, "log", None) or work_dir(repo) / "sk.log")
-    # 只读探测（没有台账的 status / tools / plan / check / rules）不建 .agent/ 目录树：--repo 拼错也不该在别人目录里留东西
-    probe_only = args.cmd in ("status", "tools", "plan", "check", "rules") and getattr(args, "log", None) is None \
-        and not state_path(repo).is_file()
+    prev_out_dir = _ACTIVE_OUT_DIR
+    _ACTIVE_OUT_DIR = resolve_output_dir(getattr(args, "output_dir", None))
     try:
-        setup_logging(SKILL_NAME, log, create_dirs=not probe_only)
-    except OSError as e:
-        print(f"错误: 日志初始化失败：{e}")
-        next_step("检查 --log 路径与权限后重试")
-        return EXIT_ERR
-    code, nxt = EXIT_ERR, "按 SKILL.md 工作流修正后重试"
-    try:
-        LOG.info("[cmd] sk.py %s repo=%s", " ".join(argv), repo)
-        with ledger_lock(repo) if args.cmd in ("init", "plan", "check") else contextlib.nullcontext():
-            code, nxt = args.func(args, repo)
-    except SkError as e:
-        print(f"错误: {e.msg}")
-        nxt = e.next_
-        code = EXIT_ERR
-    except OSError as e:
-        print(f"错误: IO 异常：{e}")
-        nxt = "检查路径、权限、磁盘后重试"
-        code = EXIT_ERR
-    except KeyboardInterrupt:
-        print("\n已取消")
-        nxt = "需要时用 `sk.py status` 接着上次的状态继续"
-        code = EXIT_ERR
-    except Exception as e:  # noqa: BLE001 —— 脚本自己的 bug：栈进日志，stdout 仍以 next_step 收尾，不裸崩
-        LOG.exception("未预期的异常")
-        print(f"错误: 发生未预期的异常：{e.__class__.__name__}: {e}")
-        nxt = "这是技能脚本自己的问题：看 sk.log 末尾的调用栈，修脚本后重试"
-        code = EXIT_ERR
-    next_step(nxt)
-    return code
+        log = Path(getattr(args, "log", None) or work_dir(repo) / "sk.log")
+        # 只读探测（没有台账的 status / tools / plan / check / rules）不建产物目录树：--repo 拼错也不该在别人目录里留东西
+        probe_only = args.cmd in ("status", "tools", "plan", "check", "rules") and getattr(args, "log", None) is None \
+            and not state_path(repo).is_file()
+        try:
+            setup_logging(SKILL_NAME, log, create_dirs=not probe_only)
+        except OSError as e:
+            if as_json:
+                print(json.dumps({"exit": EXIT_ERR, "error": f"日志初始化失败：{e}", "next_step": "检查 --log 路径与权限后重试"}, ensure_ascii=False))
+            else:
+                print(f"错误: 日志初始化失败：{e}")
+                next_step("检查 --log 路径与权限后重试")
+            return EXIT_ERR
+        code, nxt = EXIT_ERR, "按 SKILL.md 工作流修正后重试"
+        try:
+            LOG.info("[cmd] sk.py %s repo=%s out_dir=%s", " ".join(argv), repo, work_dir(repo))
+            with ledger_lock(repo) if args.cmd in ("init", "plan", "check") else contextlib.nullcontext():
+                code, nxt = args.func(args, repo)
+        except SkError as e:
+            if as_json:
+                print(json.dumps({"exit": EXIT_ERR, "error": e.msg, "next_step": e.next_}, ensure_ascii=False))
+            else:
+                print(f"错误: {e.msg}")
+            nxt = e.next_
+            code = EXIT_ERR
+        except OSError as e:
+            if as_json:
+                print(json.dumps({"exit": EXIT_ERR, "error": f"IO 异常：{e}", "next_step": "检查路径、权限、磁盘后重试"}, ensure_ascii=False))
+            else:
+                print(f"错误: IO 异常：{e}")
+            nxt = "检查路径、权限、磁盘后重试"
+            code = EXIT_ERR
+        except KeyboardInterrupt:
+            if not as_json:
+                print("\n已取消")
+            nxt = "需要时用 `sk.py status` 接着上次的状态继续"
+            code = EXIT_ERR
+        except Exception as e:  # noqa: BLE001 —— 脚本自己的 bug：栈进日志，stdout 仍以 next_step 收尾，不裸崩
+            LOG.exception("未预期的异常")
+            if as_json:
+                print(json.dumps({"exit": EXIT_ERR, "error": f"未预期的异常：{e.__class__.__name__}: {e}",
+                                  "next_step": "查看 sk.log 末尾调用栈并修复脚本"}, ensure_ascii=False))
+            else:
+                print(f"错误: 发生未预期的异常：{e.__class__.__name__}: {e}")
+            nxt = "这是技能脚本自己的问题：看 sk.log 末尾的调用栈，修脚本后重试"
+            code = EXIT_ERR
+        if not as_json:
+            next_step(nxt)
+        return code
+    finally:
+        _ACTIVE_OUT_DIR = prev_out_dir
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@
 | 入参 / 出参 | ReqVO / RespVO / DTO |
 | UI 页面清单 | 页面 `.vue`、api 模块、store |
 
-`plan.json` 写到 `<repo>/.agent/code-skeleton-generator/plan.json`：
+`plan.json` 写到 `<WORKSPACE>/docs/agentspace/code-skeleton-generator/plan.json`：
 
 ```json
 {

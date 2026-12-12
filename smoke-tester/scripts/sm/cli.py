@@ -24,10 +24,12 @@ from .common import (
     sha256_text,
     values_equal_loose,
 )
+from . import ledger as ledger_mod
 from .http_runner import _enqueue_cleanup, execute_http_case, login_role, run_cleanup_queue
 from .ledger import (
     collect_secrets,
     evidence_dir,
+    format_artifact_path,
     get_active_run,
     load_sessions,
     load_state,
@@ -35,6 +37,7 @@ from .ledger import (
     new_run_id,
     propagate_dep_blocks,
     report_path,
+    resolve_output_dir,
     resolve_run_id,
     run_dir,
     save_sessions,
@@ -99,7 +102,7 @@ def _next_hint(state: dict) -> str:
         return f"所有可执行冒烟已完成，执行数据清理：`sm.py cleanup --run {rid}`"
     if phase == "cleaning":
         return f"清理已完成，生成最终报告：`sm.py report --run {rid}`"
-    return f"冒烟测试已完成，报告路径：`{state.get('report_file') or '.agent/smoke-tester/runs/' + rid + '/report.md'}`"
+    return f"冒烟测试已完成，报告路径：`{state.get('report_file') or f'docs/agentspace/{SKILL_NAME}/runs/{rid}/report.md'}`"
 
 
 def cmd_doctor(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
@@ -121,7 +124,7 @@ def cmd_status(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     rid = resolve_run_id(repo, args.run)
     state = load_state(repo, rid)
     counts = {k: sum(1 for c in state["cases"] if c["status"] == k) for k in ("PENDING", "PASS", "FAIL", "BLOCKED", "INFRA_ERROR")}
-    print(f"运行编号: {state['run_id']} | 阶段: {state['phase']} | 环境: {state['env_name']} ({state['base_url']})")
+    print(f"运行编号: {state['run_id']} | 阶段: {state['phase']} | 产物目录: {work_dir(repo)} | 环境: {state['env_name']} ({state['base_url']})")
     print(f"进度: PASS={counts['PASS']} FAIL={counts['FAIL']} BLOCKED={counts['BLOCKED']} INFRA={counts['INFRA_ERROR']} PENDING={counts['PENDING']}")
     if state.get("circuit_broken"):
         print("警告: 已触发连续 INFRA_ERROR 熔断")
@@ -266,6 +269,7 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         save_state(repo, rid, state, update_active=True)
 
     print(f"已创建冒烟运行 `{rid}`（前缀 `{prefix}`）")
+    print(f"产物目录: {work_dir(repo)}")
     print(f"环境: {env_cfg['env_name']} | UI={env_cfg['base_url']} | API={env_cfg['api_base_url']}")
     print(f"冒烟计划: 可执行 {len(case_records)} 条（HTTP {http_count} / UI {ui_count}），跳过 {len(plan.skipped)} 条")
     return EXIT_FLOW, _next_hint(state)
@@ -489,8 +493,8 @@ def cmd_next(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         else:
             sess_hint = f"复用角色 `{c['role']}` 已鉴权会话（详见 runs/{rid}/sessions.json）"
 
-    shot_rel = f".agent/{SKILL_NAME}/runs/{rid}/screenshots/{c['tc_id']}.png"
-    ev_out = f".agent/{SKILL_NAME}/runs/{rid}/evidence/{c['tc_id']}-input.json"
+    shot_rel = format_artifact_path(screenshots_dir(repo, rid) / f"{c['tc_id']}.png", repo)
+    ev_out = format_artifact_path(evidence_dir(repo, rid) / f"{c['tc_id']}-input.json", repo)
     print(f"=== 待执行 UI 用例：{c['tc_id']} — {c['title']} ===")
     print(f"驱动: {state['driver']} | 角色: {c['role']} | 前缀: {state['smoke_prefix']}")
     print(f"入口 URL: {entry_url}")
@@ -636,7 +640,7 @@ def cmd_record(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         atomic_write_text(ev_file, json.dumps(safe_ev, ensure_ascii=False, indent=2) + "\n")
         case["status"] = verdict
         case["verdict_reason"] = reason or verdict
-        case["evidence_file"] = str(ev_file.relative_to(repo.resolve()).as_posix())
+        case["evidence_file"] = format_artifact_path(ev_file, repo)
         if isinstance(ev_in.get("duration_ms"), (int, float)) and not isinstance(ev_in.get("duration_ms"), bool):
             case["duration_ms"] = int(ev_in["duration_ms"])
 
@@ -687,7 +691,7 @@ def cmd_report(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         state = load_state(repo, rid)
         _load_env_for_state(repo, state)
         out_path, counts = render_report(repo, state)
-        rel = str(out_path.relative_to(repo.resolve()).as_posix())
+        rel = format_artifact_path(out_path, repo)
         state["report_file"] = rel
         interim = counts["PENDING"] > 0
         if not interim:
@@ -710,7 +714,9 @@ def cmd_report(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--repo", default=argparse.SUPPRESS, help="目标代码库根目录（默认当前目录）")
-    common.add_argument("--log", default=argparse.SUPPRESS, help="日志路径（默认 <repo>/.agent/smoke-tester/sm.log）")
+    common.add_argument("-o", "--output-dir", default=argparse.SUPPRESS,
+                        help="执行产物目录（默认 <当前工作空间>/docs/agentspace/smoke-tester）")
+    common.add_argument("--log", default=argparse.SUPPRESS, help="日志路径（默认 <out_dir>/sm.log）")
     common.add_argument("--run", default=argparse.SUPPRESS, help="冒烟运行编号 run_id（不传则用活跃运行）")
 
     p = argparse.ArgumentParser(
@@ -763,31 +769,37 @@ def run_argv(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     args.repo = getattr(args, "repo", ".")
+    args.output_dir = getattr(args, "output_dir", None)
     args.log = getattr(args, "log", None)
     args.run = getattr(args, "run", None)
 
     repo = Path(args.repo).resolve()
-    log = Path(args.log) if args.log else work_dir(repo) / "sm.log"
-    probe_only = args.cmd in ("doctor", "status") and args.log is None and not work_dir(repo).exists()
+    prev_out_dir = ledger_mod._ACTIVE_OUT_DIR
+    ledger_mod._ACTIVE_OUT_DIR = resolve_output_dir(args.output_dir)
     try:
-        setup_logging(log, create_dirs=not probe_only)
-    except OSError as e:
-        print(f"错误: 日志初始化失败：{e}")
-        next_step("检查 --log 路径与目录权限后重试")
-        return EXIT_ERR
-    try:
-        LOG.info("[cmd] sm.py %s repo=%s", " ".join(argv), repo)
-        code, nxt = args.func(args, repo)
-    except SmError as e:
-        LOG.error("[err] %s", e.message)
-        print(f"错误: {e.message}")
-        next_step(e.hint)
-        return EXIT_ERR
-    except Exception as e:
-        LOG.exception("[crash] unexpected error")
-        print(f"错误: 脚本内部异常：{e}")
-        next_step("查看 sm.log 排查异常后重试")
-        return EXIT_ERR
-    LOG.info("[exit] code=%d next=%s", code, nxt)
-    next_step(nxt)
-    return code
+        log = Path(args.log) if args.log else work_dir(repo) / "sm.log"
+        probe_only = args.cmd in ("doctor", "status") and args.log is None and not work_dir(repo).exists()
+        try:
+            setup_logging(log, create_dirs=not probe_only)
+        except OSError as e:
+            print(f"错误: 日志初始化失败：{e}")
+            next_step("检查 --log 路径与目录权限后重试")
+            return EXIT_ERR
+        try:
+            LOG.info("[cmd] sm.py %s repo=%s out_dir=%s", " ".join(argv), repo, work_dir(repo))
+            code, nxt = args.func(args, repo)
+        except SmError as e:
+            LOG.error("[err] %s", e.message)
+            print(f"错误: {e.message}")
+            next_step(e.hint)
+            return EXIT_ERR
+        except Exception as e:
+            LOG.exception("[crash] unexpected error")
+            print(f"错误: 脚本内部异常：{e}")
+            next_step("查看 sm.log 排查异常后重试")
+            return EXIT_ERR
+        LOG.info("[exit] code=%d next=%s", code, nxt)
+        next_step(nxt)
+        return code
+    finally:
+        ledger_mod._ACTIVE_OUT_DIR = prev_out_dir

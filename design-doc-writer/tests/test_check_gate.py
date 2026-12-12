@@ -140,7 +140,7 @@ def test_adr_three_way_reconciliation(dd, grilling):
     code, out = dd("check", "--doc", "analysis")
     assert code == 1 and "adr-file" in out
     # 文件存在但文档没引用 → c 方向
-    adr = grilling / "docs" / "adr" / "0001-async-job.md"
+    adr = grilling / "docs" / "agentspace" / "design-doc-writer" / "adr" / "0001-async-job.md"
     adr.parent.mkdir(parents=True, exist_ok=True)
     adr.write_text("# 导出走异步任务\n\n数据量大，同步必超时。\n", encoding="utf-8")
     write_doc(grilling, make_analysis())

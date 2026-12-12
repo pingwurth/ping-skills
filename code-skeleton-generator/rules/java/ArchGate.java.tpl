@@ -28,7 +28,7 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 /**
  * code-skeleton-generator 的架构关卡（DIP-1 / DIP-2 / SRP-8 / BASE-5 / DIP-3）。
  *
- * 由 sk.py 按 rules/rules.json 渲染到 <repo>/.agent/code-skeleton-generator/gen/ArchGate.java，
+ * 由 sk.py 按 rules/rules.json 渲染到 <WORKSPACE>/docs/agentspace/code-skeleton-generator/gen/ArchGate.java，
  * 用 ArchUnit 的 Plain Java 用法跑在编译产物上，不改宿主仓库的 pom，也不往里写测试：
  *   java -cp archunit.jar:slf4j-api.jar ArchGate.java <classes 目录,逗号分隔> <计划内的类,全限定名,逗号分隔> <启用的规则 id,逗号分隔>
  * 输出：没进范围的计划类每个一行 MISS\t<包名.类名>（有才出，先于 SCOPE）；SCOPE\t<导入的类数>\t<进了范围的计划类数（不同的顶层类）>；

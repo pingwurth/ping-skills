@@ -158,7 +158,7 @@ def test_ui_false_green_override_and_cleanup_and_circuit_breaker(tmp_path: Path,
             json.dumps(
                 {
                     "steps_taken": 3,
-                    "screenshot": ".agent/smoke-tester/runs/x/screenshots/TC-001.png",
+                    "screenshot": "docs/agentspace/smoke-tester/runs/x/screenshots/TC-001.png",
                     "console_errors": ["TypeError: cannot read properties of null"],
                     "page_errors": [],
                     "network_requests": [{"method": "POST", "url": "/api/roles", "http_status": 200, "business_code": 500}],

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +26,10 @@ DESIGN_H2S = [t for d, _s, t, _e in _dd.MANIFEST_DEFAULTS if d == "design"]
 
 @pytest.fixture()
 def repo(tmp_path):
-    """临时目标库：带源码文件与 .gitignore（忽略 .agent）。"""
+    """临时目标库：带源码文件与 .gitignore（忽略 docs/agentspace/）。"""
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("print('x')\n", encoding="utf-8")
-    (tmp_path / ".gitignore").write_text(".agent\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("docs/agentspace/\n", encoding="utf-8")
     return tmp_path
 
 
@@ -36,9 +37,10 @@ def repo(tmp_path):
 def dd(repo):
     """子进程运行 dd.py（隔离 stdout/退出码/日志全局态），返回 (code, stdout)。"""
     def _run(*args, cwd=None, input=None):
+        env = {k: v for k, v in os.environ.items() if k != "DD_OUTPUT_DIR"}
         p = subprocess.run(
             [sys.executable, str(DD), *[str(a) for a in args]],
-            cwd=str(cwd or repo), capture_output=True, text=True, input=input,
+            cwd=str(cwd or repo), capture_output=True, text=True, input=input, env=env,
         )
         return p.returncode, p.stdout
     return _run

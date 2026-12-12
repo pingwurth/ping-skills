@@ -41,7 +41,7 @@ def test_design_grilling_full_flow_with_design_question(dd, grilling):
     assert code == 0 and read_ledger(grilling)["phase"] == "design-doc"
 
     # 设计阶段的 ADR 走同一套三向对账
-    adr = grilling / "docs" / "adr" / "0001-export-task-table.md"
+    adr = grilling / "docs" / "agentspace" / "design-doc-writer" / "adr" / "0001-export-task-table.md"
     adr.parent.mkdir(parents=True, exist_ok=True)
     adr.write_text("# 导出任务独立建表\n\n数据量可达十万行，不污染既有任务表。\n", encoding="utf-8")
     index = "\n| ADR-0001 | 导出任务独立建表 | Q003 |\n"
@@ -197,7 +197,7 @@ def test_kb_scan_records_context_docs_without_affecting_primary(dd, booted):
 
 
 def test_kb_scan_context_manual_registration_survives_rescan(dd, booted):
-    (booted / "docs").mkdir()
+    (booted / "docs").mkdir(exist_ok=True)
     (booted / "docs" / "glossary.md").write_text("# 术语\n", encoding="utf-8")
     code, out = dd("kb-scan", "--context", "docs/glossary.md")
     assert code == 0, out

@@ -13,7 +13,7 @@ base_branch = ""
 # 全局排除：清单自身、运行态、生成物与构建产物默认不触发任何物料规则
 default_exclude_globs = [
   "RELEASE_TODO.md",
-  ".agent/**",
+  "docs/agentspace/**",
   ".release-prep/**",
   ".claude/**",
   ".qwen/**",

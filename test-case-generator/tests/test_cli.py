@@ -1,6 +1,7 @@
 """tc.py 端到端生命周期测试（init / kb-scan / review 1->2 / check / confirm / drift / reopen / status）。"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import pytest
 
@@ -8,6 +9,12 @@ from tc.cli import run_argv
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_MD = SKILL_ROOT / "references" / "example.md"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cwd_and_env(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("TC_OUTPUT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
 
 
 def _setup_project(tmp_path: Path, spec_status: str = "Confirmed") -> Path:
@@ -81,7 +88,7 @@ def test_full_lifecycle_and_confirmed_drift_reopen(tmp_path: Path, capsys):
     assert "primary=codegraph" in out
 
     # 2. 写入带「待仲裁」的 Draft 文档
-    out_doc = repo / "docs" / "test-cases" / "role-manage.md"
+    out_doc = repo / "docs" / "agentspace" / "test-case-generator" / "cases" / "role-manage.md"
     out_doc.parent.mkdir(parents=True, exist_ok=True)
     draft_with_pending = EXAMPLE_MD.read_text(encoding="utf-8").replace(
         "| 以需规为准 | 保持 30 字符上限口径，对应边界用例预期拦截 |",
@@ -140,7 +147,7 @@ def test_full_lifecycle_and_confirmed_drift_reopen(tmp_path: Path, capsys):
         ["confirm", "--repo", str(repo), "--because", "用户审核通过，按 D01 以需规为准执行冒烟"],
     )
     assert code == 0
-    assert "sm.py init --cases docs/test-cases/role-manage.md" in out
+    assert "sm.py init --cases docs/agentspace/test-case-generator/cases/role-manage.md" in out
     assert "状态: Confirmed" in out_doc.read_text(encoding="utf-8")
 
     # Confirmed 终态禁止直接 init --reset 绕开 reopen（#28）
@@ -194,7 +201,7 @@ def test_rerunning_round1_invalidates_round2_and_external_spec_warns(tmp_path: P
     assert code == 1
     assert "位于目标仓库外" in out
 
-    out_doc = repo / "docs" / "test-cases" / "ext.md"
+    out_doc = tmp_path / "docs" / "agentspace" / "test-case-generator" / "cases" / "ext.md"
     out_doc.parent.mkdir(parents=True, exist_ok=True)
     out_doc.write_text(EXAMPLE_MD.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -225,7 +232,7 @@ def test_reset_corrupt_ledger_out_conflict_and_active_not_hijacked(tmp_path: Pat
         [
             "init", "--repo", str(repo), "--feature", "beta",
             "--spec", "docs/spec/role-manage.md", "--scope", "backend",
-            "--out", "docs/test-cases/alpha.md",
+            "--out", "docs/agentspace/test-case-generator/cases/alpha.md",
         ],
     )
     assert code_dup == 2
@@ -266,3 +273,37 @@ def test_kb_scan_adds_ref_doc(tmp_path: Path, capsys):
     code, out = _run(capsys, ["kb-scan", "--repo", str(repo), "--ref", "docs/extra.md"])
     assert code == 0
     assert "docs/extra.md" in out
+
+
+def test_workspace_agentspace_isolation_and_output_dir_flag(tmp_path: Path, capsys, monkeypatch):
+    """独立工作空间执行 tc.py：台账、日志、默认用例文档全落入工作空间 docs/agentspace/test-case-generator/。"""
+    target_repo = _setup_project(tmp_path / "service-repo")
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    ws_out = workspace.resolve() / "docs" / "agentspace" / "test-case-generator"
+
+    monkeypatch.chdir(workspace)
+    code, _ = _run(capsys, ["status", "--repo", str(target_repo)])
+    assert code == 2
+    assert not ws_out.exists()
+
+    code, out = _run(
+        capsys,
+        [
+            "init", "--repo", str(target_repo), "--feature", "ws-role",
+            "--spec", "docs/spec/role-manage.md", "--scope", "backend",
+        ],
+    )
+    assert code == 1
+    assert f"产物目录: {ws_out}" in out
+    assert (ws_out / "features" / "ws-role.json").is_file()
+    assert (ws_out / "tc.log").is_file()
+    assert not (target_repo / "docs" / "agentspace").exists()
+    assert not (target_repo / ".agent").exists()
+
+    # 从目标仓子目录切入并传 -o 精准命中工作空间
+    monkeypatch.chdir(target_repo / "backend")
+    code, out = _run(capsys, ["status", "--repo", str(target_repo), "-o", str(ws_out)])
+    assert code == 1
+    assert str(ws_out / "cases" / "ws-role.md") in out
+    assert not (target_repo / "backend" / "docs").exists()

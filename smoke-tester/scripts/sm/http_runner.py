@@ -22,7 +22,7 @@ from .common import (
     render_template,
     values_equal_loose,
 )
-from .ledger import collect_secrets, evidence_dir
+from .ledger import collect_secrets, evidence_dir, format_artifact_path
 from .parser import HTTP_ENTRY_RE
 from .safety import check_url_allowed
 
@@ -595,7 +595,7 @@ def _finish_case(
         safe_ev = redact_value(ev_payload, secrets)
         ev_file = evidence_dir(repo, state["run_id"]) / f"{case['tc_id']}.json"
         atomic_write_text(ev_file, json.dumps(safe_ev, ensure_ascii=False, indent=2) + "\n")
-        case["evidence_file"] = str(ev_file.relative_to(repo.resolve()).as_posix())
+        case["evidence_file"] = format_artifact_path(ev_file, repo)
     return case
 
 

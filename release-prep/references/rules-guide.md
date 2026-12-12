@@ -18,8 +18,8 @@
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `todo_file` | string | `"RELEASE_TODO.md"` | 根目录 TODO 清单相对路径（必须位于仓库内） |
-| `output_dir` | string | `"release-artifacts"` | 自动生成投产物料的默认输出目录 |
+| `todo_file` | string | `"RELEASE_TODO.md"` | TODO 清单相对产物目录（`<out_dir>`）的路径 |
+| `output_dir` | string | `"release-artifacts"` | 自动生成投产物料相对产物目录（`<out_dir>`）的输出子目录 |
 | `base_branch` | string | `""` | 默认对比基线分支；留空则自动探测 `origin/main → main → origin/master → master` |
 | `default_exclude_globs` | list[str] | 内置列表 | 全局排除路径（替换内置列表） |
 | `extra_exclude_globs` | list[str] | `[]` | 在内置全局排除列表上**追加**排除路径 |

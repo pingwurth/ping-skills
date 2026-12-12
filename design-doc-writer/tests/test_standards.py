@@ -32,7 +32,7 @@ def test_coding_standards_reference_has_no_placeholder_words():
 
 
 def test_kb_scan_detects_standards_docs(dd, booted):
-    (booted / "docs").mkdir()
+    (booted / "docs").mkdir(exist_ok=True)
     (booted / "docs" / "开发规范.md").write_text("# 规范\n", encoding="utf-8")
     (booted / "CONTRIBUTING.md").write_text("# c\n", encoding="utf-8")
     (booted / "docs" / "部署手册.md").write_text("# m\n", encoding="utf-8")  # 运维文档：不命中
@@ -47,7 +47,7 @@ def test_kb_scan_detects_standards_docs(dd, booted):
 
 
 def test_kb_scan_standards_flag_registers_and_survives_rescan(dd, booted):
-    (booted / "docs").mkdir()
+    (booted / "docs").mkdir(exist_ok=True)
     (booted / "docs" / "开发规范.md").write_text("# 规范\n", encoding="utf-8")
     rel = "team/sql-rule.md"
     p = booted / rel

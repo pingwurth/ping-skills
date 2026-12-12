@@ -15,7 +15,7 @@
 
 - **不改宿主的构建文件**：`pom.xml`、`package.json`、eslint 配置一律不碰，也不往宿主仓库写测试。
 - **只查计划内的文件与类**：Checkstyle / ESLint 只送检计划里的文件；ArchUnit 只把计划里的类划进检查范围（按「包名.类名」对，不同包里的同名类混不到一起）。存量代码不进范围，所以不需要给老代码做基线。
-- **规则配置是渲染出来的**：`sk.py` 按 `rules/rules.json`（加上项目覆盖）渲染 Checkstyle 配置、ESLint flat config 与 `ArchGate.java`，放在 `.agent/code-skeleton-generator/gen/` 和工具链目录里，不落进宿主的源码树。
+- **规则配置是渲染出来的**：`sk.py` 按 `rules/rules.json`（加上项目覆盖）渲染 Checkstyle 配置、ESLint flat config 与 `ArchGate.java`，放在 `<WORKSPACE>/docs/agentspace/code-skeleton-generator/gen/` 和工具链目录里，不落进宿主的源码树。
 - **ArchUnit 用的是 Plain Java 用法**：`java -cp archunit.jar:slf4j-api.jar ArchGate.java <编译产物目录> …`，JDK 的源码启动器直接跑，不产出 class 文件。
 - **ESLint 的配置写在工具链目录**（插件从同目录的 `node_modules` 解析），cwd 用宿主根目录，文件给绝对路径；行内 `eslint-disable` 关掉，宿主自己的 eslint 配置不读。DIP-1 的目录匹配按送检文件所在的 package 根展开，前端代码在子目录（`yudao-ui/xxx/src/...`）里也查得到。
 
@@ -38,6 +38,7 @@ sk.py tools --install    # 把缺的装到 ~/.cache/code-skeleton-generator/
 | 变量 | 作用 |
 |---|---|
 | `SK_HOME` | 技能缓存目录（jar 与 ESLint 工具链）；不设时看 `XDG_CACHE_HOME`，再不行才是 `~/.cache/code-skeleton-generator` |
+| `SK_OUTPUT_DIR` | 覆盖默认执行产物目录（不传 `-o` 时优先于 `<当前工作空间>/docs/agentspace/code-skeleton-generator`） |
 | `XDG_CACHE_HOME` | Linux 桌面常见：设了它，缓存就在 `$XDG_CACHE_HOME/code-skeleton-generator/`（`sk.py tools` 的表里会写出实际位置） |
 | `SK_CHECKSTYLE_JAR` / `SK_ARCHUNIT_JAR` / `SK_SLF4J_JAR` | 直接指定现成的 jar（内网机器可以从别处拷） |
 | `MAVEN_REPO_LOCAL` | 本地 Maven 仓库位置（默认 `~/.m2/repository`），ArchUnit 会先看这里 |
@@ -88,7 +89,7 @@ SKIPPED 不算过：`check` 会以退出码 1 停下，补上工具，或由用�
 
 ## 台账锁
 
-`init` / `plan` / `check` 改台账时会给 `.agent/code-skeleton-generator/state.json.lock` 上一个系统级的咨询锁（Windows 上是 `msvcrt.locking`，其余平台是 `flock`）。另一个 sk.py 正拿着锁时直接报错退出码 2，不排队。锁跟着进程走：进程一退出（哪怕被 kill -9）系统就放锁，不会留下陈旧锁，也不用去删那个文件（它是个空文件，删了反倒有竞争）。
+`init` / `plan` / `check` 改台账时会给 `<out_dir>/state.json.lock`（默认 `<WORKSPACE>/docs/agentspace/code-skeleton-generator/state.json.lock`）上一个系统级的咨询锁（Windows 上是 `msvcrt.locking`，其余平台是 `flock`）。另一个 sk.py 正拿着锁时直接报错退出码 2，不排队。锁跟着进程走：进程一退出（哪怕被 kill -9）系统就放锁，不会留下陈旧锁，也不用去删那个文件（它是个空文件，删了反倒有竞争）。
 
 ## 以后可以接的工具
 

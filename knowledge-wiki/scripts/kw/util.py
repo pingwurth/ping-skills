@@ -70,6 +70,11 @@ LEDGER_MD = "knowledge/ledger.md"
 # 治理规则基线：存量违规冻在这里，之后 kw.py rules 只报新增（脚本写，--freeze --write 时重写）
 RULES_BASELINE = "knowledge/rules-baseline.json"
 
+# 基础设施/公共工具清单：供详细逻辑实现与日常编码优先查复用（脚本写 infra.json/infra.md；infra-notes.md 仅人工生效区合并）
+INFRA_NAME = "knowledge/infra.json"
+INFRA_MD = "knowledge/infra.md"
+INFRA_NOTES = "knowledge/infra-notes.md"
+
 
 AGENTS_START = "<!-- knowledge-wiki:start -->"
 
@@ -91,6 +96,7 @@ BUILTIN_IGNORE = [
     ".codegraph/**", "graphify-out/**", ".repowise/**",
     "knowledge/entries/**", "knowledge/template/**", "knowledge/cards/**", "openwiki/.claims/**",
     "knowledge/ledger.json", "knowledge/ledger.md",
+    "knowledge/infra.json", "knowledge/infra.md", "knowledge/infra-notes.md",
 ]
 
 

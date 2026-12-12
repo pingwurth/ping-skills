@@ -28,7 +28,7 @@ def test_d1_log_path_is_directory_exits_2(dd, booted):
 
 
 def test_d1_readonly_agent_dir_exits_2(dd, booted):
-    logfile = booted / ".agent" / "design-doc-writer" / "dd.log"
+    logfile = booted / "docs" / "agentspace" / "design-doc-writer" / "dd.log"
     logfile.chmod(0o444)  # 目录可写没用：追加 mode="a" 日志同样需要文件本身可写
     try:
         code, out = dd("status")
@@ -38,26 +38,25 @@ def test_d1_readonly_agent_dir_exits_2(dd, booted):
         logfile.chmod(0o644)
 
 
-# ---------- D2：只读 status 探测不创建 .agent/ 目录树 ----------
+# ---------- D2：只读 status 探测不创建产物目录树 ----------
 
 def test_d2_status_probe_on_typo_path_creates_nothing(dd, repo, tmp_path):
     typo = tmp_path / "definitely-not-a-repo"
     code, out = dd("status", "--repo", str(typo))
     assert code == 2 and "台账不存在" in out
-    assert not typo.exists()  # 拼错的路径不被塞进 .agent/ 目录树
+    assert not typo.exists()  # 拼错的路径不被塞进产物目录树
 
 
 def test_d2_status_probe_on_ledgerless_repo_keeps_it_clean(dd, tmp_path):
     bare = tmp_path / "bare-repo"
     bare.mkdir()
     (bare / ".git").mkdir()
-    code, out = dd("status", "--repo", str(bare))
+    code, out = dd("status", "--repo", str(bare), cwd=bare)
     assert code == 2
+    assert not (bare / "docs" / "agentspace").exists()
     assert not (bare / ".agent").exists()
-    # 有台账后正常落日志（--log 显式指定则总是允许建目录）
-    (bare / ".agent").mkdir(parents=True)
-    (bare / ".agent" / "dd.log").write_text("x", encoding="utf-8")
-    code, out = dd("status", "--repo", str(bare), "--log", str(tmp_path / "probe.log"))
+    # --log 显式指定则总是允许建目录
+    code, out = dd("status", "--repo", str(bare), "--log", str(tmp_path / "probe.log"), cwd=bare)
     assert (tmp_path / "probe.log").is_file()
 
 
@@ -187,14 +186,14 @@ def test_e2_gbk_ledger_reports_corruption(dd, booted):
     assert "未预期异常" not in out
 
 
-# ---------- E4：.gitignore 等价形态 /.agent、**/.agent 不再误报提醒 ----------
+# ---------- E4：.gitignore 等价形态 /docs/agentspace、**/docs/agentspace 不再误报提醒 ----------
 
 def test_e4_gitignore_equivalent_patterns(dd, tmp_path):
-    for pattern in ("/.agent", "**/.agent"):
-        r = tmp_path / f"repo-{pattern.strip('/').replace('*', 'x')}"
+    for idx, pattern in enumerate(("/docs/agentspace", "**/docs/agentspace")):
+        r = tmp_path / f"repo-{idx}"
         (r / ".git").mkdir(parents=True)
         (r / ".gitignore").write_text(f"node_modules\n{pattern}\n", encoding="utf-8")
-        code, out = dd("init", "--feature", "f", "--repo", str(r))
+        code, out = dd("init", "--feature", "f", "--repo", str(r), cwd=r)
         assert code == 0, out
         assert "提醒" not in out, pattern
 

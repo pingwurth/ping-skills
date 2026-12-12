@@ -82,7 +82,7 @@ def test_R02_compile_errors_in_paths_with_spaces_are_matched(repo):
 def test_R03_plan_rejects_approve_together_with_batch(sk, repo):
     """`--approve` 和 `--batch` 同时给：不许静默批准旧计划。"""
     boot(sk, repo, PLAN)
-    plan_file = repo / ".agent/code-skeleton-generator/plan.json"
+    plan_file = skm.work_dir(repo) / "plan.json"
     plan_file.write_text(json.dumps({"entries": [entry("Other.java", role="service")]}), encoding="utf-8")
     code, out = sk("plan", "--approve", "--because", "批准", "--batch", str(plan_file), cwd=repo)
     assert code == 2 and "不能同时" in out
@@ -319,7 +319,7 @@ def test_R19_template_ref_with_wildcards_is_rejected(sk, repo):
     design_doc(repo)
     sk("init", "--design", DOC, cwd=repo)
     write(repo, "knowledge/template/roles/mod-a/service.java.tmpl", "// t")
-    plan_file = repo / ".agent/code-skeleton-generator/plan.json"
+    plan_file = skm.work_dir(repo) / "plan.json"
     for ref in ("mod-a::servic?", "mod-a::cont*", "mod-a::[ab]"):
         plan_file.write_text(json.dumps({"entries": [entry("src/main/java/x/A.java", role="service", template=ref)]}), encoding="utf-8")
         code, out = sk("plan", "--batch", str(plan_file), cwd=repo)

@@ -76,7 +76,7 @@ def test_skill_md_covers_every_subcommand_and_the_protocol():
     text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     for cmd in skm.build_parser()._actions[-1].choices:          # 子命令名直接取自解析器
         assert f"sk.py {cmd}" in text, cmd
-    for word in ("next_step:", "| 0 |", "| 1 |", "| 2 |", ".agent/code-skeleton-generator", "--waive"):
+    for word in ("next_step:", "| 0 |", "| 1 |", "| 2 |", "docs/agentspace/code-skeleton-generator", "-o/--output-dir", "--waive"):
         assert word in text, word
     assert text.count("references/coding-rules.md") and text.count("references/skeleton-rules.md")
 

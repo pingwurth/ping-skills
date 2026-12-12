@@ -9741,6 +9741,75 @@ def _t_review_fix(ok):
         LINE_CACHE.clear()
 
 
+def _t_infra(ok):
+    """基础设施与公共工具清单（kw.py infra）：Java/TS/Python 扫描、公共库识别、infra-notes 生效区合并与漂移检查。"""
+    from .infra import infra_drifted
+    from .render import OPENWIKI_IGNORE
+    from .util import BUILTIN_IGNORE, INFRA_MD, INFRA_NAME, INFRA_NOTES
+
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-infra-"))
+    try:
+        (box / "src/main/java/com/demo/util").mkdir(parents=True)
+        (box / "src/main/java/com/demo/util/DateUtils.java").write_text(
+            "package com.demo.util;\n/** 日期格式化工具 */\npublic class DateUtils {\n"
+            "    /** 按 yyyy-MM-dd 格式化 */\n"
+            "    public static String formatDay(long ts) { return \"\"; }\n"
+            "    public static void main(String[] args) {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (box / "src/test/java/com/demo/util").mkdir(parents=True)
+        (box / "src/test/java/com/demo/util/DateUtilsTest.java").write_text(
+            "public class DateUtilsTest { public static void helper() {} }\n", encoding="utf-8"
+        )
+        (box / "web/src/composables").mkdir(parents=True)
+        (box / "web/src/composables/useLoading.ts").write_text(
+            "// 统一加载态封装\nexport function useLoading(init = false): boolean { return init; }\n",
+            encoding="utf-8",
+        )
+        (box / "pom.xml").write_text(
+            "<project><dependencies><dependency><artifactId>hutool-all</artifactId></dependency></dependencies></project>\n",
+            encoding="utf-8",
+        )
+        (box / "web/package.json").write_text('{"dependencies": {"dayjs": "^1.11.0", "@vueuse/core": "^10.0.0"}}\n', encoding="utf-8")
+
+        rc0, out0, err0 = _streams(["infra", "--json"], box)
+        data0 = json.loads(out0) if rc0 == 0 else {}
+        syms = {it["symbol"] for it in data0.get("items", [])}
+        libs = {l["name"] for l in data0.get("libraries", [])}
+        ok(rc0 == 0 and not err0 and syms == {"DateUtils", "useLoading"} and "DateUtilsTest" not in syms,
+           "infra: 零索引扫出 Java/TS 公共工具且排除测试类（%s）" % sorted(syms))
+        ok({"hutool", "dayjs", "@vueuse/core"} <= libs,
+           "infra: 自动识别 pom.xml 与 package.json 已引入公共库（%s）" % sorted(libs))
+        du = next(it for it in data0["items"] if it["symbol"] == "DateUtils")
+        ok(du["category"] == "日期时间" and [m["name"] for m in du["methods"]] == ["formatDay"],
+           "infra: 正确归类并排除 main 入口方法（%s）" % du)
+
+        rc1, out1, _ = _streams(["infra", "--write"], box)
+        ok(rc1 == 0 and (box / INFRA_NAME).is_file() and (box / INFRA_MD).is_file() and (box / INFRA_NOTES).is_file(),
+           "infra --write: 写出 infra.json、infra.md 与初始 infra-notes.md")
+        raw_j1 = (box / INFRA_NAME).read_text(encoding="utf-8")
+        rc2, _, _ = _streams(["infra", "--write"], box)
+        ok(rc2 == 0 and (box / INFRA_NAME).read_text(encoding="utf-8") == raw_j1 and not infra_drifted(box, repo_files(box)[0], {}),
+           "infra: 重复执行字节完全一致且无漂移")
+
+        (box / INFRA_NOTES).write_text(
+            "# 补注\n\n## 生效区\n\n### DateUtils\n优先使用本类，禁止直接 new SimpleDateFormat。\n\n"
+            "## 草稿区\n\n### DraftOnly\n不应进入生效区。\n",
+            encoding="utf-8",
+        )
+        ok(infra_drifted(box, repo_files(box)[0], {}), "infra: 修改生效区补注后 infra_drifted 检出漂移")
+        rc3, _, _ = _streams(["infra", "--write"], box)
+        md3 = (box / INFRA_MD).read_text(encoding="utf-8")
+        ok(rc3 == 0 and "SimpleDateFormat" in md3 and "DraftOnly" not in md3,
+           "infra: 仅合并 infra-notes.md 生效区，忽略草稿区且不覆写人工文件")
+        ok(INFRA_NAME in BUILTIN_IGNORE and INFRA_MD in BUILTIN_IGNORE and INFRA_NAME in OPENWIKI_IGNORE
+           and INFRA_MD not in OPENWIKI_IGNORE,
+           "infra: BUILTIN_IGNORE 排除生成物，OPENWIKI_IGNORE 仅忽略 infra.json 保留 infra.md")
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+
+
 def _t_harness(ok):
     """自检自己的兜底：半路抛异常的用例只记一条失败，不带崩调用它的人。"""
     def boom(_):
@@ -9784,6 +9853,7 @@ def cmd_selftest(args):
     group("工作区、业务域、前端调后端与跨仓库合并（手搭双仓，不依赖夹具仓与 codegraph）", _t_workspace)
     group("架构治理规则与基线冻结（不依赖夹具仓与 codegraph）", _t_rules)
     group("2026-12-12 max 审查回修（手写的数据，不依赖夹具仓与索引）", _t_review_fix)
+    group("基础设施与公共工具清单（kw.py infra，不依赖夹具仓与索引）", _t_infra)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

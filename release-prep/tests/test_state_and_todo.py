@@ -13,10 +13,12 @@ from rp.state import (
 
 
 def _run_scan(repo_path):
+    from rp.common import resolve_todo_path
+
     rs = load_ruleset(repo_path)
     diff = collect_diff(repo_path)
     matches = evaluate_rules(rs, diff)
-    todo_path = repo_path / rs.settings.todo_file
+    todo_path = resolve_todo_path(repo_path, rs.settings.todo_file)
     parsed = parse_existing_todo(todo_path)
     st = load_state(repo_path)
     merge_scan_into_state(st, rs, diff, matches, parsed)

@@ -118,17 +118,17 @@ def test_q_answer_adr_assigns_numbered_path(dd, grilling):
     code, out = dd("q-answer", "Q001", "--answer", "异步", "--adr", "--adr-slug", "async-job")
     assert code == 0
     q = read_ledger(grilling)["questions"][0]
-    assert q["adr"]["path"] == "docs/adr/0001-async-job.md"
-    assert "ADR 分配" in out or "docs/adr/0001" in out
+    assert q["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0001-async-job.md"
+    assert "ADR 分配" in out or "docs/agentspace/design-doc-writer/adr/0001" in out
 
 
 def test_q_answer_adr_numbering_scans_existing(dd, grilling):
-    (grilling / "docs" / "adr").mkdir(parents=True)
-    (grilling / "docs" / "adr" / "0003-x.md").write_text("# x\n", encoding="utf-8")
+    (grilling / "docs" / "agentspace" / "design-doc-writer" / "adr").mkdir(parents=True)
+    (grilling / "docs" / "agentspace" / "design-doc-writer" / "adr" / "0003-x.md").write_text("# x\n", encoding="utf-8")
     dd("q-answer", "Q001", "--answer", "d1")
     dd("q-answer", "Q002", "--answer", "d2", "--adr", "--adr-slug", "next")
     qs = read_ledger(grilling)["questions"]
-    assert qs[1]["adr"]["path"] == "docs/adr/0004-next.md"
+    assert qs[1]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0004-next.md"
 
 
 def test_q_answer_adr_slug_validation(dd, grilling):

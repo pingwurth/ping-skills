@@ -24,14 +24,17 @@ from .common import (
     sha256_text,
     validate_slug,
 )
+from . import ledger as ledger_mod
 from .gates import run_gates
 from .ledger import (
     feature_path,
+    format_artifact_path,
     get_active_feature,
     list_features,
     load_ledger,
     lock_path,
     resolve_feature,
+    resolve_output_dir,
     save_ledger,
     scan_kb,
     work_dir,
@@ -68,7 +71,7 @@ def cmd_status(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     state = load_ledger(repo, validate_slug(slug))
     r1 = "已完成" if state["reviews"].get("round1") else "未完成"
     r2 = "已完成" if state["reviews"].get("round2") else "未完成"
-    print(f"特性: {state['feature']} | 阶段: {state['phase']} | 输出文档: {state['out_doc']}")
+    print(f"特性: {state['feature']} | 阶段: {state['phase']} | 产物目录: {work_dir(repo)} | 输出文档: {state['out_doc']}")
     print(f"需规: {', '.join(s['path'] for s in state['spec_docs'])}")
     print(f"代码范围: {', '.join(state['scope'])}")
     print(f"两轮复核: 第一轮({r1}) / 第二轮({r2})")
@@ -112,7 +115,15 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
                 f"先执行 `tc.py reopen --reason \"<原因>\" --feature {slug}` 再按需 --reset",
             )
 
-    out_rel = rel_inside(repo, args.out or f"docs/test-cases/{slug}.md", "输出文档")
+    out_dir = work_dir(repo)
+    if args.out:
+        p = Path(args.out)
+        cand = p.resolve() if p.is_absolute() else (repo.resolve() / p).resolve()
+        if not (cand.is_relative_to(repo.resolve()) or cand.is_relative_to(out_dir.resolve())):
+            raise TcError(f"输出文档越出允许目录（目标仓或 {out_dir}）：{args.out}", f"改用 {out_dir} 或目标库内的 .md 路径后重试")
+        out_rel = format_artifact_path(cand, repo)
+    else:
+        out_rel = format_artifact_path(out_dir / "cases" / f"{slug}.md", repo)
     if not out_rel.endswith(".md"):
         raise TcError(f"输出文档必须是 .md 文件：{out_rel}", "改用 .md 路径后重试")
 
@@ -126,7 +137,7 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         if other_st.get("out_doc") == out_rel:
             raise TcError(
                 f"输出路径 `{out_rel}` 已被特性 `{other_slug}` 占用，共用同一文档会破坏确认指纹",
-                f"改用独立路径（如 `--out docs/test-cases/{slug}.md`）后重试",
+                f"改用独立路径（如 `--out {format_artifact_path(out_dir / 'cases' / f'{slug}.md', repo)}`）后重试",
             )
 
     spec_records: list[dict] = []
@@ -183,6 +194,7 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     if reset_corrupt:
         print(f"提示: 检测到特性 `{slug}` 旧台账损坏或版本不兼容，已按 --reset 重建。")
     print(f"已初始化特性 `{slug}` -> 输出文档 `{out_rel}`")
+    print(f"产物目录: {out_dir}")
     print(f"需规文档: {', '.join(s['path'] + '(' + s['status'] + ')' for s in spec_records)}")
     if external_specs:
         print(f"提示: 以下需规路径位于目标仓库外，已按原样登记（跨机迁移可能失效）：{', '.join(external_specs)}")
@@ -352,7 +364,9 @@ def cmd_reopen(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--repo", default=argparse.SUPPRESS, help="目标代码库根目录（默认当前目录）")
-    common.add_argument("--log", default=argparse.SUPPRESS, help="日志路径（默认 <repo>/.agent/test-case-generator/tc.log）")
+    common.add_argument("-o", "--output-dir", default=argparse.SUPPRESS,
+                        help="执行产物目录（默认 <当前工作空间>/docs/agentspace/test-case-generator）")
+    common.add_argument("--log", default=argparse.SUPPRESS, help="日志路径（默认 <out_dir>/tc.log）")
     common.add_argument("--feature", default=argparse.SUPPRESS, help="特性名（不传则使用活跃特性）")
 
     p = argparse.ArgumentParser(
@@ -372,7 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("init", "初始化特性台账：校验需规、锁定代码范围、扫描知识库", cmd_init)
     s.add_argument("--spec", nargs="+", required=True, help="需规/设计文档路径（可多个）")
     s.add_argument("--scope", nargs="+", required=True, help="目标代码路径（目录或文件，可多个，须在仓库内）")
-    s.add_argument("--out", default=None, help="输出用例文档路径（默认 docs/test-cases/<feature>.md）")
+    s.add_argument("--out", default=None, help="输出用例文档路径（默认 <out_dir>/cases/<feature>.md）")
     s.add_argument("--accept-draft", action="store_true", help="用户明确同意拿 Draft 需规文档生成用例")
     s.add_argument("--because", default=None, help="--accept-draft 的用户原话摘要")
     s.add_argument("--reset", action="store_true", help="已有同名特性台账时强制重置")
@@ -399,6 +413,7 @@ def run_argv(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     args.repo = getattr(args, "repo", ".")
+    args.output_dir = getattr(args, "output_dir", None)
     args.log = getattr(args, "log", None)
     args.feature = getattr(args, "feature", None)
     if args.cmd == "init" and not args.feature:
@@ -406,27 +421,32 @@ def run_argv(argv: list[str] | None = None) -> int:
         next_step("补充 --feature <slug> 后重跑 init")
         return EXIT_ERR
     repo = Path(args.repo).resolve()
-    log = Path(args.log) if args.log else work_dir(repo) / "tc.log"
-    probe_only = args.cmd in ("status", "check") and args.log is None and not work_dir(repo).exists()
+    prev_out_dir = ledger_mod._ACTIVE_OUT_DIR
+    ledger_mod._ACTIVE_OUT_DIR = resolve_output_dir(args.output_dir)
     try:
-        setup_logging(log, create_dirs=not probe_only)
-    except OSError as e:
-        print(f"错误: 日志初始化失败：{e}")
-        next_step("检查 --log 路径与目录权限后重试")
-        return EXIT_ERR
-    try:
-        LOG.info("[cmd] tc.py %s repo=%s", " ".join(argv), repo)
-        code, nxt = args.func(args, repo)
-    except TcError as e:
-        LOG.error("[err] %s", e.message)
-        print(f"错误: {e.message}")
-        next_step(e.hint)
-        return EXIT_ERR
-    except Exception as e:
-        LOG.exception("[crash] unexpected error")
-        print(f"错误: 脚本内部异常：{e}")
-        next_step("查看 tc.log 排查异常后重试")
-        return EXIT_ERR
-    LOG.info("[exit] code=%d next=%s", code, nxt)
-    next_step(nxt)
-    return code
+        log = Path(args.log) if args.log else work_dir(repo) / "tc.log"
+        probe_only = args.cmd in ("status", "check") and args.log is None and not work_dir(repo).exists()
+        try:
+            setup_logging(log, create_dirs=not probe_only)
+        except OSError as e:
+            print(f"错误: 日志初始化失败：{e}")
+            next_step("检查 --log 路径与目录权限后重试")
+            return EXIT_ERR
+        try:
+            LOG.info("[cmd] tc.py %s repo=%s out_dir=%s", " ".join(argv), repo, work_dir(repo))
+            code, nxt = args.func(args, repo)
+        except TcError as e:
+            LOG.error("[err] %s", e.message)
+            print(f"错误: {e.message}")
+            next_step(e.hint)
+            return EXIT_ERR
+        except Exception as e:
+            LOG.exception("[crash] unexpected error")
+            print(f"错误: 脚本内部异常：{e}")
+            next_step("查看 tc.log 排查异常后重试")
+            return EXIT_ERR
+        LOG.info("[exit] code=%d next=%s", code, nxt)
+        next_step(nxt)
+        return code
+    finally:
+        ledger_mod._ACTIVE_OUT_DIR = prev_out_dir

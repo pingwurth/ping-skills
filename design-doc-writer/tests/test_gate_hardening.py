@@ -187,8 +187,8 @@ def test_b1_consecutive_adr_assignments_do_not_collide(dd, grilling):
     assert dd("q-answer", "Q001", "--answer", "异步", "--adr", "--adr-slug", "cache")[0] == 0
     assert dd("q-answer", "Q002", "--answer", "REST", "--adr", "--adr-slug", "auth")[0] == 0
     qs = read_ledger(grilling)["questions"]
-    assert qs[0]["adr"]["path"] == "docs/adr/0001-cache.md"
-    assert qs[1]["adr"]["path"] == "docs/adr/0002-auth.md"  # 不再撞 0001
+    assert qs[0]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0001-cache.md"
+    assert qs[1]["adr"]["path"] == "docs/agentspace/design-doc-writer/adr/0002-auth.md"  # 不再撞 0001
 
 
 # ---------- B2：ADR 分配生命周期可逃逸 ----------
@@ -196,11 +196,11 @@ def test_b1_consecutive_adr_assignments_do_not_collide(dd, grilling):
 def test_b2_no_adr_clears_stale_assignment(dd, grilling):
     answer_all(dd, ("Q001", "a"), ("Q002", "b"))
     dd("q-answer", "Q001", "--answer", "A", "--adr", "--adr-slug", "export")
-    write_adr(grilling, "docs/adr/0001-export.md")
+    write_adr(grilling, "docs/agentspace/design-doc-writer/adr/0001-export.md")
     # 决策反转：--no-adr 清除分配，删除矛盾文件后不再永久 FAIL
     assert dd("q-answer", "Q001", "--answer", "B", "--no-adr")[0] == 0
     assert read_ledger(grilling)["questions"][0]["adr"] is None
-    os.remove(grilling / "docs" / "adr" / "0001-export.md")
+    os.remove(grilling / "docs" / "agentspace" / "design-doc-writer" / "adr" / "0001-export.md")
     write_doc(grilling, make_analysis())
     assert dd("check", "--doc", "analysis")[0] == 0
 

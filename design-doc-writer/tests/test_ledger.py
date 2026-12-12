@@ -15,9 +15,9 @@ def test_init_creates_ledger_and_defaults(dd, repo):
     led = read_ledger(repo)
     assert led["phase"] == "intake"
     assert led["project"]["feature"] == "order-export"
-    assert led["docs"]["analysis"]["path"] == "docs/design/order-export/requirements-analysis.md"
-    assert led["docs"]["design"]["path"] == "docs/design/order-export/design.md"
-    assert led["adrs_dir"] == "docs/adr"
+    assert led["docs"]["analysis"]["path"] == "docs/agentspace/design-doc-writer/design/order-export/requirements-analysis.md"
+    assert led["docs"]["design"]["path"] == "docs/agentspace/design-doc-writer/design/order-export/design.md"
+    assert led["adrs_dir"] == "docs/agentspace/design-doc-writer/adr"
     assert len(led["manifest"]["sections"]) == 16  # 6 analysis + 10 design
     # shape=api 预置：ui 停用，cache/release 默认停用
     sec = {s["id"]: s["enabled"] for s in led["manifest"]["sections"]}
@@ -26,7 +26,7 @@ def test_init_creates_ledger_and_defaults(dd, repo):
     assert led["history"][0]["event"] == "init"
     assert out.rstrip().splitlines()[-1].startswith("next_step: ")
     # 日志已建立
-    assert (repo / ".agent" / "design-doc-writer" / "dd.log").is_file()
+    assert (repo / "docs" / "agentspace" / "design-doc-writer" / "dd.log").is_file()
 
 
 def test_init_shape_web_enables_ui_cache(dd, repo):
@@ -56,7 +56,7 @@ def test_init_resume_never_resets(dd, repo):
 def test_init_warns_when_agent_not_ignored(dd, tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".gitignore").write_text("node_modules\n", encoding="utf-8")
-    code, out = dd("init", "--feature", "f", "--repo", tmp_path)
+    code, out = dd("init", "--feature", "f", "--repo", tmp_path, cwd=tmp_path)
     assert code == 0
     assert "提醒" in out and ".gitignore" in out
 

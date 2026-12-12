@@ -42,6 +42,8 @@ PROJECT_CONFIG_DIR = ".release-prep"
 PROJECT_RULES_REL = f"{PROJECT_CONFIG_DIR}/rules.toml"
 PROJECT_TEMPLATES_REL = f"{PROJECT_CONFIG_DIR}/templates"
 PROJECT_GENERATORS_REL = f"{PROJECT_CONFIG_DIR}/generators"
+DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / SKILL_NAME
+_ACTIVE_OUT_DIR: Path | None = None
 
 
 class RpError(Exception):
@@ -61,8 +63,37 @@ def next_step(msg: str) -> None:
     print(f"next_step: {msg}")
 
 
+def resolve_output_dir(output_dir: str | Path | None = None) -> Path:
+    """解析执行产物目录：-o/--output-dir > RP_OUTPUT_DIR > <当前工作空间>/docs/agentspace/release-prep。"""
+    if output_dir:
+        return Path(output_dir).resolve()
+    env_dir = os.environ.get("RP_OUTPUT_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return Path.cwd().resolve() / DEFAULT_OUTPUT_REL
+
+
 def agent_dir(repo: Path) -> Path:
-    return repo / ".agent" / SKILL_NAME
+    if _ACTIVE_OUT_DIR is not None:
+        return _ACTIVE_OUT_DIR
+    return repo / DEFAULT_OUTPUT_REL
+
+
+def format_artifact_path(path: Path, repo: Path) -> str:
+    """若路径位于 repo 内返回 POSIX 相对路径，否则返回绝对路径（跨仓库工作空间使用）。"""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def resolve_todo_path(repo: Path, todo_file: str) -> Path:
+    return safe_path_under(agent_dir(repo), todo_file, "settings.todo_file", forbid_root=True)
+
+
+def resolve_artifacts_dir(repo: Path, output_dir_rel: str) -> Path:
+    return safe_path_under(agent_dir(repo), output_dir_rel, "输出目录", forbid_root=True)
 
 
 def state_path(repo: Path) -> Path:
@@ -218,6 +249,34 @@ def norm_repo_rel(repo: Path, path_str: str, label: str = "路径") -> str:
 
     target = safe_path_under(repo_resolved, raw_str, label=label, forbid_root=True)
     return target.relative_to(repo_resolved).as_posix()
+
+
+def norm_artifact_path(repo: Path, path_str: str, label: str = "--artifact") -> str:
+    """校验产出文件路径位于目标仓库或产物目录内，返回仓库相对路径（或跨工作空间绝对路径）。"""
+    raw_str = path_str.strip()
+    if not raw_str:
+        raise RpError(f"{label}不能为空")
+    repo_res = repo.resolve()
+    out_res = agent_dir(repo).resolve()
+    raw_path = Path(raw_str)
+    if raw_path.is_absolute() or WIN_DRIVE_RE.match(raw_str):
+        target = raw_path.resolve()
+        if target in (repo_res, out_res):
+            raise RpError(f"{label}不能指向根目录本身: {path_str}")
+        if target.is_relative_to(repo_res) or target.is_relative_to(out_res):
+            return format_artifact_path(target, repo_res)
+        raise RpError(
+            f"{label}不能指向仓库外部路径（须位于仓库或产物目录内）: {path_str}",
+            f"请传入位于仓库或 {out_res} 内的路径",
+        )
+    # 相对路径优先按产物目录或仓库内解析（禁止越界穿越）
+    cand_out = (out_res / raw_path).resolve()
+    cand_repo = (repo_res / raw_path).resolve()
+    if cand_out.is_relative_to(out_res) and cand_out != out_res and cand_out.exists():
+        return format_artifact_path(cand_out, repo_res)
+    if cand_repo.is_relative_to(repo_res) and cand_repo != repo_res:
+        return cand_repo.relative_to(repo_res).as_posix()
+    raise RpError(f"{label}越出允许目录范围: {path_str}")
 
 
 def safe_path_under(

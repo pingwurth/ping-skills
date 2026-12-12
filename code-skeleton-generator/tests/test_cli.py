@@ -23,10 +23,11 @@ def test_every_subcommand_ends_with_next_step(sk, repo, tmp_path):
 
 
 def test_read_only_probes_create_no_directories(sk, repo, tmp_path):
-    """没有台账时 status / tools 只是探测：不在仓库里建 .agent/。"""
+    """没有台账时 status / tools 只是探测：不在工作空间建产物目录。"""
     sk("status", cwd=repo)
     sk("tools", cwd=repo, env={"SK_HOME": str(tmp_path / "cache")})
     assert not (repo / ".agent").exists()
+    assert not (repo / "docs" / "agentspace").exists()
 
 
 def test_argparse_error_is_exit_2_with_empty_stdout(sk, repo):
@@ -86,3 +87,33 @@ def test_global_repo_flag_after_subcommand(sk, repo):
     """--repo 放在子命令后面也认（与 dd.py 一致）。"""
     code, out = sk("status", "--repo", str(repo), cwd=repo.parent)
     assert code == 2 and "没有台账" in out
+
+
+def test_workspace_agentspace_isolation_and_output_dir_flag(sk, repo, tmp_path):
+    """独立工作空间执行 sk.py 扫描另一目标仓：产物全落入工作空间 docs/agentspace/code-skeleton-generator/，目标仓零残留。"""
+    import json
+    from conftest import design_doc, entry
+
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    doc = design_doc(repo)
+    ws_out = workspace.resolve() / "docs" / "agentspace" / "code-skeleton-generator"
+
+    code, out = sk("init", "--design", str(doc), "--repo", str(repo), cwd=workspace)
+    assert code == 0, out
+    assert f"产物目录：{ws_out}" in out
+    assert (ws_out / "state.json").is_file()
+    assert (ws_out / "sk.log").is_file()
+    assert not (repo / "docs" / "agentspace").exists()
+    assert not (repo / ".agent").exists()
+
+    # 显式 -o 覆盖：哪怕从 repo 内部执行也精准读写工作空间产物目录
+    plan_p = ws_out / "plan.json"
+    plan_p.write_text(json.dumps({"entries": [entry("src/main/java/x/A.java", role="service")]}), encoding="utf-8")
+    code, out = sk("plan", "--batch", str(plan_p), "--repo", str(repo), "-o", str(ws_out), cwd=repo)
+    assert code == 0, out
+    code, out = sk("plan", "--approve", "--because", "同意", "--repo", str(repo), "-o", str(ws_out), cwd=repo)
+    assert code == 0, out
+    code, out = sk("status", "--repo", str(repo), "-o", str(ws_out), cwd=repo)
+    assert code == 0 and f"产物目录：{ws_out}" in out
+    assert not (repo / "docs" / "agentspace").exists()

@@ -48,7 +48,7 @@ needs_mvn = pytest.mark.skipif(bool(_why("mvn", "java", "javac")), reason="缺 m
 @pytest.fixture()
 def repo(tmp_path):
     """临时目标库：带 .gitignore（忽略台账与编译产物）和一个已提交的文件，方便测 git diff。"""
-    (tmp_path / ".gitignore").write_text(".agent\ntarget/\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("docs/agentspace/\ntarget/\n", encoding="utf-8")
     return tmp_path
 
 
@@ -56,9 +56,10 @@ def repo(tmp_path):
 def sk():
     """子进程运行 sk.py（隔离 stdout / 退出码 / 日志全局态），返回 (code, stdout)。"""
     def _run(*args, cwd, env=None):
+        base_env = {k: v for k, v in os.environ.items() if k != "SK_OUTPUT_DIR"}
         p = subprocess.run(
             [sys.executable, str(SK), *[str(a) for a in args]],
-            cwd=str(cwd), capture_output=True, text=True, env={**os.environ, **(env or {})},
+            cwd=str(cwd), capture_output=True, text=True, env={**base_env, **(env or {})},
         )
         return p.returncode, p.stdout
     return _run
@@ -80,7 +81,7 @@ def design_doc(repo: Path, status: str = "Confirmed", name: str = "export") -> P
 
 
 def plan_file(repo: Path, entries: list) -> Path:
-    return write(repo, ".agent/code-skeleton-generator/plan.json", json.dumps({"entries": entries}, ensure_ascii=False))
+    return write(repo, "docs/agentspace/code-skeleton-generator/plan.json", json.dumps({"entries": entries}, ensure_ascii=False))
 
 
 def entry(path: str, action: str = "create", role: str = "service", template=None, **extra) -> dict:
@@ -97,7 +98,7 @@ def boot(runner, repo: Path, entries: list, *init_args) -> None:
     code, out = runner("init", "--design", "docs/design/export/design.md", *init_args, cwd=repo)
     assert code == 0, out
     plan_file(repo, entries)
-    code, out = runner("plan", "--batch", ".agent/code-skeleton-generator/plan.json", cwd=repo)
+    code, out = runner("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
     assert code == 0, out
     code, out = runner("plan", "--approve", "--because", "测试：计划没问题", cwd=repo)
     assert code == 0, out

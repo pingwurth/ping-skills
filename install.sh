@@ -25,6 +25,7 @@ INSTALLABLE_SKILLS=(
     "design-doc-writer"
     "knowledge-wiki"
     "code-skeleton-generator"
+    "code-implementer"
     "function-bug-finder"
     "test-case-generator"
     "smoke-tester"

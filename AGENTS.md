@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-This repo is a collection of thirteen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of fourteen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
 
 ## Project Structure & Module Organization
 
@@ -15,6 +15,7 @@ This repo is a collection of thirteen **agent skills** (for Claude Code, Qwen, Q
 | `design-doc-writer/` | Interview-driven requirement analysis → detailed design docs (功能概述/UI/核心逻辑/接口/DB/缓存/非功能/TDD 用例, mermaid-gated): per-feature question ledger + frontier rounds via single CLI `scripts/dd.py`, Draft/Confirmed confirm gate with fingerprint/`reopen`, ADR triple gate, KB-aware fact-finding, intake-end knowledge-card association (`cards` by tag / `--domain` + `kw-workspace.json` alias expansion + user confirm) and ref-doc registration (`kb-scan --ref`), resumable |
 | `knowledge-wiki/` | Bootstrap & refresh a repo code-knowledge wiki (KW 0.4.0, merged the former knowledge-card skill): five knowledge layers + shared ontology (`ontology/core.json`) + dependency ledger (`knowledge/ledger.json`/`ledger.md`) + cross-repo workspace (`kw-workspace.json`) + architecture governance rules (`kw.py rules`) + AGENTS.md routing via single CLI `scripts/kw.py` — entry index, per-module×role templates, on-demand feature cards with evidence fingerprints, OpenWiki freshness, one-command `refresh`; built-in `python3 scripts/kw.py selftest` instead of pytest |
 | `code-skeleton-generator/` | Turn a user-provided, confirmed detailed design doc into a compilable code skeleton (declarations + stubs, one `// TODO` per method) using `knowledge/template/`; four gates (shape → coding rules → compile → ArchUnit) via single CLI `scripts/sk.py`; rules live in `rules/rules.json` (Alibaba-baseline thresholds, project-overridable) and run on Checkstyle / ArchUnit / ESLint without touching the host build files |
+| `code-implementer/` | Implement confirmed detailed design + requirements specs + skeleton (`todos.md`) into full business logic via `scripts/im.py` + `agents/impl-reviewer.md`: rule review & atomic `D/R` obligation ledger, reuse planning (`knowledge/infra.json` from `kw.py infra`), batch slice coding, mandatory two-round independent review (design consistency + spec completeness with literal probe, disk quote verification & conflict arbitration) BEFORE 5-gate auto-fix (zero-copy `sk.py rules --json` bridge) and post-polish `delta-review` |
 | `function-bug-finder/` | Find the bugs in **one function** (name or `Class.method` only) over three rounds — checklist items, tech pitfalls (one subagent each, strictly sequential), then a final review (contract brief → 7 angles → adversarial verify → gap loop) — and render a fixed-template HTML report with category tabs; knowledge files propose entries, the user approves them at the end |
 | `test-case-generator/` | Generate Confirmed Markdown test cases from spec docs + real code with two mandatory orthogonal review rounds, spec-vs-code conflict arbitration, and 13 deterministic gates via `scripts/tc.py` |
 | `smoke-tester/` | Execute hybrid UI (`agent-browser` / `playwright-mcp`) + HTTP (stdlib `urllib`) smoke tests from Confirmed test cases against an existing test environment with auto-login, anti-prod & anti-false-green guards, circuit breaker, and LIFO cleanup via `scripts/sm.py` |
@@ -31,7 +32,7 @@ Inside a skill: `SKILL.md` (triggers + workflow), `references/` and `protocol/` 
 No root-level runner exists; run tests from inside a skill directory:
 
 ```bash
-cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / design-doc-writer / code-skeleton-generator / function-bug-finder / test-case-generator / smoke-tester / release-prep
+cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / design-doc-writer / code-skeleton-generator / code-implementer / function-bug-finder / test-case-generator / smoke-tester / release-prep
 python3 -m pytest tests/                     # full suite
 python3 -m pytest tests/test_cli.py          # one file
 python3 -m pytest tests/test_cli.py::test_x  # one test

@@ -1,15 +1,40 @@
-"""按特性隔离的台账管理（<repo>/.agent/test-case-generator/features/<slug>.json）。"""
+"""按特性隔离的台账管理（默认 <WORKSPACE>/docs/agentspace/test-case-generator/features/<slug>.json）。"""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from . import SKILL_NAME, STATE_VERSION
 from .common import TcError, atomic_write_text, now_iso, validate_slug
 
+DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / SKILL_NAME
+_ACTIVE_OUT_DIR: Path | None = None
+
+
+def resolve_output_dir(output_dir: str | Path | None = None) -> Path:
+    """解析执行产物目录：-o/--output-dir > TC_OUTPUT_DIR > <当前工作空间>/docs/agentspace/test-case-generator。"""
+    if output_dir:
+        return Path(output_dir).resolve()
+    env_dir = os.environ.get("TC_OUTPUT_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return Path.cwd().resolve() / DEFAULT_OUTPUT_REL
+
 
 def work_dir(repo: Path) -> Path:
-    return repo / ".agent" / SKILL_NAME
+    if _ACTIVE_OUT_DIR is not None:
+        return _ACTIVE_OUT_DIR
+    return repo / DEFAULT_OUTPUT_REL
+
+
+def format_artifact_path(path: Path, repo: Path) -> str:
+    """若路径位于 repo 内返回 POSIX 相对路径，否则返回绝对路径（跨仓库工作空间使用）。"""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(resolved)
 
 
 def features_dir(repo: Path) -> Path:

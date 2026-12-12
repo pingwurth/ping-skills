@@ -11,9 +11,9 @@ from .ledger import (
     ALL_SECTION_IDS, CONTEXT_FILENAMES, CONTEXT_LINK_RE, DDError, EXIT_OK, FEATURE_RE,
     KB_SOURCES, LEDGER_VERSION, MANIFEST_DEFAULTS, PHASES, PHASE_EDGES, SHAPE_PRESETS,
     STANDARDS_EXACT_NAMES, STANDARDS_NAME_RE, STANDARDS_SKIP_SUBDIRS, _arg_feature,
-    _brief_status, _phase_guide, _print_overview, add_history, compute_frontier,
-    feature_ledger_path, is_single_mode, ledger_path, list_feature_ledgers, load_ledger,
-    now_iso, question_stats, save_ledger, write_active_feature
+    _brief_status, _phase_guide, _print_overview, add_history, artifact_dir, compute_frontier,
+    feature_ledger_path, format_artifact_path, is_single_mode, ledger_path, list_feature_ledgers,
+    load_ledger, now_iso, question_stats, save_ledger, write_active_feature
 )
 
 
@@ -69,34 +69,46 @@ def detect_context_docs(repo: Path) -> list[str]:
     return sorted(dict.fromkeys(hits))
 
 
-def _agent_ignored(repo: Path) -> bool:
-    """目标库 .gitignore 是否已忽略 .agent/（git 语义等价形都算：.agent、/.agent、**/.agent）。"""
+def _artifact_ignored(repo: Path) -> bool:
+    """当产物目录位于 git 目标库内时，检查 .gitignore 是否已覆盖 docs/agentspace/ 等等价形态。"""
+    out_dir = artifact_dir(repo).resolve()
+    repo_res = repo.resolve()
+    if not out_dir.is_relative_to(repo_res):
+        return True  # 产物在独立工作空间（目标仓外），不提醒目标仓 .gitignore
     gi = repo / ".gitignore"
     if not (repo / ".git").exists():
         return True  # 非 git 仓库，不做提醒
     if not gi.is_file():
         return False
+    accepted = {
+        "docs/agentspace", "/docs/agentspace", "**/docs/agentspace",
+        "docs/agentspace/design-doc-writer", "/docs/agentspace/design-doc-writer",
+        "docs", "/docs",
+    }
     for line in gi.read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if not s or s.startswith("#") or s.startswith("!"):
             continue
-        if s.rstrip("/") in (".agent", "/.agent", "**/.agent"):
+        if s.rstrip("/") in accepted:
             return True
     return False
 
 
 def _check_init_path(repo: Path, value: str, flag: str, suffix: str | None) -> None:
-    """init 的文档 / ADR 目录路径不得越出目标库（硬约束 1 的脚本兜底）；文档须是 .md。
+    """init 的文档 / ADR 目录路径须位于产物目录或目标库内（硬约束 1 的脚本兜底）；文档须是 .md。
 
-    按写法（normpath 后的字面路径）或真实落点（resolve）任一在库内即放行：目标库把 docs
-    做成指向库外的符号链接是仓库自己的布局，不拦；拦的是 `../x.md`、`/etc/x.md` 这类笔误。
+    按写法（normpath 后的字面路径）或真实落点（resolve）任一在允许根内即放行；
+    拦的是 `../x.md`、`/etc/x.md` 这类越界笔误。
     """
     p = Path(value)
     target = p if p.is_absolute() else repo / p
-    if not (Path(os.path.normpath(target)).is_relative_to(repo)
-            or target.resolve().is_relative_to(repo)):
-        raise DDError(f"{flag} 须位于目标库内：{value!r}",
-                      next_="改用目标库内的相对路径（如 docs/design/<feature>/design.md）")
+    out_dir = artifact_dir(repo).resolve()
+    allowed_roots = (repo.resolve(), out_dir)
+    norm_t = Path(os.path.normpath(target))
+    res_t = target.resolve()
+    if not any(norm_t.is_relative_to(r) or res_t.is_relative_to(r) for r in allowed_roots):
+        raise DDError(f"{flag} 须位于产物目录（{out_dir}）或目标库内：{value!r}",
+                      next_=f"改用 {out_dir} 或目标库内的路径（如 docs/agentspace/design-doc-writer/design/<feature>/design.md）")
     if suffix and p.suffix.lower() != suffix:
         raise DDError(f"{flag} 须为 {suffix} 文件：{value!r}", next_="设计/分析文档只写 markdown")
 
@@ -108,19 +120,20 @@ def cmd_init(args, repo: Path) -> tuple[int, str]:
     if not FEATURE_RE.fullmatch(feat):
         raise DDError(f"--feature 非法：{feat!r}（只允许字母/数字/_/-/中文，不含空格与斜杠）",
                       next_="换一个合法 slug 重新 init")
+    out_dir = artifact_dir(repo)
     lp = ledger_path(repo, feat)
     if lp.is_file():
         ledger = load_ledger(repo, feat)
         write_active_feature(repo, feat)
         print("== 台账已存在（恢复模式，绝不重置） ==")
         print(_brief_status(ledger))
+        print(f"产物目录：{out_dir}")
         print(f"台账：{lp}")
         return EXIT_OK, _guide(repo, ledger)
 
-    root = _detect_docs_root(repo)
-    analysis = args.analysis_doc or f"{root}/design/{feat}/requirements-analysis.md"
-    design = args.design_doc or f"{root}/design/{feat}/design.md"
-    adrs_dir = args.adrs_dir or f"{root}/adr"
+    analysis = args.analysis_doc or format_artifact_path(out_dir / "design" / feat / "requirements-analysis.md", repo)
+    design = args.design_doc or format_artifact_path(out_dir / "design" / feat / "design.md", repo)
+    adrs_dir = args.adrs_dir or format_artifact_path(out_dir / "adr", repo)
     for value, flag, suffix in ((analysis, "--analysis-doc", ".md"), (design, "--design-doc", ".md"),
                                 (adrs_dir, "--adrs-dir", None)):
         _check_init_path(repo, value, flag, suffix)
@@ -155,13 +168,14 @@ def cmd_init(args, repo: Path) -> tuple[int, str]:
     write_active_feature(repo, feat)
 
     print(f"== init 完成 ==  feature: {feat}  shape: {args.shape}  mode: {mode}")
+    print(f"产物目录：{out_dir}")
     if mode == "full":
         print(f"分析文档（建议路径）：{analysis}")
     print(f"设计文档（建议路径）：{design}")
     print(f"ADR 目录：{adrs_dir}")
     print(f"台账：{target}")
-    if not _agent_ignored(repo):
-        print("提醒：.agent/ 尚未被 .gitignore 覆盖，建议添加（台账与日志不随仓库提交）")
+    if not _artifact_ignored(repo):
+        print("提醒：docs/agentspace/ 尚未被 .gitignore 覆盖，建议添加（技能产物若不随仓库提交可忽略）")
     rows, notes = load_index(repo)
     ntags = len({t for r in rows or [] for t in r["tags"]})
     if rows is None:
@@ -454,5 +468,6 @@ def cmd_status(args, repo: Path) -> tuple[int, str]:
                 ph = "损坏"
             tags.append(f"{f}({ph})")
         print(f"其他特性（{len(others)}）：{'、'.join(tags)}（传 --feature <slug> 切换查看/操作）")
+    print(f"产物目录：{artifact_dir(repo)}")
     print(f"台账：{ledger_path(repo, feat or cur_feat)}")
     return EXIT_OK, _guide(repo, ledger)

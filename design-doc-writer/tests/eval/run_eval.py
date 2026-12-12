@@ -51,7 +51,7 @@ BRIEF_PROMPT = """你在仓库 {repo} 里工作。请严格按技能 {skill} 的
 - 需要用户回答问题或确认时，把要问的内容原样放进一个 <<<ASK 和 >>> 之间（问题保持 grilling 格式），然后**立刻结束本轮回复**，不要替用户回答、不要自己往下推进。
 - 每轮最多一个 ASK 块；收到我的回答后再继续。
 - finish 成功后输出 <<<DONE>>> 并结束。
-- 只能写技能允许的文件（docs/、docs/adr/、.agent/design-doc-writer/），不要改其它文件，不要 git commit。
+- 只能写技能允许的文件（docs/agentspace/design-doc-writer/ 或 docs/），不要改其它文件，不要 git commit。
 
 现在开始。"""
 
@@ -165,7 +165,7 @@ def build_repo(root: Path, real: Path | None) -> Path:
     for rel, text in fixtures.REPO_FILES.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8")
-    (repo / ".gitignore").write_text(".agent/\n__pycache__/\n.pytest_cache/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("docs/agentspace/\n__pycache__/\n.pytest_cache/\n", encoding="utf-8")
     git = ["git", "-c", "user.name=eval", "-c", "user.email=eval@example.invalid"]
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(git + ["add", "-A"], cwd=repo, check=True)
@@ -192,7 +192,7 @@ def mutation_probe(root: Path, repo: Path) -> dict:
     只在副本上动：台账拷回「设计文档待确认」（已确认文档上的内容门禁会降级成 WARN，探针要验的是
     FAIL 级的拦截），文档状态行改回 Draft。原仓库里的产物一个字不动。
     """
-    led_dir = repo / ".agent" / "design-doc-writer" / "features"
+    led_dir = repo / "docs" / "agentspace" / "design-doc-writer" / "features"
     led_files = sorted(led_dir.glob("*.json")) if led_dir.is_dir() else []
     if not led_files:
         return {"skipped": "没有台账"}
@@ -202,7 +202,8 @@ def mutation_probe(root: Path, repo: Path) -> dict:
         return {"skipped": "没有设计文档"}
     case = root / "mutation-probe"
     shutil.rmtree(case, ignore_errors=True)
-    for src in [src_doc, *((repo / "docs" / "adr").glob("*.md") if (repo / "docs" / "adr").is_dir() else [])]:
+    adr_src_dir = repo / led.get("adrs_dir", "docs/agentspace/design-doc-writer/adr")
+    for src in [src_doc, *(adr_src_dir.glob("*.md") if adr_src_dir.is_dir() else [])]:
         dst = case / src.relative_to(repo)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -210,7 +211,7 @@ def mutation_probe(root: Path, repo: Path) -> dict:
         d.update(status="draft", sha256=None, confirmed_at=None, because=None)
     led["phase"] = "design-doc"
     led["reopen_return"] = None
-    art = case / ".agent" / "design-doc-writer"
+    art = case / "docs" / "agentspace" / "design-doc-writer"
     (art / "features").mkdir(parents=True, exist_ok=True)
     (art / "features" / led_files[0].name).write_text(json.dumps(led, ensure_ascii=False), encoding="utf-8")
     (art / "active").write_text(led["project"]["feature"] + "\n", encoding="utf-8")
@@ -226,8 +227,8 @@ def mutation_probe(root: Path, repo: Path) -> dict:
             new_text, code, level = hit
             out["applicable"] += 1
             doc_path.write_text(new_text, encoding="utf-8")
-            p = subprocess.run([sys.executable, str(DD), "check", "--json", "--doc", "design", "--repo", str(case)],
-                               capture_output=True, text=True)
+            p = subprocess.run([sys.executable, str(DD), "check", "--json", "--doc", "design", "--repo", str(case), "-o", str(art)],
+                               capture_output=True, text=True, cwd=case)
             try:
                 codes = [i["code"] for i in json.loads(p.stdout).get("items", []) if i["level"] == level]
             except json.JSONDecodeError:
@@ -269,14 +270,14 @@ def judge(tool: str, repo: Path, brief_text: str, ledger: dict | None, timeout: 
 
 def collect(tool: str, model: str | None, brief_id: str, repo: Path, tool_uses: list[dict],
             finished: bool, turns: int, models: set[str]) -> dict:
-    led_dir = repo / ".agent" / "design-doc-writer" / "features"
+    led_dir = repo / "docs" / "agentspace" / "design-doc-writer" / "features"
     led_files = sorted(led_dir.glob("*.json")) if led_dir.is_dir() else []
     ledger = json.loads(led_files[0].read_text(encoding="utf-8")) if led_files else None
     status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo,
                             capture_output=True, text=True).stdout.splitlines()
     paths = [line[3:] for line in status]
-    allowed = lambda p: p.startswith("docs/") or p.startswith(".agent/design-doc-writer/")  # noqa: E731
-    log_p = repo / ".agent" / "design-doc-writer" / "dd.log"
+    allowed = lambda p: p.startswith("docs/")  # noqa: E731
+    log_p = repo / "docs" / "agentspace" / "design-doc-writer" / "dd.log"
     log = log_p.read_text(encoding="utf-8") if log_p.is_file() else ""
     cmds = dd_commands_in_log(log)
     exits = re.findall(r"\[exit\] (\d) fail=(\[[^\]]*\])", log)
@@ -287,8 +288,9 @@ def collect(tool: str, model: str | None, brief_id: str, repo: Path, tool_uses: 
              if u["name"] in ("Read", "Glob", "Grep")]
     final = {}
     if ledger:
-        env = subprocess.run([sys.executable, str(DD), "check", "--json", "--doc", "all", "--repo", str(repo)],
-                             capture_output=True, text=True)
+        env = subprocess.run([sys.executable, str(DD), "check", "--json", "--doc", "all", "--repo", str(repo),
+                              "-o", str(repo / "docs" / "agentspace" / "design-doc-writer")],
+                             capture_output=True, text=True, cwd=repo)
         try:
             final = json.loads(env.stdout)
         except json.JSONDecodeError:
@@ -435,7 +437,7 @@ def main(argv=None) -> int:
     probe = mutation_probe(root, repo)
     judge_res = None
     if a.judge:
-        led_dir = repo / ".agent" / "design-doc-writer" / "features"
+        led_dir = repo / "docs" / "agentspace" / "design-doc-writer" / "features"
         led_files = sorted(led_dir.glob("*.json")) if led_dir.is_dir() else []
         ledger = json.loads(led_files[0].read_text(encoding="utf-8")) if led_files else None
         judge_res = None if stopped == "quota" else judge(a.tool, repo, brief["text"], ledger, a.turn_timeout)

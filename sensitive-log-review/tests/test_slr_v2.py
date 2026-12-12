@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -576,4 +577,70 @@ def test_review_export_filtering_report_slim_and_comment_exemptions(tmp_path: Pa
     bad_dto.write_text("package dto;\npublic class BrokenDTO { private String x = ; }\n", encoding="utf-8")
     _, c_failures = scan_pojo_comments(broken_repo, ["src/main/java/dto/BrokenDTO.java"], None)
     assert len(c_failures) >= 1
+
+
+def test_default_output_dir_under_workspace_agentspace(tmp_path: Path):
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    repo = _init_git_repo(tmp_path, branch="main")
+    sub = repo / "src" / "main" / "java" / "svc"
+    sub.mkdir(parents=True)
+    (sub / "Demo.java").write_text(
+        "package svc;\npublic class Demo { void f(String password) { log.info(\"p={}\", password); } }\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "SLR_OUTPUT_DIR"}
+    expected_dir = workspace.resolve() / "docs" / "agentspace" / "sensitive-log-review"
+
+    # 未先 scan 时 review-export 报错且不凭空创建目录
+    r_missing = subprocess.run(
+        [sys.executable, str(SLR_CLI), "review-export"],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_missing.returncode == 2
+    assert not expected_dir.exists()
+
+    # 扫描独立目标仓库，产物应落在 Agent 工作空间的 docs/agentspace/sensitive-log-review/ 而非目标仓库下
+    r_scan = subprocess.run(
+        [sys.executable, str(SLR_CLI), "scan", "-r", str(repo), "-b", "main", "--skip-comments"],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_scan.returncode == 1, r_scan.stdout + r_scan.stderr
+    assert f"OUT_DIR: {expected_dir}" in r_scan.stdout
+    assert (expected_dir / "findings.json").is_file()
+    assert (expected_dir / "report.html").is_file()
+    assert not (repo / "docs").exists()
+
+    # review-export / merge-llm / render 不传 -o 时自动命中同一工作空间产物目录
+    r_exp = subprocess.run(
+        [sys.executable, str(SLR_CLI), "review-export"],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_exp.returncode == 0, r_exp.stdout + r_exp.stderr
+    assert (expected_dir / "llm-review-input.json").is_file()
+
+    llm_res = expected_dir / "llm-result.json"
+    llm_res.write_text(json.dumps({"verdicts": [], "new_findings": []}), encoding="utf-8")
+    r_merge = subprocess.run(
+        [sys.executable, str(SLR_CLI), "merge-llm", "--input", str(llm_res)],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_merge.returncode == 1, r_merge.stdout + r_merge.stderr
+    assert f"OUT_DIR: {expected_dir}" in r_merge.stdout
+
+    r_ren = subprocess.run(
+        [sys.executable, str(SLR_CLI), "render"],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_ren.returncode == 0, r_ren.stdout + r_ren.stderr
+    assert f"OUT_DIR: {expected_dir}" in r_ren.stdout
+
+    # --run-id 作为子目录追加在工作空间的 docs/agentspace/sensitive-log-review/ 之下
+    r_run = subprocess.run(
+        [sys.executable, str(SLR_CLI), "scan", "-r", str(repo), "-b", "main", "--skip-comments", "--run-id", "ci-42"],
+        capture_output=True, text=True, cwd=workspace, env=env,
+    )
+    assert r_run.returncode == 1, r_run.stdout + r_run.stderr
+    assert (expected_dir / "ci-42" / "report.html").is_file()
+
 

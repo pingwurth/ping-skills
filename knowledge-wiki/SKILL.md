@@ -25,6 +25,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | 入口索引 | `knowledge/entries/`：每个功能入口所属的类/文件一页，带调用链与证据 | `kw.py entries` + `pages`（零 LLM） |
 | 知识卡片 | `knowledge/cards/`：一个功能一张详细设计（接口、表、组件、主干流程图、关联系统接口、中间件与应用场景），开头带标签，每条事实带证据；卡片索引在 `cards/index.md` | agent 按需写（「写卡」一节）；`kw.py cards` 管名单、标签与指纹 |
 | 代码模板 | `knowledge/template/`：每个模块每种角色一份模板（Controller、Service、Mapper……） | `kw.py template`（零 LLM）；说明来自 `NOTES.md`。第一层其余位置放人工维护的模板（仅人工，LLM 不写不改不删），自动模板只在 `roles/` |
+| 基础设施清单 | `knowledge/infra.json` + `knowledge/infra.md`：仓库内工具类/公共辅助函数与已引入公共库（供 `code-implementer` 优先查复用） | `kw.py infra`（零 LLM、无索引可跑）；团队推荐/禁用约定写在 `knowledge/infra-notes.md` 生效区 |
 | 叙事 | `openwiki/`：架构、流程、坑，每条论断带证据指纹 | `openwiki` skill（agent 写） |
 | 人工 | `knowledge/*.md`：人写的实现走查 | 人 |
 

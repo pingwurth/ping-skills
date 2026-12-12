@@ -18,10 +18,10 @@ dd.py check [--doc analysis|design|all] [--json]
 dd.py confirm --doc <analysis|design> --because "<用户确认原话摘要>"
 dd.py reopen [--doc analysis|design] --reason "<原因>"   # 审计重开已确认文档或 done 终态
 dd.py finish
-# 全局参数：--repo <path>（默认 CWD）、--feature <slug>（默认当前活跃特性）、--log <path>；子命令前后均可传
+# 全局参数：--repo <path>（默认 CWD）、-o/--output-dir <path>（默认 <当前工作空间>/docs/agentspace/design-doc-writer）、--feature <slug>（默认当前活跃特性）、--log <path>；子命令前后均可传
 ```
 
-- `init`：建台账；同特性已存在则进入恢复模式绝不重置；文档路径须在目标库内且为 `.md`。
+- `init`：建台账；同特性已存在则进入恢复模式绝不重置；默认文档落在 `<out_dir>/design/<feature>/`、ADR 落在 `<out_dir>/adr/`，可通过 `--analysis-doc` / `--design-doc` / `--adrs-dir` 覆盖（路径须在产物目录或目标库内且文档为 `.md`）。
 - `kb-scan`：探测知识库、规范文档、术语表；`--standards` / `--context` / `--ref` 登记的路径相对目标库根解析，重扫保留手动项（`--ref` = 补充参考文档，进 `kb.ref_docs`；它只重建探测项，`cards` 命令落的 `kb.cards` 原样保留）。越出目标库的路径不拦、按原样登记（绝对路径换台机器就失效，优先给库内相对路径）。
 - `cards`：关联知识卡（intake 收尾）。`--tags` 检索 `<repo>/knowledge/cards/index.md` 并落账——tag 归一化（NFKC、casefold、去空白与 `- _ / · ・`）后相等算精确（权重 2），都 ≥ 2 字且互为子串算包含（权重 1）；卡片匹配度 = 权重和，按「匹配度 → 精确命中数 → id」排序，最多列 10 张候选，零命中时列出索引的标签词表（≤ 60 个）；exit 1 = 有候选待用户确认，exit 0 = 没有可用索引 / 零命中（已记 `none`；上次还有待确认的候选时例外，见下）。
   `--tags` 先清洗再探索引（去空白、按归一化后的形式去重、丢掉不足 2 个字的），有没有索引校验都一样；没有可用索引（不存在、读不出）时已有的记录原样保留，一次重查不会把它清掉；有可用索引时重新 `--tags` 会覆盖上次的候选与确认，唯一的例外是零命中的重查不清待确认的候选（仍 exit 1，清除只能 `--none`）——候选只能经用户确认落定。`--use` 以索引现有的卡为准（台账里的旧候选只补索引里已经没有、且文件还在的 id），只认这两处的 id（索引里的反引号写法照抄也认）；`--use` / `--none` 必带 `--because`。`kb.cards.reason` 记下 `none` 的缘由（`no-index` / `index-unusable` / `zero-hit` / `rejected`）。
