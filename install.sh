@@ -32,6 +32,7 @@ INSTALLABLE_SKILLS=(
     "release-prep"
     "req-planner"
     "perf-security-review"
+    "bug-debugger"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────

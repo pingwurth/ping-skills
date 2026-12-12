@@ -1,6 +1,6 @@
 # ping-skills
 
-一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 16 个），覆盖软件研发的常见关键环节：代码知识库建设、需求拆解与详细设计、代码骨架生成、详细逻辑实现、单元测试生成、代码审查与函数级缺陷定位、性能/SQL/安全与敏感日志专项审计、埋点核对、测试案例生成与自动冒烟、投产准备复核。
+一组面向 **Claude Code / Qwen / Qoder / OpenCode** 的自包含 Agent Skills 集合（共 17 个），覆盖软件研发的常见关键环节：代码知识库建设、需求拆解与详细设计、代码骨架生成、详细逻辑实现、单元测试生成、代码审查与函数级缺陷定位、性能/SQL/安全与敏感日志专项审计、埋点核对、测试案例生成、自动冒烟、故障排查与修复、投产准备复核。
 
 本仓库没有统一应用入口——每个包含 `SKILL.md` 的顶层目录都是一个独立技能，通过 `./install.sh` 安装到目标项目中使用。
 
@@ -45,6 +45,7 @@
 |---|---|---|
 | [`test-case-generator`](test-case-generator/SKILL.md) | 轻协议引擎 (`tc.py`) + LLM | 基于需规/设计文档与真实代码生成人审可读且可冒烟执行的 Markdown 测试案例，强制两轮正交复核、需规-代码冲突仲裁与 13 项确定性确认门禁 |
 | [`smoke-tester`](smoke-tester/SKILL.md) | 轻协议引擎 (`sm.py`) + 浏览器驱动 | 消费 Confirmed 测试案例对测试环境执行 UI（`agent-browser` / `playwright-mcp`）+ HTTP 混合冒烟，内置防打生产、自动登录、防假绿改判、熔断与 LIFO 数据清理 |
+| [`bug-debugger`](bug-debugger/SKILL.md) | 轻协议引擎 (`bd.py`) + LLM | 证据驱动的故障排查与最小修复：承接单测失败、`smoke-tester` FAIL 与报错现场，基线快照防未定根因改码、实跑红灯复现与受控降级、12 项门禁与分级放行、回归转绿与指纹防漂移，可选导出 `function-bug-finder` 避坑提案与 `test-case-generator` 回归用例草案 |
 | [`release-prep`](release-prep/SKILL.md) | 轻协议引擎 (`rp.py`) + LLM | 基于当前分支相对 `main`/`master` 的 diff 与双层 TOML 规则集维护项目根目录 `RELEASE_TODO.md`（未完成/已完成分区、手工勾选保留、指纹漂移复核），支持可选 `post-commit` 钩子与可扩展物料生成器 |
 
 ## 快速安装
@@ -76,7 +77,7 @@
 - **运行测试**：无根目录统一 runner，进入对应技能目录执行：
 
 ```bash
-# 带 pytest 套件的 13 个技能
+# 带 pytest 套件的 14 个技能
 cd <skill-dir>
 python3 -m pytest tests/
 

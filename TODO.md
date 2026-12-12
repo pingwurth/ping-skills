@@ -28,3 +28,4 @@
   - 投产准备自动复核 ✔（`release-prep`，原 custom-review：`scripts/rp.py`，基于 diff main/master + TOML 规则集生成根目录 `RELEASE_TODO.md`，未完成/已完成分区、指纹漂移复核、可选 post-commit 钩子、模板发现与 `extract→render` 生成器插件扩展）
 - 测试案例 ✔（`test-case-generator`，by 需规+真实代码+两轮正交复核+偏差仲裁+13项门禁+Confirmed指纹，`scripts/tc.py`）
 - 自动冒烟测试 ✔（`smoke-tester`，消费 Confirmed 用例，UI `agent-browser / playwright-mcp` + HTTP 混合冒烟、防打生产、自动登录、防假绿、熔断与 LIFO 清理，`scripts/sm.py`）
+- 故障排查与修复 ✔（`bug-debugger`，路线图 M3：`scripts/bd.py` 轻协议引擎，基线隔离防未定根因改码、`smoke-tester` FAIL 导入、实跑红灯复现 + 受控降级必补单测、12 项确定性门禁与分级放行、回归转绿与指纹防漂移，可选导出 `function-bug-finder` 避坑提案 JSON 与 `test-case-generator` 回归用例草案）
