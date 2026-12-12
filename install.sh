@@ -30,6 +30,7 @@ INSTALLABLE_SKILLS=(
     "test-case-generator"
     "smoke-tester"
     "release-prep"
+    "req-planner"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────
