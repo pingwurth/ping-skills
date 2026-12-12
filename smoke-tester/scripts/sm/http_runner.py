@@ -1,6 +1,8 @@
 """纯标准库 HTTP 冒烟执行器：安全重定向、自动登录、业务码防假绿、变量串联、LIFO 清理。"""
 from __future__ import annotations
 
+import codecs
+import http.client
 from http.cookiejar import CookieJar
 import json
 import os
@@ -64,6 +66,19 @@ def _get_all_set_cookies(headers_obj: Any) -> list[str]:
     return [v for k, v in headers_obj.items() if k.lower() == "set-cookie"]
 
 
+def _decode_body(raw: bytes, headers_obj: Any) -> str:
+    """按响应 Content-Type charset 解码（支持 GBK/GB18030 等），无效或缺失时回退 utf-8。"""
+    charset = None
+    if headers_obj is not None and hasattr(headers_obj, "get_content_charset"):
+        charset = headers_obj.get_content_charset()
+    if charset:
+        try:
+            codecs.lookup(charset)
+        except LookupError:
+            charset = None
+    return raw.decode(charset or "utf-8", errors="replace")
+
+
 def send_http(
     method: str,
     url: str,
@@ -90,20 +105,23 @@ def send_http(
     opener = build_opener(_SafeRedirectHandler(allow_hosts), HTTPCookieProcessor(cj))
     t0 = time.monotonic()
     raw_set_cookies: list[str] = []
+    hdr_msg: Any = None
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
             status = resp.status
+            hdr_msg = resp.headers
             resp_headers = dict(resp.headers.items())
             raw_set_cookies = _get_all_set_cookies(resp.headers)
     except HTTPError as e:
         raw = e.read() if hasattr(e, "read") else b""
         status = e.code
+        hdr_msg = e.headers
         resp_headers = dict(e.headers.items()) if e.headers else {}
         raw_set_cookies = _get_all_set_cookies(e.headers)
     except SmError:
         raise
-    except (URLError, TimeoutError, OSError) as e:
+    except (URLError, TimeoutError, OSError, http.client.HTTPException) as e:
         return {
             "ok": False,
             "network_error": str(e),
@@ -116,7 +134,7 @@ def send_http(
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    text = raw.decode("utf-8", errors="replace")
+    text = _decode_body(raw, hdr_msg)
     parsed_json = None
     try:
         parsed_json = json.loads(text) if text.strip() else None
@@ -167,7 +185,12 @@ def login_role(role: str, env_cfg: dict) -> tuple[bool, dict, str]:
     raw_prefix = login_cfg.get("header_prefix", "Bearer ")
     header_prefix = "" if raw_prefix is None else str(raw_prefix)
     static_tok_env = acc.get("token_env")
-    static_tok = os.environ.get(str(static_tok_env)) if static_tok_env else acc.get("token")
+    if static_tok_env:
+        static_tok = os.environ.get(str(static_tok_env))
+        if not static_tok:
+            return False, {}, f"角色 `{role}` 配置了 token_env `{static_tok_env}` 但环境变量未设置或为空"
+    else:
+        static_tok = acc.get("token")
     if static_tok:
         return (
             True,
@@ -378,8 +401,18 @@ def execute_http_case(
         _enqueue_cleanup(tc_id, case["role"], cleanup_cfg, state)
 
     # 执行断言
-    expect = spec.get("expect") or {}
-    failures = _evaluate_http_expect(resp, expect, env_cfg.get("business_ok"), state["vars"])
+    raw_expect = spec.get("expect")
+    if raw_expect is not None and not isinstance(raw_expect, dict):
+        return _finish_case(case, "INFRA_ERROR", "smoke-http.expect 必须是 JSON 对象", None, state, env_cfg, sessions, repo)
+    expect = raw_expect or {}
+
+    # 网关 502/503/504（且用例未显式期待该状态码）按 verdict-rules.md 归为环境阻塞 BLOCKED
+    exp_status = expect.get("http_status")
+    explicit_statuses: set[int] = set()
+    if isinstance(exp_status, int) and not isinstance(exp_status, bool):
+        explicit_statuses.add(exp_status)
+    elif isinstance(exp_status, list):
+        explicit_statuses.update(int(x) for x in exp_status if isinstance(x, int) and not isinstance(x, bool))
 
     ev_payload = {
         "tc_id": tc_id,
@@ -394,10 +427,22 @@ def execute_http_case(
             "body_text": resp["text"][:4000],
         },
         "extracted": extracted,
-        "assertion_failures": failures,
+        "assertion_failures": [],
     }
     case["duration_ms"] = resp["duration_ms"]
     case["extracted"] = extracted
+
+    if resp["status"] in (502, 503, 504) and resp["status"] not in explicit_statuses:
+        msg = f"环境/网关异常（HTTP {resp['status']}），非业务缺陷"
+        ev_payload["assertion_failures"] = [msg]
+        return _finish_case(case, "BLOCKED", msg, ev_payload, state, env_cfg, sessions, repo)
+
+    failures, missing_exp_vars = _evaluate_http_expect(resp, expect, env_cfg.get("business_ok"), state["vars"])
+    ev_payload["assertion_failures"] = failures
+    if missing_exp_vars:
+        msg = f"断言缺少上游变量：{', '.join(missing_exp_vars)}"
+        ev_payload["assertion_failures"] = [msg] + failures
+        return _finish_case(case, "BLOCKED", msg, ev_payload, state, env_cfg, sessions, repo)
     if failures:
         return _finish_case(case, "FAIL", "；".join(failures), ev_payload, state, env_cfg, sessions, repo)
     return _finish_case(case, "PASS", f"HTTP {resp['status']} 断言全过（{resp['duration_ms']}ms）", ev_payload, state, env_cfg, sessions, repo)
@@ -408,8 +453,9 @@ def _evaluate_http_expect(
     expect: dict,
     business_ok: dict | bool | None,
     vars_map: dict,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     failures: list[str] = []
+    missing_vars: list[str] = []
     status = int(resp["status"])
     exp_status = expect.get("http_status")
     expect_is_2xx = True
@@ -446,18 +492,29 @@ def _evaluate_http_expect(
     if bc is not None:
         needles = [bc] if isinstance(bc, str) else list(bc)
         for n in needles:
-            rendered_n, _ = render_template(str(n), vars_map)
-            if rendered_n not in resp["text"]:
+            rendered_n, miss = render_template(str(n), vars_map)
+            for mv in miss:
+                if mv not in missing_vars:
+                    missing_vars.append(mv)
+            if not miss and rendered_n not in resp["text"]:
                 failures.append(f"响应正文未包含 `{rendered_n}`")
 
     je = expect.get("json_equals")
-    if isinstance(je, dict):
-        for dotted, raw_expected in je.items():
-            expected_val, _ = render_template(raw_expected, vars_map)
-            found, actual = extract_dotted(resp["json"], str(dotted))
-            if not found or not values_equal_loose(actual, expected_val):
-                failures.append(f"字段 {dotted} 期望 `{expected_val}`，实际 `{actual if found else '<缺失>'}`")
-    return failures
+    if je is not None:
+        if not isinstance(je, dict):
+            failures.append(f"smoke-http.expect.json_equals 必须是对象（当前：{type(je).__name__}）")
+        else:
+            for dotted, raw_expected in je.items():
+                expected_val, miss = render_template(raw_expected, vars_map)
+                for mv in miss:
+                    if mv not in missing_vars:
+                        missing_vars.append(mv)
+                if miss:
+                    continue
+                found, actual = extract_dotted(resp["json"], str(dotted))
+                if not found or not values_equal_loose(actual, expected_val):
+                    failures.append(f"字段 {dotted} 期望 `{expected_val}`，实际 `{actual if found else '<缺失>'}`")
+    return failures, missing_vars
 
 
 def _enqueue_cleanup(tc_id: str, role: str, cleanup_spec: dict, state: dict) -> bool:
@@ -465,9 +522,28 @@ def _enqueue_cleanup(tc_id: str, role: str, cleanup_spec: dict, state: dict) -> 
     raw_path = str(cleanup_spec.get("path") or "")
     if not method or not raw_path.startswith("/"):
         return False
+    raw_hdrs = cleanup_spec.get("headers")
+    hdr_err = _validate_kv_dict(raw_hdrs, "cleanup.headers")
+    if hdr_err:
+        for existing in state["cleanup_queue"]:
+            if existing["tc_id"] == tc_id and existing["method"] == method and existing["path"] == raw_path:
+                return False
+        state["cleanup_queue"].append(
+            {
+                "tc_id": tc_id,
+                "role": str(cleanup_spec.get("role") or role),
+                "method": method,
+                "path": raw_path,
+                "body": cleanup_spec.get("body"),
+                "headers": {},
+                "status": "SKIPPED_INVALID_SPEC",
+                "detail": hdr_err,
+            }
+        )
+        return False
     path, miss_p = render_template(raw_path, state["vars"])
     body, miss_b = render_template(cleanup_spec.get("body"), state["vars"])
-    headers, miss_h = render_template(cleanup_spec.get("headers") or {}, state["vars"])
+    headers, miss_h = render_template(raw_hdrs or {}, state["vars"])
     target_path = raw_path if (miss_p or miss_b or miss_h) else path
     # 按 (tc_id, method, path) 去重，避免重复入队引发 404 CLEANUP_FAILED
     for existing in state["cleanup_queue"]:
@@ -481,7 +557,7 @@ def _enqueue_cleanup(tc_id: str, role: str, cleanup_spec: dict, state: dict) -> 
                 "method": method,
                 "path": raw_path,
                 "body": cleanup_spec.get("body"),
-                "headers": cleanup_spec.get("headers") or {},
+                "headers": raw_hdrs or {},
                 "status": "SKIPPED_MISSING_VAR",
                 "detail": f"缺少清理变量：{', '.join(dict.fromkeys(miss_p + miss_b + miss_h))}",
             }
@@ -542,13 +618,24 @@ def run_cleanup_queue(state: dict, env_cfg: dict, sessions: dict) -> dict:
             item["detail"] = auth_err
             failed += 1
             continue
+        raw_item_hdrs = item.get("headers")
+        if raw_item_hdrs is not None and not isinstance(raw_item_hdrs, dict):
+            item["status"] = "CLEANUP_FAILED"
+            item["detail"] = f"cleanup.headers 必须是键值对象（当前：{type(raw_item_hdrs).__name__}）"
+            failed += 1
+            continue
         url = _build_url(env_cfg["api_base_url"], item["path"], None)
-        headers = {**auth_hdrs, **{str(k): str(v) for k, v in (item.get("headers") or {}).items()}}
+        headers = {**auth_hdrs, **{str(k): str(v) for k, v in (raw_item_hdrs or {}).items()}}
         try:
             resp = send_http(item["method"], url, state["allow_hosts"], headers=headers, body=item.get("body"), timeout=timeout)
         except SmError as e:
             item["status"] = "CLEANUP_FAILED"
             item["detail"] = e.message
+            failed += 1
+            continue
+        except Exception as e:
+            item["status"] = "CLEANUP_FAILED"
+            item["detail"] = f"清理异常：{e}"
             failed += 1
             continue
         if not resp["ok"]:

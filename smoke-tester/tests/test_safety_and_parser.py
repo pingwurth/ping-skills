@@ -199,12 +199,44 @@ def test_sm_parser_rejects_duplicate_h2_and_handles_multi_table_unknown_field_an
     plan = parse_smoke_plan(gloss)
     assert "D01" in plan.pending_conflicts
 
-    # 未知字段 `- **备注**:` 不污染入口 + 步骤含 ```json 保留（#9 & #30）
+    # 未知字段 `- **备注**:` 不污染入口 + 步骤含 ```json 与顶格非别名 bullet 保留（#9, #30, 二轮 #7）
     with_note = base_md.replace(
         "- **入口**: `/system/role`\n- **步骤**:\n  1. 打开 `/system/role`，点击「新增角色」按钮",
-        "- **入口**: `/system/role`\n- **备注**: 浏览器测试\n- **步骤**:\n  1. 打开 `/system/role`，点击「新增角色」按钮\n```json\n{\"k\": \"v\"}\n```",
+        "- **入口**: `/system/role`\n- **备注**: 浏览器测试\n- **步骤**:\n  1. 打开 `/system/role`，点击「新增角色」按钮\n- 输入编码：abc 后确认\n```json\n{\"k\": \"v\"}\n```",
     )
     plan2 = parse_smoke_plan(with_note)
     tc1 = next(c for c in plan2.runnable if c.tc_id == "TC-001")
     assert tc1.entry == "/system/role"
     assert '{"k": "v"}' in tc1.steps
+    assert "输入编码：abc 后确认" in tc1.steps
+    assert "刷新列表" in tc1.steps
+
+
+def test_format_version_env_shapes_and_status_traversal_rejected(tmp_path: Path, capsys):
+    """二轮复审 #17, #19, #21: 拒绝未知格式版本、校验 login/accounts 形状、status 拦截 --run 路径穿越。"""
+    # #17: 格式版本: 2 必须拒绝
+    v2_md = tmp_path / "v2.md"
+    v2_md.write_text(
+        TC_EXAMPLE.read_text(encoding="utf-8")
+        .replace("格式版本: 1", "格式版本: 2", 1)
+        .replace("状态: Draft", "状态: Confirmed", 1),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "env.json"
+    env_file.write_text(json.dumps({"env_name": "test", "base_url": "http://127.0.0.1:8080"}), encoding="utf-8")
+    code, out = _run(capsys, ["init", "--repo", str(tmp_path), "--cases", str(v2_md), "--env", str(env_file), "--driver", "playwright-mcp"])
+    assert code == 2
+    assert "格式版本" in out
+
+    # #19: login / accounts 非法形状报清晰 SmError
+    with pytest.raises(SmError, match="login"):
+        validate_env_config({"env_name": "test", "base_url": "http://127.0.0.1:8080", "login": "POST /login"})
+    with pytest.raises(SmError, match="accounts"):
+        validate_env_config({"env_name": "test", "base_url": "http://127.0.0.1:8080", "accounts": ["admin"]})
+    with pytest.raises(SmError, match="accounts.admin"):
+        validate_env_config({"env_name": "test", "base_url": "http://127.0.0.1:8080", "accounts": {"admin": "pwd"}})
+
+    # #21: status --run ../../elsewhere 拦截路径穿越
+    code_st, out_st = _run(capsys, ["status", "--repo", str(tmp_path), "--run", "../../elsewhere"])
+    assert code_st == 2
+    assert "非法 run_id" in out_st

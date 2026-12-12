@@ -107,14 +107,46 @@ def validate_env_config(
     elif business_ok is not False and (not isinstance(business_ok, dict) or "field" not in business_ok or "equals" not in business_ok):
         raise SmError("env.json 的 `business_ok` 须为 `{\"field\": \"code\", \"equals\": 0}` 或 `false`", "修正 env.json")
 
+    raw_login = env.get("login")
+    if raw_login is None:
+        login_cfg: dict = {}
+    elif isinstance(raw_login, dict):
+        login_cfg = raw_login
+        if "endpoint" in login_cfg and login_cfg["endpoint"] is not None and not isinstance(login_cfg["endpoint"], str):
+            raise SmError("env.json 的 `login.endpoint` 必须是字符串", "修正 env.json 的 login.endpoint")
+        if "headers" in login_cfg and login_cfg["headers"] is not None and not isinstance(login_cfg["headers"], dict):
+            raise SmError("env.json 的 `login.headers` 必须是对象", "修正 env.json 的 login.headers")
+        if (
+            "browser_token_storage" in login_cfg
+            and login_cfg["browser_token_storage"] is not None
+            and not isinstance(login_cfg["browser_token_storage"], dict)
+        ):
+            raise SmError("env.json 的 `login.browser_token_storage` 必须是对象", "修正 env.json 的 login.browser_token_storage")
+    else:
+        raise SmError(f"env.json 的 `login` 必须是 JSON 对象（当前：{type(raw_login).__name__}）", "修正 env.json 的 login 字段")
+
+    raw_accounts = env.get("accounts")
+    if raw_accounts is None:
+        accounts_cfg: dict = {}
+    elif isinstance(raw_accounts, dict):
+        for role_k, acc_v in raw_accounts.items():
+            if not isinstance(acc_v, dict):
+                raise SmError(
+                    f"env.json 的 `accounts.{role_k}` 必须是 JSON 对象（当前：{type(acc_v).__name__}）",
+                    "修正 env.json 的 accounts 配置",
+                )
+        accounts_cfg = raw_accounts
+    else:
+        raise SmError(f"env.json 的 `accounts` 必须是 JSON 对象（当前：{type(raw_accounts).__name__}）", "修正 env.json 的 accounts 字段")
+
     return {
         "env_name": env_name,
         "base_url": base_url,
         "api_base_url": api_base_url,
         "allow_hosts": allow_hosts,
         "business_ok": business_ok,
-        "login": env.get("login") or {},
-        "accounts": env.get("accounts") or {},
+        "login": login_cfg,
+        "accounts": accounts_cfg,
         "limits": limits,
     }
 

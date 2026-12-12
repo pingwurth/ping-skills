@@ -479,3 +479,195 @@ def test_multi_cookie_and_302_redirect_cookie_and_string_code_and_bare_token_and
         assert 101 in app.delete_log
     finally:
         server.shutdown()
+
+
+def test_http_round2_gbk_502_bad_status_missing_var_bad_json_equals_token_env_and_breaker(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """二轮复审 #3, #8, #9, #10, #12, #18, #22: BadStatusLine 兜底、GBK 解码、502 归 BLOCKED、断言缺变量归 BLOCKED、非法 json_equals 判 FAIL、unset token_env 不降级、HTTP 熔断。"""
+    from sm.http_runner import login_role, send_http
+
+    server, _, base = start_mock_server()
+    try:
+        # #3: BadStatusLine 必须返回 ok=False 而不是未捕获 HTTPException
+        r_bad = send_http("GET", f"{base}/api/bad-status-line", ["127.0.0.1"])
+        assert r_bad["ok"] is False and r_bad["network_error"]
+
+        # #22: token_env 已配置但未设环境变量 -> 直接失败并点名 token_env，不降级走密码登录
+        monkeypatch.delenv("MISSING_SMOKE_TOKEN_ENV", raising=False)
+        ok_tok, _, msg_tok = login_role(
+            "admin",
+            {
+                "api_base_url": base,
+                "allow_hosts": ["127.0.0.1"],
+                "login": {"endpoint": "POST /api/auth/login", "token_path": "data.accessToken"},
+                "accounts": {
+                    "admin": {
+                        "username": "smoke_admin",
+                        "password": "AdminPwd!123",
+                        "token_env": "MISSING_SMOKE_TOKEN_ENV",
+                    }
+                },
+            },
+        )
+        assert ok_tok is False
+        assert "MISSING_SMOKE_TOKEN_ENV" in msg_tok
+
+        # 组装一轮 HTTP 回归覆盖 #8(GBK), #12(502->BLOCKED), #9(断言缺变量->BLOCKED), #18(非法 json_equals->FAIL)
+        md = """# HTTP 二轮回归 测试案例
+格式版本: 1
+状态: Confirmed
+需规文档: docs/spec/r2.md
+代码范围: backend/r2.py
+
+## 测试范围与输入
+- HTTP 二轮回归
+
+## 需规与代码偏差仲裁
+无偏差
+
+## 需求条款追溯矩阵
+| 条款ID | 需规要点 | 对应案例ID | 覆盖说明 |
+|---|---|---|---|
+| R01 | 回归 | TC-001, TC-002, TC-003, TC-004 | 覆盖 |
+
+## 环境与前置约定
+- 角色：`anonymous`
+
+## 测试案例清单
+
+### TC-001: GBK 响应正文中文匹配
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: HTTP
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`backend/r2.py:1`
+- **依赖**: 无
+- **入口**: `GET /api/gbk-cn`
+- **步骤**:
+  1. 请求 GBK 编码接口
+
+```smoke-http
+{
+  "expect": {"http_status": 200, "business_code": 1001, "body_contains": ["用户名已存在"]}
+}
+```
+
+- **预期结果**: 正确按 GBK 解码并命中中文
+- **清理**: 无写入
+
+### TC-002: 网关 502 归入 BLOCKED 而非 FAIL
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: HTTP
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`backend/r2.py:2`
+- **依赖**: 无
+- **入口**: `GET /api/gateway-502`
+- **步骤**:
+  1. 请求返回 502 的网关故障接口
+
+```smoke-http
+{
+  "expect": {"http_status": 200}
+}
+```
+
+- **预期结果**: 归类为环境阻塞 BLOCKED
+- **清理**: 无写入
+
+### TC-003: expect.json_equals 引用缺失上游变量应判 BLOCKED
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: HTTP
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`backend/r2.py:3`
+- **依赖**: 无
+- **入口**: `GET /api/string-code-ok`
+- **步骤**:
+  1. 断言引用未提取的变量
+
+```smoke-http
+{
+  "expect": {"http_status": 200, "json_equals": {"data.id": "{{never_extracted}}"}}
+}
+```
+
+- **预期结果**: 缺变量判 BLOCKED
+- **清理**: 无写入
+
+### TC-004: json_equals 写成列表不得静默假绿
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: HTTP
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`backend/r2.py:4`
+- **依赖**: 无
+- **入口**: `GET /api/string-code-ok`
+- **步骤**:
+  1. 误把 json_equals 写成数组
+
+```smoke-http
+{
+  "expect": {"http_status": 200, "json_equals": [{"data.id": 999}]}
+}
+```
+
+- **预期结果**: 报类型错误 FAIL
+- **清理**: 无写入
+
+## 复核记录
+- 第一轮：完成
+- 第二轮：完成
+"""
+        cases_f = tmp_path / "r2.md"
+        cases_f.write_text(md, encoding="utf-8")
+        env_f = tmp_path / "env_r2.json"
+        env_f.write_text(
+            json.dumps({"env_name": "test", "base_url": base, "api_base_url": base, "allow_hosts": ["127.0.0.1"]}),
+            encoding="utf-8",
+        )
+        _run(capsys, ["init", "--repo", str(tmp_path), "--cases", str(cases_f), "--env", str(env_f)])
+        _run(capsys, ["auth", "--repo", str(tmp_path)])
+        _run(capsys, ["run-http", "--repo", str(tmp_path)])
+        rid = get_active_run(tmp_path)
+        assert rid is not None
+        sts = {c["tc_id"]: c["status"] for c in load_state(tmp_path, rid)["cases"]}
+        assert sts == {"TC-001": "PASS", "TC-002": "BLOCKED", "TC-003": "BLOCKED", "TC-004": "FAIL"}
+
+        # #10: 纯 HTTP 连续 INFRA_ERROR 触发熔断并跳过剩余用例
+        md_brk = md.replace(
+            '"expect": {"http_status": 200}',
+            '"expect": {"http_status": 200}, "headers": ["bad"]',
+            1,
+        ).replace(
+            '"expect": {"http_status": 200, "business_code": 1001, "body_contains": ["用户名已存在"]}',
+            '"expect": {"http_status": 200}, "headers": ["bad"]',
+            1,
+        )
+        cases_brk = tmp_path / "brk.md"
+        cases_brk.write_text(md_brk, encoding="utf-8")
+        env_brk = tmp_path / "env_brk.json"
+        env_brk.write_text(
+            json.dumps(
+                {
+                    "env_name": "test",
+                    "base_url": base,
+                    "api_base_url": base,
+                    "allow_hosts": ["127.0.0.1"],
+                    "limits": {"max_consecutive_infra_errors": 2},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _run(capsys, ["init", "--repo", str(tmp_path), "--cases", str(cases_brk), "--env", str(env_brk)])
+        _run(capsys, ["auth", "--repo", str(tmp_path)])
+        _run(capsys, ["run-http", "--repo", str(tmp_path)])
+        rid_b = get_active_run(tmp_path)
+        assert rid_b is not None
+        st_b = load_state(tmp_path, rid_b)
+        assert st_b["circuit_broken"] is True
+        sts_b = {c["tc_id"]: c["status"] for c in st_b["cases"]}
+        assert sts_b == {"TC-001": "INFRA_ERROR", "TC-002": "INFRA_ERROR", "TC-003": "BLOCKED", "TC-004": "BLOCKED"}
+    finally:
+        server.shutdown()

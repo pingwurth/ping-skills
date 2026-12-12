@@ -90,10 +90,11 @@ def load_state(repo: Path, run_id: str) -> dict:
     return data
 
 
-def save_state(repo: Path, run_id: str, state: dict) -> None:
+def save_state(repo: Path, run_id: str, state: dict, update_active: bool = False) -> None:
     state["updated_at"] = now_iso()
     atomic_write_text(state_path(repo, run_id), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
-    atomic_write_text(active_path(repo), run_id + "\n")
+    if update_active or get_active_run(repo) is None:
+        atomic_write_text(active_path(repo), run_id + "\n")
 
 
 def load_sessions(repo: Path, run_id: str) -> dict:

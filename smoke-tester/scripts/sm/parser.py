@@ -139,9 +139,10 @@ def _parse_case(tc_id: str, title: str, line_no: int, lines: list[str], states: 
                 cur_key = norm_k
                 val = m.group(2).strip()
                 buf[cur_key] = [val] if val else []
-            else:
+                continue
+            if cur_key not in ("steps", "expected"):
                 cur_key = None
-            continue
+                continue
         if cur_key is not None and line.strip():
             buf.setdefault(cur_key, []).append(line.strip())
 

@@ -515,3 +515,175 @@ def test_record_guards_evidence_shape_overwrite_and_ui_allow_hosts_and_missing_c
         assert "熔断" in out_skip_http and "sm.py cleanup" in out_skip_http
     finally:
         server.shutdown()
+
+
+def test_round2_phase_traps_cleanup_headers_missing_ui_var_http0_env_drift_and_active(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """二轮复审 #1, #2, #4, #9(UI), #11, #13, #14, #20:
+    report/cleanup 不锁死不倒退、非法 cleanup.headers 不崩、UI 缺变量 BLOCKED、status 含 PENDING 检查、
+    next/report 检 env 漂移、http_status=0 合法并判假绿、显式 --run 不劫持 active。
+    """
+    monkeypatch.delenv("TEST_R2_PWD", raising=False)
+    server, app, base = start_mock_server()
+    try:
+        md = """# 二轮状态机回归 测试案例
+格式版本: 1
+状态: Confirmed
+需规文档: docs/spec/r2ui.md
+代码范围: frontend/r2.vue
+
+## 测试范围与输入
+- 二轮状态机与 UI 边界回归
+
+## 需规与代码偏差仲裁
+无偏差
+
+## 需求条款追溯矩阵
+| 条款ID | 需规要点 | 对应案例ID | 覆盖说明 |
+|---|---|---|---|
+| R01 | 回归 | TC-001, TC-002, TC-003 | 覆盖 |
+
+## 环境与前置约定
+- 角色：`admin`、`anonymous`
+
+## 测试案例清单
+
+### TC-001: 需登录的 UI 用例（带非法 cleanup.headers 用于验证不崩溃）
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: UI
+- **角色**: admin
+- **来源**: 需规#R01 | 代码:`frontend/r2.vue:1`
+- **依赖**: 无
+- **入口**: `/admin/page`
+- **步骤**:
+  1. 操作页面
+- **预期结果**:
+  - 成功
+- **清理**: 删除
+
+```smoke-cleanup
+{
+  "method": "DELETE",
+  "path": "/api/roles/{{created_id}}",
+  "headers": ["X-Bad: 1"]
+}
+```
+
+### TC-002: 匿名 UI 用例（验证 blocked 后出阶段报告不锁死，以及 http_status=0）
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: UI
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`frontend/r2.vue:2`
+- **依赖**: 无
+- **入口**: `/public`
+- **步骤**:
+  1. 打开公开页
+- **预期结果**:
+  - 正常
+- **清理**: 无写入
+
+### TC-003: 引用缺失变量的 UI 用例（next 应直接 BLOCKED 而非发字面量）
+- **优先级**: P0
+- **冒烟**: 是
+- **执行方式**: UI
+- **角色**: anonymous
+- **来源**: 需规#R01 | 代码:`frontend/r2.vue:3`
+- **依赖**: 无
+- **入口**: `/detail/{{missing_uid}}`
+- **步骤**:
+  1. 查看 `{{missing_uid}}`
+- **预期结果**:
+  - 展示详情
+- **清理**: 无写入
+
+## 复核记录
+- 第一轮：完成
+- 第二轮：完成
+"""
+        cases = tmp_path / "r2ui.md"
+        cases.write_text(md, encoding="utf-8")
+        env = tmp_path / "env.json"
+        env_obj = {
+            "env_name": "test",
+            "base_url": base,
+            "api_base_url": base,
+            "allow_hosts": ["127.0.0.1"],
+            "login": {"endpoint": "POST /api/auth/login", "token_path": "data.accessToken"},
+            "accounts": {"admin": {"username": "smoke_admin", "password_env": "TEST_R2_PWD"}},
+        }
+        env.write_text(json.dumps(env_obj), encoding="utf-8")
+
+        _run(capsys, ["init", "--repo", str(tmp_path), "--cases", str(cases), "--env", str(env), "--driver", "playwright-mcp"])
+        rid_a = get_active_run(tmp_path)
+        assert rid_a is not None
+
+        # #2: init 后误跑 cleanup 必须拒绝且不锁死运行
+        code_early_clean, _ = _run(capsys, ["cleanup", "--repo", str(tmp_path)])
+        assert code_early_clean == 2
+        assert load_state(tmp_path, rid_a)["phase"] == "initialized"
+
+        # #1 & #11: auth 失败(缺 pwd env) -> TC-001 BLOCKED, TC-002/003 PENDING -> 此时跑 report 产出阶段快照但不置 done
+        _run(capsys, ["auth", "--repo", str(tmp_path)])
+        code_interim, out_interim = _run(capsys, ["report", "--repo", str(tmp_path)])
+        assert code_interim == 1
+        assert "阶段性快照" in out_interim
+        assert load_state(tmp_path, rid_a)["phase"] == "blocked"
+        code_st_pend, _ = _run(capsys, ["status", "--repo", str(tmp_path)])
+        assert code_st_pend == 1
+
+        # 修复密码后重跑 auth -> 全部复位为 PENDING，没有被阶段 report 锁死！
+        monkeypatch.setenv("TEST_R2_PWD", "AdminPwd!123")
+        _run(capsys, ["auth", "--repo", str(tmp_path)])
+        assert all(c["status"] == "PENDING" for c in load_state(tmp_path, rid_a)["cases"])
+
+        # #14: TC-001 落账含 created_id（触发 #4 非法 cleanup.headers -> 不崩溃）与 TC-002 落账 http_status=0 判 FAIL
+        ev1 = tmp_path / "ev1.json"
+        ev1.write_text(
+            json.dumps({"console_errors": [], "page_errors": [], "network_requests": [], "created_resources": {"created_id": "900"}}),
+            encoding="utf-8",
+        )
+        _run(capsys, ["record", "--repo", str(tmp_path), "--case", "TC-001", "--verdict", "PASS", "--evidence", str(ev1)])
+
+        ev0 = tmp_path / "ev0.json"
+        ev0.write_text(
+            json.dumps({"console_errors": [], "page_errors": [], "network_requests": [{"url": "/pub", "http_status": 0}]}),
+            encoding="utf-8",
+        )
+        code_h0, out_h0 = _run(capsys, ["record", "--repo", str(tmp_path), "--case", "TC-002", "--verdict", "PASS", "--evidence", str(ev0)])
+        assert code_h0 == 1
+        assert "TC-002 -> FAIL" in out_h0 and "HTTP 0" in out_h0
+
+        # #9(UI): next 遇到 TC-003 缺变量 {{missing_uid}} -> 直接标 BLOCKED 不派发
+        _, out_n3 = _run(capsys, ["next", "--repo", str(tmp_path)])
+        assert "[BLOCKED] TC-003" in out_n3 and "missing_uid" in out_n3
+
+        # #4: cleanup 遇非法 cleanup.headers 不崩 exit 2
+        code_cl, _ = _run(capsys, ["cleanup", "--repo", str(tmp_path)])
+        assert code_cl == 1
+        assert load_state(tmp_path, rid_a)["cleanup_queue"][0]["status"] == "SKIPPED_INVALID_SPEC"
+
+        # 终态 report -> phase == done；之后再重跑 cleanup 不得把 done 倒退回 cleaning（#2）
+        _run(capsys, ["report", "--repo", str(tmp_path)])
+        assert load_state(tmp_path, rid_a)["phase"] == "done"
+        _run(capsys, ["cleanup", "--repo", str(tmp_path)])
+        assert load_state(tmp_path, rid_a)["phase"] == "done"
+
+        # #20: 新建 run B 后，显式 --run <rid_a> 跑 cleanup/report 不得劫持 active 指针
+        _run(capsys, ["init", "--repo", str(tmp_path), "--cases", str(cases), "--env", str(env), "--driver", "playwright-mcp"])
+        rid_b = get_active_run(tmp_path)
+        assert rid_b is not None and rid_b != rid_a
+        _run(capsys, ["cleanup", "--repo", str(tmp_path), "--run", rid_a])
+        assert get_active_run(tmp_path) == rid_b
+
+        # #13: init 后篡改 env.json -> next 与 report 都必须拦截
+        _run(capsys, ["auth", "--repo", str(tmp_path)])
+        env.write_text(json.dumps({**env_obj, "business_ok": False}), encoding="utf-8")
+        code_nx_drift, out_nx_drift = _run(capsys, ["next", "--repo", str(tmp_path)])
+        assert code_nx_drift == 2 and "安全拦截" in out_nx_drift
+        code_rp_drift, out_rp_drift = _run(capsys, ["report", "--repo", str(tmp_path)])
+        assert code_rp_drift == 2 and "安全拦截" in out_rp_drift
+    finally:
+        server.shutdown()

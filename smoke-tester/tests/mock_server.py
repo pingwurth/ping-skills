@@ -104,6 +104,21 @@ def start_mock_server(require_captcha: bool = False) -> tuple[ThreadingHTTPServe
             self._send_json(404, {"code": 404, "msg": "not found"})
 
         def do_GET(self):
+            if self.path == "/api/bad-status-line":
+                self.connection.sendall(b"GARBAGE_NOT_HTTP\r\n\r\n")
+                self.close_connection = True
+                return
+            if self.path == "/api/gbk-cn":
+                raw = json.dumps({"code": 1001, "msg": "用户名已存在"}, ensure_ascii=False).encode("gbk")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=GBK")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/api/gateway-502":
+                self._send_json(502, {"code": 502, "msg": "bad gateway"})
+                return
             if self.path == "/api/home":
                 self._send_json(200, {"code": 0, "msg": "home"})
                 return

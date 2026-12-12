@@ -118,17 +118,21 @@ def cmd_doctor(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
 
 
 def cmd_status(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
-    rid = args.run or get_active_run(repo)
-    if not rid:
-        raise SmError("尚无冒烟运行台账", "先执行 `sm.py init --cases <test-cases.md> --env <env.json>`")
+    rid = resolve_run_id(repo, args.run)
     state = load_state(repo, rid)
     counts = {k: sum(1 for c in state["cases"] if c["status"] == k) for k in ("PENDING", "PASS", "FAIL", "BLOCKED", "INFRA_ERROR")}
     print(f"运行编号: {state['run_id']} | 阶段: {state['phase']} | 环境: {state['env_name']} ({state['base_url']})")
     print(f"进度: PASS={counts['PASS']} FAIL={counts['FAIL']} BLOCKED={counts['BLOCKED']} INFRA={counts['INFRA_ERROR']} PENDING={counts['PENDING']}")
     if state.get("circuit_broken"):
         print("警告: 已触发连续 INFRA_ERROR 熔断")
-    code = EXIT_OK if state["phase"] == "done" and counts["FAIL"] == 0 and counts["BLOCKED"] == 0 and counts["INFRA_ERROR"] == 0 else EXIT_FLOW
-    return code, _next_hint(state)
+    all_ok = (
+        state["phase"] == "done"
+        and counts["FAIL"] == 0
+        and counts["BLOCKED"] == 0
+        and counts["INFRA_ERROR"] == 0
+        and counts["PENDING"] == 0
+    )
+    return (EXIT_OK if all_ok else EXIT_FLOW), _next_hint(state)
 
 
 def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
@@ -137,6 +141,12 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         raise SmError(f"用例文档不存在：{args.cases}", "检查 --cases 路径后重试")
     cases_text = cases_path.read_text(encoding="utf-8")
     plan = parse_smoke_plan(cases_text)
+
+    if plan.format_version != "1":
+        raise SmError(
+            f"不支持的用例文档格式版本：`{plan.format_version or '缺失'}`（当前仅支持 `格式版本: 1`）",
+            "在 test-cases.md 头部区确认 `格式版本: 1` 并通过 `tc.py check --strict` 后重试",
+        )
 
     waivers: dict = {}
     if plan.status != "Confirmed":
@@ -253,7 +263,7 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         "updated_at": now_iso(),
     }
     with ledger_lock(lock_path(repo, rid)):
-        save_state(repo, rid, state)
+        save_state(repo, rid, state, update_active=True)
 
     print(f"已创建冒烟运行 `{rid}`（前缀 `{prefix}`）")
     print(f"环境: {env_cfg['env_name']} | UI={env_cfg['base_url']} | API={env_cfg['api_base_url']}")
@@ -360,6 +370,21 @@ def cmd_auth(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     return EXIT_FLOW, _next_hint(state)
 
 
+def _update_infra_breaker(state: dict, verdict: str) -> None:
+    """统一维护 HTTP 与 UI 共享的连续 INFRA_ERROR 熔断器；触发时将剩余 PENDING 全部标为 BLOCKED。"""
+    if verdict == "INFRA_ERROR":
+        state["consecutive_infra_errors"] = int(state.get("consecutive_infra_errors", 0)) + 1
+        limit = int(state["limits"]["max_consecutive_infra_errors"])
+        if state["consecutive_infra_errors"] >= limit:
+            state["circuit_broken"] = True
+            for other in state["cases"]:
+                if other["status"] == "PENDING":
+                    other["status"] = "BLOCKED"
+                    other["verdict_reason"] = f"触发连续 {limit} 次 INFRA_ERROR 熔断跳过"
+    elif verdict in ("PASS", "FAIL"):
+        state["consecutive_infra_errors"] = 0
+
+
 def cmd_run_http(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     rid = resolve_run_id(repo, args.run)
     with ledger_lock(lock_path(repo, rid)):
@@ -374,7 +399,7 @@ def cmd_run_http(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         sessions = load_sessions(repo, rid)
         state["phase"] = "running"
         ran = 0
-        while True:
+        while not state.get("circuit_broken"):
             propagate_dep_blocks(state)
             ready = _ready_cases(state, "HTTP")
             if not ready:
@@ -387,9 +412,13 @@ def cmd_run_http(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
                     case["verdict_reason"] = f"HTTP 执行器内部异常：{e}"
                 ran += 1
                 print(f"  [{case['status']}] {case['tc_id']} {case['title']} — {case['verdict_reason']}")
+                _update_infra_breaker(state, case["status"])
                 propagate_dep_blocks(state)
                 # 逐条持久化，避免中途异常丢失已创建资源的清理队列与判决
                 save_state(repo, rid, state)
+                if state.get("circuit_broken"):
+                    print("警告: 连续自动化故障已达上限，已触发熔断并跳过剩余用例！")
+                    break
         save_state(repo, rid, state)
     print(f"本批 HTTP 冒烟执行完成：共执行 {ran} 条。")
     return EXIT_FLOW, _next_hint(state)
@@ -402,6 +431,7 @@ def cmd_next(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         _guard_not_finished(state, "next")
         if state["phase"] == "initialized":
             raise SmError("尚未执行自动登录", f"先跑 `sm.py auth --run {rid}`")
+        _load_env_for_state(repo, state)
         propagate_dep_blocks(state)
 
         if state.get("circuit_broken"):
@@ -420,7 +450,18 @@ def cmd_next(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
                 return EXIT_FLOW, f"执行数据清理：`sm.py cleanup --run {rid}`"
 
             c = ready_ui[0]
-            rendered_entry, _ = render_template(c["entry"], state["vars"])
+            rendered_entry, miss_e = render_template(c["entry"], state["vars"])
+            rendered_steps, miss_s = render_template(c["steps"], state["vars"])
+            rendered_expected, miss_x = render_template(c["expected"], state["vars"])
+            all_miss = list(dict.fromkeys(miss_e + miss_s + miss_x))
+            if all_miss:
+                c["status"] = "BLOCKED"
+                c["verdict_reason"] = f"缺少上游变量：{', '.join(all_miss)}"
+                propagate_dep_blocks(state)
+                save_state(repo, rid, state)
+                print(f"  [BLOCKED] {c['tc_id']} {c['title']} — {c['verdict_reason']}")
+                continue
+
             if rendered_entry.startswith(("http://", "https://")):
                 entry_url = rendered_entry
             else:
@@ -438,8 +479,6 @@ def cmd_next(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             save_state(repo, rid, state)
             break
 
-    rendered_steps, _ = render_template(c["steps"], state["vars"])
-    rendered_expected, _ = render_template(c["expected"], state["vars"])
     sess_hint = ""
     sessions = load_sessions(repo, rid)
     sess = sessions.get(c["role"])
@@ -493,7 +532,7 @@ def _validate_evidence_shape(ev_in: dict) -> tuple[list, list, list[dict]]:
             norm_item = dict(item)
             if "http_status" in norm_item and norm_item["http_status"] is not None:
                 norm_item["http_status"] = parse_int_strict(
-                    norm_item["http_status"], f"evidence.network_requests[{idx}].http_status", min_val=100
+                    norm_item["http_status"], f"evidence.network_requests[{idx}].http_status", min_val=0
                 )
             net.append(norm_item)
     else:
@@ -548,6 +587,8 @@ def cmd_record(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
             b_ok = state.get("business_ok")
             for req in net_reqs:
                 st = req.get("http_status")
+                if isinstance(st, int) and st == 0 and not args.expect_error_response:
+                    override_reasons.append(f"关键接口请求中断或无响应（HTTP 0，{req.get('url', '')}）")
                 if isinstance(st, int) and st >= 500 and not args.expect_error_response:
                     override_reasons.append(f"关键接口返回 HTTP {st} ({req.get('url', '')})")
                 if (
@@ -599,25 +640,15 @@ def cmd_record(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         if isinstance(ev_in.get("duration_ms"), (int, float)) and not isinstance(ev_in.get("duration_ms"), bool):
             case["duration_ms"] = int(ev_in["duration_ms"])
 
-        # 连续 INFRA_ERROR 熔断计数
-        if verdict == "INFRA_ERROR":
-            state["consecutive_infra_errors"] = int(state.get("consecutive_infra_errors", 0)) + 1
-            limit = int(state["limits"]["max_consecutive_infra_errors"])
-            if state["consecutive_infra_errors"] >= limit:
-                state["circuit_broken"] = True
-                for other in state["cases"]:
-                    if other["status"] == "PENDING" and other["exec_mode"] == "UI":
-                        other["status"] = "BLOCKED"
-                        other["verdict_reason"] = f"触发连续 {limit} 次 INFRA_ERROR 熔断跳过"
-        else:
-            state["consecutive_infra_errors"] = 0
+        # 连续 INFRA_ERROR 熔断计数（与 HTTP 执行器共用）
+        _update_infra_breaker(state, verdict)
 
         propagate_dep_blocks(state)
         save_state(repo, rid, state)
 
     print(f"已落账 {case['tc_id']} -> {verdict}（{case['verdict_reason']}）")
     if state.get("circuit_broken"):
-        print("警告: 连续自动化故障已达上限，已触发熔断并跳过剩余 UI 用例！")
+        print("警告: 连续自动化故障已达上限，已触发熔断并跳过剩余用例！")
     return EXIT_FLOW, _next_hint(state)
 
 
@@ -625,16 +656,28 @@ def cmd_cleanup(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     rid = resolve_run_id(repo, args.run)
     with ledger_lock(lock_path(repo, rid)):
         state = load_state(repo, rid)
+        if state["phase"] == "initialized":
+            raise SmError("尚未执行自动登录与冒烟用例，禁止提前 cleanup 锁死运行", f"先跑 `sm.py auth --run {rid}`")
+        pending_cnt = sum(1 for c in state["cases"] if c["status"] == "PENDING")
+        if pending_cnt > 0 and not state.get("circuit_broken") and state["phase"] != "blocked":
+            raise SmError(
+                f"仍有 {pending_cnt} 条用例处于 PENDING，请先完成全部可执行用例后再执行 cleanup",
+                _next_hint(state),
+            )
         env_cfg = _load_env_for_state(repo, state)
         sessions = load_sessions(repo, rid)
         stats = run_cleanup_queue(state, env_cfg, sessions)
-        state["phase"] = "cleaning"
+        # 绝不将已封口的 done 倒退回 cleaning；blocked 且仍有 PENDING 时保持 blocked 允许重跑 auth
+        if state["phase"] != "done" and (pending_cnt == 0 or state.get("circuit_broken")):
+            state["phase"] = "cleaning"
         save_state(repo, rid, state)
     print(
         f"LIFO 数据清理完成：成功 {stats['cleaned']} / 失败 {stats['failed']} / 跳过 {stats['skipped']}（共 {stats['total']} 项）"
     )
     if stats["failed"] > 0:
         print(f"注意: 存在清理失败项，请在报告中按前缀 `{state['smoke_prefix']}` 复核残留数据。")
+    if state["phase"] == "done":
+        return EXIT_OK if stats["failed"] == 0 else EXIT_FLOW, f"可重跑 `sm.py report --run {rid}` 刷新清理状态"
     return EXIT_FLOW, f"生成最终冒烟报告：`sm.py report --run {rid}`"
 
 
@@ -642,10 +685,13 @@ def cmd_report(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     rid = resolve_run_id(repo, args.run)
     with ledger_lock(lock_path(repo, rid)):
         state = load_state(repo, rid)
+        _load_env_for_state(repo, state)
         out_path, counts = render_report(repo, state)
         rel = str(out_path.relative_to(repo.resolve()).as_posix())
         state["report_file"] = rel
-        state["phase"] = "done"
+        interim = counts["PENDING"] > 0
+        if not interim:
+            state["phase"] = "done"
         save_state(repo, rid, state)
     all_ok = counts["FAIL"] == 0 and counts["BLOCKED"] == 0 and counts["INFRA_ERROR"] == 0 and counts["PENDING"] == 0
     print(f"冒烟报告已生成：`{rel}`")
@@ -653,6 +699,9 @@ def cmd_report(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
         f"汇总: PASS={counts['PASS']} | FAIL={counts['FAIL']} | BLOCKED={counts['BLOCKED']} | "
         f"INFRA_ERROR={counts['INFRA_ERROR']} | PENDING={counts['PENDING']}"
     )
+    if interim:
+        print(f"注意: 仍有 {counts['PENDING']} 条用例处于 PENDING，本报告为阶段性快照（运行未封口，仍可继续执行或重跑 auth）。")
+        return EXIT_FLOW, _next_hint(state)
     if all_ok:
         return EXIT_OK, f"冒烟全部通过，审阅报告 `{rel}` 后可进入下一阶段"
     return EXIT_FLOW, f"冒烟存在未通过/阻塞项，查看 `{rel}` 中的失败证据与代码溯源"
