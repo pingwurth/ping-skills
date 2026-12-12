@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <style>body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
-<title>ping-skills 推广路线图</title>
+<title>ping-skills 推广与 SDLC 补齐路线图</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="claude:search" content="ping-skills 15 个研发 Agent Skill 的 ROI 优先级与 12 周分阶段推广路线图。支持按团队技术栈与 AI 工具动态切换适用清单和 install.sh 安装命令，包含 W0 至 W13+ 交互式甘特图与清单表视图、阶段过关闸门核对清单、依赖链与去重收敛架构图，以及常态化度量指标。">
+<meta name="claude:search" content="ping-skills 13 个存量研发 Agent Skill 的 12 周分阶段推广路线图与 25 个工作日 SDLC 全生命周期补齐研发排期（详细逻辑实现、性能/SQL/安全专项新技能、故障排查与修复新技能、需求规划与拆解新技能）。支持按团队技术栈与 AI 工具动态切换适用清单和 install.sh 安装命令。">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
 <style>
   /* Layout concept: single-column engineering rollout console (1160px max) with sticky context controls, interactive W0-W13+ Gantt/Table switcher, phase gate playbooks, and inline SVG dependency diagram */
@@ -29,6 +29,8 @@
     --p2-soft: rgba(0, 184, 148, 0.12);
     --p3: #64748b;
     --p3-soft: rgba(100, 116, 139, 0.11);
+    --p4: #7c5cdb;
+    --p4-soft: rgba(124, 92, 219, 0.12);
 
     /* Reserved status palette (always paired with icon + label) */
     --status-good: #0aac23;
@@ -70,6 +72,8 @@
       --p2-soft: rgba(0, 168, 136, 0.18);
       --p3: #94a3b8;
       --p3-soft: rgba(148, 163, 184, 0.16);
+      --p4: #a088f5;
+      --p4-soft: rgba(160, 136, 245, 0.18);
 
       --status-good: #0aac23;
       --status-good-soft: rgba(10, 172, 35, 0.18);
@@ -104,6 +108,8 @@
     --p2-soft: rgba(0, 168, 136, 0.18);
     --p3: #94a3b8;
     --p3-soft: rgba(148, 163, 184, 0.16);
+    --p4: #a088f5;
+    --p4-soft: rgba(160, 136, 245, 0.18);
 
     --status-good: #0aac23;
     --status-good-soft: rgba(10, 172, 35, 0.18);
@@ -595,6 +601,13 @@
     color: var(--fg-muted);
     white-space: nowrap;
     pointer-events: none;
+    background: var(--surface);
+    padding: 0 4px;
+    border-radius: 3px;
+  }
+
+  .g-row[data-selected="true"] .g-bar-caption {
+    background: var(--surface-subtle);
   }
 
   .g-bar-caption.inside-left {
@@ -1159,13 +1172,77 @@
     gap: 8px;
   }
 
+  /* SDLC Build Schedule (Section 5) */
+  .kpi-link {
+    display: block;
+    color: inherit;
+    text-decoration: none;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .kpi-link:hover {
+    border-color: var(--p0);
+    background: var(--surface-subtle);
+  }
+
+  section[id] {
+    scroll-margin-top: 68px;
+  }
+
+  .build-grid {
+    min-width: 1020px;
+    display: grid;
+    grid-template-columns: 232px repeat(25, minmax(30px, 1fr));
+    font-variant-numeric: tabular-nums;
+  }
+
+  .build-track {
+    grid-column: 2 / span 25;
+    grid-template-columns: repeat(25, 1fr);
+    min-height: 40px;
+  }
+
+  .g-wk.holiday-after,
+  .g-cell-bg.holiday-after {
+    border-right: 2px dashed var(--status-warn);
+  }
+
+  .tier-M1 { background: var(--p0-soft); border: 1px solid var(--p0); }
+  .tier-M2 { background: var(--p1-soft); border: 1px solid var(--p1); }
+  .tier-M3 { background: var(--p2-soft); border: 1px solid var(--p2); }
+  .tier-M4 { background: var(--p4-soft); border: 1px solid var(--p4); }
+  .tier-M5 { background: var(--p3-soft); border: 1px solid var(--p3); }
+
+  .g-bar[data-tier="M1"] .g-bar-fill { background: var(--p0); }
+  .g-bar[data-tier="M2"] .g-bar-fill { background: var(--p1); }
+  .g-bar[data-tier="M3"] .g-bar-fill { background: var(--p2); }
+  .g-bar[data-tier="M4"] .g-bar-fill { background: var(--p4); }
+  .g-bar[data-tier="M5"] .g-bar-fill { background: var(--p3); }
+
+  .swatch-p4 { background: var(--p4); }
+  .swatch-m5 { background: var(--p3); }
+
+  .backlog-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+
   @media (max-width: 820px) {
+    .controls-band {
+      position: static;
+    }
+    section[id] {
+      scroll-margin-top: 16px;
+    }
     .kpi-strip {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .inspector,
     .phase-body,
-    .two-col {
+    .two-col,
+    .backlog-strip {
       grid-template-columns: 1fr;
     }
     .meta-list {
@@ -1192,32 +1269,32 @@
   <div class="wrap">
     <div class="header-top">
       <div class="title-block">
-        <p class="eyebrow">ping-skills · 15 Skills Rollout Plan</p>
-        <h1>ping-skills 推广路线图</h1>
-        <p class="subtitle">先用零摩擦与 CI 门禁拿可量化口碑，再由骨干建知识底座与样板间，有欠债或长依赖链的技能过闸门再解锁。</p>
+        <p class="eyebrow">ping-skills · 13 Existing Skills Rollout + SDLC Build Schedule</p>
+        <h1>ping-skills 推广与 SDLC 补齐路线图</h1>
+        <p class="subtitle">存量 13 个技能按 ROI 分波推广；并行用 25 个工作日补齐详细逻辑实现、性能/SQL/安全专项、故障排查与修复、需求规划与拆解。</p>
       </div>
     </div>
 
     <div class="kpi-strip" aria-label="路线图摘要指标">
       <div class="kpi">
-        <div class="kpi-label">本团队适用技能</div>
-        <div class="kpi-value" id="kpi-active">13 / 15</div>
-        <div class="kpi-note" id="kpi-active-note">2 个审查旧版不推广（归档）</div>
+        <div class="kpi-label">存量适用技能</div>
+        <div class="kpi-value" id="kpi-active">12 / 13</div>
+        <div class="kpi-note" id="kpi-active-note">1 个旧版审查不推广（归档）</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">完整推进节奏</div>
+        <div class="kpi-label">存量推广节奏</div>
         <div class="kpi-value">12 周 + 常态化</div>
         <div class="kpi-note">阶段 0 准备 · 阶段 1–3 分波</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label">前置阻断清债</div>
-        <div class="kpi-value">2 项硬前置</div>
-        <div class="kpi-note">tc/sm 8 条 important · 骨架真仓验证</div>
-      </div>
+      <a class="kpi kpi-link" href="#sec-sdlc-build">
+        <div class="kpi-label">SDLC 补齐研发排期 ↗</div>
+        <div class="kpi-value">25 个工作日</div>
+        <div class="kpi-note">12/14–01/18 · 3 个新技能 + 编码闭环 + 联调</div>
+      </a>
       <div class="kpi">
         <div class="kpi-label">过关闸门进度</div>
-        <div class="kpi-value" id="kpi-gates">0 / 13</div>
-        <div class="kpi-note">勾选下方各阶段闸门自动汇总</div>
+        <div class="kpi-value" id="kpi-gates">0 / 26</div>
+        <div class="kpi-note">推广与研发闸门勾选自动汇总</div>
       </div>
     </div>
   </div>
@@ -1237,7 +1314,7 @@
       <div class="control-group">
         <span class="control-label">梯队</span>
         <div class="seg" role="group" aria-label="按 ROI 梯队筛选">
-          <button type="button" id="tier-all" data-tier-filter="ALL" aria-pressed="true">全部 15</button>
+          <button type="button" id="tier-all" data-tier-filter="ALL" aria-pressed="true">全部 13</button>
           <button type="button" id="tier-p0" data-tier-filter="P0" aria-pressed="false">P0</button>
           <button type="button" id="tier-p1" data-tier-filter="P1" aria-pressed="false">P1</button>
           <button type="button" id="tier-p2" data-tier-filter="P2" aria-pressed="false">P2</button>
@@ -1264,12 +1341,12 @@
   <section aria-labelledby="sec-timeline">
     <div class="sec-head">
       <div>
-        <h2 id="sec-timeline">1. 12 周分阶段甘特图与 ROI 排序</h2>
+        <h2 id="sec-timeline">1. 12 周存量技能推广甘特图与 ROI 排序</h2>
         <p class="sec-sub">点击任意技能条或表格行查看落地命令、前置条件与风险口径。</p>
       </div>
       <div class="seg" role="group" aria-label="切换甘特图或表格视图">
         <button type="button" id="view-gantt" data-view="gantt" aria-pressed="true">甘特时间轴</button>
-        <button type="button" id="view-table" data-view="table" aria-pressed="false">15 技能全表</button>
+        <button type="button" id="view-table" data-view="table" aria-pressed="false">13 技能全表</button>
       </div>
     </div>
 
@@ -1285,7 +1362,7 @@
       </div>
 
       <div id="gantt-container" class="gantt-scroll">
-        <div id="gantt-grid" class="gantt-grid" role="region" aria-label="15 个技能 12 周甘特排期"></div>
+        <div id="gantt-grid" class="gantt-grid" role="region" aria-label="13 个存量技能 12 周推广甘特排期"></div>
       </div>
 
       <div id="table-container" class="table-scroll" hidden>
@@ -1323,18 +1400,18 @@
     <div class="panel" id="phase-panel" role="tabpanel"></div>
   </section>
 
-  <!-- Section 3: Dependency Chains & Deduplication Mechanism SVG -->
+  <!-- Section 3: Dependency Chains & New Skill Integration SVG -->
   <section aria-labelledby="sec-deps">
     <div class="sec-head">
       <div>
-        <h2 id="sec-deps">3. 依赖链约束与审查类去重收敛</h2>
-        <p class="sec-sub">三条推广硬规则：两条串行依赖链不可倒序，四个审查技能必须先收敛入口。</p>
+        <h2 id="sec-deps">3. 依赖链约束与新技能接入位点</h2>
+        <p class="sec-sub">实线为现有 13 个技能的依赖与收敛关系，虚线框为下方 SDLC 补齐排期（M1–M4）的新技能接入点。</p>
       </div>
     </div>
 
     <figure class="diagram-fig">
       <div class="diagram-scroll">
-        <svg viewBox="0 0 960 340" role="img" aria-label="三条推广约束机制图：知识库到设计与骨架串行链、测试案例清债到冒烟测试串行链，以及四个代码审查技能收敛为 diff-review 主入口加 code-review-p 深度备选">
+        <svg viewBox="0 0 960 360" role="img" aria-label="依赖链与新技能接入图：需求规划拆解经知识底座到设计与骨架和详细实现串行链、测试案例到冒烟测试与排障修复闭环，以及审查入口收敛与性能安全专项新技能位点">
           <defs>
             <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M 1 1 L 9 5 L 1 9 z" fill="currentColor"></path>
@@ -1344,81 +1421,89 @@
             </marker>
           </defs>
 
-          <!-- Track 1: Knowledge -> Design -> Skeleton -->
-          <text x="16" y="24" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">依赖链 A · 设计到编码（不可倒序）</text>
+          <!-- Track 1: Planning -> Design -> Skeleton -> Impl (backed by knowledge-wiki) -->
+          <text x="16" y="22" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">依赖链 A · 需求到编码（knowledge-wiki 提供全链路台账/知识卡/模板）</text>
 
-          <rect x="16" y="38" width="210" height="62" rx="6" fill="var(--p1-soft)" stroke="var(--p1)" stroke-width="1.5"></rect>
-          <text x="30" y="61" font-size="12.5" font-weight="700" fill="currentColor" font-family="var(--font-mono)">knowledge-wiki</text>
-          <text x="30" y="81" font-size="11.5" fill="var(--fg-muted)">P1 W4–5 · 模板/卡片/CI 保鲜</text>
+          <rect x="16" y="36" width="194" height="62" rx="6" fill="var(--p4-soft)" stroke="var(--p4)" stroke-width="1.5" stroke-dasharray="5 3"></rect>
+          <text x="28" y="59" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">需求规划与拆解 [M4]</text>
+          <text x="28" y="79" font-size="11" fill="var(--fg-muted)">规划 01/08–01/14 · 影响面/WBS</text>
 
-          <line x1="226" y1="69" x2="348" y2="69" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
-          <text x="287" y="61" font-size="11" text-anchor="middle" fill="var(--fg-muted)">提供知识卡与规范</text>
+          <line x1="210" y1="67" x2="254" y2="67" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
 
-          <rect x="356" y="38" width="210" height="62" rx="6" fill="var(--p1-soft)" stroke="var(--p1)" stroke-width="1.5"></rect>
-          <text x="370" y="61" font-size="12.5" font-weight="700" fill="currentColor" font-family="var(--font-mono)">design-doc-writer</text>
-          <text x="370" y="81" font-size="11.5" fill="var(--fg-muted)">P1 W5–6 · Confirmed 设计稿</text>
+          <rect x="260" y="36" width="190" height="62" rx="6" fill="var(--p1-soft)" stroke="var(--p1)" stroke-width="1.5"></rect>
+          <text x="272" y="59" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">design-doc-writer</text>
+          <text x="272" y="79" font-size="11" fill="var(--fg-muted)">P1 W5–6 · Confirmed 设计稿</text>
 
-          <line x1="566" y1="69" x2="692" y2="69" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
-          <text x="629" y="61" font-size="11" text-anchor="middle" fill="var(--fg-muted)">人工模板 + 确认稿</text>
+          <line x1="450" y1="67" x2="494" y2="67" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
 
-          <rect x="700" y="38" width="244" height="62" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
-          <text x="714" y="61" font-size="12.5" font-weight="700" fill="currentColor" font-family="var(--font-mono)">code-skeleton-generator</text>
-          <text x="714" y="81" font-size="11.5" fill="var(--fg-muted)">P2 W10–12 · 需补真仓四关验证</text>
+          <rect x="500" y="36" width="212" height="62" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
+          <text x="512" y="59" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">code-skeleton-generator</text>
+          <text x="512" y="79" font-size="11" fill="var(--fg-muted)">P2 W10–12 · 模板 + 可编译骨架</text>
 
-          <!-- Divider -->
-          <line x1="16" y1="120" x2="944" y2="120" stroke="var(--border)" stroke-width="1"></line>
+          <line x1="712" y1="67" x2="754" y2="67" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
 
-          <!-- Track 2: Debt Clear -> TC -> Smoke -->
-          <text x="16" y="144" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">依赖链 B · 测试闭环（先清欠债再试点）</text>
+          <rect x="760" y="36" width="184" height="62" rx="6" fill="var(--p0-soft)" stroke="var(--p0)" stroke-width="1.5" stroke-dasharray="5 3"></rect>
+          <text x="772" y="59" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">详细逻辑实现 [M1]</text>
+          <text x="772" y="79" font-size="11" fill="var(--fg-muted)">规划 12/14–12/22 · TODO 闭环</text>
 
-          <rect x="16" y="158" width="210" height="58" rx="6" fill="var(--status-crit-soft)" stroke="var(--status-crit)" stroke-width="1.5"></rect>
-          <text x="30" y="180" font-size="12" font-weight="700" fill="currentColor">! 硬前置：清 8 条 important</text>
-          <text x="30" y="199" font-size="11.5" fill="var(--fg-muted)">阶段 0 并行回修二轮复审</text>
-
-          <line x1="226" y1="187" x2="348" y2="187" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
-          <text x="287" y="179" font-size="11" text-anchor="middle" fill="var(--fg-muted)">回归全绿解锁</text>
-
-          <rect x="356" y="158" width="210" height="58" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
-          <text x="370" y="180" font-size="12.5" font-weight="700" fill="currentColor" font-family="var(--font-mono)">test-case-generator</text>
-          <text x="370" y="199" font-size="11.5" fill="var(--fg-muted)">P2 W8–9 · 两轮复核 + 仲裁</text>
-
-          <line x1="566" y1="187" x2="692" y2="187" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
-          <text x="629" y="179" font-size="11" text-anchor="middle" fill="var(--fg-muted)">Confirmed 测例</text>
-
-          <rect x="700" y="158" width="244" height="58" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
-          <text x="714" y="180" font-size="12.5" font-weight="700" fill="currentColor" font-family="var(--font-mono)">smoke-tester</text>
-          <text x="714" y="199" font-size="11.5" fill="var(--fg-muted)">P2 W10–12 · 白名单 + 稳定测试环境</text>
+          <rect x="16" y="106" width="928" height="28" rx="5" fill="var(--surface-subtle)" stroke="var(--p1)" stroke-width="1"></rect>
+          <text x="480" y="124" font-size="11.5" text-anchor="middle" fill="var(--fg-muted)"><tspan font-weight="700" fill="currentColor" font-family="var(--font-mono)">knowledge-wiki</tspan>（P1 W4–5）：向 M4 供依赖台账/知识卡 · 向设计供规范/术语 · 向骨架供人工模板 · 向 M1 供公共工具复用清单</text>
 
           <!-- Divider -->
-          <line x1="16" y1="234" x2="944" y2="234" stroke="var(--border)" stroke-width="1"></line>
+          <line x1="16" y1="150" x2="944" y2="150" stroke="var(--border)" stroke-width="1"></line>
 
-          <!-- Track 3: Review 4 -> 1+1 Deduplication -->
-          <text x="16" y="256" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">入口收敛 · 4 个代码审查技能去重（避免团队选型分裂）</text>
+          <!-- Track 2: Spec+Code -> TC -> Smoke -> Debug/RCA -->
+          <text x="16" y="174" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">依赖链 B · 测试与修复闭环（仲裁测例 → 自动化冒烟 → 失败排障修复）</text>
 
-          <rect x="16" y="274" width="195" height="44" rx="6" fill="var(--p0-soft)" stroke="var(--p0)" stroke-width="1.5"></rect>
-          <text x="28" y="293" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">diff-review</text>
-          <text x="28" y="309" font-size="11" fill="var(--fg-muted)">P0 · 唯一日常 PR 主入口</text>
+          <rect x="16" y="188" width="188" height="58" rx="6" fill="var(--surface-subtle)" stroke="var(--border-strong)" stroke-width="1.5"></rect>
+          <text x="28" y="210" font-size="12" font-weight="700" fill="currentColor">Confirmed 设计 + 代码</text>
+          <text x="28" y="229" font-size="11" fill="var(--fg-muted)">上游设计稿与已实现分支</text>
 
-          <rect x="234" y="274" width="225" height="44" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
-          <text x="246" y="293" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">code-review-p</text>
-          <text x="246" y="309" font-size="11" fill="var(--fg-muted)">P2 · 架构师大版本/全仓深审</text>
+          <line x1="204" y1="217" x2="250" y2="217" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
 
-          <line x1="568" y1="296" x2="467" y2="296" stroke="var(--fg-subtle)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arrow-muted)"></line>
-          <text x="518" y="288" font-size="10.5" text-anchor="middle" fill="var(--fg-subtle)">均已被覆盖</text>
+          <rect x="256" y="188" width="206" height="58" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
+          <text x="268" y="210" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">test-case-generator</text>
+          <text x="268" y="229" font-size="11" fill="var(--fg-muted)">P2 W8–9 · 偏差仲裁 + 13 门禁</text>
 
-          <rect x="568" y="266" width="376" height="60" rx="8" fill="none" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="4 3"></rect>
+          <line x1="462" y1="217" x2="508" y2="217" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
 
-          <rect x="578" y="274" width="170" height="44" rx="6" fill="var(--surface-subtle)" stroke="var(--p3)" stroke-width="1.2" stroke-dasharray="5 3"></rect>
-          <text x="590" y="293" font-size="12" font-weight="600" fill="var(--fg-muted)" font-family="var(--font-mono)">code-review</text>
-          <text x="590" y="309" font-size="11" fill="var(--fg-subtle)">P3 · 不推广（旧前身）</text>
+          <rect x="514" y="188" width="194" height="58" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5"></rect>
+          <text x="526" y="210" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">smoke-tester</text>
+          <text x="526" y="229" font-size="11" fill="var(--fg-muted)">P2 W10–12 · UI+HTTP 冒烟</text>
 
-          <rect x="762" y="274" width="172" height="44" rx="6" fill="var(--surface-subtle)" stroke="var(--p3)" stroke-width="1.2" stroke-dasharray="5 3"></rect>
-          <text x="774" y="293" font-size="12" font-weight="600" fill="var(--fg-muted)" font-family="var(--font-mono)">claude-review</text>
-          <text x="774" y="309" font-size="11" fill="var(--fg-subtle)">P3 · 不推广（小众 JSON）</text>
+          <line x1="708" y1="217" x2="754" y2="217" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)"></line>
+
+          <rect x="760" y="188" width="184" height="58" rx="6" fill="var(--p2-soft)" stroke="var(--p2)" stroke-width="1.5" stroke-dasharray="5 3"></rect>
+          <text x="772" y="210" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">故障排查与修复 [M3]</text>
+          <text x="772" y="229" font-size="11" fill="var(--fg-muted)">规划 12/31–01/07 · 失败闭环</text>
+
+          <!-- Divider -->
+          <line x1="16" y1="264" x2="944" y2="264" stroke="var(--border)" stroke-width="1"></line>
+
+          <!-- Track 3: Review convergence + M2 specialist skill -->
+          <text x="16" y="286" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">审查与专项审计分工（日常收敛至 diff-review，专项独立设门禁）</text>
+
+          <rect x="16" y="302" width="190" height="44" rx="6" fill="var(--p0-soft)" stroke="var(--p0)" stroke-width="1.5"></rect>
+          <text x="28" y="321" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">diff-review</text>
+          <text x="28" y="337" font-size="11" fill="var(--fg-muted)">P0 · 唯一日常 PR 主入口</text>
+
+          <rect x="220" y="302" width="214" height="44" rx="6" fill="var(--p1-soft)" stroke="var(--p1)" stroke-width="1.5"></rect>
+          <text x="232" y="321" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-mono)">function-bug-finder</text>
+          <text x="232" y="337" font-size="11" fill="var(--fg-muted)">P1 · 高危单函数三轮深挖</text>
+
+          <rect x="448" y="302" width="256" height="44" rx="6" fill="var(--p1-soft)" stroke="var(--p1)" stroke-width="1.5" stroke-dasharray="5 3"></rect>
+          <text x="460" y="321" font-size="12" font-weight="700" fill="currentColor" font-family="var(--font-display)">性能 / SQL / 安全专项 [M2]</text>
+          <text x="460" y="337" font-size="11" fill="var(--fg-muted)">规划 12/23–12/30 · 独立新技能 + CI 门禁</text>
+
+          <line x1="730" y1="302" x2="730" y2="346" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="3 3"></line>
+
+          <rect x="758" y="302" width="186" height="44" rx="6" fill="var(--surface-subtle)" stroke="var(--p3)" stroke-width="1.2" stroke-dasharray="5 3"></rect>
+          <text x="770" y="321" font-size="12" font-weight="600" fill="var(--fg-muted)" font-family="var(--font-mono)">claude-review</text>
+          <text x="770" y="337" font-size="11" fill="var(--fg-subtle)">P3 · 已被 diff-review 覆盖</text>
         </svg>
       </div>
       <figcaption>
-        依赖链 A 的人工模板与确认稿决定了骨架生成成败；依赖链 B 必须在阶段 0 清完二轮复审的 8 条 important 才进入 QA 试点；审查类对外统一只推 <code>diff-review</code>，将 <code>code-review-p</code> 留给重度审仓。
+        依赖链 A 以 <code>knowledge-wiki</code> 为公共底座，M4 补齐需求上游准入、M1 补齐骨架到详细实现的断桥；依赖链 B 用 M3 接住冒烟/单测失败的修复回归闭环；审查类对外主推 <code>diff-review</code>，M2 以独立新技能承接性能/SQL/安全红线门禁（原 <code>code-review</code> 与 <code>code-review-p</code> 已从仓内移除）。
       </figcaption>
     </figure>
   </section>
@@ -1441,7 +1526,7 @@
         <div class="metric-grid">
           <div class="metric-card">
             <strong>1. 缺陷与红线拦截数</strong>
-            <p>CI 敏感日志拦截次数，以及 <code>diff-review</code> / <code>function-bug-finder</code> 检出的真实线上风险数。</p>
+            <p>CI 敏感日志（及后续 M2 性能/安全门禁）拦截次数，与 <code>diff-review</code> / <code>function-bug-finder</code> 检出的真实线上风险数。</p>
           </div>
           <div class="metric-card">
             <strong>2. 发版漏物料延期率</strong>
@@ -1466,7 +1551,7 @@
         <ul class="rule-list">
           <li class="rule-item">
             <strong>每次只推 1–2 个新动作</strong>
-            <span>阶段 1 只让一线学日常审查、投产清单和单测，严禁把 15 个技能一次性打包发群。</span>
+            <span>阶段 1 只让一线学日常审查、投产清单和单测，严禁把全部技能一次性打包发群。</span>
           </li>
           <li class="rule-item">
             <strong>先立“零习惯改变”的信任，再推强交互技能</strong>
@@ -1480,11 +1565,56 @@
       </div>
     </div>
   </section>
+
+  <!-- Section 5: SDLC Build-Out Schedule (5 weeks / 25 working days) -->
+  <section id="sec-sdlc-build" aria-labelledby="sec-build-title">
+    <div class="sec-head">
+      <div>
+        <h2 id="sec-build-title">5. SDLC 补齐研发排期（2026-12-14 ～ 2027-01-18）</h2>
+        <p class="sec-sub">不含已在收口的存量修复；按 1 人 + AI 协同节奏编排 25 个工作日（2027-01-01 元旦休假顺延），点击里程碑切换明细与验收闸门。</p>
+      </div>
+      <div class="legend" aria-label="研发里程碑图例">
+        <span class="legend-item"><span class="swatch swatch-p0"></span>M1 编码闭环（7d）</span>
+        <span class="legend-item"><span class="swatch swatch-p1"></span>M2 性能/安全新技能（6d）</span>
+        <span class="legend-item"><span class="swatch swatch-p2"></span>M3 故障排查与修复（5d）</span>
+        <span class="legend-item"><span class="swatch swatch-p4"></span>M4 需求规划与拆解（5d）</span>
+        <span class="legend-item"><span class="swatch swatch-m5"></span>M5 联调收口（2d）</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="gantt-toolbar">
+        <span class="sec-sub">工作日粒度时间轴（黄色虚线为 2027-01-01 元旦休假分隔）</span>
+        <span class="chip">3 个独立新技能（M2/M3/M4）+ M1 编码闭环 + M5 联调</span>
+      </div>
+
+      <div class="gantt-scroll">
+        <div id="build-gantt-grid" class="build-grid" role="region" aria-label="SDLC 补齐 25 工作日甘特排期"></div>
+      </div>
+
+      <div id="build-milestone-panel" aria-live="polite"></div>
+    </div>
+
+    <div class="backlog-strip" aria-label="明确延后观察项">
+      <div class="metric-card">
+        <strong>延后项 1 · 非 Java 单测技能</strong>
+        <p>TS/Vue/Python/Go 单元测试待前端团队进入推广阶段 2、出现明确诉求后再排期。</p>
+      </div>
+      <div class="metric-card">
+        <strong>延后项 2 · DAO/集成与 API 契约测试</strong>
+        <p>先观察 M1（详细实现）与 M2（性能/安全门禁）上线后的真实漏测比例再决定是否单建。</p>
+      </div>
+      <div class="metric-card">
+        <strong>延后项 3 · 线上复盘 / CI 自动修复</strong>
+        <p>优先复用宿主 Agent 能力与既有监控/CI 平台，不在本轮自造重协议引擎。</p>
+      </div>
+    </div>
+  </section>
 </main>
 
 <footer class="wrap page-footer">
-  <span>基于 ping-skills 仓内 15 个可安装技能与 <code>install.sh</code> 现状编排</span>
-  <span>提示：状态仅保存在当前浏览器本地，切换技术栈与主力工具可即时刷新安装命令</span>
+  <span>基于 ping-skills 仓内 13 个存量技能与 SDLC 25 工作日补齐排期（2026-12-14 ～ 2027-01-18）编排</span>
+  <span>提示：勾选进度与筛选状态保存在当前浏览器本地，切换技术栈与主力工具可即时刷新安装命令</span>
 </footer>
 
 <div id="gantt-tooltip" class="tooltip" hidden role="tooltip"></div>
@@ -1508,10 +1638,10 @@
       rank: 2, id: "sensitive-log-review", tier: "P0", phase: 1, start: 1, end: 2, javaOnly: true,
       barNote: "CI 零 Token 红线门禁",
       audience: "Java 仓 CI 流水线（全员无感）",
-      why: "金融敏感日志合规红线，纯 Python+Checkstyle 零 LLM Token 消耗，不改开发习惯，管理层最易买单。",
-      blocker: "仅限 Java 仓库；W1 先跑 --fail-on \"\" 观察误报，W2 切阻断。",
-      cmd: () => `python3 sensitive-log-review/scripts/main.py --doctor -r .`,
-      usage: `python3 sensitive-log-review/scripts/main.py --fail-on violation,sensitive -o ./review-output`,
+      why: "SLR v2 单进程引擎：纯 Python 零 Token 跑 CI 红线门禁，另支持 review-export / merge-llm 可选 AI 语义复核，输出单文件交互 HTML 报告。",
+      blocker: "仅限 Java 仓库；W1 先跑 --fail-on \"\" 观察误报，W2 切 P0,P1 阻断。",
+      cmd: () => `python3 sensitive-log-review/scripts/slr.py doctor -r .`,
+      usage: `python3 sensitive-log-review/scripts/slr.py scan -r . --fail-on P0,P1 -o ./slr-out`,
       gate: "核心 Java 仓 CI 已切退出码 1 阻断模式，误报率可控"
     },
     {
@@ -1548,7 +1678,7 @@
       rank: 6, id: "knowledge-wiki", tier: "P1", phase: 2, start: 4, end: 5, javaOnly: false,
       barNote: "骨干建库 + CI 保鲜",
       audience: "1–2 个核心仓 TL 建库 → 全员受益",
-      why: "长期复利最高：为日常 AI 问答、设计文档和代码骨架提供确定性地图、模板、台账与架构治理门禁。",
+      why: "长期复利最高：为日常 AI 问答、需求拆解、设计文档与代码骨架提供确定性地图、模板、台账与架构治理门禁。",
       blocker: "冷启动需熟悉业务的骨干建库；必须上线即接 CI 保鲜，否则两周后过期没人信。",
       cmd: (tool) => `./install.sh ${tool} knowledge-wiki <repo>`,
       usage: `python3 <skill>/scripts/kw.py refresh --check --json   # 接入 GitLab CI / SessionStart hook`,
@@ -1576,26 +1706,16 @@
     },
     {
       rank: 9, id: "test-case-generator", tier: "P2", phase: 3, start: 8, end: 9, javaOnly: false,
-      barNote: "先清 8 条 important 后试点",
+      barNote: "需规+代码仲裁出测例",
       audience: "支线 A · 1 条业务线 QA + 开发",
       why: "需规 + 真实代码两轮正交复核与偏差仲裁，直击测例漏边界痛点，并直接喂给 smoke-tester。",
-      blocker: "硬前置：二轮 max 复审 22 条（含 8 条 important）尚未回修，阶段 0 清零后再解锁。",
+      blocker: "需上游具备清晰需规/设计稿，且 QA 与开发共同确认偏差仲裁表。",
       cmd: (tool) => `./install.sh ${tool} test-case-generator <repo>`,
       usage: "按 init → review --round 1/2 → 仲裁 → check --strict → confirm 产出 Confirmed 测例",
-      gate: "清完 8 条 important，并在 1 条业务线跑通偏差仲裁闭环"
+      gate: "在 1 条业务线跑通两轮复核与偏差仲裁闭环"
     },
     {
-      rank: 10, id: "code-review-p", tier: "P2", phase: 3, start: 8, end: 10, javaOnly: false,
-      barNote: "架构师大版本/全仓深审",
-      audience: "支线 B · 架构师 / 主程按需",
-      why: "NEXT_STEP 协议确定性强，12 角度扫描 + 对抗验证 + 补漏，适合大版本合入或全仓深度审计。",
-      blocker: "与 diff-review 重叠，不抢日常入口；Workflow 并行仅 Claude 支持，其他工具会剥离 workflows/。",
-      cmd: (tool) => `./install.sh ${tool} code-review-p <repo>`,
-      usage: "大版本合入或高风险重构前做深度审查，日常仍用 diff-review",
-      gate: "明确与 diff-review 的分工边界，仅主程/架构师按需启用"
-    },
-    {
-      rank: 11, id: "sensors-analyze", tier: "P2", phase: 3, start: 8, end: 10, javaOnly: false,
+      rank: 10, id: "sensors-analyze", tier: "P2", phase: 3, start: 8, end: 10, javaOnly: false,
       barNote: "埋点业务线定向交付",
       audience: "支线 B · 前端 / 客户端 / 数据组",
       why: "历经 P0–P4 回归打磨，确定性定位埋点调用并校验字段输出 sensors.csv，省大量人工盘点。",
@@ -1605,42 +1725,32 @@
       gate: "在埋点治理团队完成 1 次真实版本盘点验收"
     },
     {
-      rank: 12, id: "smoke-tester", tier: "P2", phase: 3, start: 10, end: 12, javaOnly: false,
+      rank: 11, id: "smoke-tester", tier: "P2", phase: 3, start: 10, end: 12, javaOnly: false,
       barNote: "稳定测试环境小范围试跑",
       audience: "支线 A 下游 · QA 冒烟自动化",
       why: "消费 Confirmed 测例跑 UI+HTTP 混合冒烟，自带防打生产、防假绿改判、熔断与 LIFO 清理。",
-      blocker: "硬前置：同 tc 清完二轮复审项 + 上游 Confirmed 测例 + 稳定测试环境 + allow_hosts 与浏览器驱动。",
+      blocker: "需上游 Confirmed 测例、稳定测试环境、allow_hosts 白名单与浏览器驱动齐备。",
       cmd: (tool) => `./install.sh ${tool} smoke-tester <repo>`,
       usage: "先跑 doctor 校验环境与 allow_hosts 白名单，再接 Confirmed 测例执行冒烟",
       gate: "防打生产与 LIFO 清理实测无误，至少 1 个环境连续稳定跑通"
     },
     {
-      rank: 13, id: "code-skeleton-generator", tier: "P2", phase: 3, start: 10, end: 12, javaOnly: false,
+      rank: 12, id: "code-skeleton-generator", tier: "P2", phase: 3, start: 10, end: 12, javaOnly: false,
       barNote: "需模板 + 设计稿 + 真仓验证",
       audience: "支线 C · 样板仓新模块切入",
       why: "把 Confirmed 设计稿落成过形态、Checkstyle/ESLint、编译、ArchUnit 四道关的可编译骨架。",
-      blocker: "依赖链最长：需人工模板 + Confirmed 设计稿 + 全套工具链，且 TODO.md 仍待真仓效果验证。",
+      blocker: "依赖链最长：需人工模板 + Confirmed 设计稿 + 全套工具链，且待真仓效果验证；后续无缝衔接 M1 详细实现。",
       cmd: (tool) => `./install.sh ${tool} code-skeleton-generator <repo>`,
       usage: "先跑 sk.py tools 检查工具链，在已有人工模板与确认设计稿的样板仓试跑新模块",
       gate: "补齐人工模板真仓验证，2–3 个新模块四道门一次通过率达标"
     },
     {
-      rank: 14, id: "code-review", tier: "P3", phase: 4, start: 0, end: 0, javaOnly: false,
+      rank: 13, id: "claude-review", tier: "P3", phase: 4, start: 0, end: 0, javaOnly: false,
       barNote: "不推广（归档）",
       audience: "不对外宣贯",
-      why: "code-review-p 的无脚本前身，日常功能已被 diff-review 全面覆盖。",
-      blocker: "同时推多个审查技能会导致团队选型混乱，阶段 0 即从推广清单隐藏。",
-      cmd: () => `# 不建议安装 — 统一改用 diff-review`,
-      usage: "季度复盘时评估正式归档",
-      gate: "不纳入团队安装清单"
-    },
-    {
-      rank: 15, id: "claude-review", tier: "P3", phase: 4, start: 0, end: 0, javaOnly: false,
-      barNote: "不推广（归档）",
-      audience: "不对外宣贯",
-      why: "固定 JSON 缺陷清单提示词，能力已被 diff-review 与 code-review-p 覆盖。",
+      why: "固定 JSON 缺陷清单提示词，日常能力已被 diff-review 覆盖（原 code-review / code-review-p 已移除）。",
       blocker: "除非外部旧流水线硬依赖其 JSON 格式，否则不向团队推广。",
-      cmd: () => `# 不建议安装 — 统一改用 diff-review / code-review-p`,
+      cmd: () => `# 不建议安装 — 统一改用 diff-review`,
       usage: "季度复盘时评估正式归档",
       gate: "不纳入团队安装清单"
     }
@@ -1652,17 +1762,16 @@
       label: "阶段 0 · 准备",
       weeks: "W0（2–3 天）",
       color: "var(--fg-subtle)",
-      summary: "收敛推广清单、选定样板仓，并同步启动 tc/sm 复审清债。",
+      summary: "收敛推广清单、选定样板仓并摸底团队工具占比。",
       actions: [
-        { week: "W0", title: "收敛推广白名单与对外口径", text: "对外只宣贯 13 个有效技能，隐藏 code-review 与 claude-review；两个 Java 单测对外统一称为“Java 单测套件”（batch 为主入口，单类作补充）。" },
-        { week: "W0", title: "选定 1–2 个样板仓并摸底工具占比", text: "挑选业务活跃、有明确 TL 牵头的主仓作为全流程样板；摸清团队 claude / qwen / qoder / opencode 分布，确定 ./install.sh 下发参数。" },
-        { week: "W0 并行", title: "启动阶段 3 前置清债（不阻塞阶段 1）", text: "安排维护者优先回修 test-case-generator 与 smoke-tester 二轮复审的 22 条问题（至少 8 条 important 归零并回归绿）。" }
+        { week: "W0", title: "收敛推广白名单与对外口径", text: "对外宣贯 12 个有效技能，隐藏旧版 claude-review；两个 Java 单测对外统一称为“Java 单测套件”（batch 为主入口，单类作补充）。" },
+        { week: "W0", title: "选定 1–2 个样板仓并摸底工具占比", text: "挑选业务活跃、有明确 TL 牵头的主仓作为全流程样板；摸清团队 claude / qwen / qoder / opencode 分布，确定 ./install.sh 下发参数。" }
       ],
       gates: [
         { id: "g0-1", text: "对外推广白名单已收敛，团队明确日常审查只推 diff-review" },
         { id: "g0-2", text: "1–2 个样板仓及牵头 TL 已确认，工具分布已摸清" }
       ],
-      cmdBuilder: () => `# 阶段 0 不批量下发；先核对安装清单并摸底样板仓\n./install.sh --help || head -n 35 install.sh`
+      cmdBuilder: () => `# 阶段 0 不批量下发；先核对安装清单并摸底样板仓\nhead -n 35 install.sh`
     },
     {
       id: 1,
@@ -1671,7 +1780,7 @@
       color: "var(--p0)",
       summary: "靠 CI 零 Token 门禁与低摩擦日用技能在 3 周内打出可量化体感。",
       actions: [
-        { week: "W1", title: "sensitive-log-review 接入 Java CI（非 Java 跳过）", text: "先跑 --doctor 排障；W1 用 --fail-on \"\" 仅出 HTML 报告观察误报，W2 切换 --fail-on violation,sensitive 正式阻断合入。" },
+        { week: "W1", title: "sensitive-log-review (SLR v2) 接入 Java CI（非 Java 跳过）", text: "先跑 slr.py doctor 排障；W1 用 --fail-on \"\" 仅出 HTML 报告观察误报，W2 切换 --fail-on P0,P1 正式阻断合入。" },
         { week: "W1–W2", title: "diff-review + release-prep 全员装机", text: "diff-review 统一推 medium/high 与 --fix/--comment（禁日常滥用 max）；TL 先用 rp.py rules --init-project 配好团队发版规则，开发按需装 post-commit 钩子。" },
         { week: "W2–W3", title: "Java 单测套件提测前补增量覆盖率（非 Java 跳过）", text: "提测前用 batch-unit-test-generator 吃分支 diff 批量补单测，复杂单类再切 java-unit-test-generator 精修。" }
       ],
@@ -1687,7 +1796,7 @@
           : "diff-review,release-prep,batch-unit-test-generator,java-unit-test-generator";
         const extra = stack === "nonjava"
           ? ""
-          : `\n# Java 仓 CI 门禁（零 Token）\npython3 sensitive-log-review/scripts/main.py --fail-on violation,sensitive -o ./review-output`;
+          : `\n# Java 仓 CI 门禁（零 Token）\npython3 sensitive-log-review/scripts/slr.py scan -r . --fail-on P0,P1 -o ./slr-out`;
         return `./install.sh ${tool} ${list} <repo>${extra}`;
       }
     },
@@ -1714,34 +1823,28 @@
       label: "阶段 3 · P2 支线解锁",
       weeks: "W8–W12",
       color: "var(--p2)",
-      summary: "三条独立支线互不阻塞，满足各自硬前置条件后再解锁试点。",
+      summary: "三条独立支线互不阻塞，满足各自环境与上游条件后解锁试点。",
       actions: [
-        { week: "W8–W12 支线 A", title: "test-case-generator → smoke-tester（须先清 8 条 important）", text: "W8–W9 先在 1 条业务线 QA+开发跑通测例两轮复核与偏差仲裁；W10–W12 再在测试环境稳定、allow_hosts 白名单与浏览器驱动齐备的项目试跑冒烟与 LIFO 清理。" },
-        { week: "W8–W10 支线 B", title: "code-review-p + sensors-analyze 按角色定向交付", text: "code-review-p 仅装给架构师/主程做大版本全仓深审（非 Claude 工具无 Workflow 并行）；sensors-analyze 定向给埋点相关前端/客户端/数据线按需使用。" },
-        { week: "W10–W12 支线 C", title: "code-skeleton-generator 样板仓切入（须补真仓验证）", text: "要求样板仓已有人工维护的 knowledge/template/*.tmpl 与 Confirmed 设计稿，且补完四道门真仓效果验证后，再挑 2–3 个新模块试点。" }
+        { week: "W8–W12 支线 A", title: "test-case-generator → smoke-tester 测试闭环", text: "W8–W9 先在 1 条业务线 QA+开发跑通测例两轮复核与偏差仲裁；W10–W12 再在测试环境稳定、allow_hosts 白名单与浏览器驱动齐备的项目试跑冒烟与 LIFO 清理。" },
+        { week: "W8–W10 支线 B", title: "sensors-analyze 按业务线定向交付", text: "仅面向埋点治理相关的前端/客户端/数据团队按版本验收需求定向交付，不做全员宣贯。" },
+        { week: "W10–W12 支线 C", title: "code-skeleton-generator 样板仓切入（衔接 M1 详细实现）", text: "要求样板仓已有人工维护的 knowledge/template/*.tmpl 与 Confirmed 设计稿，完成四道门真仓验证后挑 2–3 个新模块试点。" }
       ],
       gates: [
-        { id: "g3-1", text: "tc/sm 二轮复审 8 条 important 已清零且回归测试全绿" },
-        { id: "g3-2", text: "1 条业务线跑通 Confirmed 测例 + smoke-tester 防打生产与 LIFO 清理" },
-        { id: "g3-3", text: "code-skeleton-generator 完成人工模板真仓四关验证" }
+        { id: "g3-1", text: "1 条业务线跑通 Confirmed 测例 + smoke-tester 防打生产与 LIFO 清理" },
+        { id: "g3-2", text: "code-skeleton-generator 完成人工模板真仓四关验证" }
       ],
-      cmdBuilder: (tool) => {
-        const note = tool !== "claude" && tool !== "all"
-          ? `\n# 注意：${tool} 安装 code-review-p 时会自动剥离 workflows/，仅使用代理或内联模式`
-          : "";
-        return `# 支线 A（QA 试点仓）\n./install.sh ${tool} test-case-generator,smoke-tester <qa-repo>\n# 支线 B（按需定向）\n./install.sh ${tool} code-review-p,sensors-analyze <target-repo>\n# 支线 C（具备人工模板 + 确认设计稿的样板仓）\n./install.sh ${tool} code-skeleton-generator <sample-repo>${note}`;
-      }
+      cmdBuilder: (tool) => `# 支线 A（QA 试点仓）\n./install.sh ${tool} test-case-generator,smoke-tester <qa-repo>\n# 支线 B（按需定向）\n./install.sh ${tool} sensors-analyze <target-repo>\n# 支线 C（具备人工模板 + 确认设计稿的样板仓）\n./install.sh ${tool} code-skeleton-generator <sample-repo>`
     },
     {
       id: 4,
       label: "阶段 4 · 常态运营",
       weeks: "W13+",
       color: "var(--p3)",
-      summary: "统一版本分发、双周结果复盘，并每季度收敛历史包袱。",
+      summary: "统一版本分发、双周结果复盘，并纳入 SDLC 补齐新技能的波次推广。",
       actions: [
         { week: "持续", title: "统一打 tag + ./install.sh 升级", text: "禁止各业务仓私改 skill 副本造成分裂；公共资产（敏感词库、投产 TOML、避坑库、跨仓 kw-workspace.json）指定明确维护人。" },
         { week: "双周", title: "4 项结果指标复盘", text: "只盯真实缺陷拦截、发版漏物料次数、关键环节耗时变化与知识库鲜度，不考核“装机数”。" },
-        { week: "季度", title: "做减法与技术债收敛", text: "正式归档 code-review / claude-review，并评估合并两份已分叉的 jaut 单测引擎降低维护成本。" }
+        { week: "季度", title: "做减法与技术债收敛", text: "正式归档 claude-review，评估合并两份已分叉的 jaut 单测引擎，并将 M1–M4 新技能按样板间验证结果纳入推广波次。" }
       ],
       gates: [
         { id: "g4-1", text: "公共资产维护人与双周 4 项指标看板稳定运行" }
@@ -1755,7 +1858,137 @@
     }
   ];
 
-  const STORAGE_KEY = "ping-skills-roadmap-v1";
+  // Section 5: SDLC Build-Out Schedule (25 working days, 2026-12-14 to 2027-01-18, skipping weekends & 2027-01-01)
+  const BUILD_DAYS = [
+    "12/14", "12/15", "12/16", "12/17", "12/18",
+    "12/21", "12/22", "12/23", "12/24", "12/25",
+    "12/28", "12/29", "12/30", "12/31",
+    "01/04", "01/05", "01/06", "01/07", "01/08",
+    "01/11", "01/12", "01/13", "01/14", "01/15",
+    "01/18"
+  ];
+
+  const BUILD_WEEK_BANDS = [
+    { label: "W1 · 12/14–18", span: 5, endGate: true },
+    { label: "W2 · 12/21–25", span: 5, endGate: true },
+    { label: "W3 · 12/28–31（元旦休）", span: 4, holidayAfter: true },
+    { label: "W4 · 01/04–08", span: 5, endGate: true },
+    { label: "W5 · 01/11–15", span: 5, endGate: true },
+    { label: "W6", span: 1, endGate: false }
+  ];
+
+  const BUILD_MILESTONES = [
+    {
+      id: "M1",
+      shortTitle: "详细逻辑实现",
+      title: "详细逻辑实现（编码闭环）",
+      kind: "复用 sk.py 门禁底座",
+      start: 0, end: 6, days: 7,
+      dates: "12/14 – 12/22",
+      barNote: "打通 骨架 → 实现 → 单测 断桥",
+      color: "var(--p0)",
+      summary: "对应 TODO.md 第 22 行：承接 code-skeleton-generator 产出的 // TODO 骨架，强制查存量复用并经多轮自动检查纠正落成完整业务代码。",
+      actions: [
+        { week: "Day 1–2 · 12/14–15", title: "复用清单底座 + 实现协议定稿", text: "在 knowledge-wiki 补齐轻量基础设施/公共工具清单提取（小方法、工具类、业务无关逻辑优先查复用）；复用 sk.py 既有 Checkstyle/ESLint/编译/ArchUnit 四道门禁，不重复造构建底座。" },
+        { week: "Day 3–5 · 12/16–18", title: "多轮检查与自动纠正引擎 + pytest", text: "落地“逐个 // TODO 实现 → 关键逻辑补注释 → rules --profile impl + 编译 + ArchUnit + 关联单测 → 带轮次预算自动纠正”闭环，拦截未清 TODO 与骨架契约漂移。" },
+        { week: "Day 6–7 · 12/21–22", title: "样板仓实跑 + max 审查回修", text: "在样板仓（如 yudao-cloud）跑通 design-doc-writer → code-skeleton-generator → 详细实现 → batch-unit-test-generator 链路，并过 1–2 轮 /code-review max 回修。" }
+      ],
+      gates: [
+        { id: "b1-1", text: "knowledge-wiki 基础设施/公共工具清单可确定性产出并被实现阶段消费" },
+        { id: "b1-2", text: "样板仓真实需求零残留 // TODO，sk.py rules --profile impl、编译与 ArchUnit 全过" },
+        { id: "b1-3", text: "pytest 全绿且完成至少 1 轮 /code-review max 回修" }
+      ],
+      deliverable: "code-skeleton-generator impl 阶段扩展（或复用 sk.py 底座的轻协议技能）+ knowledge-wiki 复用清单"
+    },
+    {
+      id: "M2",
+      shortTitle: "性能/SQL/安全审查",
+      title: "性能 / SQL / 安全专项审查",
+      kind: "独立新技能",
+      start: 7, end: 12, days: 6,
+      dates: "12/23 – 12/30",
+      barNote: "独立新技能 · CI + AI 仲裁",
+      color: "var(--p1)",
+      summary: "新建独立专项审计技能（借鉴 SLR v2 单进程确定性扫描 + review-export/merge-llm 可选 AI 仲裁 + 单文件 HTML 报告 + CI 退出码架构），补齐 TODO.md 第 1–2 行及变更安全红线。",
+      actions: [
+        { week: "Day 1–2 · 12/23–24", title: "新技能契约、CLI 与三大专项规则集", text: "定稿 SKILL.md、退出码契约（0/1/2）与可配置规则集：性能/SQL（循环查库/N+1、相同操作重复执行、大表无分页、事务内 RPC）、通用安全（SQL 拼接、越权/缺鉴权、硬编码密钥、危险反序列化）、变更风险（DDL 锁表与回滚、对外 API 破坏性变更）。" },
+        { week: "Day 3–4 · 12/25、12/28", title: "确定性扫描器 + AI 语义复核导出/合并 + HTML 报告", text: "纯 Python 标准库实现 diff 级确定性扫描、低/中置信候选导出与 LLM 复核合并、单文件交互 HTML 报告及完整 pytest 回归套件。" },
+        { week: "Day 5–6 · 12/29–30", title: "历史缺陷样本回测 + max 审查回修", text: "用真实历史 PR（含 N+1、重复调用、越权与高危 DDL 样本）验证召回与误报率，完成 /code-review max 回修并登记 install.sh。" }
+      ],
+      gates: [
+        { id: "b2-1", text: "CI 确定性模式纯标准库零 Token 运行，支持 P0/P1 阻断退出码 1" },
+        { id: "b2-2", text: "历史缺陷样本（性能/重复执行、通用安全、高危 DDL/API）全部检出且误报可控" },
+        { id: "b2-3", text: "pytest 全绿、HTML 报告自包含可用、完成 /code-review max 回修" }
+      ],
+      deliverable: "独立新技能目录（如 perf-security-review/）含 CLI、规则集、HTML 报告器与 pytest 套件"
+    },
+    {
+      id: "M3",
+      shortTitle: "故障排查与修复",
+      title: "故障排查与修复（Debug / RCA）",
+      kind: "独立新技能",
+      start: 13, end: 17, days: 5,
+      dates: "12/31 – 01/07（跨元旦）",
+      barNote: "独立新技能 · 失败现场闭环",
+      color: "var(--p2)",
+      summary: "新建轻协议动态排障与修复技能，接住单测失败、smoke-tester 冒烟失败与异常报错现场，形成证据驱动的最小修复与回归闭环。",
+      actions: [
+        { week: "Day 1 · 12/31", title: "轻协议状态机与门禁定稿", text: "仿 tc.py/sm.py 轻协议风格，定义五步流转与防乱改门禁（无复现或证据链不放行修改、无回归验证不放行完成）。" },
+        { week: "Day 2–3 · 01/04–05", title: "CLI 引擎、证据台账与知识回流草案", text: "实现单文件入口脚本、断点续跑台账、最小回归校验，以及收尾可选导出 function-bug-finder 避坑提案或 test-case-generator 回归用例草案 + pytest。" },
+        { week: "Day 4–5 · 01/06–07", title: "真实失败样本实跑 + max 审查回修", text: "用真实 smoke-tester FAIL 与单测/异常报错样本端到端验收，并过 1 轮 /code-review max 回修。" }
+      ],
+      gates: [
+        { id: "b3-1", text: "门禁可靠拦截“未定位根因即修改代码”与“跳过回归验证结单”" },
+        { id: "b3-2", text: "≥ 3 个真实失败现场（含 smoke-tester FAIL）跑通复现→最小修复→转绿" },
+        { id: "b3-3", text: "pytest 全绿并完成 /code-review max 回修" }
+      ],
+      deliverable: "独立新技能目录（如 bug-debugger/）含轻协议 CLI、证据台账模板与 pytest 套件"
+    },
+    {
+      id: "M4",
+      shortTitle: "需求规划与拆解",
+      title: "需求规划与拆解",
+      kind: "独立新技能",
+      start: 18, end: 22, days: 5,
+      dates: "01/08 – 01/14",
+      barNote: "PRD 评审 + 影响面 + WBS",
+      color: "var(--p4)",
+      summary: "站位在 design-doc-writer 之前：吃原始需求/PRD 并联动 knowledge-wiki 依赖台账与知识卡，完成 PRD 漏洞质疑、跨模块/跨仓影响面评估与可独立交付的子特性 WBS 拆解。",
+      actions: [
+        { week: "Day 1 · 01/08", title: "与 design-doc-writer 边界切分 + 协议定稿", text: "明确分工：本技能负责 PRD 准入评审、跨仓影响面扫描、子特性与任务拆解及风险/复杂度分级（不拍脑袋承诺绝对人天），产出结构化清单直接喂给 design-doc-writer。" },
+        { week: "Day 2–3 · 01/11–12", title: "台账/知识卡联动脚本 + 门禁 + pytest", text: "实现轻协议 CLI：自动读取 knowledge/ledger.json、cards/index.md 与 kw-workspace.json 计算影响面与上下游风险，强制检查 PRD 异常流/验收口径缺失项与子特性依赖图。" },
+        { week: "Day 4–5 · 01/13–14", title: "真实 PRD 试跑 + 衔接 design-doc-writer 验收", text: "拿 2 份真实业务 PRD 跑出评审问题清单、影响面矩阵与 WBS 拆分，验证拆分后的子特性可直接启动 design-doc-writer，并完成 max 审查回修。" }
+      ],
+      gates: [
+        { id: "b4-1", text: "能联动 knowledge-wiki 依赖台账与知识卡自动产出跨模块/跨仓影响面清单" },
+        { id: "b4-2", text: "PRD 评审清单能稳定抓出缺失异常流/矛盾口径，拆分产物可直接输入 design-doc-writer" },
+        { id: "b4-3", text: "pytest 全绿并完成 /code-review max 回修" }
+      ],
+      deliverable: "独立新技能目录（如 req-planner/）含轻协议 CLI、PRD 评审/影响面/WBS 模板与 pytest 套件"
+    },
+    {
+      id: "M5",
+      shortTitle: "全链路联调与收口",
+      title: "样板仓全链路联调与发版收口",
+      kind: "集成验收",
+      start: 23, end: 24, days: 2,
+      dates: "01/15 – 01/18",
+      barNote: "全链路实跑 + 同步发版",
+      color: "var(--p3)",
+      summary: "将存量 13 个技能与 M1–M4 新能力在样板仓端到端贯通验证，同步 install.sh、根文档与推广路线图并打 tag 发布。",
+      actions: [
+        { week: "Day 1 · 01/15", title: "样板仓主干全链路贯通验证", text: "按“knowledge-wiki → M4 需求拆解 → design-doc-writer → code-skeleton-generator → M1 详细实现 → batch-unit-test-generator → diff-review + M2 专项审计 → test-case-generator → smoke-tester → M3 修复闭环 → release-prep”跑通闭环。" },
+        { week: "Day 2 · 01/18", title: "清单同步、install.sh 验证与打版", text: "同步 install.sh allowlist、README.md、CLAUDE.md、AGENTS.md、TODO.md 及本路线图，四工具（claude/qwen/qoder/opencode）安装演练零警告后打版。" }
+      ],
+      gates: [
+        { id: "b5-1", text: "样板仓全链路实跑无断档，上游产物可被下游技能直接消费" },
+        { id: "b5-2", text: "install.sh 与全部根文档已同步，所有新旧技能测试全绿" }
+      ],
+      deliverable: "完整 SDLC 技能集发行 tag + 更新后的推广路线图与安装脚本"
+    }
+  ];
+
+  const STORAGE_KEY = "ping-skills-roadmap-v2";
 
   function loadState() {
     const fallback = {
@@ -1765,6 +1998,7 @@
       view: "gantt",
       selectedSkill: "diff-review",
       selectedPhase: 1,
+      selectedMilestone: "M1",
       checkedGates: {}
     };
     try {
@@ -1790,6 +2024,12 @@
   }
 
   let state = loadState();
+  if (!SKILLS.some((s) => s.id === state.selectedSkill)) {
+    state.selectedSkill = SKILLS[0].id;
+  }
+  if (!BUILD_MILESTONES.some((m) => m.id === state.selectedMilestone)) {
+    state.selectedMilestone = BUILD_MILESTONES[0].id;
+  }
 
   function isSkipped(skill) {
     return state.stack === "nonjava" && skill.javaOnly;
@@ -1836,18 +2076,22 @@
     const skippedJava = SKILLS.filter((s) => isSkipped(s)).length;
     document.getElementById("kpi-active").textContent = `${activeSkills.length} / ${SKILLS.length}`;
     document.getElementById("kpi-active-note").textContent = skippedJava > 0
-      ? `已跳过 ${skippedJava} 个 Java 专属 + 2 个归档`
-      : "2 个审查旧版不推广（归档）";
+      ? `已跳过 ${skippedJava} 个 Java 专属 + 1 个归档`
+      : "1 个旧版审查不推广（归档）";
 
-    const allGates = PHASES.flatMap((p) => p.gates);
+    const rolloutGates = PHASES.flatMap((p) => p.gates);
+    const buildGates = BUILD_MILESTONES.flatMap((m) => m.gates);
+    const allGates = rolloutGates.concat(buildGates);
     const done = allGates.filter((g) => state.checkedGates[g.id]).length;
     document.getElementById("kpi-gates").textContent = `${done} / ${allGates.length}`;
 
     const toolNotice = document.getElementById("tool-notice");
-    if (state.tool !== "claude" && state.tool !== "all") {
-      toolNotice.textContent = `当前工具 ${state.tool}：install.sh 将自动剥离 code-review-p 的 workflows/ 并行编排`;
-    } else if (state.stack === "nonjava") {
+    if (state.stack === "nonjava") {
       toolNotice.textContent = "已切换非 Java 视角：3 个 Java 专属技能自动降级跳过";
+    } else if (state.tool === "opencode") {
+      toolNotice.textContent = "当前工具 opencode：install.sh 自动剥离 SKILL.md 与 agents/*.md 的 tools 行";
+    } else if (state.tool === "claude") {
+      toolNotice.textContent = "当前工具 claude：install.sh 自动剥离 SKILL.md 的 tools 行，保留 agents 权限";
     } else {
       toolNotice.textContent = "点击任意技能查看落地命令与过关条件";
     }
@@ -1858,7 +2102,6 @@
     const list = filteredSkills();
     grid.innerHTML = "";
 
-    // Row 1: Phase header bands
     const corner1 = document.createElement("div");
     corner1.className = "g-corner";
     corner1.textContent = "技能（按 ROI 排序）";
@@ -1879,7 +2122,6 @@
       grid.appendChild(el);
     });
 
-    // Row 2: Week ticks
     const corner2 = document.createElement("div");
     corner2.className = "g-corner";
     corner2.textContent = "梯队 / 名称";
@@ -1893,7 +2135,6 @@
       grid.appendChild(el);
     });
 
-    // Skill rows
     list.forEach((skill) => {
       const row = document.createElement("div");
       row.className = "g-row";
@@ -1925,12 +2166,7 @@
       bar.style.left = `calc(${leftPct}% + 4px)`;
       bar.style.width = `calc(${widthPct}% - 8px)`;
 
-      const captionText = isSkipped(skill)
-        ? "非 Java 跳过"
-        : (skill.id === "code-review-p" && state.tool !== "claude" && state.tool !== "all")
-          ? `${skill.barNote}（无 Workflow）`
-          : skill.barNote;
-
+      const captionText = isSkipped(skill) ? "非 Java 跳过" : skill.barNote;
       const placeLeft = skill.end >= 10;
       bar.innerHTML = `<span class="g-bar-fill"></span><span class="g-bar-caption${placeLeft ? " inside-left" : ""}">${captionText}</span>`;
       bar.setAttribute("aria-label", `${skill.id}，${skill.tier}，${WEEKS[skill.start]} 至 ${WEEKS[skill.end]}，${captionText}`);
@@ -1947,7 +2183,6 @@
       grid.appendChild(row);
     });
 
-    // Gate markers row
     const gLabel = document.createElement("div");
     gLabel.className = "g-gate-label";
     gLabel.textContent = "阶段过关闸门";
@@ -1985,12 +2220,8 @@
         statusBadge = `<span class="chip">归档不推</span>`;
       } else if (isSkipped(skill)) {
         statusBadge = `<span class="chip chip-warn">! 非 Java 跳过</span>`;
-      } else if (skill.id === "test-case-generator" || skill.id === "smoke-tester") {
-        statusBadge = `<span class="chip chip-crit">! 先清 8 条 important</span>`;
       } else if (skill.id === "code-skeleton-generator") {
         statusBadge = `<span class="chip chip-warn">! 待真仓模板验证</span>`;
-      } else if (skill.id === "code-review-p" && state.tool !== "claude" && state.tool !== "all") {
-        statusBadge = `<span class="chip chip-warn">! ${state.tool} 无并行 Workflow</span>`;
       }
 
       const weekStr = skill.tier === "P3" ? "不排期" : `${WEEKS[skill.start]}–${WEEKS[skill.end]}`;
@@ -2018,10 +2249,6 @@
     let extraChip = "";
     if (skipped) {
       extraChip = `<span class="chip chip-warn">! 非 Java 团队自动跳过</span>`;
-    } else if (skill.id === "test-case-generator" || skill.id === "smoke-tester") {
-      extraChip = `<span class="chip chip-crit">! 硬前置：先清二轮复审 8 条 important</span>`;
-    } else if (skill.id === "code-review-p" && state.tool !== "claude" && state.tool !== "all") {
-      extraChip = `<span class="chip chip-warn">! ${state.tool} 自动剥离 workflows/</span>`;
     } else if (skill.javaOnly) {
       extraChip = `<span class="chip">Java 专属</span>`;
     }
@@ -2162,6 +2389,183 @@
     });
   }
 
+  function renderBuildGantt() {
+    const grid = document.getElementById("build-gantt-grid");
+    grid.innerHTML = "";
+
+    const corner1 = document.createElement("div");
+    corner1.className = "g-corner";
+    corner1.textContent = "里程碑（25 个工作日）";
+    grid.appendChild(corner1);
+
+    BUILD_WEEK_BANDS.forEach((b) => {
+      const el = document.createElement("div");
+      const cls = b.holidayAfter ? " holiday-after" : (b.endGate ? " gate-end" : "");
+      el.className = "g-phase-hdr" + cls;
+      el.style.gridColumn = `span ${b.span}`;
+      el.textContent = b.label;
+      grid.appendChild(el);
+    });
+
+    const corner2 = document.createElement("div");
+    corner2.className = "g-corner";
+    corner2.textContent = "阶段 / 新能力";
+    grid.appendChild(corner2);
+
+    const weekEndCols = new Set([4, 9, 18, 23]);
+    const holidayCol = 13; // 12/31 -> 2027-01-01 holiday -> 01/04
+    BUILD_DAYS.forEach((d, idx) => {
+      const el = document.createElement("div");
+      const cls = idx === holidayCol ? " holiday-after" : (weekEndCols.has(idx) ? " gate-end" : "");
+      el.className = "g-wk" + cls;
+      el.textContent = d.split("/")[1];
+      el.title = d;
+      grid.appendChild(el);
+    });
+
+    BUILD_MILESTONES.forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "g-row";
+      row.dataset.selected = String(state.selectedMilestone === m.id);
+
+      const labelBtn = document.createElement("button");
+      labelBtn.type = "button";
+      labelBtn.className = "g-row-label";
+      labelBtn.innerHTML = `<span class="skill-id">${m.id} · ${m.shortTitle}</span><span class="tier-tag tier-${m.id}">${m.days}d</span>`;
+      labelBtn.addEventListener("click", () => selectMilestone(m.id));
+      row.appendChild(labelBtn);
+
+      const track = document.createElement("div");
+      track.className = "g-track build-track";
+      BUILD_DAYS.forEach((_, idx) => {
+        const bg = document.createElement("div");
+        const cls = idx === holidayCol ? " holiday-after" : (weekEndCols.has(idx) ? " gate-end" : "");
+        bg.className = "g-cell-bg" + cls;
+        track.appendChild(bg);
+      });
+
+      const bar = document.createElement("button");
+      bar.type = "button";
+      bar.className = "g-bar";
+      bar.dataset.tier = m.id;
+
+      const leftPct = (m.start / BUILD_DAYS.length) * 100;
+      const widthPct = ((m.end - m.start + 1) / BUILD_DAYS.length) * 100;
+      bar.style.left = `calc(${leftPct}% + 3px)`;
+      bar.style.width = `calc(${widthPct}% - 6px)`;
+
+      const placeLeft = m.end >= 17;
+      bar.innerHTML = `<span class="g-bar-fill"></span><span class="g-bar-caption${placeLeft ? " inside-left" : ""}">${m.barNote}</span>`;
+      bar.setAttribute("aria-label", `${m.id} ${m.title}，${m.dates}，${m.days} 个工作日，${m.barNote}`);
+
+      bar.addEventListener("click", () => selectMilestone(m.id));
+      bar.addEventListener("mouseenter", (e) => showBuildTooltip(e, m));
+      bar.addEventListener("mousemove", moveTooltip);
+      bar.addEventListener("mouseleave", hideTooltip);
+      bar.addEventListener("focus", (e) => showBuildTooltip(e, m));
+      bar.addEventListener("blur", hideTooltip);
+
+      track.appendChild(bar);
+      row.appendChild(track);
+      grid.appendChild(row);
+    });
+  }
+
+  function renderBuildPanel() {
+    const panel = document.getElementById("build-milestone-panel");
+    const active = BUILD_MILESTONES.find((m) => m.id === state.selectedMilestone) || BUILD_MILESTONES[0];
+
+    const tabsHtml = BUILD_MILESTONES.map((m) => {
+      const done = m.gates.filter((g) => state.checkedGates[g.id]).length;
+      const selected = String(state.selectedMilestone === m.id);
+      return `
+        <button type="button" role="tab" class="phase-tab" data-milestone-tab="${m.id}" aria-selected="${selected}">
+          <span class="phase-dot" style="background:${m.color}"></span>
+          <span>${m.id} · ${m.shortTitle}</span>
+          <span class="phase-progress">${done}/${m.gates.length}</span>
+        </button>
+      `;
+    }).join("");
+
+    const actionsHtml = active.actions.map((a) => `
+      <li class="action-item">
+        <div class="action-head">
+          <span class="action-title">${a.title}</span>
+          <span class="action-week">${a.week}</span>
+        </div>
+        <p class="action-text">${a.text}</p>
+      </li>
+    `).join("");
+
+    const gatesHtml = active.gates.map((g) => {
+      const checked = state.checkedGates[g.id] ? "checked" : "";
+      return `
+        <li class="gate-item">
+          <label for="${g.id}">
+            <input type="checkbox" id="${g.id}" data-build-gate-id="${g.id}" ${checked}>
+            <span>${g.text}</span>
+          </label>
+        </li>
+      `;
+    }).join("");
+
+    panel.innerHTML = `
+      <div style="padding:14px 16px 0; border-top:1px solid var(--border); background:var(--surface);">
+        <div class="phase-tabs" role="tablist" aria-label="研发里程碑切换" style="margin-bottom:0">${tabsHtml}</div>
+      </div>
+      <div class="phase-body">
+        <div class="phase-col">
+          <div class="phase-kicker">
+            <span class="tier-tag tier-${active.id}">${active.id} · ${active.days} 工作日</span>
+            <h3 class="phase-title">${active.title}</h3>
+            <span class="chip">${active.dates}</span>
+            <span class="chip">${active.kind}</span>
+          </div>
+          <p class="sec-sub">${active.summary}</p>
+          <ul class="action-list">${actionsHtml}</ul>
+        </div>
+
+        <div class="phase-col">
+          <div class="action-item">
+            <div class="action-head">
+              <span class="action-title">主要交付形态</span>
+              <span class="action-week">${active.kind}</span>
+            </div>
+            <p class="action-text">${active.deliverable}</p>
+          </div>
+
+          <div class="gate-box">
+            <div class="gate-box-head">
+              <h3>里程碑验收闸门</h3>
+              <button type="button" class="small-btn" id="reset-build-gates">重置本里程碑</button>
+            </div>
+            <ul class="gate-list">${gatesHtml}</ul>
+          </div>
+        </div>
+      </div>
+    `;
+
+    panel.querySelectorAll("[data-milestone-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => selectMilestone(btn.dataset.milestoneTab));
+    });
+
+    panel.querySelectorAll('input[type="checkbox"][data-build-gate-id]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        state.checkedGates[cb.dataset.buildGateId] = cb.checked;
+        saveState();
+        updateKPIs();
+        renderBuildPanel();
+      });
+    });
+
+    document.getElementById("reset-build-gates").addEventListener("click", () => {
+      active.gates.forEach((g) => { delete state.checkedGates[g.id]; });
+      saveState();
+      updateKPIs();
+      renderBuildPanel();
+    });
+  }
+
   function selectSkill(id) {
     state.selectedSkill = id;
     const s = SKILLS.find((x) => x.id === id);
@@ -2173,10 +2577,22 @@
     renderPhases();
   }
 
+  function selectMilestone(id) {
+    state.selectedMilestone = id;
+    saveState();
+    renderBuildGantt();
+    renderBuildPanel();
+  }
+
   const tooltip = document.getElementById("gantt-tooltip");
   function showTooltip(e, skill) {
     const weekStr = skill.tier === "P3" ? "不推广（归档）" : `${WEEKS[skill.start]} – ${WEEKS[skill.end]}`;
     tooltip.innerHTML = `<strong>${skill.id}（${skill.tier} · ${weekStr}）</strong>${skill.audience}<br>${isSkipped(skill) ? "当前非 Java 视角：建议跳过" : skill.barNote}`;
+    tooltip.hidden = false;
+    moveTooltip(e);
+  }
+  function showBuildTooltip(e, m) {
+    tooltip.innerHTML = `<strong>${m.id} · ${m.title}（${m.days}d）</strong>${m.dates} · ${m.kind}<br>${m.barNote}`;
     tooltip.hidden = false;
     moveTooltip(e);
   }
@@ -2215,9 +2631,10 @@
     renderTable();
     renderInspector();
     renderPhases();
+    renderBuildGantt();
+    renderBuildPanel();
   }
 
-  // Bind top controls
   document.querySelectorAll("[data-stack]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.stack = btn.dataset.stack;
