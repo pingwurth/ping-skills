@@ -33,7 +33,7 @@
 
 | 技能 | 形态 | 用途 |
 |---|---|---|
-| [`sensitive-log-review`](sensitive-log-review/SKILL.md) | Python 扫描流水线 (`main.py`) | 审计 Java 变更中的敏感信息日志泄露风险（日志打印、`@ToString`、敏感字段与金融分类规则），输出 HTML 报告与 CI 门禁退出码 |
+| [`sensitive-log-review`](sensitive-log-review/SKILL.md) | Python 单进程引擎 (`slr.py`) | 审计 Java 变更中的敏感信息日志泄露风险（日志打印、`@ToString`、敏感字段与金融分类规则），输出 HTML 报告与 CI 门禁退出码 |
 | [`sensors-analyze`](sensors-analyze/SKILL.md) | 轻协议脚本 + LLM | 盘点与核对任意代码库中的埋点调用实现，确定性定位调用点与校验字段，输出可复核的 `sensors.csv` |
 
 ### 测试、冒烟与投产

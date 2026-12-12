@@ -1,44 +1,72 @@
 [
   {
+    "id": "JR_AUTH",
     "category": "身份鉴别信息",
     "level": "C3",
-    "patterns": ["password", "passwd", "pwd", "cvn\\d*", "cvv\\d*", "otp", "sms.?code", "verify.?code", "captcha"],
-    "reason": "身份鉴别信息 - C3（密码/验证码/卡片验证值）"
+    "severity": "P0",
+    "tokens": ["password", "passwd", "pwd", "passcode", "pin", "cvn", "cvv", "cvc", "otp", "captcha", "smscode", "verifycode", "authcode", "paypwd", "loginpwd", "tradepwd"],
+    "token_pairs": [["sms", "code"], ["verify", "code"], ["auth", "code"], ["pay", "pwd"], ["login", "pwd"], ["trade", "pwd"], ["check", "code"]],
+    "comment_keywords": ["密码", "口令", "验证码", "动态码", "安全码", "卡片验证值", "cvv", "cvn"],
+    "reason": "身份鉴别信息（密码/验证码/卡片验证值）"
   },
   {
+    "id": "JR_BIOMETRIC",
     "category": "生物识别信息",
     "level": "C3",
-    "patterns": ["face", "fingerprint", "iris", "voiceprint", "palm", "retina", "handprint"],
-    "reason": "生物识别信息 - C3"
+    "severity": "P0",
+    "tokens": ["fingerprint", "iris", "voiceprint", "palmprint", "retina", "handprint", "biometric", "faceid", "facerecognition", "facefeature"],
+    "token_pairs": [["face", "id"], ["face", "feature"], ["face", "image"], ["face", "photo"], ["face", "token"], ["face", "data"], ["palm", "print"]],
+    "comment_keywords": ["指纹", "人脸", "虹膜", "声纹", "掌纹", "视网膜", "生物识别", "生物特征"],
+    "reason": "生物识别信息（人脸/指纹/虹膜/声纹等）"
   },
   {
-    "category": "金融账户信息",
-    "level": "C3/C2",
-    "patterns": ["card.?no", "card.?num", "account.?no", "acct", "balance", "bank.?card"],
-    "reason": "金融账户信息 - C3/C2（卡号/账号/余额）"
-  },
-  {
-    "category": "财产与信用信息",
-    "level": "C2/C3",
-    "patterns": ["income", "credit.?score", "loan", "debt", "asset", "salary", "mortgage"],
-    "reason": "财产与信用信息 - C2/C3"
-  },
-  {
-    "category": "基本资料",
-    "level": "C2/C3",
-    "patterns": ["id.?card", "identity", "passport", "phone", "mobile", "email", "address"],
-    "reason": "基本资料 - 证件/联系方式 C2/C3"
-  },
-  {
-    "category": "交易与行为信息",
-    "level": "C2",
-    "patterns": ["transaction", "order.?no", "trade", "payment"],
-    "reason": "交易与行为信息 - C2"
-  },
-  {
+    "id": "JR_CRYPTO",
     "category": "密钥与证书",
     "level": "C3",
-    "patterns": ["private.?key", "secret.?key", "master.?key", "work.?key", "certificate", "token", "secret"],
-    "reason": "密码与密钥数据 - C3"
+    "severity": "P0",
+    "tokens": ["privatekey", "secretkey", "masterkey", "workkey", "apikey", "appsecret", "clientsecret", "accesstoken", "refreshtoken", "sessiontoken", "jwt", "keystore", "truststore"],
+    "token_pairs": [["private", "key"], ["secret", "key"], ["master", "key"], ["work", "key"], ["api", "key"], ["app", "secret"], ["client", "secret"], ["access", "token"], ["refresh", "token"], ["session", "token"], ["sign", "key"], ["encrypt", "key"], ["aes", "key"], ["rsa", "key"]],
+    "comment_keywords": ["私钥", "密钥", "主密钥", "工作密钥", "访问令牌", "签名密钥", "证书密码"],
+    "reason": "密钥与证书数据（私钥/密钥/访问令牌）"
+  },
+  {
+    "id": "JR_IDENTITY",
+    "category": "个人身份与联系方式",
+    "level": "C2",
+    "severity": "P1",
+    "tokens": ["idcard", "idcardno", "idno", "idnum", "idnumber", "certno", "certnum", "passport", "passportno", "ssn", "mobile", "mobileno", "phone", "phoneno", "cellphone", "telephone", "email", "homeaddress", "homeaddr", "residence"],
+    "token_pairs": [["id", "card"], ["id", "no"], ["id", "num"], ["id", "number"], ["cert", "no"], ["cert", "num"], ["identity", "no"], ["identity", "card"], ["mobile", "no"], ["mobile", "phone"], ["phone", "no"], ["phone", "num"], ["phone", "number"], ["home", "address"], ["home", "addr"], ["detail", "address"], ["contact", "address"], ["mailing", "address"], ["mail", "address"]],
+    "comment_keywords": ["身份证", "证件号", "护照号", "手机号", "联系电话", "电子邮箱", "家庭住址", "居住地址", "户籍地址"],
+    "reason": "个人身份与联系方式（证件号/手机号/邮箱/住址）"
+  },
+  {
+    "id": "JR_ACCOUNT",
+    "category": "金融账户信息",
+    "level": "C3",
+    "severity": "P0",
+    "tokens": ["cardno", "cardnum", "bankcard", "bankcardno", "accountno", "acctno", "iban", "pan"],
+    "token_pairs": [["card", "no"], ["card", "num"], ["card", "number"], ["bank", "card"], ["account", "no"], ["account", "num"], ["account", "number"], ["acct", "no"], ["acct", "num"], ["debit", "card"], ["credit", "card"]],
+    "comment_keywords": ["银行卡号", "借记卡号", "信用卡号", "资金账号", "主账号", "银行账号", "卡号"],
+    "reason": "金融账户信息（银行卡号/资金账号）"
+  },
+  {
+    "id": "JR_ASSET",
+    "category": "财产与信用信息",
+    "level": "C2",
+    "severity": "P1",
+    "tokens": ["salary", "income", "creditscore", "creditlimit", "mortgage", "loanamount", "debtamount", "availbalance", "acctbalance"],
+    "token_pairs": [["credit", "score"], ["credit", "limit"], ["account", "balance"], ["acct", "balance"], ["avail", "balance"], ["available", "balance"], ["loan", "amount"], ["debt", "amount"], ["annual", "income"], ["monthly", "income"], ["total", "asset"]],
+    "comment_keywords": ["账户余额", "可用余额", "信用评分", "授信额度", "年收入", "月收入", "薪资", "贷款金额", "负债金额"],
+    "reason": "财产与信用信息（余额/收入/授信/负债）"
+  },
+  {
+    "id": "JR_TXN",
+    "category": "交易与行为信息",
+    "level": "C2",
+    "severity": "P1",
+    "tokens": ["orderno", "tradeno", "paymentno", "transactionid", "tradeaccount", "txnid", "txnno"],
+    "token_pairs": [["order", "no"], ["order", "num"], ["trade", "no"], ["trade", "num"], ["trade", "account"], ["payment", "no"], ["transaction", "id"], ["transaction", "no"]],
+    "comment_keywords": ["订单号", "交易流水号", "支付单号", "交易账号"],
+    "reason": "交易与行为信息（订单号/交易流水/支付单号）"
   }
 ]

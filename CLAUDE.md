@@ -48,7 +48,7 @@ cd knowledge-wiki && python3 scripts/kw.py selftest
 
 Scripts are Python stdlib-only (pytest is needed only for tests; `release-prep` is also stdlib-only on Python ≥ 3.11 and ships offline `vendor/` wheels + `release-prep/install.sh` only for `tomli` on Python 3.8–3.10 and optional `.xlsx`/`.docx` generation). Each `tests/conftest.py` puts that skill's `scripts/` on `sys.path`. `sensors-analyze`'s suite (50 regression tests: `tests/test_p0..p4_regressions.py`, `tests/test_artifact_dir.py`) covers its fix rounds. `claude-review` and `diff-review` are prompt-only and have no tests/ directory. `code-skeleton-generator`'s suite needs real tools for part of it (java + the Checkstyle jar, javac + ArchUnit jars, the node toolchain, mvn) and skips those cases — never silently passes them — when a tool is missing; everything else runs on fake mvn/tsc. `function-bug-finder`'s suite drives the real `fbf.py` end to end with scripted submissions (two full runs shared across assertions), asserts dedup/aggregate parity over the fixtures copied into its `tests/fixtures/`, and locks docs ↔ scripts (SKILL.md command surface, submissions, charters, knowledge seeds, the banned prompt word). `test-case-generator`, `smoke-tester`, and `release-prep` each carry pytest suites covering their CLI, gates/safety guards, and end-to-end flows.
 
-Per-skill CLI entry points accept `--help` for full flags (e.g. `python scripts/main.py --help` in sensitive-log-review, `python scripts/select_worktree.py --help` in the unit-test skills).
+Per-skill CLI entry points accept `--help` for full flags (e.g. `python scripts/slr.py --help` in sensitive-log-review, `python scripts/select_worktree.py --help` in the unit-test skills).
 
 ## Architecture
 

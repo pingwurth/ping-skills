@@ -1,4 +1,4 @@
-"""pytest 配置：将 scripts 目录加入 sys.path，使 common 包可导入。"""
+"""pytest 配置：将 scripts 目录加入 sys.path，使 slr 包可导入。"""
 
 import sys
 from pathlib import Path
