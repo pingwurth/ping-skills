@@ -26,7 +26,7 @@
 - 代码审查
   - claude-review & diff-review & code-review-p ✔
   - function-bug-finder ✔（原 bug-finder，2026-12-11 建成）: 只收一个函数；三轮 = 固定审查项逐项排查 → 技术踩坑项逐项排查 （每项一个 subagent、严格串行，提示词直接断言函数问题很多）→ 终审（契约简报 + 7 角度 + 对抗验证 + 补漏）；调用链测绘后冻结文件清单；知识库 `knowledge/review-checklist.json`、`tech-pitfalls.json` 自动提议、收尾由用户批准；分类标签页 HTML 报告（固定模板）；流转与提示词组装全在 `scripts/fbf.py`
-  - custom-review 脚本为主，生成 TODO 清单(可交互)、dml/ddl SQL、接口文档、数据库设计excel、评审检查清单excel
+  - 投产准备自动复核 ✔（`release-prep`，原 custom-review：`scripts/rp.py`，基于 diff main/master + TOML 规则集生成根目录 `RELEASE_TODO.md`，未完成/已完成分区、指纹漂移复核、可选 post-commit 钩子、模板发现与 `extract→render` 生成器插件扩展）
 - 测试案例（`by 需规+真实代码+两轮复核`）
 - 自动冒烟测试：`agent-browser / playwright-mcp`
 

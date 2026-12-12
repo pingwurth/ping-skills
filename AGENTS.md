@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-This repo is a collection of twelve **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of thirteen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
 
 ## Project Structure & Module Organization
 
@@ -18,6 +18,7 @@ This repo is a collection of twelve **agent skills** (for Claude Code, Qwen, Qod
 | `knowledge-wiki/` | Bootstrap & refresh a repo code-knowledge wiki (merged the former knowledge-card skill): five knowledge layers + AGENTS.md routing via single CLI `scripts/kw.py` — entry index, per-module×role skeletons, on-demand feature cards with evidence fingerprints, OpenWiki freshness; built-in `python3 scripts/kw.py selftest` instead of pytest |
 | `code-skeleton-generator/` | Turn a user-provided, confirmed detailed design doc into a compilable code skeleton (declarations + stubs, one `// TODO` per method) using `knowledge/template/`; four gates (shape → coding rules → compile → ArchUnit) via single CLI `scripts/sk.py`; rules live in `rules/rules.json` (Alibaba-baseline thresholds, project-overridable) and run on Checkstyle / ArchUnit / ESLint without touching the host build files |
 | `function-bug-finder/` | Find the bugs in **one function** (name or `Class.method` only) over three rounds — checklist items, tech pitfalls (one subagent each, strictly sequential), then a final review (contract brief → 7 angles → adversarial verify → gap loop) — and render a fixed-template HTML report with category tabs; knowledge files propose entries, the user approves them at the end |
+| `release-prep/` | Automated release-readiness TODO checklist (`RELEASE_TODO.md`) from `git diff` against `main`/`master` using a two-layer TOML ruleset, separated unfinished/completed sections with fingerprint drift review, optional `post-commit` hook, template discovery, and pluggable generators via `scripts/rp.py` |
 
 > 旧的 wiki-plan-gen / qwiki / repowiki 三个 skill 的目录**不在本仓库**(历史版本只在开发者机器的 ~/Downloads 与
 > ~/.claude、~/.agents/skills 安装位), 不要再给它们加功能; 安装位的
@@ -30,7 +31,7 @@ Inside a skill: `SKILL.md` (triggers + workflow), `references/` and `protocol/` 
 No root-level runner exists; run tests from inside a skill directory:
 
 ```bash
-cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / code-review-p / design-doc-writer / code-skeleton-generator / function-bug-finder
+cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / code-review-p / design-doc-writer / code-skeleton-generator / function-bug-finder / release-prep
 python3 -m pytest tests/                     # full suite
 python3 -m pytest tests/test_cli.py          # one file
 python3 -m pytest tests/test_cli.py::test_x  # one test

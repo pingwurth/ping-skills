@@ -28,6 +28,7 @@ INSTALLABLE_SKILLS=(
     "knowledge-wiki"
     "code-skeleton-generator"
     "function-bug-finder"
+    "release-prep"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────
@@ -206,6 +207,16 @@ install_skill() {
     done
     mkdir -p "$target"
     tar -C "$src" -cf - "${excl_args[@]}" . | tar -C "$target" -xf -
+    # tests/ 已被排除，若技能携带离线 vendor/，顺带剔除仅用于跑 tests/ 的测试 wheel，仅保留运行时依赖 wheel
+    if [[ -d "$target/vendor" ]]; then
+        rm -f "$target/vendor"/pytest-*.whl \
+              "$target/vendor"/pluggy-*.whl \
+              "$target/vendor"/iniconfig-*.whl \
+              "$target/vendor"/packaging-*.whl \
+              "$target/vendor"/pygments-*.whl \
+              "$target/vendor"/colorama-*.whl \
+              "$target/vendor"/exceptiongroup-*.whl
+    fi
     echo "  已复制 $skill_name -> $target"
 
     # workflows/ 只有带 Workflow 工具的宿主（claude）用得上

@@ -1,0 +1,328 @@
+# 投产准备物料规则集（内置基线）
+#
+# 如何自定义或扩展（推荐在目标项目新建 .release-prep/rules.toml，避免升级 skill 丢失配置）：
+# - 新增物料：直接新增一个 [[materials]] 块，取唯一 id 即可。
+# - 修改已有物料：写相同 id 的 [[materials]] 块，只填要改的字段（支持 enabled = false 禁用）。
+# - 追加匹配规则而不覆盖默认值：在 [materials.when] 中使用 extra_path_globs / extra_diff_regex。
+# - 改完后运行 `rp.py rules --validate` 校验语法与正则。
+
+[settings]
+todo_file = "RELEASE_TODO.md"
+output_dir = "release-artifacts"
+base_branch = ""
+# 全局排除：清单自身、运行态、生成物与构建产物默认不触发任何物料规则
+default_exclude_globs = [
+  "RELEASE_TODO.md",
+  ".agent/**",
+  ".release-prep/**",
+  ".claude/**",
+  ".qwen/**",
+  ".qoder/**",
+  ".opencode/**",
+  "release-artifacts/**",
+  "**/target/**",
+  "**/build/**",
+  "**/dist/**",
+  "**/node_modules/**",
+  "**/.git/**",
+  "**/*.lock",
+  "**/package-lock.json",
+  "**/pnpm-lock.yaml",
+  "**/yarn.lock",
+]
+
+# ── 1. 版本发布准备（必选） ──────────────────────────────────────────────────
+
+[[materials]]
+id = "release_plan"
+name = "版本发布准备"
+category = "发布管控"
+format = "xlsx"
+always = true
+enabled = true
+owner_hint = "发布负责人"
+description = "汇总本次版本涉及服务、发布顺序、依赖检查、回滚预案与上线验证步骤（每次投产必选）"
+
+# ── 2. 设计更新事宜：数据库设计 / 详设文档 / 接口文档 ───────────────────────
+
+[[materials]]
+id = "db_design"
+name = "设计更新：数据库设计"
+category = "设计更新"
+format = "xlsx"
+always = false
+enabled = true
+owner_hint = "后端研发 / DBA"
+description = "同步更新数据库表结构、字段说明、索引与约束设计 Excel"
+
+  [materials.when]
+  path_globs = [
+    "**/*.sql",
+    "**/migration/**",
+    "**/migrations/**",
+    "**/flyway/**",
+    "**/liquibase/**",
+    "**/db/changelog/**",
+    "**/*Entity.java",
+    "**/*DO.java",
+    "**/*PO.java",
+    "**/*Mapper.xml",
+    "**/entity/**",
+    "**/models/**",
+    "**/schema.prisma",
+    "**/alembic/versions/**",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*Test.java",
+    "**/*Tests.java",
+  ]
+  diff_regex = [
+    '(?i)\b(CREATE|ALTER|DROP|RENAME)\s+(TABLE|INDEX|VIEW|COLUMN|CONSTRAINT|UNIQUE)\b',
+    '@TableName\b|@Table\b|@Column\b|@TableField\b|@TableId\b|@Entity\b',
+    '(?i)\badd_column\b|\bdrop_column\b|\bcreate_table\b|\balter_table\b',
+  ]
+  linked_materials = ["sql_scripts"]
+  semantic_hint = "若本次改动调整了表结构、字段含义、索引策略或分表规则，需要更新数据库设计 Excel"
+
+[[materials]]
+id = "detail_design"
+name = "设计更新：详设文档"
+category = "设计更新"
+format = "docx"
+always = false
+enabled = true
+owner_hint = "特性负责人"
+description = "当新增核心模块、调整业务主流程、状态机或跨服务交互时，同步更新详细设计文档"
+
+  [materials.when]
+  added_file_globs = [
+    "**/*Controller.java",
+    "**/*Service.java",
+    "**/*ServiceImpl.java",
+    "**/*Facade*.java",
+    "**/*Manager*.java",
+    "**/*Handler*.java",
+    "**/*Listener*.java",
+    "**/*Consumer*.java",
+    "**/*Job.java",
+    "**/*Task.java",
+    "**/src/api/**",
+    "**/src/views/**",
+    "**/src/pages/**",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*Test.java",
+    "**/*.md",
+    "**/*.txt",
+  ]
+  min_changed_lines = 100
+  semantic_hint = "即使改动行数未超过阈值，若调整了核心状态机、关键业务规则、异步流程、缓存架构或外部依赖交互，也应补充更新详设文档"
+
+[[materials]]
+id = "api_doc"
+name = "设计更新：接口文档"
+category = "设计更新"
+format = "md"
+always = false
+enabled = true
+owner_hint = "接口提供方"
+description = "新增、修改或废弃 HTTP / RPC / Feign / MQ 契约时同步更新接口文档"
+
+  [materials.when]
+  path_globs = [
+    "**/*Controller.java",
+    "**/*Resource.java",
+    "**/*Endpoint.java",
+    "**/*Api.java",
+    "**/*Facade.java",
+    "**/*Feign*.java",
+    "**/*Client.java",
+    "**/*ReqVO.java",
+    "**/*RespVO.java",
+    "**/*Request.java",
+    "**/*Response.java",
+    "**/*DTO.java",
+    "**/*.proto",
+    "**/*.graphql",
+    "**/openapi*.yaml",
+    "**/openapi*.yml",
+    "**/openapi*.json",
+    "**/swagger*.yaml",
+    "**/swagger*.yml",
+    "**/swagger*.json",
+    "**/routes/**",
+    "**/router/**",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*Test.java",
+  ]
+  diff_regex = [
+    '@(?:Request|Get|Post|Put|Delete|Patch)Mapping\b',
+    '@(?:FeignClient|DubboService|DubboReference|RestController|Operation|Tag)\b',
+    '(?i)\b(?:router|app)\.(?:get|post|put|delete|patch)\s*\(',
+    '(?i)@(?:app|router)\.(?:get|post|put|delete|patch|route)\s*\(',
+  ]
+  semantic_hint = "若改动涉及请求/响应字段语义、错误码约定、鉴权头或回调消息格式，需要同步更新接口文档"
+
+# ── 3. 评审检查清单 ──────────────────────────────────────────────────────────
+
+[[materials]]
+id = "review_checklist"
+name = "评审检查清单"
+category = "评审管控"
+format = "xlsx"
+always = false
+enabled = true
+owner_hint = "研发 / 评审人"
+description = "记录本次代码评审、设计评审、安全与性能检查项的逐条确认结果"
+
+  [materials.when]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*.md",
+    "**/*.txt",
+  ]
+  min_changed_files = 3
+  min_changed_lines = 50
+  linked_materials = ["sql_scripts", "api_doc", "config_center"]
+  semantic_hint = "若改动虽小但涉及资金、权限、安全校验、并发锁或核心交易链路，也应准备评审检查清单"
+
+# ── 4. SQL 脚本（DDL / DML） ─────────────────────────────────────────────────
+
+[[materials]]
+id = "sql_scripts"
+name = "SQL 脚本（DDL / DML）"
+category = "数据库"
+format = "sql"
+always = false
+enabled = true
+owner_hint = "后端研发 / DBA"
+description = "整理本次投产需执行的建表/改表 DDL 与初始化/订正数据 DML（含回滚 SQL）"
+
+  [materials.when]
+  path_globs = [
+    "**/*.sql",
+    "**/migration/**",
+    "**/migrations/**",
+    "**/flyway/**",
+    "**/liquibase/**",
+    "**/db/changelog/**",
+    "**/*Entity.java",
+    "**/*DO.java",
+    "**/*PO.java",
+    "**/*Mapper.xml",
+    "**/schema.prisma",
+    "**/alembic/versions/**",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*Test.java",
+  ]
+  diff_regex = [
+    '(?i)\b(CREATE|ALTER|DROP|TRUNCATE|RENAME)\s+(TABLE|INDEX|VIEW|COLUMN|TRIGGER|PROCEDURE)\b',
+    '(?i)\b(INSERT\s+INTO|UPDATE\s+[`"\w.]+\s+SET|DELETE\s+FROM)\b',
+    '@TableName\b|@Table\b|@Column\b|@TableField\b',
+  ]
+  semantic_hint = "若业务上线依赖历史数据订正、数据补录或初始化记录，即使未提交 .sql 文件也需准备 DML 脚本"
+
+# ── 5. 配置中心内容 ──────────────────────────────────────────────────────────
+
+[[materials]]
+id = "config_center"
+name = "配置中心内容"
+category = "配置与参数"
+format = "xlsx"
+always = false
+enabled = true
+owner_hint = "研发 / 运维"
+description = "梳理 Nacos / Apollo / Spring Cloud Config 等配置中心需新增、修改或下线的配置项及分环境取值"
+
+  [materials.when]
+  path_globs = [
+    "**/application*.yml",
+    "**/application*.yaml",
+    "**/application*.properties",
+    "**/bootstrap*.yml",
+    "**/bootstrap*.yaml",
+    "**/bootstrap*.properties",
+    "**/nacos/**",
+    "**/apollo/**",
+    "**/config/**/*.yml",
+    "**/config/**/*.yaml",
+    "**/config/**/*.properties",
+    "**/config/**/*.toml",
+    "**/.env*",
+    "**/docker-compose*.yml",
+    "**/helm/**",
+    "**/k8s/**",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+  ]
+  diff_regex = [
+    '@Value\s*\(',
+    '@ConfigurationProperties\b',
+    '@RefreshScope\b',
+    '@NacosValue\b|@NacosConfigurationProperties\b|@ApolloConfig\b',
+    '\bprocess\.env\.[A-Z0-9_]+',
+    '\bos\.(?:environ|getenv)\b',
+  ]
+  semantic_hint = "若新增外部服务地址、超时阈值、开关项、密钥占位或线程池参数，需在配置中心清单登记各环境配置"
+
+# ── 6. 后台管理系统参数变更 ──────────────────────────────────────────────────
+
+[[materials]]
+id = "admin_params"
+name = "后台管理系统参数变更"
+category = "配置与参数"
+format = "xlsx"
+always = false
+enabled = true
+owner_hint = "业务研发 / 运营"
+description = "记录需在运营/后台管理系统中新增或修改的数据字典、业务参数、菜单权限、定时任务或开关配置"
+
+  [materials.when]
+  path_globs = [
+    "**/*Dict*.java",
+    "**/*Param*.java",
+    "**/*Config*.java",
+    "**/*Setting*.java",
+    "**/*Menu*.java",
+    "**/*Permission*.java",
+    "**/*Role*.java",
+    "**/dict/**",
+    "**/param/**",
+    "**/sys_config*",
+    "**/sys_dict*",
+  ]
+  exclude_globs = [
+    "**/test/**",
+    "**/tests/**",
+    "**/src/test/**",
+    "**/*Test.java",
+    "**/*WebConfig.java",
+    "**/*SwaggerConfig.java",
+    "**/*MybatisConfig.java",
+    "**/*RedisConfig.java",
+  ]
+  diff_regex = [
+    '@(?:PreAuthorize|RequiresPermissions|RequiresRoles|SaCheckPermission)\b',
+    '(?i)\b(?:sys_dict|sys_config|sys_param|sys_menu|dict_type|dict_data|param_key|config_key)\b',
+    '(?i)\b(?:getSysConfig|getConfigValue|getDictData|getParamValue)\s*\(',
+  ]
+  semantic_hint = "若代码里引用了新的业务字典码、后台开关 key、菜单/按钮权限标识、审批流节点或调度任务参数，需准备后台管理系统参数变更表"
