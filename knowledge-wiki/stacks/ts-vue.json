@@ -36,6 +36,7 @@
   "roles": [
     {
       "id": "page",
+      "concept": "ui",
       "display": "页面",
       "match": [
         {
@@ -48,6 +49,7 @@
     },
     {
       "id": "component",
+      "concept": "ui",
       "display": "组件",
       "match": [
         {
@@ -85,6 +87,7 @@
     },
     {
       "id": "api",
+      "concept": "client_out",
       "display": "接口客户端（api）",
       "match": [
         {
@@ -97,6 +100,7 @@
     },
     {
       "id": "router",
+      "concept": "adapter_in",
       "display": "路由表",
       "match": [
         {
@@ -124,6 +128,8 @@
     {
       "kind": "page_route",
       "source": "route",
+      "concept": "entry",
+      "channel": "ui",
       "handler_path": true,
       "file_route": true,
       "table": true,

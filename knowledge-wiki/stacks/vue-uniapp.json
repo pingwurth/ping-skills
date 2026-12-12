@@ -28,6 +28,7 @@
   "roles": [
     {
       "id": "page",
+      "concept": "ui",
       "display": "页面",
       "match": [
         {
@@ -39,6 +40,7 @@
     },
     {
       "id": "component",
+      "concept": "ui",
       "display": "组件",
       "match": [
         {
@@ -64,6 +66,7 @@
     },
     {
       "id": "api",
+      "concept": "client_out",
       "display": "接口请求（api / http）",
       "match": [
         {
@@ -102,6 +105,8 @@
     {
       "kind": "page_route",
       "source": "pages_json",
+      "concept": "entry",
+      "channel": "ui",
       "file_glob": "**/pages.json",
       "ext": [
         ".vue",

@@ -4,14 +4,15 @@ description: >-
   Bootstrap and keep fresh a repository's code knowledge wiki: AGENTS.md routing,
   a deterministic entry index (knowledge/entries/), per-module×role code templates
   (knowledge/template/), on-demand LLM feature cards (knowledge/cards/), an OpenWiki
-  narrative layer, plus doctor/refresh/map. Also writes or rewrites a named feature's
+  narrative layer, a dependency ledger (who calls which contract, who reads or writes
+  which table, with evidence), plus doctor/refresh/map. Also writes or rewrites a named feature's
   card (interfaces, related-system interfaces, middleware usage, tables, components, main
   flows, an evidence link on every fact).
   Use when the user arrives at a new repository and wants a knowledge base or onboarding,
   or asks to initialize, refresh, health-check or map an existing one, or to write a card: "搭建代码知识库",
   "初始化 wiki", "给这个仓库做 onboarding", "生成入口索引", "生成代码模板/脚手架", "更新 wiki",
   "保鲜", "wiki 体检", "未归类文件", "补注", "生成知识卡片", "写知识卡片", "给 X 写张卡",
-  "重写 X 的卡片", "补卡", "这张卡过期了".
+  "重写 X 的卡片", "补卡", "这张卡过期了", "依赖台账", "谁调了这个接口", "改这张表影响哪些功能".
 argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <功能…>] [--entry <路径…>] [--template <路径…>]"
 ---
 
@@ -29,6 +30,8 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 
 卡片与接线产物的格式模板（卡片骨架、AGENTS 路由块、README……）在 `templates/`，脚本渲染时取用。之外的两个接线物：**入口**是 `AGENTS.md` 的 `knowledge-wiki` 路由块（`kw.py render` 产出）；**索引**是 `.codegraph/`（检索与抽取源）与 `graphify-out/`（地图，CodeGraph、Graphify 产出），不入库。代码模板里代表文件每种声明（类型 / 变量 / 函数）最多登记 3 条、名字换成占位符，加同类的共识与变体，细节见 [references/template.md](references/template.md)。
 
+**依赖台账**（`knowledge/ledger.json`，人读的 `ledger.md`）是脚本从索引与源码 join 出来的事实，零 LLM：一个功能调出哪些契约、读写哪些表、收发哪些主题、用了哪些缓存、属于哪个系统，每条带证据行与来源（`extracted` 源码里明写 / `inferred` 沿调用边推得）。写卡先看它；问「谁调了这个契约」「改这张表影响哪些功能」也先查它。调用边是启发式的，它是带证据的线索，不是结论——没列到的不等于没有，下结论前点开证据行核。细节见 [references/pipeline.md](references/pipeline.md) 的「依赖台账」。
+
 引擎（设一次，全技能统一）：`KW="python3 <技能目录>/scripts/kw.py"`（`<技能目录>` = 本 SKILL.md 所在目录，按实际加载路径代入；下同）。用法：`$KW <子命令> --repo .`——`$KW` 已含 `python3`，直接执行。
 
 本文件只管路由与骨架：进了哪个模式，先读该模式指向的 reference 再动手——流程细节、话术与排障都在那边。
@@ -42,6 +45,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 | `--refresh`、更新 wiki、保鲜 | 先跑 `$KW refresh`（空跑）看这一轮的影响，再按 [references/refresh.md](references/refresh.md) 走 |
 | `--doctor`、体检 | 跑 `$KW doctor`，按表逐项说明并提议修法，不动手 |
 | `--map`、地图 | 重建 Graphify 地图并对照叙事页，见 refresh.md |
+| 谁调了谁、依赖、影响面（谁调了这个契约、改这张表影响哪些功能、某功能依赖什么、本仓库用的是什么概念） | `$KW ledger` 看汇总，`$KW ledger --feature <功能 id>` 看一个功能的依赖切片；契约方法名、表名在 `ledger.md` 里搜。要给程序读加 `--json`。把带证据行的结果原样给用户，说明里分清「没有功能调到」「无人调用」「调用边没连上」。本体与绑定用 `$KW ontology`；架构治理规则用 `$KW rules`（`--freeze --write` 冻基线） |
 | `--card <功能…>`、写卡、补卡、重写某张卡 | 走「写卡（按需）」一节（用户点名哪个功能才写；只说「补卡」不点名，就先列缺卡、过期的卡让用户点） |
 | `--entry <路径…>`、用户点名某段代码/文件/目录，要它进入口索引 | 确认是真入口后按下面「点名入口」登记，重跑生成（[references/bootstrap.md](references/bootstrap.md) 阶段 2） |
 | `--template <路径…>`、用户点名某文件/目录，要代码模板 | 按下面「点名模板」加角色重跑（[references/template.md](references/template.md)） |
@@ -91,10 +95,10 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 |---|---|---|
 | 1 定目标 | `$KW resolve <用户点的功能>…`：对到登记表上的功能，报出卡现在的状态 | 对上好几个功能：列出来让用户点 |
 | 2 登记 | 功能不在登记表里才做：加进 `knowledge/cards.json`，`$KW cards` 确认没有「认不出的入口」 | 范围是你猜的（哪些相邻入口算同一个功能），或拿不准并进已有功能还是新立一项：问用户 |
-| 3 起点 | `$KW cards --brief <id>`：入口表、上游调用点、要读的索引页、落盘路径与开头的 front matter（`tags` 行由你填，brief 列了本仓库已有的标签） | — |
-| 4 写卡 | 照 [templates/card.md](templates/card.md) 探索、写卡。一张自己写；多张每张派一个子 agent（说明在 [references/card-agent-brief.md](references/card-agent-brief.md)） | 仓库里还没有一张卡：写完给用户看样式 |
-| 5 校验 | `$KW cards`：这一张是「待盖戳」、「说明」一列空白；图能解析（见 [references/write-card.md](references/write-card.md)「验图」）；写卡的人报的发现逐条对着代码核过 | — |
-| 6 盖戳 | `$KW cards --write`：记指纹，重写卡片索引 `knowledge/cards/index.md`，并在问题清单里给这批卡留「待补」的行 | — |
+| 3 起点 | `$KW cards --brief <id>`：入口表、上游调用点、依赖台账（这个功能调出 / 提供哪些契约、读写哪些表、收发哪些主题、用了哪些缓存，每条带证据行）、要读的索引页、落盘路径与开头的 front matter（`tags` 行由你填，brief 列了本仓库已有的标签） | — |
+| 4 写卡 | 照 [templates/card.md](templates/card.md) 探索、写卡：第 3、10、11 节先照依赖台账写，再读代码补它没有的。一张自己写；多张每张派一个子 agent（说明在 [references/card-agent-brief.md](references/card-agent-brief.md)） | 仓库里还没有一张卡：写完给用户看样式 |
+| 5 校验 | `$KW cards`：这一张是「待盖戳」、「说明」一列空白；图能解析（见 [references/write-card.md](references/write-card.md)「验图」）；写卡的人报的发现逐条对着代码核过；依赖台账里的依赖逐条点开证据行核过——写了的带证据，核过不成立的写了理由 | — |
+| 6 盖戳 | `$KW cards --write`：记指纹与依赖台账切片摘要（之后台账变了这张卡会过期），重写卡片索引 `knowledge/cards/index.md`，并在问题清单里给这批卡留「待补」的行 | — |
 | 7 记发现 | 把核过的发现填进 `knowledge/cards/问题清单.md`（没有就写「没有新发现」），`$KW cards` 不再报「问题清单待填」 | — |
 | 8 收尾 | `$KW doctor`；按「不可破的规矩」第 7 条把缺卡原样告诉用户 | — |
 
@@ -117,13 +121,17 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 
 ```
 $KW stack [--write]        认识工作空间：栈、模块、角色；--write 生成 knowledge/wiki.json
-$KW refresh [--write] [--force]   保鲜：先出这一轮入口对登记表与卡片的影响（移除的入口逐条说去哪了）；--write 依次重生成
-                                 entries → pages → template → render → cards，会让登记表多出「认不出」时停下
+$KW ontology [--all]      本体：概念、关系，与本仓库各栈的入口种类 / 角色绑到了哪一类、哪些还没绑（只看不写）
+$KW ledger [--workspace <文件>] [--write]  依赖台账：契约、表、主题、缓存、前端调后端（fetches）、业务域；--feature <id> 看单功能切片，--merge 出跨仓库合并视图，--json 给程序读
+$KW rules [--workspace <文件>] [--freeze [--write]]  架构治理规则：6 种内置规则 + 基线冻结（前 5 种只读已提交 JSON，CI 无需索引；有新增违规退出码 1）
+$KW refresh [--workspace <文件>] [--write] [--force]   保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响（移除的入口逐条说去哪了）；
+                                 --write 依次重生成 entries → pages → template → render → ledger → cards（有索引与登记表才有 ledger），
+                                 会让登记表多出「认不出」时停下
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差（移除的入口逐条说去哪了）
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
-$KW cards [--by package|route] [--write]        知识卡片：功能登记表、状态与证据指纹、卡片索引（--legacy 只给 evidence.json 丢了之后用）
+$KW cards [--workspace <文件>] [--by package|route] [--write]  知识卡片：功能登记表、业务域与词表提醒、状态与指纹、卡片索引（--legacy 只给 evidence.json 丢了之后用）
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
-$KW resolve <词>…          把用户点的功能对到登记表上（写卡第 1 步）
+$KW resolve [--workspace <文件>] <词>…  把用户点的功能或业务域对到登记表上（写卡第 1 步）
 $KW template [--write]     生成代码模板（模块 × 角色各一份）+ README
 $KW stale                  OpenWiki 证据指纹比对，列出过期页（有过期或没比对过的退出码 1）
 $KW doctor [--preflight]   体检
@@ -139,7 +147,7 @@ $KW selftest               自检
 
 | 需要 | 读 |
 |---|---|
-| 五个知识层各自职责、为什么选这些工具、保鲜怎么运转 | [references/pipeline.md](references/pipeline.md) |
+| 五个知识层各自职责、为什么选这些工具、保鲜怎么运转；依赖台账从哪来、怎么读 | [references/pipeline.md](references/pipeline.md) |
 | 逐阶段引导脚本、已有半成品的修复路径、排障 | [references/bootstrap.md](references/bootstrap.md) |
 | 功能怎么切、卡片的状态与保鲜、排障 | [references/cards.md](references/cards.md) |
 | 写卡的细节：定目标的每种结果、登记新功能、派子 agent、重写卡、问题清单 | [references/write-card.md](references/write-card.md)；派给写卡子 agent 的说明在 [references/card-agent-brief.md](references/card-agent-brief.md) |

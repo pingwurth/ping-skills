@@ -233,6 +233,8 @@ def _cards_errors(c: object) -> list[str]:
         errs.append("kb.cards.candidates 非法（须为含 id/title/path/score/hits[{tag,index,how}] 的对象列表）")
     if not isinstance(c.get("confirmed"), list) or any(not _card_entry_ok(e) for e in c["confirmed"]):
         errs.append("kb.cards.confirmed 非法（须为含 id/title/path 的对象列表）")
+    if "domain" in c and not (isinstance(c["domain"], str) and c["domain"].strip()):
+        errs.append("kb.cards.domain 非法（须为省略或非空字符串：按业务域检索时给的词）")
     return errs
 
 

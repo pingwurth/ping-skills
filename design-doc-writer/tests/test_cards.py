@@ -380,6 +380,95 @@ def test_validate_ledger_checks_cards_and_ref_docs(dd, booted):
     assert not ddmod.validate_ledger(base)
 
 
+# ---------- 工作区词表别名展开与按业务域检索 ----------
+
+def test_cards_vocab_alias_expansion_and_domain_lookup(dd, cardrepo, dd_json, tmp_path):
+    import json
+    idx = cardrepo / "knowledge" / "cards" / "index.md"
+    idx.write_text(idx.read_text(encoding="utf-8") + "\n## 业务域 → 卡片\n\n- 系统管理：[`system-dept`](backend/system-dept.md)、[`system-user`](backend/system-user.md)\n", encoding="utf-8")
+    ws = tmp_path / "kw-workspace.json"
+    ws.write_text(json.dumps({
+        "name": "demo",
+        "domains": [{"id": "sys", "display": "系统管理", "aliases": ["基础权限"]}],
+        "vocab": {"后台账号": ["用户账号", "登录名"]},
+    }, ensure_ascii=False), encoding="utf-8")
+    (cardrepo / "knowledge" / "wiki.json").write_text(json.dumps({"workspace": str(ws)}), encoding="utf-8")
+
+    # 1. 只给别名「用户账号」，经工作区 vocab 展开命中带「后台账号」的 system-user
+    env = dd_json("cards", "--tags", "用户账号")
+    assert env["exit"] == 1
+    assert [c["id"] for c in env["cards"]["candidates"]] == ["system-user"]
+    assert "工作区词表展开" in env["human"]
+    # 经词表展开命中的原词不算「未命中」（以前既说 +后台账号 又说 用户账号 未命中，两头自相矛盾）
+    assert "命中 tag（1/1）" in env["human"] and "未命中" not in env["human"]
+    assert env["cards"]["tags"] == ["用户账号"] and "domain" not in env["cards"]
+
+    # 2. 单独 --domain 认工作区业务域别名「基础权限」→ 命中 system-dept 和 system-user；业务域单独记，不混进 tags
+    env2 = dd_json("cards", "--domain", "基础权限")
+    assert env2["exit"] == 1
+    assert [c["id"] for c in env2["cards"]["candidates"]] == ["system-dept", "system-user"]
+    assert env2["cards"]["tags"] == [] and env2["cards"].get("domain") == "基础权限"
+    assert not ddmod.validate_ledger(read_ledger(cardrepo))
+
+    # 3. --domain 与 --tags 合并打分：同时命中域与 tag 的排最前
+    env3 = dd_json("cards", "--domain", "sys", "--tags", "部门")
+    assert env3["exit"] == 1
+    assert [c["id"] for c in env3["cards"]["candidates"]] == ["system-dept", "system-user"]
+    assert env3["cards"]["candidates"][0]["score"] > env3["cards"]["candidates"][1]["score"]
+
+    # 4. 显式 --workspace 读不了报 exit 2（DDError）
+    out = refused(dd, "cards", "--tags", "部门", "--workspace", str(tmp_path / "missing.json"))
+    assert "工作区文件读不出" in out
+
+
+def test_cards_domain_alias_hitting_two_domains_is_an_error(dd, cardrepo, tmp_path):
+    """工作区里两个业务域共用一个别名：--domain 报歧义，不按文件顺序取第一个把另一个域的卡静默排除。"""
+    import json
+    ws = tmp_path / "kw-ambiguous.json"
+    ws.write_text(json.dumps({"domains": [
+        {"id": "user", "display": "用户中心", "aliases": ["账号"]},
+        {"id": "auth", "display": "认证授权", "aliases": ["账号"]},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    before = read_ledger(cardrepo)
+    code, out = dd("cards", "--tags", "登录,密码", "--domain", "账号", "--workspace", str(ws))
+    assert code == 2 and "对上 2 个业务域" in out and "user、auth" in out
+    assert "next_step: " in last_line(out) and "--domain" in last_line(out)
+    assert read_ledger(cardrepo) == before            # 歧义的检索不落账
+    # 用业务域 id 就没有歧义
+    code, out = dd("cards", "--domain", "auth", "--workspace", str(ws))
+    assert code == 0 and cards_of(cardrepo)["domain"] == "auth"        # 索引里没有归 auth 域的卡：零命中
+
+
+def test_cards_domain_is_recorded_apart_and_requery_guide_uses_domain_flag(dd, repo, booted, tmp_path):
+    """--domain 记在 kb.cards.domain（不把内部编码 domain:x 混进 tags）；索引之后可用了，重查建议给的是 --domain。"""
+    import json
+    ws = tmp_path / "kw.json"
+    ws.write_text(json.dumps({"domains": [{"id": "sys", "display": "系统管理"}]}, ensure_ascii=False), encoding="utf-8")
+    code, out = dd("cards", "--domain", "系统管理", "--workspace", str(ws))
+    assert code == 0, out
+    rec = cards_of(booted)
+    assert rec["status"] == "none" and rec["reason"] == "no-index"
+    assert rec["tags"] == [] and rec.get("domain") == "系统管理"
+    assert not ddmod.validate_ledger(read_ledger(booted))
+    # B. tag 与业务域一起给：另开一个特性的台账（索引不可用时的重查会保留上一次的记录，测不到新的检索）
+    assert dd("init", "--feature", "pay-refund")[0] == 0
+    code, out = dd("cards", "--tags", "登录", "--domain", "系统管理", "--workspace", str(ws))
+    assert code == 0, out
+    rec = cards_of(repo)                               # 活跃特性现在是 pay-refund
+    assert rec["tags"] == ["登录"] and rec["domain"] == "系统管理"
+    assert not ddmod.validate_ledger(read_ledger(repo))
+    make_index(repo)                                   # 索引现在可用了：关卡重新把关，指引要说得清怎么重查
+    assert dd("phase", "analyzing")[0] == 2
+    out = dd("status")[1]
+    assert "业务域：系统管理" in out and "domain:" not in out
+    nxt = last_line(out)
+    assert "--tags" in nxt and '--domain "系统管理"' in nxt and "domain:" not in nxt
+    out_a = dd("status", "--feature", "order-export")[1]
+    assert "提取 tag：无；业务域：系统管理" in out_a and "domain:" not in out_a
+    assert '--domain "系统管理"' in last_line(out_a)
+    assert dd("phase", "analyzing", "--feature", "order-export")[0] == 2
+
+
 # ---------- 2026-12-05 max 审查回修 ----------
 
 def status_lines(dd, *feature) -> list[str]:

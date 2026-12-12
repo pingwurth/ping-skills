@@ -121,9 +121,11 @@ WIRED = ("AGENTS.md", "CLAUDE.md", ".gitignore", "Makefile")
 
 # kw 的确定性生成物与配置：不是叙事页的证据源，OpenWiki 不读，默认写进 .openwikiignore。不写的话 OpenWiki 每次更新都把
 # 上千页生成物当成「上次更新之后改过的路径」，进 planning、把所有页挂进更新窗口——wiki 产物没提交的仓库里永远不返回 noop。
-# 卡片与问题清单不在这里：那是 agent 写的知识，叙事页要指向它们
+# 卡片与问题清单不在这里：那是 agent 写的知识，叙事页要指向它们。卡片索引与 ledger.md 也不在：它们是知识导航；
+# ledger.json 与 rules-baseline.json 是机器可读的正本，叙事页用不上
 OPENWIKI_IGNORE = ("knowledge/entries/**", "knowledge/template/**", "knowledge/README.md", "knowledge/wiki.json",
-                   "knowledge/cards.json", "knowledge/cards/evidence.json", "knowledge/cards/缺卡清单.md")
+                   "knowledge/cards.json", "knowledge/cards/evidence.json", "knowledge/cards/缺卡清单.md",
+                   "knowledge/ledger.json", "knowledge/rules-baseline.json")
 
 
 def kw_owned(path, heads):
@@ -285,7 +287,7 @@ def plan_render(root, files, cfg, claude_md=False, wiring=True):
     walk = []
     kdir = Path(root) / "knowledge"
     for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
-        if p_.name == "README.md" or p_.name.startswith("."):   # pathlib 的 glob 不跳点号开头文件，隐藏草稿不进目录
+        if p_.name in ("README.md", "ledger.md") or p_.name.startswith("."):   # 生成的两页不是走查；pathlib 的 glob 不跳点号开头文件，隐藏草稿不进目录
             continue
         try:                              # 只为抬头读前 64KB：读不了的走查页点名跳过，不在目录里静默退化成「— | —」
             with open(str(p_), "rb") as fh:

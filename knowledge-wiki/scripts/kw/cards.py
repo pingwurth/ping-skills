@@ -16,21 +16,23 @@ from pathlib import Path
 from .brief import brief
 from .entries import module_slug, read_index
 from .scan import tag_of
-from .evidence import (ADDED, LABEL, TAG_NOTE, apply_drift, card_index, dead_page_links, evidence_of, heal_labels, inspect, load_evidence,
-    page_links, relink_pages, stray_cards, text_hash)
+from .evidence import (ADDED, LABEL, LEDGER_NONE_NOTE, LEDGER_STALE, TAG_NOTE, apply_drift, card_index, dead_page_links, evidence_of,
+    heal_labels, inspect, ledger_of, ledger_slice, load_evidence, page_links, relink_pages, stray_cards, text_hash, unmentioned)
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, INDEX_NAME, KW_VERSION, LINE_CACHE,
     MISSING_NAME, IndexUnavailable, KwError, entry_groups, md_path, read_exact, read_text, short_hash, stable_json, write_if_changed)
+from .workspace import display as display_name, domain_ids, find as find_workspace, match_domain, vocab_note
 
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")     # \Z 而不是 $：$ 还匹配行尾换行之前，「pay\n」会溜进文件名
 
-# 登记表写错的六类（写错了就不给 --write）；uncovered 只是待补
+# 登记表写错的七类（写错了就不给 --write）；uncovered 只是待补
 WRONG = (("bad_id", "功能 id 不合规（只能小写字母、数字、连字符）"), ("dup", "功能 id 重复"),
          ("unknown", "认不出的入口"), ("ambiguous", "同名入口散在多个文件，要写成「文件名::入口名」；不同目录下还有同名文件时写全路径「文件路径::入口名」，仓库根下的文件写「./文件名::入口名」"),
          ("bad_tier", "功能声明的 tier 不是 wiki.json 里 tiers 的 id"),
-         ("bad_want", "顶层 tiers 里有认不出的档 id（拼错的档会把没归功能的入口静默清零）"))
+         ("bad_want", "顶层 tiers 里有认不出的档 id（拼错的档会把没归功能的入口静默清零）"),
+         ("bad_domain", "功能声明的 domain 不是工作区里的业务域 id（没有工作区时随便写，台账按声明的记）"))
 
 
 def load_registry(root):
@@ -146,17 +148,22 @@ def tier_ids(root):
     return [t.get("id") for t in cfg.get("tiers", [])]
 
 
-def check_registry(reg, groups, tiers=()):
+def check_registry(reg, groups, tiers=(), ws=None):
     """核对登记表。→ (features, problems)。
 
-    features 每项带 id、title、refs（登记表里的写法）、picked（[(入口组, 入口)]）、card（卡片路径）、wrong（这个功能上写错了什么）。
+    features 每项带 id、title、domain（登记表里声明的业务域，没声明是 None）、refs（登记表里的写法）、picked（[(入口组, 入口)]）、
+    card（卡片路径）、wrong（这个功能上写错了什么）。
     tiers：wiki.json 里档的 id。功能声明的 tier 要是档的 id——拼错的档名会落出一个各处都不报的孤儿目录；
     没给 tiers 时按入口组实际归的档核（cards 命令给的是 wiki.json 里的档，体检与 resolve 给的是 tier_ids 算出来的）。
-    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、bad_want 顶层 tiers 拼错、uncovered 没归功能的入口。
-    uncovered 只是待补，其余五类是写错了——写错了就不给 --write。"""
+    ws：工作区（有的话）。功能声明的 domain 要是工作区里的业务域 id——拼错的域在台账里归不到任何一类；
+    没有工作区时 domain 随便写（不限字符集，写成显示名也行，台账与索引按声明的记），只拦「不是非空字符串」——配上工作区后会被点名。
+    problems：unknown 认不出、ambiguous 有歧义、bad_id、dup、bad_tier、bad_want 顶层 tiers 拼错、bad_domain、uncovered 没归功能的入口。
+    uncovered 只是待补，其余六类是写错了——写错了就不给 --write。"""
     index = entry_index(groups)
-    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "bad_want": [], "uncovered": []}
+    problems = {"unknown": [], "ambiguous": [], "bad_id": [], "dup": [], "bad_tier": [], "bad_want": [], "bad_domain": [],
+                "uncovered": []}
     known = {g.get("tier") for g in groups} | set(tiers or ())      # 档的 id：入口组实际用到的，加上调用方给的（wiki.json 的 tiers）
+    domains = domain_ids(ws)
     features, seen, covered = [], set(), set()
 
     def take(ref, fid, wrong):
@@ -188,6 +195,17 @@ def check_registry(reg, groups, tiers=()):
             problems["bad_tier"].append("%s → %s" % (fid, tier))
             wrong.append("声明的 tier %s 不是 wiki.json 里 tiers 的 id" % (tier,))
             tier = None                      # 卡落回入口自己那一档，不落出一个谁都不报的孤儿目录
+        domain = f.get("domain") if isinstance(f, dict) else None
+        if domain is not None and (not isinstance(domain, str) or not domain):
+            problems["bad_domain"].append("%s → %r" % (fid, domain))
+            wrong.append("domain 要写成一个业务域的 id（非空字符串），现在是 %r" % (domain,))
+            domain = None
+        elif domain is not None and domains and domain not in domains:
+            problems["bad_domain"].append("%s → %s" % (fid, domain))
+            wrong.append("声明的 domain %s 不是工作区里的业务域（%s）" % (domain, "、".join(domains)[:160]))
+            domain = None                   # 台账里不归任何域，别落出一个各处都不报的孤儿域
+        # 没有工作区时不限字符集：没有业务域的 id 可写，写成显示名（「订单管理」）是唯一能表达的方式，台账与索引按声明的记。
+        # 以后配上工作区，上一条分支会把它点名出来，改成工作区里的 id
         picked, ids = [], set()
         refs = f.get("entries", []) if isinstance(f, dict) else []
         if not isinstance(refs, list):                # entries 整个写成标量：与「入口要写成字符串」同一类手改错误，点名并归空
@@ -201,7 +219,7 @@ def check_registry(reg, groups, tiers=()):
                     picked.append((g, e))
         covered.update(ids)
         title = f.get("title") if isinstance(f, dict) else None
-        features.append({"id": fid, "title": title if isinstance(title, str) and title else fid,
+        features.append({"id": fid, "title": title if isinstance(title, str) and title else fid, "domain": domain,
                          "refs": [r for r in refs if isinstance(r, str) and r],    # 手改混进来的数字/空串拦在上面了，这里不再带着它去拼缺卡清单
                          "picked": picked, "card": card_path(fid, picked, tier), "wrong": wrong})
     for ref in reg.get("skip", {}):
@@ -287,24 +305,36 @@ def stamped_ids(features, states, evidence):
     return {f["id"] for f, state in zip(features, states) if f["id"] in evidence and state != "missing"}
 
 
+def _record(root, text, card, cut):
+    """evidence.json 的一条：正文哈希、证据指纹，加上盖戳那一刻依赖台账里这个功能的切片摘要（有台账才记——没台账的仓库老样子）。
+    摘要只看这个功能依赖了哪些对象：台账里它多调了一个契约、少读了一张表，这张卡就该回头核第 3、10、11 节。"""
+    rec = {"card": text_hash(text), "evidence": evidence_of(root, text, card)}
+    if cut is not None and cut["digest"]:
+        rec["ledger"] = cut["digest"]
+    return rec
+
+
 def entries_stale(reg, groups):
     """登记表 tiers 指定的档在入口索引里一条入口都没有：多半是 wiki.json 配了档、entries.json 还是配档之前扫的。"""
     want = set(reg.get("tiers") or [])
     return bool(want) and bool(groups) and not any(g.get("tier") in want for g in groups)
 
 
-def cards_summary(root, groups):
+def cards_summary(root, groups, hint=None):
     """体检用的一眼数 → (功能数, {状态: 数量}, 没归功能的入口数, 登记表写错的处数, 发现没记进问题清单的卡数, 缺卡的功能 id,
-    老骨架的卡数, 缺标签的卡数)；没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。"""
+    老骨架的卡数, 缺标签的卡数)；没启用返回 None。登记表写错的那几类 cards 命令会拦 --write，这里也要报——不然体检说 ok、别的命令却进不去。
+    hint：体检命令行上的 --workspace（没有就是 None）；wiki.json 记了工作区的话这里也照它核 domain。"""
     reg = load_registry(root)
     if reg is None:
         return None
-    features, problems = check_registry(reg, groups, tier_ids(root))     # wiki.json 在但坏了：tier_ids 抛，报成配置的锅
+    ws = find_workspace(hint, existing_config(root), root)
+    features, problems = check_registry(reg, groups, tier_ids(root), ws)     # wiki.json 在但坏了：tier_ids 抛，报成配置的锅
     evidence = load_evidence(root)
     moves = page_moves(root)
+    led = ledger_of(root)               # 依赖台账：盖过戳的卡记着当时这个功能的切片摘要，台账变了就是过期
     counts, states, missing, old, untagged = {}, [], [], 0, 0
     for f in features:
-        state, _, _, note = inspect(root, f["card"], f["id"], evidence.get(f["id"]), moves=moves)
+        state, _, _, note = inspect(root, f["card"], f["id"], evidence.get(f["id"]), moves=moves, ledger=ledger_slice(led, f["id"]), ws=ws)
         states.append(state)
         counts[state] = counts.get(state, 0) + 1
         if state == "missing":
@@ -365,10 +395,30 @@ def _cell(text):
     return text.replace("|", "\\|")
 
 
-def index_page(rows):
-    """卡片索引 knowledge/cards/index.md 的全文：一张一行（功能 id、标题、标签、位置），文末按标签反查。
+WS_AUTO = object()      # declared_domains / write_index / index_stale 的 ws 缺省值：按仓库自己的 wiki.json 找工作区
+
+
+def declared_domains(root, ws=WS_AUTO):
+    """登记表里各功能声明的业务域 → {功能 id: 给人看的名字}。没有登记表、没人声明给空；名字取工作区里的 display，没有工作区就是 id。
+    ws：按哪个工作区取 display——缺省是仓库 wiki.json 记的那份；命令行上 --workspace 临时覆盖时由调用方把自己找的那份传进来，
+    不然索引按 wiki.json 的名字写、同一次调用里别处按覆盖的算，两边对不上。"""
+    reg = load_registry(root)
+    if reg is None:
+        return {}
+    if ws is WS_AUTO:
+        ws = find_workspace(None, existing_config(root), root)
+    out = {}
+    for f in reg.get("features", []):
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and isinstance(f.get("domain"), str) and f["domain"]:
+            out[f["id"]] = display_name(ws, f["domain"])
+    return out
+
+
+def index_page(rows, domains=None):
+    """卡片索引 knowledge/cards/index.md 的全文：一张一行（功能 id、标题、标签、位置），文末按标签反查、按业务域反查。
     位置是从索引出发的相对链接（md_path 转义）：档名、模块名里有中文或空格也点得开；没有标签的卡写「—」，也不进反查。
-    行按路径排（card_index 给的）、反查按标签排：跑两遍字节相同。"""
+    行按路径排（card_index 给的）、反查按标签排：跑两遍字节相同。domains 是 {功能 id: 业务域的名字}（登记表里声明的），
+    一个都没有就不出「业务域 → 卡片」那一节——存量仓库的索引一字不变。"""
     def link(text, rel):
         return "[%s](%s)" % (_cell(text), md_path(rel[len(CARDS_DIR) + 1:]))   # 链接文字也过 _cell：卡路径里的 | 会拆开单元格
 
@@ -385,12 +435,19 @@ def index_page(rows):
             by_tag.setdefault(t, []).append(link("`%s`" % cid, rel))
     L += ["", "## 标签 → 卡片", ""]
     L += ["- %s：%s" % (_cell(t), "、".join(ls)) for t, ls in sorted(by_tag.items())] or ["（还没有带标签的卡）"]
+    if domains:
+        by_dom = {}
+        for cid, _, _, rel in rows:
+            if cid in domains:
+                by_dom.setdefault(domains[cid], []).append(link("`%s`" % cid, rel))
+        L += ["", "## 业务域 → 卡片", ""]
+        L += ["- %s：%s" % (_cell(d), "、".join(ls)) for d, ls in sorted(by_dom.items())] or ["（登记表里声明了业务域的功能还没有卡）"]
     return "\n".join(L) + "\n"
 
 
-def write_index(root):
+def write_index(root, ws=WS_AUTO):
     """把卡片索引落盘 → (几张卡, 写之前有没有这个文件)。没有卡就删掉它——与缺卡清单同一条规矩：
-    留着一份指向已删卡片的清单比没有更糟（体检的链接检查还会报死链）。"""
+    留着一份指向已删卡片的清单比没有更糟（体检的链接检查还会报死链）。ws 的口径见 declared_domains。"""
     path, rows = Path(root) / INDEX_NAME, card_index(root)
     had = path.exists()
     if not rows:
@@ -402,18 +459,19 @@ def write_index(root):
         head = read_text(path, cap=64) if had else ""
         if head and not head.startswith("# 知识卡片 · 索引"):
             raise KwError("%s 已存在、且不是引擎生成的卡片索引（手写的同名文件会被整个换掉）：先把它改名挪走，再 --write" % INDEX_NAME)
-        write_if_changed(path, index_page(rows))
+        write_if_changed(path, index_page(rows, declared_domains(root, ws)))
     return len(rows), had
 
 
-def index_stale(root):
+def index_stale(root, ws=WS_AUTO):
     """盘上的卡片索引该不该重写了：与按现在的卡重写出来的逐字不同、该有而没有、或读不了；没有卡也没有索引 = 一致。
-    什么时候会落后：卡片手挪、手删、改了开头的标签没跑 --write，索引被手改。只报不拦——下一遍 --write 就重写。"""
+    什么时候会落后：卡片手挪、手删、改了开头的标签没跑 --write，索引被手改。只报不拦——下一遍 --write 就重写。
+    ws 的口径见 declared_domains：要和当初写索引用的是同一份工作区，否则业务域的显示名对不上、误报落后。"""
     path, rows = Path(root) / INDEX_NAME, card_index(root)
     if not rows and not path.exists():
         return False
     try:
-        return path.read_bytes() != index_page(rows).encode("utf-8")
+        return path.read_bytes() != index_page(rows, declared_domains(root, ws)).encode("utf-8")
     except OSError:                           # 读不了（权限、该是文件的地方是目录）：当作落后，--write 会说出原因
         return True
 
@@ -545,8 +603,15 @@ def propose_by(groups, cfg, graph, root, mode="package"):
 
 
 def _cmd_propose(args, root, groups, cfg, graph):
+    ws = find_workspace(args, cfg, root)
     if args.by:
         doc = propose_by(groups, cfg, graph, root, args.by)
+        if ws:                       # 按工作区的规则起草业务域：认得出的填上，人再改；认不出的不填
+            index = entry_index(groups)
+            for f in doc["features"]:
+                did, _ = match_domain(ws, [e["file"] for r in f["entries"] for _, e in resolve_ref(r, index)], f["title"])
+                if did:
+                    f["domain"] = did
     else:
         doc = propose_registry(groups, cfg)
     if args.json:
@@ -575,7 +640,7 @@ def _cmd_propose(args, root, groups, cfg, graph):
     if args.write:
         res = write_if_changed(root / CARDS_NAME, stable_json(doc))
         write_missing(root, [(f["id"], f["title"], picked_of(f), "、".join(f["entries"])) for f in doc["features"]])
-        write_index(root)                      # 盘上可能还有孤儿卡：索引说的是盘上有什么，与登记表在不在无关
+        write_index(root, ws)                  # 盘上可能还有孤儿卡：索引说的是盘上有什么，与登记表在不在无关
         out += ["", "%s：%s" % (CARDS_NAME, "已写入" if res == "written" else "无变化"),
                 "缺卡清单也写了（这时每个功能都缺卡）：%s" % MISSING_NAME]
     else:
@@ -584,7 +649,7 @@ def _cmd_propose(args, root, groups, cfg, graph):
     return 0
 
 
-def registry_impact(root, groups, tiers, moves):
+def registry_impact(root, groups, tiers, moves, ws=None):
     """这一轮扫出来的入口（盘上的 entries.json 还是上一份）对登记表与卡片的影响 → (给人看的几行, 会不会让登记表多出写错的写法)；
     没启用知识卡片返回 None。
     refresh 在落盘前拿它给人看：登记表会写错几处、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 --write 能自动改指）、
@@ -592,13 +657,13 @@ def registry_impact(root, groups, tiers, moves):
     reg = load_registry(root)
     if reg is None:
         return None
-    blank = {"unknown": [], "ambiguous": [], "uncovered": []}
+    blank = {"unknown": [], "ambiguous": [], "uncovered": [], "bad_domain": []}
     try:
         # 盘上的索引手改坏了当没有上一份（与 read_index 同一个口径）：refresh 要照样预演，不能反过来被它拦住
-        was_feats, was = check_registry(reg, entry_groups(root), tiers) if (root / ENTRIES_NAME).exists() else ([], blank)
+        was_feats, was = check_registry(reg, entry_groups(root), tiers, ws) if (root / ENTRIES_NAME).exists() else ([], blank)
     except KwError:
         was_feats, was = [], dict(blank)
-    feats, probs = check_registry(reg, groups, tiers)
+    feats, probs = check_registry(reg, groups, tiers, ws)
     live = {g["page"] for g in groups}
     lines = []
     for key, text in (("unknown", "认不出"), ("ambiguous", "同名散在多个文件")):
@@ -651,28 +716,35 @@ def cmd_cards(args):
         if args.brief:
             raise KwError("还没有 %s，--brief 无从谈起：先 kw.py cards 看提议、--write 落盘后再问" % CARDS_NAME)
         return _cmd_propose(args, root, groups, cfg, graph)
-    features, problems = check_registry(reg, groups, [t.get("id") for t in cfg.get("tiers", [])])
+    ws = find_workspace(args, cfg, root)
+    features, problems = check_registry(reg, groups, [t.get("id") for t in cfg.get("tiers", [])], ws)
     if args.brief:
         feat = next((f for f in features if f["id"] == args.brief), None)
         if feat is None:
             raise KwError("登记表里没有功能 %s" % args.brief)
-        sys.stdout.write(brief(root, files, cfg, graph, features, feat, problems))
+        sys.stdout.write(brief(root, files, cfg, graph, features, feat, problems, ws))
         return 0
 
     evidence = load_evidence(root)
     moves = page_moves(root)          # 索引页改名、合并的记录（entries --write 维护）：说明里说 --write 会不会自动改指
+    cuts = {f["id"]: ledger_slice(ledger_of(root), f["id"]) for f in features}     # 依赖台账里各功能的切片（没有台账全是 None）
+    # 业务域：登记表声明了的算数；没声明的按工作区的规则认一个（只是起草，台账里按 inferred 记）
+    guess = {f["id"]: (match_domain(ws, [e["file"] for _, e in f["picked"]], f["title"]) if ws and not f["domain"] else (None, ""))
+             for f in features}
     rows, states = [], []
     for f in features:
-        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"]), legacy=args.legacy, moves=moves))
+        states.append(inspect(root, f["card"], f["id"], evidence.get(f["id"]), legacy=args.legacy, moves=moves, ledger=cuts[f["id"]], ws=ws))
+        quiet = unmentioned(cuts[f["id"]]["deps"], read_text(root / f["card"])) if cuts[f["id"]] and states[-1][0] == "fresh" else []
         rows.append({"id": f["id"], "title": f["title"], "card": f["card"], "state": states[-1][0],
-                     "drift": len(states[-1][2]), "note": states[-1][3]})
+                     "drift": len(states[-1][2]), "note": states[-1][3], "ledger_unmentioned": [n for _, _, n in quiet],
+                     "domain": f["domain"], "domain_guess": guess[f["id"]][0]})
     ids = {f["id"] for f in features}
     missing = [f for f, (state, _, _, _) in zip(features, states) if state == "missing"]   # 不拦，但要点名报、要落盘
     orphans, others = stray_cards(root, {f["card"] for f in features}, ids)
     unfilled = pending_findings(root, ids, stamped_ids(features, [s[0] for s in states], evidence))
     wrong = {k: problems[k] for k, _ in WRONG if problems[k]}
     stale = entries_stale(reg, groups)
-    behind = index_stale(root)      # 卡片索引落后不拦（下一遍 --write 就重写）：空跑与 --json 里点出来就够了
+    behind = index_stale(root, ws)  # 卡片索引落后不拦（下一遍 --write 就重写）：空跑与 --json 里点出来就够了
     # 缺卡不算没做完：卡片按需写，登记了功能还没人点它写卡是常态
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
@@ -711,6 +783,24 @@ def cmd_cards(args):
         untagged = sum(1 for r in rows if r["state"] == "fresh" and TAG_NOTE in r["note"])
         if untagged:                # 加 tags 之前盖的戳：与老骨架同类，提醒归提醒，退出码不动
             out.append("  缺标签 %d 张——不拦，改到哪张补哪张：在开头加一行 tags 再 --write（补法见 references/write-card.md「补标签」）" % untagged)
+        led_stale = sum(1 for r in rows if r["state"] == "stale" and r["note"].startswith(LEDGER_STALE))
+        if led_stale:               # 证据没变、依赖的对象变了：说明列里逐张写了怎么核
+            out.append("  依赖台账变了 %d 张——第 3、10、11 节照 `kw.py ledger --feature <功能 id>` 核一遍，改完重新盖戳" % led_stale)
+        no_led = sum(1 for r in rows if r["state"] == "fresh" and LEDGER_NONE_NOTE in r["note"])
+        if no_led:                  # 加台账之前盖的戳：同样只提醒
+            out.append("  没记依赖台账摘要 %d 张——不拦，改到哪张重新盖戳哪张：之后台账变了会报过期" % no_led)
+        if ws:
+            undomain = [f["id"] for f in features if not f["domain"]]
+            known = [f["id"] for f in features if not f["domain"] and guess[f["id"]][0]]
+            if undomain:
+                out.append("  没归业务域 %d 个——不拦：登记表里没写 domain。%s%s" % (
+                    len(undomain),
+                    ("其中 %d 个按工作区的规则认得出（台账里先按推得的记；要钉死就把 domain 写进 %s）；" % (len(known), CARDS_NAME)) if known else "",
+                    "认不出的 %d 个：%s" % (len(undomain) - len(known), more([x for x in undomain if x not in known], LIST_CAP, "个"))
+                    if len(undomain) - len(known) else ""))
+            else:
+                out.append("  业务域：%d 个功能都归了域（登记表声明 %d 个）" % (
+                    len(features), sum(1 for f in features if f["domain"])))
         if missing:
             have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容逐字相同才是最新的：手改过登记表它就旧了
             if have == missing_page(missing_rows(missing)):
@@ -789,7 +879,7 @@ def cmd_cards(args):
             repaired += len(drift)
             LINE_CACHE.clear()      # 同一轮里后面的卡可能引用这张刚改过的卡：不能拿旧行算指纹
         if state == "unstamped" or drift or mended:
-            evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
+            evidence[f["id"]] = _record(root, text, f["card"], cuts[f["id"]])
             stamped += state == "unstamped"
         if mended:
             relinked.append(f["id"])
@@ -799,7 +889,7 @@ def cmd_cards(args):
             if n:
                 write_if_changed(path, text)
                 LINE_CACHE.clear()      # 与上面漂移分支同一个理由：后面的卡可能引用这张刚改过的卡
-                evidence[f["id"]] = {"card": text_hash(text), "evidence": evidence_of(root, text, f["card"])}
+                evidence[f["id"]] = _record(root, text, f["card"], cuts[f["id"]])
                 healed += n
     # shortcut: 同一轮里后处理的卡改了先记卡引用的行段时，先记的指纹下一轮会误报 stale（模板规定关联节只写名字，低频），接受
     evidence = {k: v for k, v in evidence.items() if k in ids}
@@ -817,7 +907,7 @@ def cmd_cards(args):
     write_missing(root, missing_rows(missing))
     out.append("缺卡清单：%s。" % ("%d 张，记在 %s" % (len(missing), MISSING_NAME) if missing
                                 else "没有缺卡" + ("，已删 %s" % MISSING_NAME if had else "")))
-    n_cards, had = write_index(root)      # 每次盖戳都重写：卡片新增、修改之后索引必须跟上，不靠 agent 记得
+    n_cards, had = write_index(root, ws)  # 每次盖戳都重写：卡片新增、修改之后索引必须跟上，不靠 agent 记得
     out.append("卡片索引：%s。" % ("%d 张，记在 %s" % (n_cards, INDEX_NAME) if n_cards
                                  else "没有卡" + ("，%s 不留" % INDEX_NAME if had else "")))
     sys.stdout.write("\n".join(out) + "\n")

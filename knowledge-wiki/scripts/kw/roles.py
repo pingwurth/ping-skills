@@ -9,6 +9,7 @@ import re
 from collections import Counter
 
 from .codegraph import N
+from .ontology import check as check_concept
 from .scan import code_chars, generated_member, in_file, lex, node_doc
 from .util import (CONFIG_NAME, FUNC_KINDS, KwError, TEST_CASE_GLOBS, TEST_GLOBS, VAR_KINDS, file_lines, lang_of, matches,
                    module_of)
@@ -34,8 +35,9 @@ MODS = frozenset(("public", "protected", "private", "static", "final", "abstract
 
 _SKIP_FILES = frozenset(["package-info.java", "module-info.java"])
 
-# 角色对象里认的键：别的多半是拼错了（overlapp、dispaly），悄悄忽略的话改了一轮还以为生效了
-ROLE_KEYS = frozenset(["id", "display", "stack", "match", "overlap", "kind"])
+# 角色对象里认的键：别的多半是拼错了（overlapp、dispaly），悄悄忽略的话改了一轮还以为生效了。
+# concept 把角色绑到本体里的一类（ontology/core.json 的 roles），跨栈共用一套叫法；没绑的由 kw.py ontology 点名
+ROLE_KEYS = frozenset(["id", "display", "stack", "match", "overlap", "kind", "concept"])
 DECL_KINDS = ("class", "record", "interface", "enum", "object")
 
 
@@ -297,7 +299,11 @@ def _role(raw, where, stack=None):
         if kind == "annotations":              # 写成 @Service、带包名的也认：比对用的是简单名
             vals = [v.lstrip("@").rsplit(".", 1)[-1] for v in vals]
         conds.append((kind, vals))
-    return {"id": rid, "display": str(raw.get("display") or rid), "stack": stack, "match": conds}
+    role = {"id": rid, "display": str(raw.get("display") or rid), "stack": stack, "match": conds}
+    concept = check_concept(raw.get("concept"), "%s 的 roles 里角色 %s" % (where, rid), "roles")
+    if concept:
+        role["concept"] = concept       # 没绑的不加这个键：没写 concept 的栈里，角色对象与从前一字不差
+    return role
 
 
 def load_roles(cfg, registry):

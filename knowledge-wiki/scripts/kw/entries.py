@@ -190,6 +190,8 @@ LITERAL_RX = re.compile(r'"([^"]*)"|([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?'
 
 
 JAVA_IMPORT_RX = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", re.M)
+STATIC_IMPORT_RX = re.compile(r"^\s*import\s+static\s+([\w.]+)\.(\w+|\*)\s*;", re.M)
+PACKAGE_RX = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
 
 
 def _constants(root, files):
@@ -272,7 +274,14 @@ def _mapping_arg(args):
 
 
 def feign_triggers(root, iface, graph, consts):
-    """契约接口的成员 → 触发词（`GET /rpc-api/system/dept/get`）。路径解不出来时退回注解原文。"""
+    """契约接口的成员 → 触发词（`GET /rpc-api/system/dept/get`）。路径解不出来时退回注解原文。
+    按方法名记：重载的方法同名，后一个盖掉前一个——入口索引一直是这个口径（改它就是改入口索引的产物）；台账要分重载，用 member_triggers。"""
+    by_id = member_triggers(root, iface, graph, consts)
+    return {m.name: by_id[m.id] for m in graph.members(iface) if m.id in by_id}
+
+
+def member_triggers(root, iface, graph, consts):
+    """契约接口的成员 → 触发词，按成员节点认：{成员节点 id: 触发词}，重载的方法各记各的。路径解不出来时退回注解原文。"""
     text = "\n".join(file_lines(root, iface.path))
     local = {c.group(1): c.group(2).strip() for c in CONST_RX.finditer(text)}
     imports = JAVA_IMPORT_RX.findall(text)
@@ -286,8 +295,90 @@ def feign_triggers(root, iface, graph, consts):
         path = _resolve(arg, consts, local, iface.path, imports) if arg else None
         if path is not None and not path.startswith("/"):
             path = "/" + path             # `@GetMapping("select")`：Spring 里是相对根的 /select，触发词照路由的写法
-        out[m.name] = "%s %s" % (hit.group(1).upper(), path) if path is not None else hit.group(0)
+        out[m.id] = "%s %s" % (hit.group(1).upper(), path) if path is not None else hit.group(0)
     return out
+
+
+def constants(root, files):
+    """全仓库的字符串常量表，给台账解常量表达式用（与契约路由同一张表）。→ {类名: {文件路径: {常量名: 表达式}}}"""
+    return _constants(root, files)
+
+
+def constant_value(expr, consts, root, path, files=()):
+    """`ApiConstants.NAME`、`PREFIX + "/get"` 这类常量表达式 → 字符串；解不出来（变量、方法调用、不认识的类）返回 None。
+    按文件 path 里自己的常量与 import 去解——`ApiConstants` 这类常量类每个模块都有同名的一份。
+    给了 files（代码全集）就再认两种写法（缓存名、主题名常这么写）：`import static a.b.C.NAME;` 之后直接写 NAME，
+    与 import 点到的、不在 *Constants.java 里的类 C 的常量 C.NAME——按 import 的包名在代码全集里找到那个类，读它自己的常量表。"""
+    try:
+        text = "\n".join(file_lines(root, path))
+    except KwError:
+        return None
+    local = {c.group(1): c.group(2).strip() for c in CONST_RX.finditer(text)}
+    imports = JAVA_IMPORT_RX.findall(text)
+    if files:
+        consts, local = _widen(expr, consts, local, root, files, text)
+    return _resolve(expr.strip(), consts, local, path, imports)
+
+
+def _widen(expr, consts, local, root, files, text):
+    """把表达式里点到、现有两张表里却没有的常量补进来 → (常量类表, 本文件常量表)，不改传进来的那两份。
+    static import 进来的成员名：写的是 NAME，声明在 a.b.C 里 → 本文件常量表里记一笔 NAME → C.NAME；
+    import 点到的类 C（不在 *Constants.java 里）：按 import 的全限定名在代码全集里找到它，读它自己的常量表。
+    `import static a.b.C.*;` 之后的裸名：被导入的类里恰好一个定义了它，才算它的（同样记 NAME → C.NAME）；几个类都定义了同名常量不猜。"""
+    consts, local = dict(consts), dict(local)
+    statics, fqns, stars, taken = {}, {}, [], set()
+    for fqn, member in STATIC_IMPORT_RX.findall(text):
+        taken.add(fqn + "." + member)
+        fqns.setdefault(fqn.rsplit(".", 1)[-1], []).append(fqn)
+        if member == "*":
+            stars.append(fqn.rsplit(".", 1)[-1])
+        else:
+            statics.setdefault(member, fqn.rsplit(".", 1)[-1] + "." + member)
+    for f in JAVA_IMPORT_RX.findall(text):
+        if f not in taken:
+            fqns.setdefault(f.rsplit(".", 1)[-1], []).append(f)
+    package = PACKAGE_RX.search(text)
+    stars, bare, need = sorted(set(stars)), [], set()
+    for m in LITERAL_RX.finditer(expr):
+        if m.group(1) is not None:
+            continue
+        if m.group(3):
+            if m.group(2) not in consts:
+                need.add(m.group(2))
+        elif m.group(2) not in local:
+            if m.group(2) in statics:
+                local[m.group(2)] = statics[m.group(2)]
+                need.add(statics[m.group(2)].split(".", 1)[0])
+            else:
+                need.update(stars)               # `import static a.b.C.*;`：名字可能来自其中任何一个类
+                if stars:
+                    bare.append(m.group(2))
+    for cls in sorted(need):
+        got = _class_table(root, files, cls, fqns.get(cls) or ([package.group(1) + "." + cls] if package else []))
+        if got:
+            consts[cls] = got
+    for name in bare:
+        owners = [cls for cls in stars if any(name in table for table in (consts.get(cls) or {}).values())]
+        if len(owners) == 1:
+            local[name] = owners[0] + "." + name
+    return consts, local
+
+
+def _class_table(root, files, cls, fqns):
+    """类 cls（简单名）的字符串常量表 → {文件路径: {常量名: 表达式}}。按它的全限定名（import 里写的、static import 里带的；
+    都没有就是同一个包里的类）在代码全集里找文件；找不到、同名的好几份（对不上是哪一份），都给 None——不猜。"""
+    paths = set()
+    for fqn in fqns:
+        rel = fqn.replace(".", "/") + ".java"
+        paths.update(f for f in files if f == rel or f.endswith("/" + rel))
+    if len(paths) != 1:
+        return None
+    rel = next(iter(paths))
+    try:
+        text = "\n".join(file_lines(root, rel))
+    except KwError:
+        return None
+    return {rel: {c.group(1): c.group(2).strip() for c in CONST_RX.finditer(text)}}
 
 
 def usable(path, cfg, graph):

@@ -18,7 +18,7 @@ from functools import lru_cache
 # 写进每个生成物（entries.json、manifest.json、入口索引页的 generated_by）。生成物的格式或规则变了就升它：
 # doctor 拿它比对，旧版引擎写的产物会被点名要求重生成。0.1.0 之前的几轮改版（入口索引分层、角色模板、
 # 登记表）都没升过，所以从前的产物认不出新旧——0.2.0 起才算数。
-KW_VERSION = "0.3.16"
+KW_VERSION = "0.4.0"
 
 
 KW_HOME = Path(__file__).resolve().parents[2]        # scripts/kw/util.py → 技能根目录
@@ -62,6 +62,15 @@ MISSING_NAME = "knowledge/cards/缺卡清单.md"
 INDEX_NAME = "knowledge/cards/index.md"
 
 
+# 依赖台账：功能与契约、表、主题、缓存、外部系统之间的依赖（脚本写；ledger.md 是它的人读视图，--write 时一起重写）
+LEDGER_NAME = "knowledge/ledger.json"
+
+LEDGER_MD = "knowledge/ledger.md"
+
+# 治理规则基线：存量违规冻在这里，之后 kw.py rules 只报新增（脚本写，--freeze --write 时重写）
+RULES_BASELINE = "knowledge/rules-baseline.json"
+
+
 AGENTS_START = "<!-- knowledge-wiki:start -->"
 
 
@@ -81,6 +90,7 @@ VAR_KINDS = frozenset(["field", "variable", "constant", "property"])
 BUILTIN_IGNORE = [
     ".codegraph/**", "graphify-out/**", ".repowise/**",
     "knowledge/entries/**", "knowledge/template/**", "knowledge/cards/**", "openwiki/.claims/**",
+    "knowledge/ledger.json", "knowledge/ledger.md",
 ]
 
 

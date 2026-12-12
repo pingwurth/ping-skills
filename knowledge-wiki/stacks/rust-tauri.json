@@ -19,6 +19,7 @@
   "roles": [
     {
       "id": "command",
+      "concept": "adapter_in",
       "display": "command 文件（IPC 入口）",
       "match": [
         {
@@ -30,6 +31,7 @@
     },
     {
       "id": "db",
+      "concept": "persistence",
       "display": "本地存储（db）",
       "match": [
         {
@@ -78,6 +80,8 @@
     {
       "kind": "ipc_command",
       "source": "decorator",
+      "concept": "entry",
+      "channel": "ipc",
       "decorators": [
         "tauri::command"
       ],

@@ -78,6 +78,7 @@ codegraph init -y .                        # 已有 .codegraph/ 就跳过；看�
 1. **提议功能怎么切**：默认提议只适合入口组个位数的小仓库；模块多于几个的先跑 `--by package` 出草案，读入口清单上的现有注释，按用户能做的事拆分或合并（`commands/session.rs` 里常混着新建、模板、回收站、执行）。给用户看一张表：功能、入口数、入口名、为什么这么切。
 2. **停下等确认**，再改 `knowledge/cards.json`。`$KW cards` 报「没归功能的入口」时逐条定：立卡，或写进 `skip` 并给理由。
 3. **问这次写哪几张**：登记表里的功能不必都有卡，缺卡不算没做完。把功能表和规模给用户看（每张是一次深度探索），用户点了哪几张，就走「写卡」（`--card <功能 id>`）；一张都不写也行，以后随时 `/knowledge-wiki --card <功能>` 补。登记表定稿后跑一次 `$KW cards --write`：缺卡的清单落在 `knowledge/cards/缺卡清单.md`；卡片索引 `knowledge/cards/index.md` 要等写出第一张卡、盖戳之后才有。
+4. **依赖台账**（有索引的仓库，不需要确认）：登记表落盘后 `"$KW" ledger --repo .` 出第一份，加 `--write` 落 `knowledge/ledger.json` 与人读的 `ledger.md`（以后 `refresh --write` 重生成）。把汇总里值得看的给用户：「无人调用」的契约方法（是线索不是结论——调用边是启发式的，先自己搜一遍再说）、「本仓库没有提供方」的（契约在别的仓库，或经 url 直连外部）、「没解出来的」（主题名、缓存名是变量或方法调用）。写卡之前它是第 10、11 节的起点材料，见 [pipeline.md](pipeline.md) 的「依赖台账」。
 
 ## 阶段 5 · 代码模板（确认点 ④ ⑤）
 
@@ -131,7 +132,7 @@ git status --short
 
 缺卡照 SKILL.md 的规矩 7 报给用户，再给用户一段"以后怎么用"：
 
-> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡（有哪些卡见 `knowledge/cards/index.md`，能按标签反查）；要新增一个 Controller、Service 或别的同类文件，照 `knowledge/template/` 里所属角色的模板写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-wiki --card X`）。要给模板补说明，告诉我，我起草后你审。
+> 改代码前看 `AGENTS.md` 的路由表。某个入口的行为查 `knowledge/entries/`；要动某个功能先读它在 `knowledge/cards/` 的卡（有哪些卡见 `knowledge/cards/index.md`，能按标签反查）；谁调了哪个契约、改一张表影响哪些功能，查 `knowledge/ledger.md`，或 `kw.py ledger --feature <功能>` 看一个功能的依赖（带证据行，点开核过才算数）；要新增一个 Controller、Service 或别的同类文件，照 `knowledge/template/` 里所属角色的模板写。切片交付后说「更新 wiki」。要给某个功能写卡、重写过期的卡，说「给 X 写张卡」（`/knowledge-wiki --card X`）。要给模板补说明，告诉我，我起草后你审。
 
 ## 已有一半的仓库怎么修
 

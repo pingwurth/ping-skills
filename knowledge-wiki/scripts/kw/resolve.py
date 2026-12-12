@@ -15,8 +15,9 @@ import sys
 from pathlib import Path
 
 from .cards import _kebab, by_route, check_registry, entry_index, load_registry, more, page_moves, resolve_ref, stable_ref, spread, tier_ids
-from .evidence import LABEL, inspect, load_evidence
-from .util import CARDS_NAME, ENTRIES_NAME, KW_HOME, entry_groups
+from .evidence import LABEL, inspect, ledger_of, ledger_slice, load_evidence
+from .util import CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, KW_HOME, entry_groups, load_config
+from .workspace import display as display_domain, domain_of, find as find_workspace, lookup as lookup_domain
 
 
 LISTED = 12                                 # 模糊匹配最多列这么多条入口、功能
@@ -75,12 +76,12 @@ def home_note(features, skips, entry):
     return "在 skip 里：" + skips[entry["id"]] if entry["id"] in skips else "还没归功能"
 
 
-def resolve(query, features, groups, index, skips):
+def resolve(query, features, groups, index, skips, ws=None):
     """一个词 → (种类, [功能], [入口])。
 
-    种类：feature 对上了功能（可能不止一个）；ambiguous 同名入口散在多个文件；
+    种类：feature 对上了功能（可能不止一个）；domain 对上了工作区里的业务域；ambiguous 同名入口散在多个文件；
     skipped 入口登记在不立卡的 skip 里；new 入口没归功能；none 都没找到。
-    依次认：功能 id → 入口（名字、文件名::入口名、文件路径、HTTP 路由）→ 标题或 id 里的词 → 入口里的词。"""
+    依次认：功能 id → 入口（名字、文件名::入口名、文件路径、HTTP 路由）→ 工作区业务域（id / 显示名 / 别名）→ 标题或 id 里的词 → 入口里的词。"""
     q = query.strip()
     if not q:
         return "none", [], []
@@ -105,6 +106,10 @@ def resolve(query, features, groups, index, skips):
         kept = route and (any(e["id"] in claimed for _, e in hits) or all(e["id"] in skips for _, e in hits))
         if not kept:
             return "ambiguous", [], hits
+    if not hits and ws:
+        did = lookup_domain(ws, q)
+        if did:
+            return "domain", [f for f in features if domain_of(ws, f)[0] == did], []
     if not hits:
         near = [f for f in features if low in f["id"].lower() or low in f["title"].lower()]
         if near:
@@ -128,11 +133,12 @@ def id_hint(label):
     return re.sub(r"[^0-9a-z]+", "-", _kebab(label.rsplit("::", 1)[-1].rsplit("/", 1)[-1].rsplit(".", 1)[0])).strip("-")[:59] or "feature"
 
 
-def feature_lines(root, evidence, feat, moves=None):
+def feature_lines(root, evidence, feat, moves=None, ledger=None, ws=None):
     """一个功能两行：入口清单；卡的位置与状态。登记表在这个功能上写错了的再带一行（认不出的入口、拼错的档）。
-    moves 由调用方一次算好传进来：一个词对上十几个功能时不该每个功能都整读一遍 entries.json。"""
+    moves 由调用方一次算好传进来：一个词对上十几个功能时不该每个功能都整读一遍 entries.json。
+    ledger 是这个功能在依赖台账里的切片（ledger_slice 给的）：卡的状态要对现在的台账算。"""
     state, _, _, note = inspect(root, feat["card"], feat["id"], evidence.get(feat["id"]),
-                                moves=page_moves(root) if moves is None else moves)
+                                moves=page_moves(root) if moves is None else moves, ledger=ledger, ws=ws)
     names = "、".join(entry_label(e) for _, e in feat["picked"])
     lines = ["%s「%s」｜ 入口 %d 条：%s" % (feat["id"], feat["title"], len(feat["picked"]), names[:200] + ("…" if len(names) > 200 else "")),
              "卡 %s：%s%s" % (feat["card"], LABEL[state], "（%s）" % note if note else "")]
@@ -198,7 +204,7 @@ def _refs(entries, index):
     return [(suggest_ref(e, index), e, bool(resolve_ref(suggest_ref(e, index), index))) for e in entries]
 
 
-def report(root, evidence, query, kind, feats, hits, features, index, problems, skips):
+def report(root, evidence, query, kind, feats, hits, features, index, problems, skips, ws=None):
     """一个词的结果 → 若干行。"""
     L = ["【%s】" % query]
     mv = page_moves(root)          # 一词一份：下面每个功能的行都复用它，不逐功能整读 entries.json
@@ -207,6 +213,16 @@ def report(root, evidence, query, kind, feats, hits, features, index, problems, 
                     "  新写的代码先重扫入口：python3 %s entries --repo . --write，再 python3 %s pages --repo . --write，然后重新点"
                     % (KW_PY, KW_PY),
                     "  否则换功能 id、入口名或标题里的词；全部功能：python3 %s cards --repo ." % KW_PY]
+    if kind == "domain":
+        did = lookup_domain(ws, query)
+        L.append("  业务域 %s（`%s`），共 %d 个功能%s：" % (
+            display_domain(ws, did), did, len(feats), "（含按工作区规则认出的）" if any(not f.get("domain") for f in feats) else ""))
+        if not feats:
+            L.append("  这个业务域下还没有功能。")
+        led = ledger_of(root)
+        for f in feats[:LISTED]:
+            L += ["  " + line for line in feature_lines(root, evidence, f, moves=mv, ledger=ledger_slice(led, f["id"]), ws=ws)]
+        return L + _more(len(feats), "个")
     if kind == "ambiguous":
         if all((e.get("trigger") or "").lower() == query.strip().lower() for _, e in hits):
             L.append("  同一个触发词（一条路由、一个注解）在几个文件里各登记了一条，又都没归功能：它们是各自的入口，"
@@ -226,8 +242,9 @@ def report(root, evidence, query, kind, feats, hits, features, index, problems, 
             L.append("  对上 %d 个功能，写哪个要用户点名：" % len(feats))
         elif not hits and feats[0]["id"] != query.strip():
             L.append("  标题或 id 里带「%s」的功能只有这一个：" % query)
+        led = ledger_of(root)
         for f in feats[:LISTED]:
-            L += ["  " + line for line in feature_lines(root, evidence, f, moves=mv)]
+            L += ["  " + line for line in feature_lines(root, evidence, f, moves=mv, ledger=ledger_slice(led, f["id"]), ws=ws)]
         L += _more(len(feats), "个")
         dup = sorted(set(problems["dup"]) & {f["id"] for f in feats if f["id"]})
         if dup:                                 # id 重复的两段长得一模一样，用户无从点名：说清是登记表写错了
@@ -261,7 +278,7 @@ def cmd_resolve(args):
     """`kw.py resolve <词>…`：每个词各报一段；空行隔开。"""
     queries = [q.strip() for q in args.queries if q.strip()]      # 空词（shell 变量为空时混进来的）不算给了词：放过去会报成「没找到」、让人去重扫入口
     if not queries:
-        sys.stderr.write("kw resolve: 要点名功能：功能 id、入口名，或标题里的词\n")
+        sys.stderr.write("kw resolve: 要点名功能：功能 id、业务域、入口名，或标题里的词\n")
         return 2
     root = Path(args.repo).resolve()
     reg = load_registry(root)          # 登记表、入口索引、配置读不了的都抛 KwError：cli 打成一句话、退出码 3，不给裸堆栈
@@ -271,19 +288,24 @@ def cmd_resolve(args):
     if not (root / ENTRIES_NAME).exists():
         print("还没有 %s：先用 /knowledge-wiki 走完阶段 0–3（认识工作空间、扫入口、入口索引）" % ENTRIES_NAME)
         return 1
+    tiers = tier_ids(root)
+    cfg = load_config(root) if (root / CONFIG_NAME).exists() else {}
+    ws = find_workspace(args, cfg, root)
     groups = entry_groups(root)
-    features, problems = check_registry(reg, groups, tier_ids(root))
+    features, problems = check_registry(reg, groups, tiers, ws)
     evidence = load_evidence(root)
     index = entry_index(groups)
     skips = skip_map(reg, index)
     owned = {e["id"] for f in features for _, e in f["picked"]}
     settled = True
     for i, q in enumerate(queries):
-        kind, feats, hits = resolve(q, features, groups, index, skips)
+        kind, feats, hits = resolve(q, features, groups, index, skips, ws=ws)
         # 对上的入口里还有没归功能的（skip 里的不算：那是有意不立卡），也算「有要用户点的」：
         # 退出码 0 的话，按退出码走的写卡 agent 会跳过登记直接写卡
-        settled = settled and kind == "feature" and len(feats) == 1 and all(e["id"] in owned or e["id"] in skips for _, e in hits)
+        # 业务域词恰好只对一个功能时与按功能 id 点名同一条契约：也算定了（域里的功能本来就都归着功能）
+        settled = settled and kind in ("feature", "domain") and len(feats) == 1 and all(
+            e["id"] in owned or e["id"] in skips for _, e in hits)
         if i:
             print()
-        print("\n".join(report(root, evidence, q, kind, feats, hits, features, index, problems, skips)))
+        print("\n".join(report(root, evidence, q, kind, feats, hits, features, index, problems, skips, ws=ws)))
     return 0 if settled else 1

@@ -35,9 +35,24 @@
     "*Listener.java",
     "*Scheduler.java"
   ],
+  "facts": {
+    "contract": {"on": "interface", "annotations": ["FeignClient"], "service": "name", "url": "url"},
+    "persistence": {"extends": "Mapper|Dao|Repository", "generic": 0},
+    "table": {"annotations": ["TableName"], "value": "value", "fallback": "snake_case"},
+    "named": [
+      {"concept": "topic", "rel": "subscribes", "annotations": {"KafkaListener": "topics", "RabbitListener": "queues", "RocketMQMessageListener": "topic", "StreamListener": "target"}},
+      {"concept": "cache", "rel": "uses_cache", "annotations": {"Cacheable": "cacheNames", "CachePut": "cacheNames", "CacheEvict": "cacheNames"}}
+    ],
+    "called": [
+      {"concept": "topic", "rel": "publishes", "types": ["StreamBridge", "KafkaTemplate", "RabbitTemplate", "RedisMQTemplate"], "methods": ["send"], "arg": 0},
+      {"concept": "external_system", "rel": "calls_external", "types": ["RestTemplate", "WebClient", "HttpUtil"], "methods": [], "arg": null}
+    ],
+    "write_prefixes": ["insert", "update", "delete", "save", "upsert", "create", "remove", "add", "modify"]
+  },
   "roles": [
     {
       "id": "controller",
+      "concept": "adapter_in",
       "display": "Controller",
       "match": [
         {
@@ -50,6 +65,7 @@
     },
     {
       "id": "advice",
+      "concept": "adapter_in",
       "display": "异常处理（ControllerAdvice）",
       "match": [
         {
@@ -62,6 +78,7 @@
     },
     {
       "id": "grpc",
+      "concept": "adapter_in",
       "display": "gRPC 服务",
       "match": [
         {
@@ -71,6 +88,7 @@
     },
     {
       "id": "service",
+      "concept": "service",
       "display": "Service",
       "match": [
         {
@@ -82,6 +100,7 @@
     },
     {
       "id": "convert",
+      "concept": "converter",
       "display": "对象转换（Convert）",
       "match": [
         {
@@ -91,6 +110,7 @@
     },
     {
       "id": "mapper",
+      "concept": "persistence",
       "display": "Mapper / Repository",
       "match": [
         {
@@ -106,6 +126,7 @@
     },
     {
       "id": "po",
+      "concept": "data",
       "display": "PO / Entity",
       "match": [
         {
@@ -122,6 +143,7 @@
     },
     {
       "id": "bo",
+      "concept": "data",
       "display": "BO",
       "match": [
         {
@@ -131,6 +153,7 @@
     },
     {
       "id": "vo",
+      "concept": "data",
       "display": "VO",
       "match": [
         {
@@ -140,6 +163,7 @@
     },
     {
       "id": "dto",
+      "concept": "data",
       "display": "DTO",
       "match": [
         {
@@ -149,6 +173,7 @@
     },
     {
       "id": "config",
+      "concept": "config",
       "display": "Config",
       "match": [
         {
@@ -160,6 +185,7 @@
     },
     {
       "id": "app_main",
+      "concept": "bootstrap",
       "display": "启动类",
       "match": [
         {
@@ -171,6 +197,7 @@
     },
     {
       "id": "worker",
+      "concept": "worker",
       "display": "定时任务 / 事件监听",
       "match": [
         {
@@ -186,6 +213,8 @@
     {
       "kind": "http_route",
       "source": "feign",
+      "concept": "entry",
+      "channel": "http",
       "node_kinds": [
         "method"
       ],
@@ -194,6 +223,8 @@
     {
       "kind": "http_route",
       "source": "route",
+      "concept": "entry",
+      "channel": "http",
       "group_by": "class",
       "fallback": {
         "file_glob": "**/src/main/**/*.java",
@@ -204,6 +235,8 @@
     {
       "kind": "scheduled",
       "source": "annot",
+      "concept": "entry",
+      "channel": "job",
       "annotations": [
         "Scheduled",
         "XxlJob"
@@ -221,6 +254,8 @@
     {
       "kind": "event_listener",
       "source": "annot",
+      "concept": "entry",
+      "channel": "msg",
       "annotations": [
         "EventListener",
         "TransactionalEventListener",
@@ -241,6 +276,7 @@
     {
       "kind": "app_main",
       "source": "annot",
+      "concept": "system",
       "annotations": [
         "SpringBootApplication"
       ],
@@ -257,6 +293,8 @@
     {
       "kind": "event_listener",
       "source": "override",
+      "concept": "entry",
+      "channel": "msg",
       "file_glob": [
         "**/*Listener.java",
         "**/*Job.java",
@@ -329,6 +367,8 @@
     {
       "kind": "grpc_method",
       "source": "extends",
+      "concept": "entry",
+      "channel": "rpc",
       "extends_pattern": "ImplBase$",
       "parent_suffix": "ImplBase",
       "group_by": "class"

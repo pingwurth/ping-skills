@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "concepts": {
+    "system": {"display": "系统 / 服务", "what": "能单独部署的一个服务：有启动类入口的模块"},
+    "module": {"display": "模块", "what": "仓库里的一个构建单元"},
+    "domain": {"display": "业务域", "what": "一组功能所属的业务领域，由人声明"},
+    "feature": {"display": "功能", "what": "登记表里的一项：一组入口和它们背后的实现"},
+    "entry": {"display": "入口", "what": "功能被触发的位置；通道说明是谁、经什么进来",
+              "channels": ["http", "rpc", "ipc", "msg", "job", "ui", "process"]},
+    "contract": {"display": "调用契约", "what": "服务之间同步调用的接口定义（Feign 接口、gRPC、proto 服务）"},
+    "contract_method": {"display": "契约方法", "what": "契约里的一个方法，对应服务端的一条路由"},
+    "topic": {"display": "主题 / 队列 / 事件", "what": "异步消息的通道"},
+    "table": {"display": "数据表", "what": "持久化的一张表"},
+    "cache": {"display": "缓存", "what": "缓存名或键模式"},
+    "external_system": {"display": "外部系统", "what": "仓库之外的平台或第三方服务"}
+  },
+  "relations": {
+    "exposes": ["feature", "entry"],
+    "provides": ["feature", "contract_method"],
+    "consumes": ["feature", "contract_method"],
+    "publishes": ["feature", "topic"],
+    "subscribes": ["feature", "topic"],
+    "reads": ["feature", "table"],
+    "writes": ["feature", "table"],
+    "uses_cache": ["feature", "cache"],
+    "calls_external": ["feature", "external_system"],
+    "fetches": ["feature", "entry"],
+    "belongs_to": ["feature", "domain"],
+    "part_of": ["feature", "system"]
+  },
+  "roles": {
+    "adapter_in": {"display": "入口适配", "what": "接外部调用的那一层：Controller、HTTP handler、路由"},
+    "service": {"display": "业务逻辑", "what": "用例与规则"},
+    "persistence": {"display": "数据访问", "what": "Mapper、Repository、Store、DAO"},
+    "data": {"display": "数据载体", "what": "PO / DO / Entity、DTO、VO、BO、领域模型、请求与响应模型"},
+    "converter": {"display": "对象转换", "what": "MapStruct 一类的转换器"},
+    "client_out": {"display": "调出契约", "what": "Feign 接口、下游客户端、前端的接口封装"},
+    "worker": {"display": "定时与监听", "what": "定时任务、事件与消息监听"},
+    "ui": {"display": "界面", "what": "页面、组件"},
+    "config": {"display": "配置", "what": "装配与参数"},
+    "bootstrap": {"display": "启动", "what": "启动类、程序入口"}
+  },
+  "provenance": {
+    "extracted": "源码里明写：注解、字面量、声明",
+    "inferred": "推得：沿调用边可达，或按名字、路径的规则",
+    "declared": "人登记：登记表、工作区文件"
+  },
+  "rules": ["feature_has_domain", "contract_unused", "contract_unresolved", "topic_one_sided", "table_multi_writer", "role_edges_denied"]
+}

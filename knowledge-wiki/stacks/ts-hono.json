@@ -34,6 +34,7 @@
   "roles": [
     {
       "id": "route",
+      "concept": "adapter_in",
       "display": "路由文件",
       "match": [
         {
@@ -67,6 +68,7 @@
     },
     {
       "id": "client",
+      "concept": "client_out",
       "display": "下游客户端（client）",
       "match": [
         {
@@ -78,6 +80,7 @@
     },
     {
       "id": "schema",
+      "concept": "data",
       "display": "请求 / 响应的 schema",
       "match": [
         {
@@ -105,6 +108,8 @@
     {
       "kind": "http_route",
       "source": "route",
+      "concept": "entry",
+      "channel": "http",
       "require_import": true,
       "group_by": "file",
       "fallback": {

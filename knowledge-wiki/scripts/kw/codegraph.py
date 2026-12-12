@@ -106,6 +106,7 @@ class Graph(object):
         self._by_name = self._pk = self._loose_dir = None   # 类型索引（第一次用到时建）
         self._proj = {}           # 顶层目录 → 这个工程里的类型及其祖先的名字
         self._has_meta = False    # edges 表有没有 metadata 列（老版本的索引没有：边上没有置信度可看）
+        self._has_line = None     # edges 表有没有 line 列：用到时才查（None = 还没查）
         self._load()
 
     def _load(self):
@@ -431,6 +432,22 @@ class Graph(object):
                         nxt.append(t)
             frontier = nxt
         return seen
+
+    def call_sites(self, src, dst):
+        """可信 calls 边 src → dst 的调用处行号（升序去重）——台账拿它当证据：调用发生在哪一行。
+        不连索引（自检的手写节点）、这条边不是可信边、老版本的索引没有 line 列，都给空列表。"""
+        if self.conn is None or dst not in self.calls.get(src, ()):
+            return []
+        if self._has_line is None:
+            self._has_line = "line" in {c[1] for c in self.conn.execute('pragma table_info("edges")')}
+        if not self._has_line:
+            return []
+        try:
+            rows = self.conn.execute("select line from edges where kind = 'calls' and source = ? and target = ?",
+                                     (src, dst)).fetchall()
+        except sqlite3.Error:                   # codegraph sync 正写库：读不到就不给行号，调用方退到节点的行范围
+            return []
+        return sorted({int(r[0]) for r in rows if r[0]})
 
 
 def _split_top(s):

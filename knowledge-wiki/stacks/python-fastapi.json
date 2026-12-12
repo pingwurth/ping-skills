@@ -24,6 +24,7 @@
   "roles": [
     {
       "id": "router",
+      "concept": "adapter_in",
       "display": "路由（router）",
       "match": [
         {
@@ -42,6 +43,7 @@
     },
     {
       "id": "service",
+      "concept": "service",
       "display": "service",
       "match": [
         {
@@ -54,6 +56,7 @@
     },
     {
       "id": "schema",
+      "concept": "data",
       "display": "入参 / 出参模型（schema）",
       "match": [
         {
@@ -66,6 +69,7 @@
     },
     {
       "id": "repository",
+      "concept": "persistence",
       "display": "repository",
       "match": [
         {
@@ -107,6 +111,8 @@
     {
       "kind": "http_route",
       "source": "route",
+      "concept": "entry",
+      "channel": "http",
       "group_by": "file",
       "fallback": {
         "file_glob": "**/*.py",

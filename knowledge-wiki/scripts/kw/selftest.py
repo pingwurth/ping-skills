@@ -6931,6 +6931,7 @@ def _repo_template_edges(ok, st):
 def _repo_refresh(ok, st):
     """refresh：空跑只出影响；--write 会给登记表多出「认不出」时停下、一个文件不动；页迁移记进 entries.json 之后，
     cards --write 把卡片里的入口索引页链接改指过去——九节的老卡不用补两节，照样新鲜。跑完整棵 knowledge/ 与接线文件复原。"""
+    from . import util as _u
     from .cards import page_moves
     K = st.d / "knowledge"
     wiring = [st.d / x for x in ("AGENTS.md", ".openwikiignore", "openwiki/INSTRUCTIONS.md", "CLAUDE.md")]
@@ -7010,6 +7011,10 @@ def _repo_refresh(ok, st):
                and steps[3].startswith("render：") and steps[4].startswith("cards：") and page_moves(st.d) == {old_page: page},
                "refresh --write: 依次重生成入口、索引页、模板、接线、卡片，每步一行汇总（卡片那一步的要人处理就全文带出来，退出码带出来）；"
                "页迁移的记录还在（rc=%s；%s）" % (rc, " ⏎ ".join(l[:120] for l in steps)))
+            at = {name: next((i for i, l in enumerate(out.split("\n")) if l.startswith("  %s：" % name)), -1) for name in ("ledger", "cards")}
+            led_file = st.d / getattr(_u, "LEDGER_NAME", "")
+            ok(0 <= at["ledger"] < at["cards"] and led_file.is_file(),
+               "refresh --write: 依赖台账排在 cards 前面重生成、落了盘——卡片的状态表与盖戳看的才是这一轮的台账（%s）" % at)
             doc2 = json.loads((st.d / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
             idx2 = entry_index(doc2["groups"])
             skips = {stable_ref(e, idx2): "不立卡" for g in doc2["groups"] for e in g["entries"]
@@ -8173,6 +8178,582 @@ def _t_refresh_parts(ok):
        "stacks: external_members 写成单个字符串也认、归成列表；空对象合法（先什么都不收）；别的形状读进来就报一句话（%s）" % bad)
 
 
+def _t_ontology(ok):
+    """本体（手写的数据，不依赖夹具仓与索引）：core.json 的形状、concept 绑定的校验、汇总，与 kw.py ontology。"""
+    try:
+        from . import ontology
+    except ImportError:
+        ontology = None
+    yes = ontology is not None                 # 旧引擎没有这个模块：下面每条都红，不留「跳过」
+    doc = ontology.load() if yes else {}
+    ok(yes and len(doc["concepts"]) == 11 and len(doc["roles"]) == 10 and len(doc["relations"]) == 12
+       and set(doc["provenance"]) == {"extracted", "inferred", "declared"} and len(doc["rules"]) == 6,
+       "ontology: core.json 读得进来——11 类台账概念、10 类代码角色、12 种关系、3 种来源、6 种规则")
+    ok(yes and all(set(ends) <= set(doc["concepts"]) for ends in doc["relations"].values()),
+       "ontology: 每种关系的两端都是已声明的概念")
+    ok(yes and set(doc["relations"]) == {"exposes", "provides", "consumes", "publishes", "subscribes", "reads", "writes",
+                                         "uses_cache", "calls_external", "fetches", "belongs_to", "part_of"},
+       "ontology: 12 种关系的名字写死在这里——台账、卡片盖戳与治理规则都按名字取，改名就是改协议")
+    bad = ontology.shape_problems({"concepts": {"entry": {"channels": ["http"]}}, "roles": {"x": {}},
+                                   "relations": {"a": ["entry", "nope"], "b": "entry"},
+                                   "provenance": {"extracted": "x"}, "rules": ["a", "a"]}) if yes else []
+    ok(yes and len(bad) == 4 and any("nope 没见过" in b for b in bad) and any("要写成 [起点概念" in b for b in bad)
+       and any("三种来源" in b for b in bad) and any("不重复" in b for b in bad),
+       "ontology: core.json 自己的形状坏了逐条点名——关系的终点没声明、关系不是两端、缺来源、规则种类重复（%s）" % bad)
+    order, names = getattr(ontology, "REL_ORDER", ()), getattr(ontology, "REL_NAMES", {})
+    ok(yes and set(order) == set(names) and set(order) <= set(doc["relations"]) and all(names[r] for r in order),
+       "ontology: 关系的叫法与展示次序（REL_ORDER / REL_NAMES）一一对应，名字都在 core.json 的关系里——台账、brief、卡片提醒共用这一份")
+    ok(ontology.shape_problems([]) == ["要是一个对象"] if yes else False, "ontology: 根不是对象")
+    empty = ontology.shape_problems({}) if yes else ["x"]
+    ok(yes and len(empty) == 6 and all(isinstance(b, str) and b for b in empty),
+       "ontology: 空对象六个键各报一条、都是一句话，不裸崩（%s）" % empty)
+    w = "stacks/x.json 的 roles 里角色 r"
+    ok(yes and ontology.check(None, w, "roles") is None, "ontology: 没写 concept 合法——绑定是逐步补的")
+    msg = _err(ontology.check, "nope", w, "roles") if yes else "x"
+    ok("concept 要是本体里有的" in msg and "adapter_in" in msg, "ontology: concept 拼错报一句话，话里带着能选的（%s）" % msg)
+    ok(yes and ontology.check_binding("system", None, w) == ("system", None),
+       "ontology: 绑到 entry 之外的概念、不带通道是合法的（启动类绑 system）")
+    ok("通道只给绑到 entry" in (_err(ontology.check_binding, "system", "http", w) if yes else "x"),
+       "ontology: 带了通道却绑在 entry 之外，读进来就报")
+    ok("channel 要是入口通道之一" in (_err(ontology.check_binding, "entry", "nope", w) if yes else "x"),
+       "ontology: 通道名拼错报一句话，话里带着能选的")
+    if yes:
+        from .roles import _role
+        base = {"id": "r", "stack": "s", "match": [{"suffix": "X$"}]}
+        plain = _role(dict(base), "stacks/s.json")
+        bound = _role(dict(base, concept="adapter_in"), "stacks/s.json")
+        msg = _err(_role, dict(base, concept="nope"), "stacks/s.json")
+    else:
+        plain, bound, msg = {}, {}, "x"
+    ok(plain == {"id": "r", "display": "r", "stack": "s", "match": [("suffix", ["X$"])]},
+       "ontology: 没写 concept 的角色，角色对象里不多这个键——产物与从前一字不差（%s）" % plain)
+    ok(bound.get("concept") == "adapter_in", "ontology: 角色的 concept 读进来后带着")
+    ok("角色 r 的 concept 要是本体里有的" in msg, "ontology: 角色的 concept 拼错，读角色时报一句话（%s）" % msg)
+    reg = load_registry() if yes else []
+    js = next((st for st in reg if st["id"] == "java-spring"), None)
+    by = {(e["kind"], e["source"]): (e.get("concept"), e.get("channel")) for e in (js["entries"] if js else [])}
+    ok(by == {("http_route", "feign"): ("entry", "http"), ("http_route", "route"): ("entry", "http"),
+              ("scheduled", "annot"): ("entry", "job"), ("event_listener", "annot"): ("entry", "msg"),
+              ("app_main", "annot"): ("system", None), ("event_listener", "override"): ("entry", "msg"),
+              ("grpc_method", "extends"): ("entry", "rpc")},
+       "ontology: java-spring 的七条入口规则各绑到一类——Feign 契约与服务端路由都是 http 入口、定时 job、监听 msg、gRPC rpc、启动类是 system（%s）" % by)
+    roles = {r["id"]: r.get("concept") for r in (js["roles"] if js else [])}
+    ok(roles == {"controller": "adapter_in", "advice": "adapter_in", "grpc": "adapter_in", "service": "service",
+                 "convert": "converter", "mapper": "persistence", "po": "data", "bo": "data", "vo": "data",
+                 "dto": "data", "config": "config", "app_main": "bootstrap", "worker": "worker"},
+       "ontology: java-spring 的十三个角色各绑到一类——接入口的是 adapter_in、Mapper 是 persistence、PO / BO / VO / DTO 都是 data（%s）" % roles)
+    ok(len(reg) == 13 and all(e.get("concept") for st in reg for e in st.get("entries", [])),
+       "ontology: 13 个栈登记表的每条入口规则都绑了 concept（%s 个栈）" % len(reg))
+    ok(yes and ontology.entry_binding("http_route", reg) == {"concept": "entry", "channel": "http"}
+       and ontology.entry_binding("page_file", reg) == {"concept": "entry", "channel": "ui"}
+       and ontology.entry_binding("coap_resource", reg) is None
+       and ontology.entry_binding("coap_resource", reg, {"extra_entries": [{"kind": "coap_resource", "concept": "entry", "channel": "http"}]})
+       == {"concept": "entry", "channel": "http"},
+       "ontology: entry_binding 依次看栈登记表、引擎自己生成的 page_file、wiki.json 点名的种类；哪里都没写给 None，不替人猜")
+    got = ontology.bindings(reg, {}) if yes else {"stacks": [], "unbound": ["x"]}
+    ok(yes and got["unbound"] == sorted(set(got["unbound"])) and "stacks/ts-vue.json 的角色 composable" in got["unbound"]
+       and "stacks/python-fastapi.json 的角色 deps" in got["unbound"] and [s["id"] for s in got["stacks"]][-1] == "engine",
+       "ontology: bindings 把没绑的逐个点名（排序去重），引擎自己生成的种类列在最后（%s 处）" % len(got["unbound"]))
+    cfg = {"extra_entries": [{"kind": "coap_resource"}, {"kind": "coap_resource"}], "roles": [{"id": "feign-api"}]}
+    got = ontology.bindings(reg[:1], cfg) if yes else {"stacks": [], "unbound": ["x"]}
+    manual = next((s for s in got["stacks"] if s["id"] == "manual"), None) if yes else None
+    ok(yes and got["unbound"] == ["wiki.json 的 extra_entries 里手工登记的种类 coap_resource", "wiki.json 的 roles 里角色 feign-api"]
+       and manual is not None and len(manual["entries"]) == 2 and len(manual["roles"]) == 1,
+       "ontology: wiki.json 里点名的入口种类与角色也在汇总里，同一种类点名两处只报一次（%s）" % got["unbound"])
+    with _tmp() as box:
+        def call(argv):
+            # 旧引擎没有这个子命令：argparse 不认识就 sys.exit(2)，会把整个自检带走——接住，这一条红、后面的照跑
+            try:
+                return _streams(argv, box)
+            except SystemExit as e:
+                return getattr(e, "code", None), "", ""
+
+        def run(argv):
+            rc, out, err = call(argv)
+            return rc, out + err
+        rc, out, err = call(["ontology", "--all", "--json"])
+        doc = json.loads(out) if rc == 0 and out.strip() else {}
+        ok(rc == 0 and not err and doc.get("ontology", {}).get("version") == 1
+           and any(s["id"] == "engine" for s in doc.get("stacks", []))
+           and "stacks/ts-vue.json 的角色 composable" in doc.get("unbound", []) and len(doc.get("stacks", [])) == 14,
+           "ontology: kw.py ontology --json 输得出一份 JSON：本体、各栈的绑定、没绑的清单（退出码 %s，%s 个栈，%s）" % (rc, len(doc.get("stacks", [])), err[:120]))
+        rc2, out2, _ = call(["ontology", "--all", "--json"])
+        ok(rc2 == 0 and out2 == out, "ontology: 同一输入跑两遍输出逐字相同")
+        rc, text = run(["ontology"])
+        ok(rc == 0 and "本体：ontology/core.json" in text and "绑定（全部技术栈）" in text
+           and "java-spring · Java · Spring Boot" in text and "controller" in text and "→ adapter_in" in text and "没绑定的" in text,
+           "ontology: 没有配置的仓库列全部技术栈，人读的报告带概念、绑定与没绑的清单（%s）" % text[:200])
+        (box / "knowledge").mkdir()
+        (box / CONFIG_NAME).write_text(json.dumps({"stacks": ["java-spring"], "modules": [{"path": ".", "stacks": ["java-spring"]}]}),
+                                       encoding="utf-8")
+        rc, text = run(["ontology"])
+        ok(rc == 0 and "绑定（这个仓库认出的栈：java-spring" in text and "ts-vue · " not in text and "page_file" in text,
+           "ontology: 有配置的仓库默认只列它认出的栈（引擎自己生成的种类照列），全部技术栈要加 --all（%s）" % text[:160])
+
+
+def _t_ledger(ok):
+    """依赖台账（手搭的最小索引库，不依赖夹具仓与 codegraph）：契约与契约方法、表绑定、数据访问调用、注解与调用上的事实、
+    功能级的边与证据行、精度闸、切片摘要、ledger.md、配方校验、kw.py ledger。"""
+    try:
+        from . import ledger
+        from .evidence import LEDGER_NONE_NOTE, SECTIONS
+        from .scan import annot_args, split_top_args
+        from .stacks import _norm_facts
+    except ImportError:
+        ledger = None
+    yes = ledger is not None                 # 旧引擎没有这个模块：下面每条都红，不留「跳过」
+    from . import util as _u
+    from .codegraph import open_graph
+    from .render import OPENWIKI_IGNORE
+    BUILTIN_IGNORE, KW_VERSION, load_config = _u.BUILTIN_IGNORE, _u.KW_VERSION, _u.load_config
+    LEDGER_NAME, LEDGER_MD = getattr(_u, "LEDGER_NAME", ""), getattr(_u, "LEDGER_MD", "")
+    doc, g, ids = {}, None, {}
+    LINE_CACHE.clear()
+    src = {
+        "svc/FooApplication.java": "package demo;\n\n@SpringBootApplication\npublic class FooApplication {\n"
+                                   "    public static void main(String[] args) {\n    }\n}\n",
+        "svc/FooController.java": "package demo;\n\n@RestController\npublic class FooController {\n    @Resource\n"
+                                  "    private FooService fooService;\n\n    @GetMapping(\"/foo/{id}\")\n"
+                                  "    public String get(Long id) {\n        return fooService.get(id);\n    }\n}\n",
+        "svc/FooApi.java": "package demo;\n\n@FeignClient(name = \"foo-server\")\npublic interface FooApi {\n\n"
+                           "    @GetMapping(\"/rpc-api/foo/get\")\n    String get(Long id);\n}\n",
+        "svc/BarApi.java": "package demo;\n\n@FeignClient(name = \"bar-server\", url = \"http://bar.example.com\")\n"
+                           "public interface BarApi {\n\n    @GetMapping(\"/bar/ping\")\n    String ping();\n\n"
+                           "    @GetMapping(\"/bar/pong\")\n    String pong();\n\n    @GetMapping(\"/bar/pong2\")\n"
+                           "    String pong(Long id);\n\n    @GetMapping(\"/bar/nobody\")\n    String nobody(String tag);\n\n"
+                           "    default String nobody() {\n        return nobody(\"x\");\n    }\n\n"
+                           "    @GetMapping(\"/bar/queue\")\n    String queue(String body);\n\n"
+                           "    default String queue() {\n        return queue(\"x\");\n    }\n\n"
+                           "    @GetMapping(\"/bar/dead\")\n    String dead();\n\n"
+                           "    @GetMapping(\"/bar/ghost\")\n    String ghost();\n}\n",
+        "svc/test/BarApiTest.java": "package demo;\n\nclass BarApiTest {\n\n    public void callsNobody() {\n"
+                                    "        barApi.dead();\n    }\n}\n",
+        "svc/FooApiImpl.java": "package demo;\n\n@RestController\npublic class FooApiImpl implements FooApi {\n\n"
+                               "    @Override\n    public String get(Long id) {\n        return \"ok\";\n    }\n}\n",
+        "svc/BarApiImpl.java": "package demo;\n\n@RestController\npublic class BarApiImpl implements BarApi {\n\n"
+                               "    @Override\n    public String pong() {\n        return \"pong\";\n    }\n\n"
+                               "    @Override\n    public String pong(Long id) {\n        return \"pong\";\n    }\n}\n",
+        "svc/RedisKeyDefinitions.java": "package demo;\n\npublic interface RedisKeyDefinitions {\n\n    String CACHE_FOO = \"foo\";\n}\n",
+        "svc/FooServiceImpl.java": "package demo;\n\nimport static svc.RedisKeyDefinitions.CACHE_FOO;\n\n@Service\n"
+                                   "public class FooServiceImpl {\n    @Resource\n"
+                                   "    private FooApi fooApi;\n    @Resource\n    private BarApi barApi;\n    @Resource\n"
+                                   "    private FooMapper fooMapper;\n    @Resource\n    private StreamBridge streamBridge;\n"
+                                   "    @Resource\n    private RestTemplate restTemplate;\n\n"
+                                   "    public String get(Long id) {\n        fooApi.get(id);\n        barApi.ping();\n        barApi.queue();\n"
+                                   "        barApi.nobody();\n        barApi.ghost();\n"
+                                   "        fooMapper.insert(new FooDO());\n        fooMapper.selectById(id);\n"
+                                   "        restTemplate.getForObject(\"/x\", String.class);\n        cached(id);\n"
+                                   "        return \"x\";\n    }\n\n    @Cacheable(cacheNames = CACHE_FOO)\n"
+                                   "    public String cached(Long id) {\n        return get(id);\n    }\n\n"
+                                   "    @Scheduled(fixedDelay = 1000)\n    public void send(String msg) {\n"
+                                   "        streamBridge.send(\"foo-topic\", msg);\n"
+                                   "        streamBridge.send(TopicConstants.BAR, msg);\n    }\n}\n",
+        "svc/FooService.java": "package demo;\n\npublic interface FooService {\n\n    String get(Long id);\n}\n",
+        "svc/FooMapper.java": "package demo;\n\npublic interface FooMapper extends BaseMapperX<FooDO> {\n\n"
+                              "    default FooDO selectX(Long id) {\n        return null;\n    }\n}\n",
+        "svc/BaseMapperX.java": "package demo;\n\npublic interface BaseMapperX<T> {\n\n"
+                               "    default int insertBatch(java.util.Collection<T> entities) {\n        return 0;\n    }\n}\n",
+        "svc/OddMapper.java": "package demo;\n\npublic interface OddMapper<T> extends BaseMapperX<T> {\n}\n",
+        "svc/FooDO.java": "package demo;\n\n@TableName(\"foo\")\npublic class FooDO {\n\n    private Long id;\n}\n",
+        "svc/TopicConstants.java": "package demo;\n\npublic class TopicConstants {\n\n    public static final String BAR = \"bar-topic\";\n}\n",
+        "svc/FooListener.java": "package demo;\n\n@Component\n@RocketMQMessageListener(topic = \"foo-topic\")\n"
+                                "public class FooListener {\n\n    public void onMessage(String msg) {\n    }\n\n"
+                                "    @RocketMQMessageListener(topic = TopicConstants.BAR)\n    public void onBar(String msg) {\n    }\n\n"
+                                "    @RocketMQMessageListener(topic = topicProps.getName())\n    public void onDyn(String msg) {\n    }\n}\n"}
+    A, C, P, B, I, S, N = ("svc/FooApplication.java", "svc/FooController.java", "svc/FooApi.java", "svc/BarApi.java",
+                           "svc/FooApiImpl.java", "svc/FooServiceImpl.java", "svc/FooListener.java")
+    T, BI = "svc/test/BarApiTest.java", "svc/BarApiImpl.java"
+
+    def line(rel, needle):
+        return next(k + 1 for k, l in enumerate(src[rel].split("\n")) if needle in l)
+
+    def sp(rel, a, b=None):
+        """从含 a 的那一行到它后面第一行含 b 的（b 是 None 就到文件最后一个非空行）→ (起, 止)，1 基。"""
+        ls = src[rel].split("\n")
+        i = next(k for k, l in enumerate(ls) if a in l)
+        return i + 1, (next(k for k in range(i, len(ls)) if b in ls[k]) + 1 if b else max(k for k, l in enumerate(ls) if l.strip()) + 1)
+
+    def mspan(rel, decl):
+        """方法节点（索引把声明上方的注解算进节点）：含 decl 的那一行的上一行，到函数体的右花括号 → (起, 止)，1 基。"""
+        ls = src[rel].split("\n")
+        a = line(rel, decl) - 2
+        return a + 1, next(k for k in range(a, len(ls)) if ls[k].strip() == "}") + 1
+
+    if yes:
+        d = Path(tempfile.mkdtemp(prefix="kw-selftest-ledger-"))
+        for rel, text in src.items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(text, encoding="utf-8")
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("""
+            create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                                start_line integer, end_line integer, signature text, docstring text, decorators text);
+            create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+            create table files (path text, language text, generated integer);
+            create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+            create table project_metadata (key text, value text);
+        """)
+        ids = {}
+
+        def add(key, kind, name, rel, span, qn="", sig=""):
+            ids[key] = kind[0] + ":" + key
+            conn.execute("insert into nodes values (?, ?, ?, ?, ?, 'java', ?, ?, ?, '', '[]')",
+                         (ids[key], kind, name, qn, rel, span[0], span[1], sig))
+        add("app", "class", "FooApplication", A, sp(A, "public class", None), qn="demo::FooApplication")
+        add("main", "method", "main", A, sp(A, "public static void main", "}"))
+        add("ctrl", "class", "FooController", C, sp(C, "public class", None))
+        add("ctrl_f", "field", "fooService", C, sp(C, "private FooService fooService", "private FooService fooService"), sig="FooService fooService")
+        add("ctrl_get", "method", "get", C, sp(C, "@GetMapping", "}"))
+        add("api", "interface", "FooApi", P, sp(P, "@FeignClient", None))
+        add("api_get", "method", "get", P, sp(P, "@GetMapping", "String get"), sig="String (Long id)")
+        add("bar", "interface", "BarApi", B, sp(B, "@FeignClient", None))
+        add("bar_ping", "method", "ping", B, sp(B, "@GetMapping(\"/bar/ping\")", "String ping"), sig="String ()")
+        add("bar_pong", "method", "pong", B, sp(B, "@GetMapping(\"/bar/pong\")", "String pong"), sig="String ()")
+        add("bar_pong2", "method", "pong", B, sp(B, "@GetMapping(\"/bar/pong2\")", "String pong"), sig="String (Long id)")
+        add("bar_nobody", "method", "nobody", B, sp(B, "@GetMapping(\"/bar/nobody\")", "String nobody(String tag)"), sig="String (String tag)")
+        add("bar_nobody_d", "method", "nobody", B, sp(B, "default String nobody()", "}"))
+        add("bar_queue", "method", "queue", B, sp(B, "@GetMapping(\"/bar/queue\")", "String queue(String body)"), sig="String (String body)")
+        add("bar_qd", "method", "queue", B, sp(B, "default String queue()", "}"))
+        add("bar_dead", "method", "dead", B, sp(B, "@GetMapping(\"/bar/dead\")", "String dead"))
+        add("bar_ghost", "method", "ghost", B, sp(B, "@GetMapping(\"/bar/ghost\")", "String ghost"))
+        add("impl2", "class", "BarApiImpl", BI, sp(BI, "public class", None))
+        add("b_pong", "method", "pong", BI, mspan(BI, "public String pong()"), sig="String ()")
+        add("b_pong2", "method", "pong", BI, mspan(BI, "public String pong(Long id)"), sig="String (Long id)")
+        add("t_call", "method", "callsNobody", T, sp(T, "public void callsNobody", "}"))
+        add("impl", "class", "FooApiImpl", I, sp(I, "public class", None))
+        add("impl_get", "method", "get", I, sp(I, "@Override", "}"))
+        add("svc", "class", "FooServiceImpl", S, sp(S, "public class", None))
+        add("svc_if", "interface", "FooService", "svc/FooService.java", sp("svc/FooService.java", "public interface", None))
+        add("svc_i", "method", "get", "svc/FooService.java", sp("svc/FooService.java", "String get(Long id)", "String get(Long id)"), sig="String (Long id)")
+        for key, decl in (("f_api", "private FooApi fooApi"), ("f_bar", "private BarApi barApi"),
+                          ("f_map", "private FooMapper fooMapper"), ("f_sb", "private StreamBridge streamBridge"),
+                          ("f_rest", "private RestTemplate restTemplate")):
+            add(key, "field", decl.split()[-1], S, sp(S, decl, decl), sig=decl.replace("private ", ""))
+        add("svc_get", "method", "get", S, sp(S, "public String get", "}"))
+        add("svc_cached", "method", "cached", S, sp(S, "@Cacheable", "}"))
+        add("svc_send", "method", "send", S, sp(S, "@Scheduled", "}"))
+        add("mapper", "interface", "FooMapper", "svc/FooMapper.java", sp("svc/FooMapper.java", "public interface", None))
+        add("mapper_x", "method", "selectX", "svc/FooMapper.java", sp("svc/FooMapper.java", "default FooDO selectX", "}"))
+        add("base", "interface", "BaseMapperX", "svc/BaseMapperX.java", sp("svc/BaseMapperX.java", "public interface", None))
+        add("odd", "interface", "OddMapper", "svc/OddMapper.java", sp("svc/OddMapper.java", "public interface", None))
+        add("do", "class", "FooDO", "svc/FooDO.java", sp("svc/FooDO.java", "@TableName", None))
+        add("do_id", "field", "id", "svc/FooDO.java", sp("svc/FooDO.java", "private Long id", "private Long id"), sig="Long id")
+        add("listener", "class", "FooListener", N, sp(N, "@Component", None))
+        add("on_msg", "method", "onMessage", N, sp(N, "public void onMessage", "}"))
+        add("on_bar", "method", "onBar", N, sp(N, "@RocketMQMessageListener(topic = TopicConstants.BAR)", "}"))
+        add("on_dyn", "method", "onDyn", N, sp(N, "@RocketMQMessageListener(topic = topicProps.getName())", "}"))
+        sure = '{"confidence":0.9,"resolvedBy":"instance-method"}'
+        for s, t, rel, needle in (("ctrl_get", "svc_i", C, "fooService.get(id)"), ("svc_i", "svc_get", "svc/FooService.java", "String get(Long id)"),
+                                  ("svc_get", "api_get", S, "fooApi.get(id)"),
+                                  ("svc_get", "bar_ping", S, "barApi.ping()"), ("svc_get", "svc_cached", S, "cached(id);"),
+                                  ("svc_cached", "bar_pong", S, "return get(id);"), ("t_call", "bar_dead", T, "barApi.dead()"),
+                                  ("svc_get", "bar_qd", S, "barApi.queue();"), ("bar_qd", "bar_queue", B, "return queue("),
+                                  ("svc_get", "bar_nobody_d", S, "barApi.nobody();")):
+            # 第 4 条是错边：不带接收者的同类调用被连到契约方法上（pong 没人真调）；第 5 条只在测试里调（dead 主代码里没人用）；
+            # 后三条是契约接口的 default 重载：queue 连了接口内部的转调边（不带接收者的 queue("x") 是对的），nobody 没连
+            # （索引实际的模样：外面调 nobody()，带路由的 nobody(String) 一条边都没有）；ghost() 在代码里有、索引里没有边
+            conn.execute("insert into edges values (?, ?, 'calls', ?, ?, 1, NULL)", (ids[s], ids[t], sure, line(rel, needle)))
+        conn.commit()
+        (d / ".codegraph").mkdir()
+        dst = sqlite3.connect(str(d / ".codegraph" / "codegraph.db"))
+        conn.backup(dst)
+        dst.close()
+        conn.close()
+
+        def ent(kind, source, rel, span, handler, hid, trigger):
+            return {"id": "%s|%s|%s" % (kind, rel, handler), "kind": kind, "trigger": trigger, "title": "", "file": rel,
+                    "line": span[0], "end_line": span[1], "handler": handler, "handler_id": hid, "signature": "",
+                    "has_doc": False, "container": False, "source": source}
+
+        def grp(rel, entries):
+            return {"id": "g:" + rel, "stack": "java-spring", "module": "svc", "group": rel, "group_name": rel.rsplit("/", 1)[-1],
+                    "title": "", "file": rel, "entries": entries, "files": [rel],
+                    "page": "knowledge/entries/svc/%s.md" % rel.rsplit("/", 1)[-1][:-5]}
+
+        groups = [
+            grp(C, [ent("http_route", "codegraph:route", C, sp(C, "@GetMapping", "}"), "FooController::get", ids["ctrl_get"], "GET /foo/{id}")]),
+            grp(I, [ent("http_route", "codegraph:feign", I, sp(I, "@Override", "}"), "FooApiImpl::get", ids["impl_get"], "GET /rpc-api/foo/get")]),
+            # 入口索引按方法名记路由：两个 pong 拿到的是同一个（最后一个重载的）；这两条入口不归任何功能
+            grp(BI, [ent("http_route", "codegraph:feign", BI, mspan(BI, "public String pong()"), "BarApiImpl::pong", ids["b_pong"],
+                         "GET /bar/pong2"),
+                     ent("http_route", "codegraph:feign", BI, mspan(BI, "public String pong(Long id)"), "BarApiImpl::pong", ids["b_pong2"],
+                         "GET /bar/pong2")]),
+            grp(S, [ent("scheduled", "codegraph:annot", S, sp(S, "@Scheduled", "}"), "FooServiceImpl::send", ids["svc_send"],
+                        "@Scheduled(fixedDelay = 1000)")]),
+            grp(N, [ent("event_listener", "codegraph:annot", N, sp(N, "public void onMessage", "}"), "FooListener::onMessage",
+                        ids["on_msg"], "FooListener::onMessage"),
+                    ent("event_listener", "codegraph:annot", N, sp(N, "@RocketMQMessageListener(topic = TopicConstants.BAR)", "}"),
+                        "FooListener::onBar", ids["on_bar"], "FooListener::onBar"),
+                    ent("event_listener", "codegraph:annot", N, sp(N, "@RocketMQMessageListener(topic = topicProps.getName())", "}"),
+                        "FooListener::onDyn", ids["on_dyn"], "FooListener::onDyn")]),
+            grp(A, [ent("app_main", "codegraph:annot", A, sp(A, "@SpringBootApplication", None), "demo::FooApplication",
+                        ids["app"], "@SpringBootApplication")])]
+        (d / "knowledge" / "entries").mkdir(parents=True)
+        (d / "knowledge" / "wiki.json").write_text(json.dumps({"stacks": ["java-spring"], "ignore_globs": []}), encoding="utf-8")
+        (d / "knowledge" / "entries" / "entries.json").write_text(json.dumps({"kw_version": KW_VERSION, "index": "codegraph", "groups": groups}),
+                                                                  encoding="utf-8")
+        (d / "knowledge" / "cards.json").write_text(json.dumps({"features": [
+            {"id": "foo", "title": "Foo 功能", "entries": ["FooController.java::get", "FooApiImpl.java::get", "FooServiceImpl.java::send"]},
+            {"id": "msg", "title": "Msg", "entries": ["FooListener.java::onMessage", "FooListener.java::onBar", "FooListener.java::onDyn"]}],
+            "skip": {}}), encoding="utf-8")
+        g = open_graph(d)
+        try:
+            doc = ledger.build(d, sorted(src), load_config(d), load_registry(["java-spring"]), g)
+        except Exception:                        # noqa: BLE001 — 夹具自己搭错了也要让下面每条都跑到
+            traceback.print_exc()
+    nodes = {n["id"]: n for n in doc.get("nodes", [])}
+    edges = doc.get("edges", [])
+    stats, feats = doc.get("stats", {}), doc.get("features", {})
+
+    def of(fid):
+        return {(e["rel"], e["to"]): e for e in edges if e["from"] == "feature:" + fid}
+
+    def rows_of(es, fid):
+        return sorted((e["rel"], e["to"]) for e in es if e["from"] == "feature:" + fid)
+
+    SYS = "system:svc/FooApplication"
+    L_CLS = line(N, '@RocketMQMessageListener(topic = "foo-topic")')
+    L_CACHE = line(S, "@Cacheable(cacheNames")
+    L_REST, L_Q, L_QS, L_PING, L_NOB = (line(S, "restTemplate.getForObject("), line(B, "return queue("), line(S, "barApi.queue();"),
+                                         line(S, "barApi.ping()"), line(S, "barApi.nobody();"))
+    foo, msg = of("foo"), of("msg")
+    ok(yes and stats.get("features") == 2 and doc["call_depth"] == 3 and doc["ontology_version"] == 1,
+       "ledger: 手搭的最小索引库 + 登记表能建出台账（2 个功能、走 3 层、本体版本 1）")
+    ok(yes and stats.get("types") == {"system": 1, "contract": 2, "contract_method": 8, "table": 1, "topic": 3, "cache": 1,
+                                      "external_system": 1} and len(edges) == 15,
+       "ledger: 节点按概念类型数——系统 1、契约 2、契约方法 8（含一个重载；不带路由的 default 方法不算）、数据表 1、主题 3（两个解出来的 + 一个"
+       "没解出来的）、缓存 1、外部系统 1；边 15 条（%s）"
+       % stats.get("types"))
+    ok(yes and nodes["contract:FooApi"]["service"] == "foo-server" and nodes["contract:BarApi"]["url"] == "http://bar.example.com"
+       and nodes["contract_method:FooApi.get"]["trigger"] == "GET /rpc-api/foo/get"
+       and nodes["contract_method:BarApi.ping"]["trigger"] == "GET /bar/ping",
+       "ledger: 契约读源码认（@FeignClient 的 name / url），契约方法的路由与服务端入口的触发词同一个写法")
+    ok(yes and nodes["table:foo"]["entity"] == "FooDO" and stats.get("unbound_mappers") == 1,
+       "ledger: 数据访问接口读声明头的泛型实参绑到实体、再取 @TableName；类型实参是类型变量的（OddMapper<T>）不绑表也不算错")
+    ok(yes and set(foo) == {("calls_external", "external_system:RestTemplate"), ("consumes", "contract_method:BarApi.ping"),
+                            ("consumes", "contract_method:BarApi.queue"), ("consumes", "contract_method:BarApi.nobody"),
+                            ("part_of", SYS), ("publishes", "topic:bar-topic"), ("publishes", "topic:foo-topic"),
+                            ("provides", "contract_method:FooApi.get"), ("reads", "table:foo"), ("uses_cache", "cache:foo"),
+                            ("writes", "table:foo")},
+       "ledger: 功能的依赖切片——提供、调出、写表、读表、发布主题（字面量与常量引用各一）、用缓存（缓存名是 static import 进来的常量）、"
+       "调外部系统、属于系统（%s）" % sorted(foo))
+    ok(yes and {k: (v["provenance"], v.get("depth")) for k, v in foo.items()} == {
+        ("calls_external", "external_system:RestTemplate"): ("inferred", None),
+        ("consumes", "contract_method:BarApi.ping"): ("inferred", 2),
+        ("consumes", "contract_method:BarApi.queue"): ("inferred", 2),
+        ("consumes", "contract_method:BarApi.nobody"): ("inferred", 2),
+        ("part_of", SYS): ("inferred", None),
+        ("publishes", "topic:bar-topic"): ("extracted", None),
+        ("publishes", "topic:foo-topic"): ("extracted", None),
+        ("provides", "contract_method:FooApi.get"): ("extracted", None),
+        ("reads", "table:foo"): ("inferred", 1),
+        ("uses_cache", "cache:foo"): ("inferred", None),
+        ("writes", "table:foo"): ("inferred", 1)} and stats.get("depth") == {"consumes": {"2": 3}, "reads": {"1": 1}, "writes": {"1": 1}},
+       "ledger: 来源分得清——注解与字面量挂在功能自己的入口上是 extracted，挂在沿调用边够到的方法上是 inferred（读写表都是 inferred）；"
+       "每条边记着最浅第几层够到（按边数，不按到达的路径数）；服务接口 → 实现、契约的 default 方法 → 带路由的成员这两跳是分发，"
+       "不多算一层（%s）" % {k: (v["provenance"], v.get("depth")) for k, v in sorted(foo.items())})
+    ok(yes and foo[("consumes", "contract_method:BarApi.queue")]["evidence"] == [[S, L_QS, L_QS], [B, L_Q, L_Q]],
+       "ledger: 契约接口的 default 方法转调带路由的重载时，证据头一处是外面调 default 方法的那一行，后面是接口里转调的那一行")
+    ok(yes and foo[("consumes", "contract_method:BarApi.nobody")]["evidence"] == [[S, L_NOB, L_NOB]],
+       "ledger: 接口内部的转调在索引里没有边时，够到不带路由的同名 default 成员就算调了这个契约——证据是外面调它的那一行")
+    ok(yes and foo[("consumes", "contract_method:BarApi.ping")]["evidence"] == [[S, L_PING, L_PING]]
+       and foo[("writes", "table:foo")]["evidence"][0][1] == line(S, "fooMapper.insert(")
+       and foo[("reads", "table:foo")]["evidence"][0][1] == line(S, "fooMapper.selectById(")
+       and [foo[k]["evidence"][0][1] for k in sorted(foo) if k[0] == "publishes"] == [line(S, "TopicConstants.BAR"), line(S, '"foo-topic"')]
+       and foo[("calls_external", "external_system:RestTemplate")]["evidence"] == [[S, L_REST, L_REST]],
+       "ledger: 证据是调用处的那一行——调出契约取索引的 edges.line，读写表、发消息、调外部客户端取「变量.方法(」所在的行"
+       "（框架基接口里的方法没有节点也认得）")
+    ok(yes and ("consumes", "contract_method:FooApi.get") not in foo and stats.get("dropped") == 1,
+       "ledger: 自己按契约应答的方法不算调出；错边（不带接收者的 get(id) 被连到契约方法）证据行里不是「.方法名(」，丢掉并计数")
+    ok(yes and set(msg) == {("subscribes", "topic:bar-topic"), ("subscribes", "topic:foo-topic"),
+                            ("subscribes", "topic:unresolved:topicProps.getName()"), ("part_of", SYS)}
+       and msg[("subscribes", "topic:foo-topic")]["evidence"] == [[N, L_CLS, L_CLS]]
+       and foo[("uses_cache", "cache:foo")]["evidence"] == [[S, L_CACHE, L_CACHE]]
+       and msg[("subscribes", "topic:bar-topic")]["provenance"] == "extracted"
+       and doc["unresolved"] == ["onDyn 上的 @RocketMQMessageListener 的值没解出来（topicProps.getName()）"],
+       "ledger: 注解写在类上的监听器，类里每个方法都算订阅（证据指到注解那一行）；值是常量引用解一层；解不出来的是变量、方法调用，"
+       "记成 unresolved:<表达式> 并列进「没解出来的」，不猜（%s；%s）" % (sorted(msg), doc.get("unresolved")))
+    ok(yes and nodes["contract_method:FooApi.get"]["provider"] == {
+        "module": "svc", "file": I, "line": sp(I, "@Override", "}")[0], "handler": "FooApiImpl::get", "systems": ["FooApplication"]}
+       and nodes[SYS]["name"] == "FooApplication",
+       "ledger: 提供方是入口级的事实，记在契约方法上（模块、入口、所属系统）；系统按「模块 / 启动类」认，类名取文件名")
+    pong, pong2 = nodes.get("contract_method:BarApi.pong", {}), nodes.get("contract_method:BarApi.pong#2", {})
+    ok(yes and [pong["trigger"], pong2["trigger"]] == ["GET /bar/pong", "GET /bar/pong2"]
+       and [pong["provider"]["line"], pong2["provider"]["line"]] == [mspan(BI, "public String pong()")[0], mspan(BI, "public String pong(Long id)")[0]]
+       and pong["provider"]["handler"] == pong2["provider"]["handler"] == "BarApiImpl::pong"
+       and "provider" not in nodes["contract_method:BarApi.ping"]
+       and ledger._ptypes('String (@NotEmpty(message = "a, b") byte[] content, Map<String, Object> ext)') == ["byte[]", "Map<String,Object>"]
+       and ledger._ptypes("String (byte[] content, Map<String, Object> ext)") == ["byte[]", "Map<String,Object>"]
+       and ledger._ptypes("String ()") == [],
+       "ledger: 重载的契约方法路由各记各的；两个重载在入口索引里共用一个路由，提供方按入口的参数类型各对各的（注解、参数名不碍事）")
+    ok(yes and stats.get("unconsumed") == ["contract_method:BarApi.dead", "contract_method:BarApi.ghost",
+                                          "contract_method:BarApi.pong", "contract_method:BarApi.pong#2",
+                                          "contract_method:FooApi.get"]
+       and stats.get("unused") == ["contract_method:BarApi.dead"] and stats.get("unlinked") == ["contract_method:BarApi.ghost"]
+       and stats.get("no_provider") == ["contract_method:BarApi.dead", "contract_method:BarApi.ghost",
+                                        "contract_method:BarApi.nobody", "contract_method:BarApi.ping",
+                                        "contract_method:BarApi.queue"]
+       and stats.get("with_edges") == 2 and stats.get("consumers") == 1 and stats.get("table_users") == 1,
+       "ledger: 没有功能调到的契约方法（光有人提供、没人调的也算）；全仓库一处调用边都没有、文本里也搜不到的另列（只在测试里调的不算调用方，"
+       "重载按方法名合并，外面调 default 重载也算）；调用边没连上、文本里却有调用的单列（索引的盲区，不是没人用）；"
+       "本仓库没有提供方的契约方法各点名；功能覆盖的三个数（%s）" % {
+           k: stats.get(k) for k in ("unconsumed", "unused", "unlinked", "no_provider", "with_edges", "consumers", "table_users")})
+    ok(yes and feats["foo"]["systems"] == ["FooApplication"] and feats["msg"]["systems"] == ["FooApplication"]
+       and all(ledger._digest(rows_of(edges, f)) == v["digest"] for f, v in feats.items())
+       and ledger.delta(doc, {"keys": set(), "digests": {}})["added"] == sorted((e["from"], e["rel"], e["to"]) for e in edges),
+       "ledger: 每个功能带依赖切片的摘要（只看关系与对象，卡片盖戳要记它）与所属系统；delta 对得出相对上一份新增的边")
+    try:
+        tweak = json.loads(json.dumps(doc))
+        tweak["edges"][0]["to"] = "table:other"
+        fid = tweak["edges"][0]["from"][len("feature:"):]
+        tweak["features"][fid]["digest"] = ledger._digest(rows_of(tweak["edges"], fid))
+        old = edges[0]
+        moved = ledger.delta(tweak, {"keys": {(e["from"], e["rel"], e["to"]) for e in edges},
+                                     "digests": {f: v["digest"] for f, v in feats.items()}})
+    except Exception:                        # noqa: BLE001
+        fid, old, moved = "", {}, {}
+    ok(yes and moved.get("added") == [(old["from"], old["rel"], "table:other")]
+       and moved.get("removed") == [(old["from"], old["rel"], old["to"])] and moved.get("changed") == [fid],
+       "ledger: 对象变了的边算新增一条、移除一条，它所属的功能算切片变了（%s）" % moved)
+    md = ledger.markdown(doc) if yes else ""
+    ok(yes and all(x in md for x in (
+            "## 概览", "## 系统之间的调用", "## 契约", "## 主题", "## 缓存", "## 外部系统", "## 数据表", "## 没解出来的",
+            "`foo-topic`", "`bar-topic`", "`unresolved:topicProps.getName()`", "| `foo` | `FooDO` |", "Foo 功能", "Msg",
+            "（本仓库没有提供方）", "（入口不归功能）", "topicProps.getName()", "没有功能调到的方法", "〔无人调用〕dead", "不等于没人调", "stats.unlinked")),
+       "ledger: ledger.md 按概览、系统之间的调用、契约、主题、缓存、外部系统、数据表、没解出来的分节；无人调用的标出来、话不说满")
+    text = "\n".join(ledger.summary(doc, None, False)) if yes else ""
+    ok(yes and "这是第一份" in text and "丢掉 1 处调用边" in text and "调出契约的 1 个" in text and "没解出来的 1 处" in text
+       and "没有功能调到的契约方法 5 个" in text and "全仓库一处调用边都没有的契约方法 1 个" in text
+       and "调用边一条都没连上、文本里却有" in text and "本仓库没有提供方的契约方法 5 个" in text,
+       "ledger: 控制台汇总报得出功能覆盖、丢掉的错边、没有功能调到 / 无人调用 / 没提供方的契约方法、没解出来的、第一份台账（%s）" % text[:80])
+    ok(yes and stable_json(ledger.build(d, sorted(src), load_config(d), load_registry(["java-spring"]), open_graph(d))) == stable_json(doc),
+       "ledger: 同一输入建两遍逐字节相同")
+    ok(yes and annot_args(d, g.nodes[ids["api"]], "FeignClient") == {"name": '"foo-server"'}
+       and annot_args(d, g.nodes[ids["bar"]], "FeignClient") == {"name": '"bar-server"', "url": '"http://bar.example.com"'}
+       and annot_args(d, g.nodes[ids["svc_cached"]], "Cacheable") == {"cacheNames": "CACHE_FOO"}
+       and annot_args(d, g.nodes[ids["api_get"]], "GetMapping") == {"0": '"/rpc-api/foo/get"'}
+       and split_top_args('"a", key = "b,c", arr = {"x", "y"}', "java") == ['"a"', 'key = "b,c"', 'arr = { "x" , "y" }'],
+       "ledger: annot_args 按顶层逗号切参数、位置参数按次序编号、字符串里的逗号不算；split_top_args 是它的底")
+    bad = (load_registry(),)
+    rule = next(st for st in bad[0] if st["id"] == "java-spring")["facts"] if yes else {}
+    probes = []
+    muts = (lambda f: f["named"][0].__setitem__("rel", "reads"), lambda f: f["called"][0].__setitem__("concept", "nope"),
+            lambda f: f.__setitem__("persistence", {"extends": "[z-a]", "generic": 0}), lambda f: f.__setitem__("nope", 1))
+    for mut in (muts if yes else ()):         # 旧引擎没有 facts：不变异，让下面每条都红着跑到，不崩
+        probe = json.loads(json.dumps(rule))
+        mut(probe)
+        probes.append(_err(_norm_facts, {"id": "x", "facts": probe}))
+    ok(yes and all(p.startswith("stacks/x.json 的 facts") for p in probes) and "rel 从 feature 指到这个 concept" in probes[0]
+       and "正则写错了" in probes[2] and "不认识的键" in probes[3],
+       "ledger: facts 配方形状不对读进来就报一句话——关系与概念对不上本体、正则写错、不认识的键（%s）" % [p[:40] for p in probes])
+    ok("knowledge/ledger.json" in BUILTIN_IGNORE and "knowledge/ledger.md" in BUILTIN_IGNORE and "knowledge/ledger.json" in OPENWIKI_IGNORE
+       and "knowledge/ledger.md" not in OPENWIKI_IGNORE,
+       "ledger: 台账文件不算代码全集；ledger.json 不给叙事层读，ledger.md 是知识导航、留给叙事页指向")
+    box = d if yes else Path(tempfile.mkdtemp(prefix="kw-selftest-ledger-"))
+    try:
+        def call(argv):
+            try:
+                rc, out, err = _streams(argv, box)
+            except SystemExit as e:              # 旧引擎没有这个子命令：argparse 的 sys.exit 不能把自检带走
+                return getattr(e, "code", None), ""
+            return rc, out + err
+        rc, text = call(["ledger", "--json"])
+        got = json.loads(text) if rc == 0 and text.strip() else {}
+        ok(rc == 0 and len(got.get("edges", [])) == 15 and got.get("delta") is None and got.get("stats", {}).get("dropped") == 1,
+           "ledger: kw.py ledger --json 输出整份台账（15 条边、丢掉的错边计 1）加 delta（退出码 %s，%s）" % (rc, text[:100]))
+        rc, text = call(["ledger", "--write"])
+        prev = ledger.previous(box) if yes else None
+        ok(rc == 0 and "已写入" in text and (box / LEDGER_NAME).is_file() and (box / LEDGER_MD).is_file()
+           and "# 依赖台账" in (box / LEDGER_MD).read_text(encoding="utf-8")
+           and prev is not None and len(prev["keys"]) == 15 and prev["digests"] == {f: v["digest"] for f, v in feats.items()},
+           "ledger: --write 落盘 ledger.json 与 ledger.md；previous 读回上一份的边与各功能的摘要（退出码 %s，%s）" % (rc, text[:120]))
+        rc, text = call(["ledger", "--write"])
+        ok(rc == 0 and "新增 0 条边，移除 0 条" in text and "无变化" in text, "ledger: 再写一遍零改动，与上一份比较是零差（%s）" % text[-120:])
+        rc, text = call(["ledger", "--feature", "foo"])
+        ok(rc == 0 and "调出契约" in text and "contract_method BarApi.ping" in text and "写表" in text and "发布主题" in text,
+           "ledger: --feature 打印一个功能的依赖切片，带来源、深度与证据行（%s）" % text[:100].replace("\n", " "))
+        rc, text = call(["ledger", "--feature", "nope"])
+        ok(rc == 2 and "没有这个功能" in text, "ledger: 点名的功能不在登记表里退出码 2、一句话")
+        rc, text = call(["ledger", "--json", "--write"])
+        ok(rc == 3 and "--json 只输出结果" in text, "ledger: --json 与 --write 不能同用（打完 JSON 退出码 0 却一个字不写）")
+        # ---- 卡片闭环：盖戳时记下台账里这个功能的切片摘要，台账变了卡就过期；brief 带一节依赖台账
+        rc, text = call(["cards", "--brief", "foo"])
+        got = re.search(r"卡片落盘：`([^`]+)`", text)
+        card_rel = got.group(1) if got else ""
+        ok(rc == 0 and "## 依赖台账" in text and "### 调出契约（3）" in text and "`BarApi.ping`" in text
+           and "### 属于系统（1）" in text and "先照它写第 3、10、11 节" in text and card_rel.startswith("knowledge/cards/"),
+           "card-loop: brief 多一节「依赖台账」——按关系分组，每条带来源、深度与一处证据行，叮嘱先照它写第 3、10、11 节（%s）"
+           % text[:60].replace("\n", " "))
+        rc, text = call(["cards", "--brief", "msg"])
+        ok(rc == 0 and "### 订阅主题（3）" in text and "`unresolved:topicProps.getName()`" in text,
+           "card-loop: 没解出来的值在 brief 里原样带着 unresolved: 前缀，写卡的人知道这条要去读代码")
+        if yes and card_rel:
+            from .cards import cards_summary
+            ev_path, led_path = box / "knowledge" / "cards" / "evidence.json", box / LEDGER_NAME
+            ups = "../" * card_rel.count("/")
+
+            def card(mention):
+                L = ["---", "kind: feature_card", "card: foo", "title: Foo 功能", "tags: [测试, 台账]", "---", "", "# Foo 功能", ""]
+                for i, name in enumerate(SECTIONS, 1):
+                    L += ["## %d. %s" % (i, name), "",
+                          ("调出契约 `BarApi.ping`。" if mention else "入口是 `FooController::get`。") if i != 1 else "用户按编号查一个 Foo。",
+                          "见 [FooController.java:L8-L8](%ssvc/FooController.java#L8-L8)。" % ups, ""]
+                return "\n".join(L)
+
+            def ev():
+                return json.loads(ev_path.read_text(encoding="utf-8"))
+
+            (box / card_rel).parent.mkdir(parents=True, exist_ok=True)
+            (box / card_rel).write_text(card(False), encoding="utf-8")
+            call(["cards", "--write"])
+            digest = json.loads(led_path.read_text(encoding="utf-8"))["features"]["foo"]["digest"]
+            ok(ev()["foo"].get("ledger") == digest, "card-loop: 盖戳时记下台账里这个功能的切片摘要（evidence.json 的 ledger）")
+            rc, text = call(["cards"])
+            ok(rc == 1 and "foo" in text and "新鲜" in text
+               and "台账里 10 项依赖这张卡没提到：调出契约 BarApi.nobody、调出契约 BarApi.ping、调出契约 BarApi.queue、提供契约 FooApi.get …共 10 项" in text
+               and "没记依赖台账摘要" not in text,
+               "card-loop: 新鲜的卡提醒「台账里有几项依赖这张卡没提到」——只提醒不拦，说明列里点名（%s）" % text[:80].replace("\n", " "))
+            doc = json.loads(led_path.read_text(encoding="utf-8"))
+            doc["features"]["foo"]["digest"] = "0" * 16                  # 代码没动，台账里这个功能的依赖变了
+            led_path.write_text(json.dumps(doc), encoding="utf-8")
+            rc, text = call(["cards"])
+            ok(rc == 1 and "过期" in text and "依赖台账变了：这个功能调出 / 读写的对象有增减" in text and "依赖台账变了 1 张" in text
+               and cards_summary(box, _u.entry_groups(box))[1].get("stale") == 1,
+               "card-loop: 台账切片变了，盖过戳的卡报「过期——依赖台账变了」，体检也把它算成过期（%s）" % text[:80].replace("\n", " "))
+            rc, text = call(["resolve", "foo"])
+            ok("过期（依赖台账变了" in text, "card-loop: resolve 报的卡的状态也是「过期——依赖台账变了」（%s）" % text[:60].replace("\n", " "))
+            (box / card_rel).write_text(card(True), encoding="utf-8")
+            call(["cards", "--write"])
+            rc, text = call(["cards"])
+            ok(ev()["foo"].get("ledger") == "0" * 16 and "新鲜" in text
+               and "台账里 9 项依赖这张卡没提到：调出契约 BarApi.nobody、调出契约 BarApi.queue、提供契约 FooApi.get、写表 foo …共 9 项" in text,
+               "card-loop: 照台账核过、改完重新盖戳，记下的是新的切片摘要；提过了的不再提醒，其余按关系的展示次序列、"
+               "契约方法的简名太短（get）不算提到（%s）" % text[:80].replace("\n", " "))
+            rec = ev()
+            rec["foo"].pop("ledger")
+            ev_path.write_text(json.dumps(rec), encoding="utf-8")
+            rc, text = call(["cards"])
+            ok("新鲜" in text and "没记依赖台账摘要 1 张" in text and LEDGER_NONE_NOTE in text,
+               "card-loop: 加台账之前盖的戳（记录里没有摘要）状态照旧、只提醒「没记依赖台账摘要」（%s）" % text[:80].replace("\n", " " ))
+            led_path.unlink()
+            rc, text = call(["cards"])
+            ok("新鲜" in text and "台账" not in text.split("合计")[0],
+               "card-loop: 没有 ledger.json 的仓库老样子——不报台账的过期，也不提醒")
+            ok("还没有这个功能的依赖台账" in call(["cards", "--brief", "foo"])[1], "card-loop: 没有台账时 brief 说清先 kw.py ledger --write 建一份")
+            led_path.write_text("{坏了", encoding="utf-8")
+            ok("新鲜" in call(["cards"])[1] and "还没有这个功能的依赖台账" in call(["cards", "--brief", "foo"])[1],
+               "card-loop: ledger.json 坏了当没有——卡片这边不裸崩、不替 ledger 命令报错")
+        if yes:                                    # 旧引擎没有 LEDGER_NAME：box / "" 是目录本身，写不进去
+            (box / LEDGER_NAME).write_text("{坏了", encoding="utf-8")
+        ok(yes and ledger.previous(box) is None, "ledger: 上一份台账读不了、形状坏了都当没有——当第一份重写，不报错")
+        shutil.rmtree(str(box / ".codegraph"), ignore_errors=True)
+        rc, text = call(["ledger"])
+        ok(rc == 3 and "codegraph init" in text, "ledger: 没有索引时一句话说清要先建索引，退出码 3")
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+        LINE_CACHE.clear()
+
+
 def _t_manual_templates(ok):
     """第一层的人工模板（手写的目录，不依赖夹具仓）：保留名与点文件不算，子目录里的也列，语言去掉 .tmpl 再认；列不了回 None。"""
     box = Path(tempfile.mkdtemp(prefix="kw-selftest-manual-"))
@@ -8199,6 +8780,852 @@ def _t_manual_templates(ok):
             ok(got_lock is None, "manual_templates: 目录列不了（权限）回 None——照实说，不悄悄当没有、不裸崩（%r）" % got_lock)
     finally:
         shutil.rmtree(str(box), ignore_errors=True)
+
+
+def _t_workspace(ok):
+    """工作区、业务域、标签词表、前端调后端（fetches）、跨仓库对齐与合并视图（手搭的两个最小仓，不依赖夹具仓与 codegraph）。"""
+    import subprocess
+    try:
+        from . import ledger, workspace
+        from .util import load_config
+    except ImportError:
+        ok(False, "workspace: 缺 scripts/kw/workspace.py 或 scripts/kw/ledger.py")
+        return
+
+    # 1. 工作区形状校验 + 加载 + 查找优先级
+    valid_ws = {
+        "name": "demo-ws",
+        "domains": [
+            {"id": "order", "display": "订单中心", "aliases": ["下单", "交易"], "packages": ["svc/order/**", "web/src/views/order/**"], "title_words": ["订单"]},
+            {"id": "pay", "display": "支付中心", "aliases": ["收款"], "packages": ["svc/pay/**"], "title_words": ["支付"]},
+        ],
+        "vocab": {"订单": ["下单", "单据"], "支付": ["扣款"]},
+        "repos": [{"id": "repo-a", "path": "./repo-a"}, {"id": "repo-b", "path": "./repo-b"}],
+        "identity": {"repo-b:table:local_only": "db_b.local_only"},
+        "rules": {"table_multi_writer": {"scope": "system"}},
+    }
+    ok(workspace.shape_problems(valid_ws) == [], "workspace: 合法工作区的形状校验通过")
+    bad_cases = [
+        ("not-a-dict", "对象"),
+        ({"oops": 1}, "不认识的键"),
+        ({"domains": [{"id": "Bad_ID"}]}, "小写字母"),
+        ({"domains": [{"id": "a"}, {"id": "a"}]}, "重复"),
+        ({"vocab": {"订单": "下单"}}, "列表"),
+        ({"repos": [{"id": "r"}]}, "非空的 id 与 path"),
+        ({"identity": {"table:x": 123}}, "字符串"),
+        ({"rules": {"r1": []}}, "参数对象"),
+    ]
+    ok(all(any(hint in m for m in workspace.shape_problems(doc)) for doc, hint in bad_cases),
+       "workspace: 各类坏形状逐一拦住（非对象、未知键、非法或重复域 id、词表/仓库/身份/规则类型不对）")
+
+    # 2. 业务域规则匹配、查词、词表提醒
+    ok(workspace.match_domain(valid_ws, ["svc/order/OrderController.java"], "任意标题") == ("order", "packages")
+       and workspace.match_domain(valid_ws, ["svc/other/X.java"], "交易流水") == ("order", "title")
+       and workspace.match_domain(valid_ws, ["svc/order/A.java", "svc/pay/B.java"], "其他")[0] is None
+       and workspace.match_domain(valid_ws, ["svc/misc/M.java"], "杂项")[0] is None,
+       "workspace: match_domain 过半路径命中算 packages，标题命中别名/显示名/词算 title，多域撞车或都不中时不猜")
+    ok(workspace.lookup(valid_ws, "ORDER") == "order"
+       and workspace.lookup(valid_ws, "订单中心") == "order"
+       and workspace.lookup(valid_ws, "交易") == "order"
+       and workspace.lookup(valid_ws, "不存在") is None,
+       "workspace: lookup 认域 id、显示名与别名（不分大小写）")
+    vn = workspace.vocab_note(valid_ws, ["订单", "下单", "自造1", "自造2"])
+    ok(len(vn) == 2 and "「下单」" in vn[0] and "「订单」" in vn[0] and "「自造1」「自造2」" in vn[1],
+       "workspace: vocab_note 规范名静默、别名提醒规范名、不在词表里的并成一句提醒（%s）" % vn)
+
+    # 3. 双仓集成：Repo A（消费端 + 前端 Vue 页面）与 Repo B（提供端），测 belongs_to / fetches / elsewhere / merge / cards / resolve / doctor
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-ws-"))
+    try:
+        ra, rb = box / "repo-a", box / "repo-b"
+        ws_file = box / "kw-workspace.json"
+        ws_file.write_text(json.dumps(valid_ws, ensure_ascii=False, indent=2), encoding="utf-8")
+        loaded_ws = workspace.load(ws_file)
+        ok(loaded_ws.get("name") == "demo-ws" and Path(loaded_ws[workspace.WHERE_FILE]) == ws_file,
+           "workspace: load 读入合法文件并记下 __file__")
+        ok(workspace.find(str(ws_file), {"workspace": "nonexistent.json"}, ra)["name"] == "demo-ws",
+           "workspace: find 里显式路径优先于 wiki.json 的 workspace")
+        try:
+            workspace.find(None, {"workspace": "missing-ws.json"}, ra)
+            bad_ws_err = ""
+        except KwError as e:
+            bad_ws_err = str(e)
+        ok("读不了" in bad_ws_err, "workspace: 指了不存在的工作区文件直接抛 KwError，不静默当没有（%s）" % bad_ws_err)
+
+        def init_git(repo):
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=str(repo), check=True)
+
+        def write_db(repo, nodes, edges):
+            (repo / ".codegraph").mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(repo / ".codegraph" / "codegraph.db"))
+            db.executescript("""
+                create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                                    start_line integer, end_line integer, signature text, docstring text, decorators text);
+                create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+                create table files (path text, language text, generated integer);
+                create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+                create table project_metadata (key text, value text);
+            """)
+            for row in nodes:
+                db.execute("insert into nodes values (?, ?, ?, '', ?, ?, ?, ?, ?, '', '[]')", row)
+            sure = '{"confidence":0.9,"resolvedBy":"instance-method"}'
+            for row in edges:
+                db.execute("insert into edges values (?, ?, ?, ?, ?, 0, 'static')", (row[0], row[1], row[2], sure, row[3]))
+            for p_rel, lang in sorted({(r[3], r[4]) for r in nodes}):
+                db.execute("insert into files values (?, ?, 0)", (p_rel, lang))
+            db.execute("insert into project_metadata values ('index_state', 'complete')")
+            db.commit()
+            db.close()
+
+        def run_kw(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = main(argv)
+            return rc, buf.getvalue()
+
+        # --- Repo B：提供 PayApi 的远程实现 + /pay/status HTTP 入口 + 写 shared_log & local_only + 订阅 order_paid
+        init_git(rb)
+        rb_src = {
+            "svc/pay/PayApp.java": "package svc.pay;\n@SpringBootApplication\npublic class PayApp {\n  public static void main(String[] a) {}\n}\n",
+            "svc/pay/PayApi.java": "package svc.pay;\n@FeignClient(name = \"pay-srv\")\npublic interface PayApi {\n  @PostMapping(\"/rpc-api/pay/charge\")\n  String charge(Long id);\n}\n",
+            "svc/pay/PayApiImpl.java": "package svc.pay;\n@RestController\npublic class PayApiImpl implements PayApi {\n  private SharedMapper sm;\n  private LocalMapper lm;\n  @Override\n  public String charge(Long id) {\n    sm.insertRow();\n    lm.insertLocal();\n    return \"ok\";\n  }\n  @GetMapping(\"/pay/status\")\n  public String status() { return \"up\"; }\n  @KafkaListener(topics = \"order_paid\")\n  public void onPaid(String m) {}\n}\n",
+            "svc/pay/SharedDO.java": "package svc.pay;\n@TableName(\"shared_log\")\npublic class SharedDO {}\n",
+            "svc/pay/SharedMapper.java": "package svc.pay;\npublic interface SharedMapper extends BaseMapper<SharedDO> {\n  void insertRow();\n}\n",
+            "svc/pay/LocalDO.java": "package svc.pay;\n@TableName(\"local_only\")\npublic class LocalDO {}\n",
+            "svc/pay/LocalMapper.java": "package svc.pay;\npublic interface LocalMapper extends BaseMapper<LocalDO> {\n  void insertLocal();\n}\n",
+        }
+        for rel, body in rb_src.items():
+            (rb / rel).parent.mkdir(parents=True, exist_ok=True)
+            (rb / rel).write_text(body, encoding="utf-8")
+        (rb / "knowledge").mkdir(parents=True, exist_ok=True)
+        (rb / CONFIG_NAME).write_text(json.dumps({
+            "stacks": ["java-spring"], "modules": [{"path": "svc/pay", "stacks": ["java-spring"]}],
+            "tiers": [{"id": "backend", "display": "后端", "match": ["**"]}], "call_depth": 3,
+            # 仓库自己手登记的入口种类（wiki.json 的 extra_entries）也绑成 HTTP 入口：别的仓库跨仓对路由时要认得它
+            "extra_entries": [{"kind": "legacy_http", "concept": "entry", "channel": "http"}],
+        }), encoding="utf-8")
+        write_db(rb, [
+            ("c:app", "class", "PayApp", "svc/pay/PayApp.java", "java", 2, 5, ""),
+            ("m:main", "method", "main", "svc/pay/PayApp.java", "java", 4, 4, "void (String[] a)"),
+            ("i:api", "interface", "PayApi", "svc/pay/PayApi.java", "java", 2, 6, ""),
+            ("m:api_charge", "method", "charge", "svc/pay/PayApi.java", "java", 4, 5, "String (Long id)"),
+            ("c:impl", "class", "PayApiImpl", "svc/pay/PayApiImpl.java", "java", 2, 16, ""),
+            ("f:bsm", "field", "sm", "svc/pay/PayApiImpl.java", "java", 4, 4, "SharedMapper sm"),
+            ("f:blm", "field", "lm", "svc/pay/PayApiImpl.java", "java", 5, 5, "LocalMapper lm"),
+            ("m:charge", "method", "charge", "svc/pay/PayApiImpl.java", "java", 6, 11, "String (Long id)"),
+            ("m:status", "method", "status", "svc/pay/PayApiImpl.java", "java", 12, 13, "String ()"),
+            ("m:paid", "method", "onPaid", "svc/pay/PayApiImpl.java", "java", 14, 15, "void (String m)"),
+            ("c:sdo", "class", "SharedDO", "svc/pay/SharedDO.java", "java", 2, 3, ""),
+            ("i:sm", "interface", "SharedMapper", "svc/pay/SharedMapper.java", "java", 2, 4, ""),
+            ("m:sm_ins", "method", "insertRow", "svc/pay/SharedMapper.java", "java", 3, 3, "void ()"),
+            ("c:ldo", "class", "LocalDO", "svc/pay/LocalDO.java", "java", 2, 3, ""),
+            ("i:lm", "interface", "LocalMapper", "svc/pay/LocalMapper.java", "java", 2, 4, ""),
+            ("m:lm_ins", "method", "insertLocal", "svc/pay/LocalMapper.java", "java", 3, 3, "void ()"),
+        ], [
+            ("c:app", "m:main", "contains", 4), ("i:api", "m:api_charge", "contains", 5),
+            ("c:impl", "m:charge", "contains", 6), ("c:impl", "m:status", "contains", 12), ("c:impl", "m:paid", "contains", 14),
+            ("c:impl", "i:api", "implements", 3),
+            ("i:sm", "m:sm_ins", "contains", 3), ("i:lm", "m:lm_ins", "contains", 3),
+            ("m:charge", "m:sm_ins", "calls", 8), ("m:charge", "m:lm_ins", "calls", 9),
+        ])
+        def mk_e(eid, kind, fpath, ln, eln, handler, hid, trig, sig="", src="codegraph"):
+            return {"id": eid, "kind": kind, "file": fpath, "line": ln, "end_line": eln, "handler": handler,
+                    "handler_id": hid, "trigger": trig, "signature": sig, "source": src, "title": "", "has_doc": False, "container": False}
+
+        def mk_g(gid, stack, mod, page, entries, tier="backend"):
+            return {"id": gid, "stack": stack, "module": mod, "tier": tier, "group": gid, "group_name": gid,
+                    "title": gid, "file": entries[0]["file"], "files": sorted({e["file"] for e in entries}),
+                    "page": page, "entries": entries}
+
+        (rb / "knowledge/entries").mkdir(parents=True, exist_ok=True)
+        (rb / ENTRIES_NAME).write_text(json.dumps({"kw_version": KW_VERSION, "groups": [
+            mk_g("PayApiImpl", "java-spring", "svc/pay", "knowledge/entries/backend/svc.pay/PayApiImpl.md", [
+                mk_e("http_route|svc/pay/PayApiImpl.java|charge|POST /rpc-api/pay/charge", "http_route",
+                     "svc/pay/PayApiImpl.java", 6, 11, "PayApiImpl::charge", "m:charge", "POST /rpc-api/pay/charge", "String (Long id)", "codegraph:feign"),
+                mk_e("http_route|svc/pay/PayApiImpl.java|status|GET /pay/status", "http_route",
+                     "svc/pay/PayApiImpl.java", 12, 13, "PayApiImpl::status", "m:status", "GET /pay/status", "String ()"),
+                mk_e("event_listener|svc/pay/PayApiImpl.java|onPaid|order_paid", "event_listener",
+                     "svc/pay/PayApiImpl.java", 14, 15, "PayApiImpl::onPaid", "m:paid", "order_paid", "void (String m)"),
+            ]),
+            mk_g("PayApp", "java-spring", "svc/pay", "knowledge/entries/backend/svc.pay/PayApp.md", [
+                mk_e("app_main|svc/pay/PayApp.java|main|", "app_main", "svc/pay/PayApp.java", 4, 4, "PayApp::main", "m:main", ""),
+            ]),
+            mk_g("LegacyCtrl", "java-spring", "svc/pay", "knowledge/entries/backend/svc.pay/LegacyCtrl.md", [
+                mk_e("legacy_http|svc/pay/LegacyCtrl.java|ping|GET /legacy/ping", "legacy_http",
+                     "svc/pay/LegacyCtrl.java", 4, 5, "LegacyCtrl::ping", "", "GET /legacy/ping", "String ()"),
+            ]),
+        ], "page_moves": {}}), encoding="utf-8")
+        (rb / CARDS_NAME).write_text(json.dumps({"features": [
+            {"id": "pay-charge", "title": "支付扣款", "domain": "pay",
+             "entries": ["PayApiImpl.java::charge", "PayApiImpl.java::status", "PayApiImpl.java::onPaid"]},
+        ], "skip": {"PayApp.java::main": "启动类"}}), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(rb), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(rb), check=True)
+        rc_b, out_b = run_kw(["ledger", "--repo", str(rb), "--workspace", str(ws_file), "--write"])
+        ok(rc_b == 0 and (rb / ledger.LEDGER_NAME).is_file(), "workspace: Repo B 落盘 ledger.json 成功（rc=%s）" % rc_b)
+
+        # --- Repo A：消费 PayApi.charge（本地无提供方）+ 写 shared_log & local_only + 发布 order_paid + 前端 Vue 页面调本地和 Repo B 路由
+        init_git(ra)
+        ra_src = {
+            "svc/order/OrderApp.java": "package svc.order;\n@SpringBootApplication\npublic class OrderApp {\n  public static void main(String[] a) {}\n}\n",
+            "svc/order/PayApi.java": "package svc.order;\n@FeignClient(name = \"pay-srv\")\npublic interface PayApi {\n  @PostMapping(\"/rpc-api/pay/charge\")\n  String charge(Long id);\n}\n",
+            "svc/order/OrderController.java": "package svc.order;\n@RestController\npublic class OrderController {\n  private PayApi payApi;\n  private SharedMapper sm;\n  private LocalMapper $lm;\n  private KafkaTemplate $kt;\n  @PostMapping(\"/order/create\")\n  public String create() {\n    payApi.charge(1L);\n    sm.insertRow();\n    $lm.insertLocal();\n    $kt.send(\"order_paid\", \"ok\");\n    return \"ok\";\n  }\n  @PostMapping(\"/order/delete\")\n  public String remove() { return \"del\"; }\n  @GetMapping(\"/order/list\")\n  public String list() { return \"[]\"; }\n}\n",
+            "svc/misc/MiscController.java": "package svc.misc;\n@RestController\npublic class MiscController {\n  @GetMapping(\"/misc/ping\")\n  public String ping() { return \"pong\"; }\n}\n",
+            "svc/order/SharedDO.java": "package svc.order;\n@TableName(\"shared_log\")\npublic class SharedDO {}\n",
+            "svc/order/SharedMapper.java": "package svc.order;\npublic interface SharedMapper extends BaseMapper<SharedDO> {\n  void insertRow();\n}\n",
+            "svc/order/LocalDO.java": "package svc.order;\n@TableName(\"local_only\")\npublic class LocalDO {}\n",
+            "svc/order/LocalMapper.java": "package svc.order;\npublic interface LocalMapper extends BaseMapper<LocalDO> {\n  void insertLocal();\n}\n",
+            "web/package.json": "{\"name\": \"web\"}\n",
+            "web/src/api/order.js": "export function createOrder() {\n  return request({ url: '/order/create', method: 'post' })\n}\nexport function deleteOrder() {\n  return request({ url: '/order/delete', method: 'post' })\n}\nexport function getPayStatus() {\n  return request({ url: '/pay/status', method: 'get' })\n}\nexport function legacyPing() {\n  return request({ url: '/legacy/ping', method: 'get' })\n}\n",
+            "web/src/api/orderUtil.js": "import { pingMisc } from './misc'\nexport function helper() {\n  return 1\n}\n",
+            "web/src/api/misc.js": "export function pingMisc() {\n  return request({ url: '/misc/ping', method: 'get' })\n}\n",
+            "web/src/views/order/index.vue": "<script>\nimport { createOrder, getPayStatus, legacyPing } from '@/api/order'\nimport { helper } from '@/api/orderUtil'\nimport util from '@/api/orderUtil'\nexport default { methods: { go() { createOrder(); getPayStatus() } } }\n</script>\n",
+        }
+        for rel, body in ra_src.items():
+            (ra / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ra / rel).write_text(body, encoding="utf-8")
+        (ra / "knowledge").mkdir(parents=True, exist_ok=True)
+        (ra / CONFIG_NAME).write_text(json.dumps({
+            "stacks": ["java-spring", "ts-vue"],
+            "modules": [{"path": "svc/order", "stacks": ["java-spring"]}, {"path": "svc/misc", "stacks": ["java-spring"]},
+                        {"path": "web", "stacks": ["ts-vue"]}],
+            "tiers": [{"id": "frontend", "display": "前端", "match": ["web/**"]}, {"id": "backend", "display": "后端", "match": ["**"]}],
+            "call_depth": 3, "workspace": "../kw-workspace.json",
+        }), encoding="utf-8")
+        write_db(ra, [
+            ("c:app", "class", "OrderApp", "svc/order/OrderApp.java", "java", 2, 5, ""),
+            ("m:main", "method", "main", "svc/order/OrderApp.java", "java", 4, 4, "void (String[] a)"),
+            ("i:api", "interface", "PayApi", "svc/order/PayApi.java", "java", 2, 6, ""),
+            ("m:api_charge", "method", "charge", "svc/order/PayApi.java", "java", 4, 5, "String (Long id)"),
+            ("c:ctrl", "class", "OrderController", "svc/order/OrderController.java", "java", 2, 20, ""),
+            ("f:asm", "field", "sm", "svc/order/OrderController.java", "java", 5, 5, "SharedMapper sm"),
+            ("f:alm", "field", "$lm", "svc/order/OrderController.java", "java", 6, 6, "LocalMapper $lm"),
+            ("f:kt", "field", "$kt", "svc/order/OrderController.java", "java", 7, 7, "KafkaTemplate $kt"),
+            ("m:create", "method", "create", "svc/order/OrderController.java", "java", 8, 15, "String ()"),
+            ("m:remove", "method", "remove", "svc/order/OrderController.java", "java", 16, 17, "String ()"),
+            ("m:list", "method", "list", "svc/order/OrderController.java", "java", 18, 19, "String ()"),
+            ("c:misc", "class", "MiscController", "svc/misc/MiscController.java", "java", 2, 6, ""),
+            ("m:ping", "method", "ping", "svc/misc/MiscController.java", "java", 4, 5, "String ()"),
+            ("c:sdo", "class", "SharedDO", "svc/order/SharedDO.java", "java", 2, 3, ""),
+            ("i:sm", "interface", "SharedMapper", "svc/order/SharedMapper.java", "java", 2, 4, ""),
+            ("m:sm_ins", "method", "insertRow", "svc/order/SharedMapper.java", "java", 3, 3, "void ()"),
+            ("c:ldo", "class", "LocalDO", "svc/order/LocalDO.java", "java", 2, 3, ""),
+            ("i:lm", "interface", "LocalMapper", "svc/order/LocalMapper.java", "java", 2, 4, ""),
+            ("m:lm_ins", "method", "insertLocal", "svc/order/LocalMapper.java", "java", 3, 3, "void ()"),
+            ("fn:co", "function", "createOrder", "web/src/api/order.js", "javascript", 1, 3, ""),
+            ("fn:do", "function", "deleteOrder", "web/src/api/order.js", "javascript", 4, 6, ""),
+            ("fn:ps", "function", "getPayStatus", "web/src/api/order.js", "javascript", 7, 9, ""),
+            ("fn:lp", "function", "legacyPing", "web/src/api/order.js", "javascript", 10, 12, ""),
+            ("fn:helper", "function", "helper", "web/src/api/orderUtil.js", "javascript", 2, 4, ""),
+            ("fn:pm", "function", "pingMisc", "web/src/api/misc.js", "javascript", 1, 3, ""),
+        ], [
+            ("c:app", "m:main", "contains", 4), ("i:api", "m:api_charge", "contains", 5),
+            ("c:ctrl", "f:kt", "contains", 7), ("c:ctrl", "m:create", "contains", 8),
+            ("c:ctrl", "m:remove", "contains", 16), ("c:ctrl", "m:list", "contains", 18),
+            ("c:misc", "m:ping", "contains", 4),
+            ("i:sm", "m:sm_ins", "contains", 3), ("i:lm", "m:lm_ins", "contains", 3),
+            ("m:create", "m:api_charge", "calls", 10), ("m:create", "m:sm_ins", "calls", 11), ("m:create", "m:lm_ins", "calls", 12),
+        ])
+        (ra / "knowledge/entries").mkdir(parents=True, exist_ok=True)
+        (ra / ENTRIES_NAME).write_text(json.dumps({"kw_version": KW_VERSION, "groups": [
+            mk_g("OrderController", "java-spring", "svc/order", "knowledge/entries/backend/svc.order/OrderController.md", [
+                mk_e("http_route|svc/order/OrderController.java|create|POST /order/create", "http_route",
+                     "svc/order/OrderController.java", 8, 15, "OrderController::create", "m:create", "POST /order/create", "String ()"),
+                mk_e("http_route|svc/order/OrderController.java|remove|POST /order/delete", "http_route",
+                     "svc/order/OrderController.java", 16, 17, "OrderController::remove", "m:remove", "POST /order/delete", "String ()"),
+                mk_e("http_route|svc/order/OrderController.java|list|GET /order/list", "http_route",
+                     "svc/order/OrderController.java", 18, 19, "OrderController::list", "m:list", "GET /order/list", "String ()"),
+            ]),
+            mk_g("MiscController", "java-spring", "svc/misc", "knowledge/entries/backend/svc.misc/MiscController.md", [
+                mk_e("http_route|svc/misc/MiscController.java|ping|GET /misc/ping", "http_route",
+                     "svc/misc/MiscController.java", 4, 5, "MiscController::ping", "m:ping", "GET /misc/ping", "String ()"),
+            ]),
+            mk_g("OrderApp", "java-spring", "svc/order", "knowledge/entries/backend/svc.order/OrderApp.md", [
+                mk_e("app_main|svc/order/OrderApp.java|main|", "app_main", "svc/order/OrderApp.java", 4, 4, "OrderApp::main", "m:main", ""),
+            ]),
+            mk_g("web-order", "ts-vue", "web", "knowledge/entries/frontend/web/index.md", [
+                mk_e("page_file|web/src/views/order/index.vue||", "page_file", "web/src/views/order/index.vue", 1, 4, "", "", "", "", "page_file"),
+            ], tier="frontend"),
+        ], "page_moves": {}}), encoding="utf-8")
+        (ra / CARDS_NAME).write_text(json.dumps({"features": [
+            {"id": "order-create", "title": "创建订单", "domain": "order", "entries": ["OrderController.java::create", "OrderController.java::remove"]},
+            {"id": "order-list", "title": "查询列表", "entries": ["OrderController.java::list"]},
+            {"id": "misc-ping", "title": "杂项探活", "entries": ["MiscController.java::ping"]},
+            {"id": "fe-order", "title": "订单页", "tier": "frontend", "entries": ["web/src/views/order/index.vue"]},
+        ], "skip": {"OrderApp.java::main": "启动类"}}), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ra), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(ra), check=True)
+
+        # check_registry bad_domain 校验
+        bad_reg = {"features": [{"id": "x", "title": "X", "domain": "ghost", "entries": ["MiscController.java::ping"]}]}
+        bad_ch = {"features": [{"id": "x", "title": "X", "domain": "Bad_Dom", "entries": ["MiscController.java::ping"]}]}
+        _, probs_ws = check_registry(bad_reg, entry_groups(ra), ["frontend", "backend"], loaded_ws)
+        _, probs_no = check_registry(bad_reg, entry_groups(ra), ["frontend", "backend"], None)
+        _, probs_ch = check_registry(bad_ch, entry_groups(ra), ["frontend", "backend"], None)
+        feats_ch = check_registry(bad_ch, entry_groups(ra), ["frontend", "backend"], None)[0]
+        ok(bool(probs_ws["bad_domain"]) and not probs_no["bad_domain"] and not probs_ch["bad_domain"]
+           and feats_ch[0]["domain"] == "Bad_Dom",
+           "workspace: 登记表里的 domain 在有工作区时必须是工作区里的业务域 id；没有工作区时随便写（写成显示名也行），台账与索引按声明的记")
+
+        # Repo A 跑 ledger --write（经 wiki.json 里的 workspace 自动找到工作区）
+        rc_a, out_a = run_kw(["ledger", "--repo", str(ra), "--write"])
+        doc_a = json.loads((ra / ledger.LEDGER_NAME).read_text(encoding="utf-8"))
+        nodes_a = {n["id"]: n for n in doc_a["nodes"]}
+        edges_a = doc_a["edges"]
+        bel = {(e["from"], e["to"]): e["provenance"] for e in edges_a if e["rel"] == "belongs_to"}
+        ok(rc_a == 0 and bel.get(("feature:order-create", "domain:order")) == "declared"
+           and bel.get(("feature:order-list", "domain:order")) == "inferred"
+           and doc_a["stats"]["no_domain"] == ["misc-ping"],
+           "workspace: 台账 belongs_to 区分 declared 与 inferred，归不了的进 stats.no_domain（%s / %s）" % (bel, doc_a["stats"]["no_domain"]))
+        # 不带工作区算出的 digest 与带工作区的一致（belongs_to 不让卡片过期）
+        no_ws_doc = ledger.build(ra, sorted(ra_src), load_config(ra), load_registry(["java-spring", "ts-vue"]), open_graph(ra), ws=None)
+        ok(no_ws_doc["features"]["order-create"]["digest"] == doc_a["features"]["order-create"]["digest"]
+           and no_ws_doc["features"]["order-list"]["digest"] == doc_a["features"]["order-list"]["digest"],
+           "workspace: 配上工作区产生 belongs_to 边时，功能依赖摘要不变（不让已盖戳的卡片误报过期）")
+        # fetches：按具名导入收窄，只命中 createOrder (/order/create) 和 getPayStatus (/pay/status)，不误中未导入的 deleteOrder (/order/delete)
+        fe_routes = sorted(e["to"] for e in edges_a if e["from"] == "feature:fe-order" and e["rel"] == "fetches")
+        ok(fe_routes == ["entry:/legacy/ping", "entry:/misc/ping", "entry:/order/create", "entry:/pay/status"]
+           and nodes_a["entry:/order/create"].get("features") == ["order-create"]
+           and nodes_a["entry:/misc/ping"].get("features") == ["misc-ping"]
+           and nodes_a["entry:/pay/status"].get("elsewhere") == ["repo-b"]
+           and nodes_a["entry:/legacy/ping"].get("elsewhere") == ["repo-b"],
+           "workspace: fetches 沿 ES import 与具名导入收窄命中本地路由与跨仓库路由，不误中同文件未导入的函数；"
+           "先具名导入、后被整文件导入拓宽的文件接着走它自己的 import；对端仓库 wiki.json 的 extra_entries 手登记的 HTTP 入口种类也认（%s）" % fe_routes)
+        # 跨仓库 elsewhere：PayApi.charge 在 Repo B 找到提供方
+        ok(nodes_a["contract_method:PayApi.charge"].get("elsewhere") == ["repo-b"]
+           and doc_a.get("cross_repo", {}).get("resolved") == ["contract_method:PayApi.charge"],
+           "workspace: 本仓库无提供方的契约方法按路由串对到工作区里别的仓库（elsewhere=['repo-b']）")
+        # 确定性：再跑一遍无变化
+        rc_a2, out_a2 = run_kw(["ledger", "--repo", str(ra), "--write"])
+        ok(rc_a2 == 0 and "无变化" in out_a2, "workspace: ledger --write 连跑两遍字节无变化")
+
+        # resolve 认业务域（显示名、别名、id）
+        rc_res, out_res = run_kw(["resolve", "--repo", str(ra), "订单中心"])
+        ok(rc_res == 1 and "业务域 订单中心（`order`）" in out_res and "order-create" in out_res and "order-list" in out_res
+           and "misc-ping" not in out_res,
+           "workspace: resolve 认业务域显示名，列出声明与规则认出的全部功能（退出码 1 等人点名）")
+        rc_res2, out_res2 = run_kw(["resolve", "--repo", str(ra), "交易"])
+        ok(rc_res2 == 1 and "order-create" in out_res2, "workspace: resolve 也认业务域别名")
+        ws_one = box / "ws-one.json"
+        ws_one.write_text(json.dumps({"domains": [{"id": "order", "display": "订单中心", "packages": ["svc/nope/**"]}]},
+                                     ensure_ascii=False), encoding="utf-8")
+        rc_one, out_one = run_kw(["resolve", "--repo", str(ra), "--workspace", str(ws_one), "订单中心"])
+        ok(rc_one == 0 and "业务域 订单中心" in out_one and "order-create" in out_one and "order-list" not in out_one,
+           "workspace: 业务域词只对上一个功能、它的入口也都归了功能时 resolve 退出码 0——与按功能 id 点名同一条契约（rc=%s）" % rc_one)
+
+        # cards + brief + 索引「业务域 → 卡片」+ 标签词表提醒不拦
+        card_rel = "knowledge/cards/backend/svc.order/order-create.md"
+        (ra / card_rel).parent.mkdir(parents=True, exist_ok=True)
+        card_body = "---\nkind: feature_card\ncard: order-create\ntitle: 创建订单\ntags: [下单, 临时标签]\n---\n\n# 创建订单\n\n" + "\n\n".join(
+            "## %d. %s\n\n见 [OrderController.java:L8-L9](../../../../svc/order/OrderController.java#L8-L9)。" % (i + 1, name)
+            for i, name in enumerate(SECTIONS)) + "\n"
+        (ra / card_rel).write_text(card_body, encoding="utf-8")
+        rc_c1, out_c1 = run_kw(["cards", "--repo", str(ra), "--write"])
+        ev_a = json.loads((ra / "knowledge/cards/evidence.json").read_text(encoding="utf-8"))
+        idx_text = (ra / "knowledge/cards/index.md").read_text(encoding="utf-8")
+        ok("order-create" in ev_a and "## 业务域 → 卡片" in idx_text and "订单中心" in idx_text and "order-create" in idx_text,
+           "workspace: cards --write 盖戳不拦别名/词表外标签，卡片索引写出「业务域 → 卡片」")
+        rc_c2, out_c2 = run_kw(["cards", "--repo", str(ra)])
+        ok("「下单」是工作区词表「订单」的别名" in out_c2 and "「临时标签」不在工作区的词表里" in out_c2 and "没归业务域 3 个" in out_c2,
+           "workspace: cards 状态表带标签词表提醒（不拦）并点名未声明 domain 的功能")
+        rc_br, out_br = run_kw(["cards", "--repo", str(ra), "--brief", "order-list"])
+        ok(rc_br == 0 and "工作区的词表" in out_br and "订单中心" in out_br and "规则认的" in out_br,
+           "workspace: brief 带工作区词表与规则认出的业务域提示")
+        # --workspace 的临时覆盖：同一次调用里索引的「业务域 → 卡片」按它算，自己不报自己落后
+        ws_ov = box / "ws-override.json"
+        ws_ov.write_text(json.dumps(dict(valid_ws, domains=[dict(d, display="订单域-覆盖") if d["id"] == "order" else d
+                                                   for d in valid_ws["domains"]]), ensure_ascii=False), encoding="utf-8")
+        run_kw(["cards", "--repo", str(ra), "--workspace", str(ws_ov), "--write"])
+        idx_ov = (ra / "knowledge/cards/index.md").read_text(encoding="utf-8")
+        rc_ov, out_ov = run_kw(["cards", "--repo", str(ra), "--workspace", str(ws_ov), "--json"])
+        out_doc_ov = run_kw(["doctor", "--repo", str(ra), "--workspace", str(ws_ov)])[1]
+        ok("- 订单域-覆盖：[`order-create`]" in idx_ov and json.loads(out_ov).get("index_stale") is False
+           and "[ ok ] 卡片索引" in out_doc_ov,
+           "workspace: cards --write --workspace 的临时覆盖进得了卡片索引的业务域名；同一份覆盖下空跑与体检都不报「索引落后」")
+        run_kw(["cards", "--repo", str(ra), "--write"])      # 还原成 wiki.json 指的那份工作区算出来的索引
+
+        # doctor 带工作区检查
+        rc_doc, out_doc = run_kw(["doctor", "--repo", str(ra)])
+        ok("[ ok ] 工作区" in out_doc and "demo-ws" in out_doc, "workspace: doctor 报出工作区状态")
+        rc_doc_bad, out_doc_bad = run_kw(["doctor", "--repo", str(ra), "--workspace", str(box / "no-such.json")])
+        ok(rc_doc_bad == 1 and "[FAIL] 工作区" in out_doc_bad, "workspace: 损坏或缺失的工作区让 doctor 报 FAIL")
+
+        # 仓库子目录里跑、不给 --repo：照别的子命令上溯到仓库根出本仓库台账，不静默改走合并视图
+        (ra / ledger.LEDGER_NAME).unlink()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(ra / "svc" / "order"))
+            rc_sub, out_sub = run_kw(["ledger", "--workspace", str(ws_file), "--write"])
+        finally:
+            os.chdir(old_cwd)
+        ok(rc_sub == 0 and (ra / ledger.LEDGER_NAME).is_file() and "工作区合并台账" not in out_sub
+           and not (box / ledger.WS_LEDGER).exists(),
+           "workspace: 仓库子目录里 ledger --workspace（不给 --repo）出的是本仓库台账，不静默改走跨仓库合并视图（rc=%s）" % rc_sub)
+
+        # 跨仓库合并视图：删掉两个仓的 .codegraph 后照跑（纯读已提交 JSON，不依赖索引）
+        shutil.rmtree(str(ra / ".codegraph"), ignore_errors=True)
+        shutil.rmtree(str(rb / ".codegraph"), ignore_errors=True)
+        rc_m, out_m = run_kw(["ledger", "--merge", "--workspace", str(ws_file), "--write"])
+        m_json = box / ledger.WS_LEDGER
+        m_md = box / ledger.WS_LEDGER_MD
+        ok(rc_m == 0 and m_json.is_file() and m_md.is_file(), "workspace: ledger --merge 不靠索引在工作区旁写出合并台账")
+        mdoc = json.loads(m_json.read_text(encoding="utf-8"))
+        ok(len(mdoc["cross_contracts"]) == 1 and mdoc["cross_contracts"][0]["from_repo"] == "repo-a"
+           and mdoc["cross_contracts"][0]["to_repo"] == "repo-b" and mdoc["cross_contracts"][0]["to_features"] == ["pay-charge"],
+           "workspace: 合并视图对齐跨仓库契约调用（repo-a:order-create → repo-b:pay-charge）")
+        ok(sorted(x["route"] for x in mdoc["cross_fetches"]) == ["/legacy/ping", "/pay/status"]
+           and {x["to_repo"] for x in mdoc["cross_fetches"]} == {"repo-b"}
+           and {(x["from_repo"], x["from_feature"]) for x in mdoc["cross_fetches"]} == {("repo-a", "fe-order")},
+           "workspace: 合并视图对齐跨仓库前端调后端（repo-a:fe-order → /pay/status、/legacy/ping（对端 extra_entries 手登记的入口种类）→ repo-b）")
+        ok(mdoc["topics"]["topic:order_paid"]["publishers"] == ["repo-a:order-create"]
+           and mdoc["topics"]["topic:order_paid"]["subscribers"] == ["repo-b:pay-charge"],
+           "workspace: 合并视图把跨仓库同一主题的发布方与订阅方合到一起")
+        ok(mdoc["tables"]["table:shared_log"]["writers"] == ["repo-a:order-create", "repo-b:pay-charge"]
+           and mdoc["tables"]["table:local_only"]["writers"] == ["repo-a:order-create"]
+           and mdoc["tables"]["db_b.local_only"]["writers"] == ["repo-b:pay-charge"],
+           "workspace: 合并视图按 identity 覆盖把不同库的同名表拆开、没覆盖的同名表归到一起（%s）" % list(mdoc["tables"]))
+        ok(mdoc["domains"]["order"]["features"] == ["repo-a:fe-order", "repo-a:order-create", "repo-a:order-list"]
+           and mdoc["domains"]["pay"]["features"] == ["repo-b:pay-charge"],
+           "workspace: 合并视图按业务域汇总跨仓库功能")
+        # 合并视图只认显式的 --merge：非仓库目录里不带 --merge 也不静默改走合并，报一句话指路（退出码 3）
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(box))
+            rc_nm, out_nm = run_kw(["ledger", "--workspace", str(ws_file)])
+        finally:
+            os.chdir(old_cwd)
+        ok(rc_nm == 3 and "--merge" in out_nm,
+           "workspace: 非仓库目录里 ledger --workspace 不带 --merge 退出码 3 并指路加 --merge，不自动改走合并视图（%s）" % out_nm.strip()[:60])
+        rc_fe, out_fe = run_kw(["ledger", "--merge", "--workspace", str(ws_file), "--feature", "order-create"])
+        ok(rc_fe == 3 and "不看单个功能" in out_fe,
+           "workspace: --merge 与 --feature 同用报错退出 3——合并视图不看单个功能，不悄悄忽略 --feature（%s）" % out_fe.strip()[:60])
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+        LINE_CACHE.clear()
+
+
+def _t_rules(ok):
+    """架构治理规则（6 种内置规则 + 基线冻结 + CI 无索引模式 + doctor 汇总 + Feign 跨进程边界不串表）。"""
+    import subprocess
+    try:
+        from . import ledger, rules
+        RULES_BASELINE = rules.RULES_BASELINE
+    except ImportError:
+        ok(False, "rules: 缺 scripts/kw/rules.py 或 scripts/kw/ledger.py")
+        return
+
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-rules-"))
+    try:
+        ra, rb = box / "repo-a", box / "repo-b"
+        ws_file = box / "kw-workspace.json"
+        ws_doc = {
+            "name": "rules-ws",
+            "domains": [
+                {"id": "order", "display": "订单", "packages": ["svc/order/**"]},
+                {"id": "pay", "display": "支付", "packages": ["svc/pay/**"]},
+            ],
+            "repos": [{"id": "repo-a", "path": "./repo-a"}, {"id": "repo-b", "path": "./repo-b"}],
+            "identity": {"repo-b:table:split_tbl": "db_b.split_tbl"},
+            "rules": {"role_edges_denied": {"pairs": [["adapter_in", "persistence"]]}},
+        }
+        ws_file.write_text(json.dumps(ws_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def run_kw(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = main(argv)
+            return rc, buf.getvalue()
+
+        def init_git(repo):
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=str(repo), check=True)
+
+        # Repo B：只有已提交的 ledger.json（提供 RemoteApi.ok、订阅 cross_topic、写 shared_tbl 和 split_tbl）
+        rb.mkdir(parents=True, exist_ok=True)
+        (rb / "knowledge").mkdir(parents=True, exist_ok=True)
+        (rb / ledger.LEDGER_NAME).write_text(json.dumps({
+            "kw_version": KW_VERSION, "ontology_version": 1, "call_depth": 3,
+            "nodes": [
+                {"id": "contract_method:RemoteApi.ok", "type": "contract_method", "name": "RemoteApi.ok",
+                 "trigger": "GET /rpc-api/remote/ok", "provider": {"handler": "RemoteApiImpl::ok"}},
+                {"id": "topic:cross_topic", "type": "topic", "name": "cross_topic"},
+                {"id": "table:shared_tbl", "type": "table", "name": "shared_tbl"},
+                {"id": "table:split_tbl", "type": "table", "name": "split_tbl"},
+            ],
+            "edges": [
+                {"from": "feature:b-feat", "rel": "provides", "to": "contract_method:RemoteApi.ok", "provenance": "extracted", "evidence": []},
+                {"from": "feature:b-feat", "rel": "subscribes", "to": "topic:cross_topic", "provenance": "extracted", "evidence": []},
+                {"from": "feature:b-feat", "rel": "writes", "to": "table:shared_tbl", "provenance": "inferred", "evidence": []},
+                {"from": "feature:b-feat", "rel": "writes", "to": "table:split_tbl", "provenance": "inferred", "evidence": []},
+            ],
+            "features": {"b-feat": {"title": "远端功能", "digest": "a", "systems": ["PayApp"], "domain": "支付", "edges": 4}},
+            "unresolved": [], "stats": {"unused": [], "unconsumed": [], "unlinked": [], "no_provider": [], "no_domain": []},
+        }), encoding="utf-8")
+
+        # Repo A：真实文件 + 最小索引（Controller 直接调 Mapper 触发 role_edges_denied；同时验证 Feign 调用不穿进服务端实现写表）
+        init_git(ra)
+        ra_src = {
+            "svc/order/OrderController.java": "package svc.order;\n@RestController\npublic class OrderController {\n  private OrderMapper orderMapper;\n  @GetMapping(\"/order/a\")\n  public String bad() {\n    orderMapper.selectById(1L);\n    return \"ok\";\n  }\n}\n",
+            "svc/order/OrderMapper.java": "package svc.order;\npublic interface OrderMapper extends BaseMapper<OrderDO> {\n  void selectById(Long id);\n}\n",
+            "svc/order/OrderDO.java": "package svc.order;\n@TableName(\"orders\")\npublic class OrderDO {}\n",
+        }
+        for rel, body in ra_src.items():
+            (ra / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ra / rel).write_text(body, encoding="utf-8")
+        (ra / "knowledge").mkdir(parents=True, exist_ok=True)
+        (ra / CONFIG_NAME).write_text(json.dumps({
+            "stacks": ["java-spring"],
+            "modules": [{"path": "svc/order", "stacks": ["java-spring"]}],
+            "tiers": [{"id": "backend", "display": "后端", "match": ["**"]}],
+            "workspace": "../kw-workspace.json",
+        }), encoding="utf-8")
+        (ra / ".codegraph").mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(ra / ".codegraph" / "codegraph.db"))
+        db.executescript("""
+            create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                                start_line integer, end_line integer, signature text, docstring text, decorators text);
+            create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+            create table files (path text, language text, generated integer);
+            create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+            create table project_metadata (key text, value text);
+        """)
+        sure = '{"confidence":0.9,"resolvedBy":"instance-method"}'
+        for row in [
+            ("c:ctrl", "class", "OrderController", "svc/order/OrderController.java", "java", 2, 10, ""),
+            ("m:bad", "method", "bad", "svc/order/OrderController.java", "java", 5, 9, "String ()"),
+            ("i:map", "interface", "OrderMapper", "svc/order/OrderMapper.java", "java", 2, 4, ""),
+            ("m:sel", "method", "selectById", "svc/order/OrderMapper.java", "java", 3, 3, "void (Long id)"),
+            ("c:do", "class", "OrderDO", "svc/order/OrderDO.java", "java", 2, 3, ""),
+        ]:
+            db.execute("insert into nodes values (?, ?, ?, '', ?, ?, ?, ?, ?, '', '[]')", row)
+        db.execute("insert into edges values ('c:ctrl', 'm:bad', 'contains', ?, 5, 0, 'static')", (sure,))
+        db.execute("insert into edges values ('i:map', 'm:sel', 'contains', ?, 3, 0, 'static')", (sure,))
+        db.execute("insert into edges values ('m:bad', 'm:sel', 'calls', ?, 7, 0, 'static')", (sure,))
+        for rel in sorted(ra_src):
+            db.execute("insert into files values (?, 'java', 0)", (rel,))
+        db.execute("insert into project_metadata values ('index_state', 'complete')")
+        db.commit()
+        db.close()
+
+        # 缺 ledger.json 时退 3
+        rc_miss, out_miss = run_kw(["rules", "--repo", str(ra)])
+        ok(rc_miss == 3 and "ledger" in out_miss, "rules: 缺少 ledger.json 时一句话提示先跑 ledger --write，退出码 3")
+
+        # 写一份覆盖全部 6 条规则（含正反用例）的 ledger.json
+        base_ledger = {
+            "kw_version": KW_VERSION, "ontology_version": 1, "call_depth": 3,
+            "nodes": [
+                {"id": "contract:DeadApi", "type": "contract", "name": "DeadApi"},
+                {"id": "contract:ExtApi", "type": "contract", "name": "ExtApi", "url": "https://ext.example.com"},
+                {"id": "contract:RemoteApi", "type": "contract", "name": "RemoteApi"},
+                {"id": "contract_method:DeadApi.unusedOne", "type": "contract_method", "name": "DeadApi.unusedOne", "contract": "contract:DeadApi", "evidence": ["svc/order/DeadApi.java", 5, 5]},
+                {"id": "contract_method:DeadApi.unconsumedOnly", "type": "contract_method", "name": "DeadApi.unconsumedOnly", "contract": "contract:DeadApi"},
+                {"id": "contract_method:DeadApi.ghostCall", "type": "contract_method", "name": "DeadApi.ghostCall", "contract": "contract:DeadApi", "trigger": "GET /rpc-api/ghost"},
+                {"id": "contract_method:ExtApi.ping", "type": "contract_method", "name": "ExtApi.ping", "contract": "contract:ExtApi", "trigger": "GET /ext/ping"},
+                {"id": "contract_method:RemoteApi.ok", "type": "contract_method", "name": "RemoteApi.ok", "contract": "contract:RemoteApi", "trigger": "GET /rpc-api/remote/ok"},
+                {"id": "topic:only_pub", "type": "topic", "name": "only_pub"},
+                {"id": "topic:cross_topic", "type": "topic", "name": "cross_topic"},
+                {"id": "topic:unresolved:dynTopic", "type": "topic", "name": "unresolved:dynTopic"},
+                {"id": "table:shared_tbl", "type": "table", "name": "shared_tbl"},
+                {"id": "table:split_tbl", "type": "table", "name": "split_tbl"},
+            ],
+            "edges": [
+                {"from": "feature:f-ok", "rel": "belongs_to", "to": "domain:order", "provenance": "declared", "evidence": []},
+                {"from": "feature:f-inferred", "rel": "belongs_to", "to": "domain:order", "provenance": "inferred", "evidence": []},
+                {"from": "feature:f-ok", "rel": "consumes", "to": "contract_method:DeadApi.ghostCall", "provenance": "inferred", "evidence": [["svc/order/OrderController.java", 7, 7]]},
+                {"from": "feature:f-ok", "rel": "consumes", "to": "contract_method:ExtApi.ping", "provenance": "inferred", "evidence": []},
+                {"from": "feature:f-ok", "rel": "consumes", "to": "contract_method:RemoteApi.ok", "provenance": "inferred", "evidence": []},
+                {"from": "feature:f-ok", "rel": "publishes", "to": "topic:only_pub", "provenance": "extracted", "evidence": []},
+                {"from": "feature:f-ok", "rel": "publishes", "to": "topic:cross_topic", "provenance": "extracted", "evidence": []},
+                {"from": "feature:f-ok", "rel": "publishes", "to": "topic:unresolved:dynTopic", "provenance": "extracted", "evidence": []},
+                {"from": "feature:f-ok", "rel": "writes", "to": "table:shared_tbl", "provenance": "inferred", "evidence": []},
+                {"from": "feature:f-ok", "rel": "writes", "to": "table:split_tbl", "provenance": "inferred", "evidence": []},
+            ],
+            "features": {
+                "f-ok": {"title": "有域功能", "digest": "a", "systems": ["OrderApp"], "domain": "订单", "edges": 8},
+                "f-inferred": {"title": "推域功能", "digest": "b", "systems": ["OrderApp"], "domain": "订单", "edges": 1},
+                "f-nodom": {"title": "无域功能", "digest": "c", "systems": ["OrderApp"], "domain": "", "edges": 0},
+            },
+            "unresolved": [],
+            "stats": {
+                "unused": ["contract_method:DeadApi.unusedOne"],
+                "unconsumed": ["contract_method:DeadApi.unconsumedOnly"],
+                "unlinked": [],
+                "no_provider": ["contract_method:DeadApi.ghostCall", "contract_method:ExtApi.ping", "contract_method:RemoteApi.ok"],
+                "no_domain": ["f-nodom"],
+            },
+        }
+        (ra / ledger.LEDGER_NAME).write_text(json.dumps(base_ledger), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ra), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(ra), check=True)
+
+        # 1. 空跑：6 条规则各自命中预期且无误报，退出码 1
+        rc1, out1 = run_kw(["rules", "--repo", str(ra), "--json"])
+        j1 = json.loads(out1)
+        by_r = {r: [f["target"] for f in j1["new"] if f["rule"] == r] for r in j1["ran"]}
+        ok(rc1 == 1 and len(j1["ran"]) == 6 and not j1["skipped"],
+           "rules: 有索引时 6 条规则全部执行，未冻基线有违规时退出码 1（rc=%s, ran=%s）" % (rc1, j1["ran"]))
+        ok(by_r["feature_has_domain"] == ["f-nodom"],
+           "rules: feature_has_domain 只报未归域功能，不误报声明或规则推得的（%s）" % by_r["feature_has_domain"])
+        ok(by_r["contract_unused"] == ["contract_method:DeadApi.unusedOne"],
+           "rules: contract_unused 只报 stats.unused，绝不误报 unconsumed（%s）" % by_r["contract_unused"])
+        ok(by_r["contract_unresolved"] == ["contract_method:DeadApi.ghostCall"],
+           "rules: contract_unresolved 报无提供方的调出契约，放行工作区他仓提供的与带直连 url 的外部客户端（%s）" % by_r["contract_unresolved"])
+        ok(by_r["topic_one_sided"] == ["topic:only_pub"],
+           "rules: topic_one_sided 报单侧主题，跨仓库凑齐 pub+sub 的不报，unresolved 动态名跳过（%s）" % by_r["topic_one_sided"])
+        ok(by_r["table_multi_writer"] == ["table:shared_tbl"],
+           "rules: table_multi_writer 报多系统写的共享表，按 identity 拆开的同名表不误报（%s）" % by_r["table_multi_writer"])
+        ok(by_r["role_edges_denied"] == ["svc/order/OrderController.java::bad->svc/order/OrderMapper.java::selectById"],
+           "rules: role_edges_denied 按本体概念 adapter_in → persistence 抓出 Controller 直调 Mapper（%s）" % by_r["role_edges_denied"])
+
+        # require_declared 参数与未知规则报错
+        ws_req = dict(ws_doc, rules={"feature_has_domain": {"require_declared": True}})
+        ws_req_f = box / "ws-req.json"
+        ws_req_f.write_text(json.dumps(ws_req), encoding="utf-8")
+        _, out_req = run_kw(["rules", "--repo", str(ra), "--workspace", str(ws_req_f), "--json"])
+        j_req = json.loads(out_req)
+        ok(sorted(f["target"] for f in j_req["new"] if f["rule"] == "feature_has_domain") == ["f-inferred", "f-nodom"],
+           "rules: feature_has_domain 的 require_declared=true 把仅推断未声明的也报出来")
+        ws_bad_f = box / "ws-bad.json"
+        ws_bad_f.write_text(json.dumps({"rules": {"no_such_rule": {}}}), encoding="utf-8")
+        rc_bad, out_bad = run_kw(["rules", "--repo", str(ra), "--workspace", str(ws_bad_f)])
+        ok(rc_bad == 3 and "不认识的规则" in out_bad, "rules: 工作区写了不认识的规则名直接报错（退出码 3）")
+        ws_prm = box / "ws-params.json"
+        for rule, prm, hint in (("feature_has_domain", {"enabled": 0}, "布尔"), ("feature_has_domain", {"enabled": "false"}, "布尔"),
+                                ("feature_has_domain", {"enabled": []}, "布尔"), ("feature_has_domain", {"enabled": None}, "布尔"),
+                                ("feature_has_domain", {"require_declared": "yes"}, "布尔"),
+                                ("feature_has_domain", {"require_declaredd": True}, "不认识"),
+                                ("table_multi_writer", {"scope": "module"}, "scope"),
+                                ("role_edges_denied", {"pairs": [["adapter_in"]]}, "pairs")):
+            ws_prm.write_text(json.dumps({"rules": {rule: prm}}), encoding="utf-8")
+            rc_prm, out_prm = run_kw(["rules", "--repo", str(ra), "--workspace", str(ws_prm)])
+            ok(rc_prm == 3 and hint in out_prm and prm and True,
+               "rules: 规则参数 %s.%s 写坏了报错退出 3（%s）——不悄悄当成开着或用默认值（%s）"
+               % (rule, next(iter(prm)), hint, out_prm.strip()[:70]))
+        ws_prm.write_text(json.dumps({"rules": {"feature_has_domain": {"enabled": False}}}), encoding="utf-8")
+        _, out_off = run_kw(["rules", "--repo", str(ra), "--workspace", str(ws_prm), "--json"])
+        j_off = json.loads(out_off)
+        ok("feature_has_domain" not in j_off["ran"] and not [f for f in j_off["new"] if f["rule"] == "feature_has_domain"],
+           "rules: enabled: false 的规则不跑，也不把基线里它冻住的项判成已消除")
+
+        # 2. 参数防呆：--write 不带 --freeze、--json 与 --write 同用
+        ok(run_kw(["rules", "--repo", str(ra), "--write"])[0] == 3
+           and run_kw(["rules", "--repo", str(ra), "--freeze", "--write", "--json"])[0] == 3,
+           "rules: --write 不带 --freeze 或与 --json 同用都报错退出 3")
+
+        # 3. doctor 冻结前报 warn（还没冻基线）
+        _, doc_pre = run_kw(["doctor", "--repo", str(ra)])
+        ok("[warn] 治理规则" in doc_pre and "还没冻基线" in doc_pre, "rules / doctor: 冻结前体检提醒还没冻基线")
+
+        # 4. --freeze 预览不落盘 → --freeze --write 落盘 → 再跑零改动 → 规则检查退出 0
+        rc_fp, _ = run_kw(["rules", "--repo", str(ra), "--freeze"])
+        ok(rc_fp == 0 and not (ra / RULES_BASELINE).exists(), "rules: --freeze 不带 --write 只预览不写基线文件")
+        rc_fw, out_fw = run_kw(["rules", "--repo", str(ra), "--freeze", "--write"])
+        rc_fw2, out_fw2 = run_kw(["rules", "--repo", str(ra), "--freeze", "--write"])
+        ok(rc_fw == 0 and (ra / RULES_BASELINE).is_file() and rc_fw2 == 0 and "无变化" in out_fw2,
+           "rules: --freeze --write 落盘 rules-baseline.json，连跑两遍字节无变化")
+        rc_ok, out_ok = run_kw(["rules", "--repo", str(ra)])
+        _, doc_ok = run_kw(["doctor", "--repo", str(ra)])
+        ok(rc_ok == 0 and "新增 0 条" in out_ok and "[ ok ] 治理规则" in doc_ok,
+           "rules / doctor: 冻结后空跑退出码 0，体检治理规则行变 ok")
+
+        # 5. CI 无索引模式：删 .codegraph 后照常跑前 5 条，跳过 role_edges_denied 且不误删它已冻住的基线
+        shutil.rmtree(str(ra / ".codegraph"), ignore_errors=True)
+        rc_ci, out_ci = run_kw(["rules", "--repo", str(ra), "--json"])
+        j_ci = json.loads(out_ci)
+        ok(rc_ci == 0 and "role_edges_denied" in j_ci["skipped"] and len(j_ci["ran"]) == 5 and j_ci["resolved"] == [],
+           "rules: 删 .codegraph（CI 模式）前 5 条照跑退出 0，跳过 role_edges_denied 且不把其基线判成已消除")
+        # CI 模式下再 freeze 也不丢 role_edges_denied 已冻住的键
+        run_kw(["rules", "--repo", str(ra), "--freeze", "--write"])
+        bl = json.loads((ra / RULES_BASELINE).read_text(encoding="utf-8"))
+        ok(any(x["rule"] == "role_edges_denied" for x in bl["frozen"]),
+           "rules: 无索引时重冻基线保留被跳过规则原有的冻结项")
+
+        # 6. 新增一条违规 → 退出码 1、doctor 变 warn；消除一条旧违规 → 进 resolved
+        tweaked = json.loads(json.dumps(base_ledger))
+        tweaked["features"]["f-new-bad"] = {"title": "新增无域", "digest": "d", "systems": ["OrderApp"], "domain": "", "edges": 0}
+        tweaked["stats"]["unused"] = []
+        (ra / ledger.LEDGER_NAME).write_text(json.dumps(tweaked), encoding="utf-8")
+        rc_new, out_new = run_kw(["rules", "--repo", str(ra), "--json"])
+        rc_new_txt, out_new_txt = run_kw(["rules", "--repo", str(ra)])
+        j_new = json.loads(out_new)
+        _, doc_new = run_kw(["doctor", "--repo", str(ra)])
+        ok(rc_new == 1 and rc_new_txt == 1 and "新增 1 条" in out_new_txt
+           and [f["target"] for f in j_new["new"]] == ["f-new-bad"]
+           and j_new["resolved"] == ["contract_unused|contract_method:DeadApi.unusedOne"]
+           and "[warn] 治理规则" in doc_new and "新增 1 条" in doc_new,
+           "rules / doctor: 新增违规（文本与 --json 都）退出码 1 并报新增明细，已消除项进 resolved，体检提醒新增 1 条")
+
+        # 7. 基线文件损坏 → 报错退出 3，doctor 报 FAIL
+        (ra / RULES_BASELINE).write_text("{坏了", encoding="utf-8")
+        rc_brk, _ = run_kw(["rules", "--repo", str(ra)])
+        _, doc_brk = run_kw(["doctor", "--repo", str(ra)])
+        ok(rc_brk == 3 and "[FAIL] 治理规则" in doc_brk, "rules / doctor: 损坏的基线文件让 rules 退出 3、doctor 报 FAIL")
+
+        # 8. 契约边界不串表：A 系统经 @FeignClient 调 B 系统的 Impl，reach 停在契约接口，不把 B 写的表算成 A 直接写
+        rc_rpc = box / "rpc-mono"
+        init_git(rc_rpc)
+        rpc_src = {
+            "svc/a/AppA.java": "package svc.a;\n@SpringBootApplication\npublic class AppA {\n  public static void main(String[] a) {}\n}\n",
+            "svc/a/ACtrl.java": "package svc.a;\n@RestController\npublic class ACtrl {\n  private BApi bApi;\n  @GetMapping(\"/a/go\")\n  public String go() {\n    return bApi.save();\n  }\n}\n",
+            "svc/b/AppB.java": "package svc.b;\n@SpringBootApplication\npublic class AppB {\n  public static void main(String[] a) {}\n}\n",
+            "svc/b/BApi.java": "package svc.b;\n@FeignClient(name = \"b-srv\")\npublic interface BApi {\n  @PostMapping(\"/rpc-api/b/save\")\n  String save();\n}\n",
+            "svc/b/BApiImpl.java": "package svc.b;\n@RestController\npublic class BApiImpl implements BApi {\n  private BMapper bm;\n  @Override\n  public String save() {\n    bm.insert(1);\n    return \"ok\";\n  }\n}\n",
+            "svc/b/BDO.java": "package svc.b;\n@TableName(\"b_tbl\")\npublic class BDO {}\n",
+            "svc/b/BMapper.java": "package svc.b;\npublic interface BMapper extends BaseMapper<BDO> {}\n",
+        }
+        for rel, body in rpc_src.items():
+            (rc_rpc / rel).parent.mkdir(parents=True, exist_ok=True)
+            (rc_rpc / rel).write_text(body, encoding="utf-8")
+        (rc_rpc / "knowledge/entries").mkdir(parents=True, exist_ok=True)
+        (rc_rpc / CONFIG_NAME).write_text(json.dumps({
+            "stacks": ["java-spring"],
+            "modules": [{"path": "svc/a", "stacks": ["java-spring"]}, {"path": "svc/b", "stacks": ["java-spring"]}],
+            "tiers": [{"id": "backend", "display": "后端", "match": ["**"]}], "call_depth": 3,
+        }), encoding="utf-8")
+        (rc_rpc / ".codegraph").mkdir(parents=True, exist_ok=True)
+        db2 = sqlite3.connect(str(rc_rpc / ".codegraph" / "codegraph.db"))
+        db2.executescript("""
+            create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                                start_line integer, end_line integer, signature text, docstring text, decorators text);
+            create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+            create table files (path text, language text, generated integer);
+            create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+            create table project_metadata (key text, value text);
+        """)
+        for row in [
+            ("c:aa", "class", "AppA", "svc/a/AppA.java", "java", 2, 5, ""),
+            ("m:am", "method", "main", "svc/a/AppA.java", "java", 4, 4, ""),
+            ("c:ac", "class", "ACtrl", "svc/a/ACtrl.java", "java", 2, 9, ""),
+            ("m:go", "method", "go", "svc/a/ACtrl.java", "java", 5, 8, "String ()"),
+            ("c:bb", "class", "AppB", "svc/b/AppB.java", "java", 2, 5, ""),
+            ("m:bm0", "method", "main", "svc/b/AppB.java", "java", 4, 4, ""),
+            ("i:ba", "interface", "BApi", "svc/b/BApi.java", "java", 2, 6, ""),
+            ("m:bs", "method", "save", "svc/b/BApi.java", "java", 4, 5, "String ()"),
+            ("c:bi", "class", "BApiImpl", "svc/b/BApiImpl.java", "java", 2, 10, ""),
+            ("f:bm", "field", "bm", "svc/b/BApiImpl.java", "java", 4, 4, "BMapper bm"),
+            ("m:bis", "method", "save", "svc/b/BApiImpl.java", "java", 5, 9, "String ()"),
+            ("c:bdo", "class", "BDO", "svc/b/BDO.java", "java", 2, 3, ""),
+            ("i:bmap", "interface", "BMapper", "svc/b/BMapper.java", "java", 2, 2, ""),
+        ]:
+            db2.execute("insert into nodes values (?, ?, ?, '', ?, ?, ?, ?, ?, '', '[]')", row)
+        for s_id, t_id, k_id, ln in [
+            ("c:aa", "m:am", "contains", 4), ("c:ac", "m:go", "contains", 5),
+            ("c:bb", "m:bm0", "contains", 4), ("i:ba", "m:bs", "contains", 5),
+            ("c:bi", "f:bm", "contains", 4), ("c:bi", "m:bis", "contains", 5), ("c:bi", "i:ba", "implements", 3),
+            ("m:go", "m:bs", "calls", 7), ("m:bs", "m:bis", "calls", 5),
+        ]:
+            db2.execute("insert into edges values (?, ?, ?, ?, ?, 0, 'static')", (s_id, t_id, k_id, sure, ln))
+        for rel in sorted(rpc_src):
+            db2.execute("insert into files values (?, 'java', 0)", (rel,))
+        db2.execute("insert into project_metadata values ('index_state', 'complete')")
+        db2.commit()
+        db2.close()
+        def mk_e(eid, kind, fp, ln, eln, h, hid, tr, src="codegraph"):
+            return {"id": eid, "kind": kind, "file": fp, "line": ln, "end_line": eln, "handler": h, "handler_id": hid,
+                    "trigger": tr, "signature": "String ()", "source": src, "title": "", "has_doc": False, "container": False}
+        def mk_g(gid, mod, page, es):
+            return {"id": gid, "stack": "java-spring", "module": mod, "tier": "backend", "group": gid, "group_name": gid,
+                    "title": gid, "file": es[0]["file"], "files": [es[0]["file"]], "page": page, "entries": es}
+        (rc_rpc / ENTRIES_NAME).write_text(json.dumps({"kw_version": KW_VERSION, "groups": [
+            mk_g("ACtrl", "svc/a", "knowledge/entries/backend/svc.a/ACtrl.md", [mk_e("http|a", "http_route", "svc/a/ACtrl.java", 5, 8, "ACtrl::go", "m:go", "GET /a/go")]),
+            mk_g("AppA", "svc/a", "knowledge/entries/backend/svc.a/AppA.md", [mk_e("app|a", "app_main", "svc/a/AppA.java", 4, 4, "AppA::main", "m:am", "")]),
+            mk_g("BApiImpl", "svc/b", "knowledge/entries/backend/svc.b/BApiImpl.md", [mk_e("http|b", "http_route", "svc/b/BApiImpl.java", 5, 9, "BApiImpl::save", "m:bis", "POST /rpc-api/b/save", "codegraph:feign")]),
+            mk_g("AppB", "svc/b", "knowledge/entries/backend/svc.b/AppB.md", [mk_e("app|b", "app_main", "svc/b/AppB.java", 4, 4, "AppB::main", "m:bm0", "")]),
+        ], "page_moves": {}}), encoding="utf-8")
+        (rc_rpc / CARDS_NAME).write_text(json.dumps({"features": [
+            {"id": "feat-a", "title": "A功能", "entries": ["ACtrl.java::go"]},
+            {"id": "feat-b", "title": "B功能", "entries": ["BApiImpl.java::save"]},
+        ], "skip": {"AppA.java::main": "启动类", "AppB.java::main": "启动类"}}), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(rc_rpc), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(rc_rpc), check=True)
+        run_kw(["ledger", "--repo", str(rc_rpc), "--write"])
+        rdoc = json.loads((rc_rpc / ledger.LEDGER_NAME).read_text(encoding="utf-8"))
+        writers_b = sorted(e["from"] for e in rdoc["edges"] if e["rel"] == "writes" and e["to"] == "table:b_tbl")
+        consumes_a = sorted(e["to"] for e in rdoc["edges"] if e["from"] == "feature:feat-a" and e["rel"] == "consumes")
+        ok(consumes_a == ["contract_method:BApi.save"] and writers_b == ["feature:feat-b"]
+           and rules._check_table_multi_writer(rdoc, None, "rpc-mono", [], {}) == [],
+           "ledger / rules: reach 停在 @FeignClient 契约接口，调出方记 consumes 但不穿进服务端实现误算成直接写表（writers=%s）" % writers_b)
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+        LINE_CACHE.clear()
+
+
+def _t_review_fix(ok):
+    """2026-12-12 max 审查回修里不依赖仓库的几条（手写的数据，不依赖夹具仓与索引）。"""
+    try:
+        from . import brief, entries, ledger, workspace
+        from .render import OPENWIKI_IGNORE
+    except ImportError:
+        ok(False, "review-fix: 缺 scripts/kw/ledger.py 或 scripts/kw/workspace.py")
+        return
+    from . import util as _u
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-fix-"))
+    try:
+        # brief.ledger_section：行数到上限后不再发空节头
+        (box / getattr(_u, "LEDGER_NAME", "knowledge/ledger.json")).parent.mkdir(parents=True, exist_ok=True)
+        (box / getattr(_u, "LEDGER_NAME", "knowledge/ledger.json")).write_text(json.dumps({
+            "features": {"f": {"title": "F", "digest": "x", "systems": [], "domain": "", "edges": 85}},
+            "nodes": ([{"id": "contract_method:C.m%d" % i, "type": "contract_method", "name": "C.m%d" % i} for i in range(65)]
+                      + [{"id": "table:t%d" % i, "type": "table", "name": "t%d" % i} for i in range(15)]
+                      + [{"id": "topic:p%d" % i, "type": "topic", "name": "p%d" % i} for i in range(5)]),
+            "edges": [{"from": "feature:f", "rel": rel, "to": "%s:%s" % (pre, name), "provenance": "inferred", "depth": 1,
+                       "evidence": [["a.java", 1, 1]]}
+                      for rel, pre, names in (("consumes", "contract_method", ["C.m%d" % i for i in range(65)]),
+                                              ("reads", "table", ["t%d" % i for i in range(15)]),
+                                              ("publishes", "topic", ["p%d" % i for i in range(5)])) for name in names],
+        }), encoding="utf-8")
+        text = "\n".join(brief.ledger_section(box, {"id": "f"}))
+        heads = [ln for ln in text.split("\n") if ln.startswith("### ")]
+        ok(heads == ["### 调出契约（65）"] and "只列了前 60 条，另有 25 条" in text,
+           "review-fix: brief 的依赖台账一节行数到上限后不再发空节头（以前「读表（15）」这类节头下面一行都没有；%s）" % heads)
+
+        # 星号 static import 的裸名：恰好一个被导入的类里有定义才算它的，几个类都定义了同名常量就不猜
+        star = box / "star"
+        star_files = ["demo/CacheA.java", "demo/CacheB.java", "demo/StarUser.java", "demo/StarTwo.java"]
+        for rel, body in zip(star_files, [
+                "package demo;\n\npublic interface CacheA {\n\n    String USER_CACHE = \"user:cache\";\n    String BOTH = \"a\";\n}\n",
+                "package demo;\n\npublic interface CacheB {\n\n    String BOTH = \"b\";\n}\n",
+                "package demo;\n\nimport static demo.CacheA.*;\n\npublic class StarUser {\n    @Cacheable(cacheNames = USER_CACHE)\n    public String x() {\n        return null;\n    }\n}\n",
+                "package demo;\n\nimport static demo.CacheA.*;\nimport static demo.CacheB.*;\n\npublic class StarTwo {\n    @Cacheable(cacheNames = BOTH)\n    public String x() {\n        return null;\n    }\n}\n"]):
+            (star / rel).parent.mkdir(parents=True, exist_ok=True)
+            (star / rel).write_text(body, encoding="utf-8")
+        consts = entries.constants(star, star_files)
+        ok(entries.constant_value("USER_CACHE", consts, star, "demo/StarUser.java", star_files) == "user:cache"
+           and entries.constant_value("BOTH", consts, star, "demo/StarTwo.java", star_files) is None,
+           "review-fix: `import static a.b.C.*;` 之后裸写的常量名解得出来（以前只把常量表装进来、裸名接不上，一律进 unresolved）；"
+           "两个星号导入的类都定义了同名常量就不猜")
+
+        # 带 $ 的变量名 / 类型名进得了调用点正则
+        rx = getattr(ledger, "_names_rx", None)
+        call = rx(["$http", "api"], call=True) if rx else None
+        ok(call is not None and call.search(' return $http.get("/x");') is not None and call.search("api.get(") is not None
+           and call.search("$api.get(") is None and call.search("xapi.get(") is None
+           and rx(["$http"]).search("private HttpClient $http;") is not None,
+           "review-fix: 调用点正则认得带 $ 的变量名（Java / JS 的合法标识符；以前 $ 被当成行尾锚点，走这种变量的事实整段漏掉）")
+
+        # 工作区：跨域重名的 id / 显示名 / 别名在读进来时就拦下；按名字查业务域撞上几个域时不猜
+        overlap = {"domains": [{"id": "user", "display": "用户", "aliases": ["账号"]},
+                               {"id": "auth", "display": "认证", "aliases": ["账号"]}]}
+        probs = workspace.shape_problems(overlap)
+        ok(any("共用名字" in m and "账号" in m for m in probs) and workspace.lookup(overlap, "账号") is None
+           and workspace.lookup(overlap, "用户") == "user",
+           "review-fix: 两个业务域共用一个别名时工作区读进来就报错，lookup 撞上几个域时不猜（%s）" % probs)
+        half = {"domains": [{"id": "order", "display": "订单", "packages": ["svc/order/**"]}]}
+        ok(workspace.match_domain(half, ["svc/order/A.java", "svc/other/B.java"], "其他")[0] is None
+           and workspace.match_domain(half, ["svc/order/A.java", "svc/order/B.java", "svc/other/C.java"], "其他") == ("order", "packages"),
+           "review-fix: match_domain 要的是严格过半——恰好一半入口落在域里不替人起草（以前 >= 把平票也算过半）")
+
+        # OpenWiki 的忽略清单：机器写的规则基线与 ledger.json 同类
+        ok("knowledge/rules-baseline.json" in OPENWIKI_IGNORE and "knowledge/ledger.json" in OPENWIKI_IGNORE,
+           "review-fix: .openwikiignore 也忽略 knowledge/rules-baseline.json（纯引擎产物，与 ledger.json 同类）")
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+        LINE_CACHE.clear()
 
 
 def _t_harness(ok):
@@ -8238,7 +9665,12 @@ def cmd_selftest(args):
     print("夹具仓（%s索引）" % ("带" if indexed else "不带"))
     _safe(ok, _t_repo, indexed)
     group("第一层的人工模板（手写的目录，不依赖夹具仓）", _t_manual_templates)
+    group("依赖台账（手搭的最小索引库，不依赖夹具仓与 codegraph）", _t_ledger)
     group("保鲜与登记表的零件（手写的数据与临时目录，不依赖夹具仓）", _t_refresh_parts)
+    group("本体（手写的数据，不依赖夹具仓与索引）", _t_ontology)
+    group("工作区、业务域、前端调后端与跨仓库合并（手搭双仓，不依赖夹具仓与 codegraph）", _t_workspace)
+    group("架构治理规则与基线冻结（不依赖夹具仓与 codegraph）", _t_rules)
+    group("2026-12-12 max 审查回修（手写的数据，不依赖夹具仓与索引）", _t_review_fix)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

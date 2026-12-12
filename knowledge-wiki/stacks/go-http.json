@@ -17,6 +17,7 @@
   "roles": [
     {
       "id": "transport",
+      "concept": "adapter_in",
       "display": "路由装配（transport）",
       "match": [
         {
@@ -28,6 +29,7 @@
     },
     {
       "id": "handler",
+      "concept": "adapter_in",
       "display": "handler",
       "match": [
         {
@@ -41,6 +43,7 @@
     },
     {
       "id": "service",
+      "concept": "service",
       "display": "service",
       "match": [
         {
@@ -54,6 +57,7 @@
     },
     {
       "id": "store",
+      "concept": "persistence",
       "display": "store / repository",
       "match": [
         {
@@ -67,6 +71,7 @@
     },
     {
       "id": "domain",
+      "concept": "data",
       "display": "领域模型（domain）",
       "match": [
         {
@@ -79,6 +84,7 @@
     },
     {
       "id": "client",
+      "concept": "client_out",
       "display": "下游客户端（client）",
       "match": [
         {
@@ -91,6 +97,7 @@
     },
     {
       "id": "config",
+      "concept": "config",
       "display": "配置",
       "match": [
         {
@@ -102,6 +109,7 @@
     },
     {
       "id": "cmd",
+      "concept": "bootstrap",
       "display": "程序入口（cmd）",
       "match": [
         {
@@ -116,6 +124,8 @@
     {
       "kind": "http_route",
       "source": "route",
+      "concept": "entry",
+      "channel": "http",
       "group_by": "file",
       "fallback": {
         "file_glob": "**/*.go",

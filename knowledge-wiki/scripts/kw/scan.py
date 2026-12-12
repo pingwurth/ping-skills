@@ -768,6 +768,48 @@ def annot_text(root, n, name):
     return head if args is None else head + "(" + text[args:close] + (")" if close < len(text) else "")
 
 
+def split_top_args(text, lang):
+    """一段参数串（括号里面的那一段）按顶层逗号切开 → [参数原文…]。在词法记号上切：字符串里的逗号、
+    括号与花括号里的逗号不算。记号之间补空格，`a.b` 的点两侧不补。"""
+    buf, out, depth = [], [], 0
+    for kind, tok in lex(text, lang):
+        if kind in ("w", "c"):
+            continue
+        if kind == "p":
+            if tok in "([{":
+                depth += 1
+            elif tok in ")]}":
+                depth = max(0, depth - 1)
+            elif tok == "," and depth == 0:
+                if buf:
+                    out.append(buf)
+                buf = []
+                continue
+        buf.append(tok)
+    if buf:
+        out.append(buf)
+    return [re.sub(r"\s*\.\s*", ".", " ".join(buf)) for buf in out]
+
+
+def annot_args(root, n, name):
+    """节点声明块里 @name 的参数 → {"属性名": 表达式原文}；位置参数按出现次序记成 "0"、"1"…。
+    没有这个注解、注解不带参数表，都给 {}。表达式原文不去引号、不解常量：要不要解由调用方按用途定
+    （契约的路由要解常量，缓存名、主题名是字面量就够了）。"""
+    lang = lang_of(n.path) or ""
+    text = " ".join(annot_block(file_lines(root, n.path), n, lang))
+    span = _annot_span(text, name, lang)
+    if not span or span[2] is None:
+        return {}
+    out = {}
+    for pos, item in enumerate(split_top_args(text[span[2]:span[3]], lang)):
+        key = str(pos)
+        m = re.match(r"^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$", item, re.S)
+        if m and m.group(1) not in ("true", "false", "null"):
+            key, item = m.group(1), m.group(2)
+        out[key] = item
+    return out
+
+
 def node_doc(root, n):
     """节点上的说明：索引的 docstring；索引没收（Rust 带属性的函数、行注释），或收的是分隔线、纯函数标记，就取声明块上方的注释；
     都没有（芋道这类仓库不写 Javadoc）就取方法上的接口说明注解。"""

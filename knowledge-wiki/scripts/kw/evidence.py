@@ -13,8 +13,10 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, READ_CAP, cr_to_lf, fence_state, file_lines, md_path,
-    open_fence, read_exact, read_text, to_lf)
+from .ontology import REL_NAMES, REL_ORDER
+from .workspace import vocab_note
+from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, LEDGER_NAME, READ_CAP, cr_to_lf, fence_state, file_lines,
+    md_path, open_fence, read_exact, read_text, to_lf)
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
@@ -374,7 +376,7 @@ def _bad_note(ref):
     return "%s 指向的行段已不存在" % ref_key(ref)
 
 
-def inspect(root, rel, fid, record, legacy=False, moves=None):
+def inspect(root, rel, fid, record, legacy=False, moves=None, ledger=None, ws=None):
     """一张卡的现状 → (状态, 证据表, 漂移, 说明)。
 
     legacy（cards --write --legacy）：evidence.json 丢了之后的恢复——九节的老卡证明不了自己盖过戳，用户显式要求按老骨架对待。
@@ -387,7 +389,11 @@ def inspect(root, rel, fid, record, legacy=False, moves=None):
     说明里提醒，不拦。``` 围栏没闭合的卡也算开头不对：围栏延伸到文件尾，后面的证据都当围栏里的、没人核对。
     读不了的卡（不是 UTF-8、没有权限）同理，说明里是读不了的原因。
     标签：写了 tags 行就得写对（盖过戳的老卡手补的这一行同样核）；新写的卡必须有——盖了戳才想起来就只剩提醒了；
-    盖过戳、没有 tags 的老卡与老骨架同类，新鲜、说明里提醒、不拦。"""
+    盖过戳、没有 tags 的老卡与老骨架同类，新鲜、说明里提醒、不拦。
+    ledger（`ledger_slice` 给的一个功能的依赖台账切片）：盖戳时记过切片摘要的卡，摘要变了就是过期——代码没动、
+    依赖的对象增减了（别的服务加了契约、表换了归属），第 10、11 节写的就不对了。没记过摘要的卡（加台账之前盖的）只提醒、不拦；
+    台账里有、卡里没提到的依赖同样只提醒——提到了不等于写对了，这只是个起点。
+    ws（工作区，有的话）：标签对它的词表——是别名就提醒规范名，不在词表里也提醒，都不拦；没有词表的老样子。"""
     path = Path(root) / rel
     if not path.is_file():
         return "missing", {}, [], ""
@@ -438,6 +444,8 @@ def inspect(root, rel, fid, record, legacy=False, moves=None):
         if dead:
             note = "；".join(x for x in (note, RELINK_NOTE % len(dead) if heal else
                                          "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
+        if ws:
+            note = "；".join(x for x in (note, "；".join(vocab_note(ws, tags))) if x)
         return "unstamped", current, [], note
     if bad:
         return "stale", {}, [], _bad_note(bad[0])
@@ -464,12 +472,25 @@ def inspect(root, rel, fid, record, legacy=False, moves=None):
                                          "没敢自动改行号——核对这句话还成立不成立，把行号对到该引的那一处，再重新盖戳" % ref_key(r))
             return "stale", {}, [], "%s 的内容变了" % ref_key(r)      # 一处都对不上：就是内容变了
         drift.append((r, hits[0]))
+    ledger_notes = []
+    if ledger is not None:                # 证据都对得上，才轮到台账：依赖的对象增减了，卡里第 10、11 节写的就不对了
+        if record.get("ledger") and ledger["digest"] and record["ledger"] != ledger["digest"]:
+            return "stale", {}, [], "%s：这个功能调出 / 读写的对象有增减——照 `kw.py ledger --feature %s` 核第 3、10、11 节，改完重新盖戳" % (
+                LEDGER_STALE, fid)
+        if not record.get("ledger"):
+            ledger_notes.append(LEDGER_NONE_NOTE)
+        quiet = unmentioned(ledger["deps"], text)
+        if quiet:
+            ledger_notes.append("台账里 %d 项依赖这张卡没提到：%s" % (len(quiet), more_deps(quiet)))
     lack = _scan_sections(text, len(SECTIONS))   # 走到这里前九节是齐的，只剩后加的节：只提醒，不拦
     missing = "、".join("第 %d 节 %s" % (i, name) for i, name, late in lack if not late)
     after = _misplaced(lack)             # 两节都在、只是排到了第 9 节前面的，说「缺」就不对了
+    if ws and tags:
+        ledger_notes += vocab_note(ws, tags)
     return "fresh", current, drift, "；".join(x for x in (
         OLD_NOTE % missing if missing else "", "%s——挪回模板的顺序，再重新盖戳" % "、".join(after) if after else "",
-        TAG_NOTE if tags is None else "", RELINK_NOTE % len(dead) if dead else "") if x)
+        TAG_NOTE if tags is None else "", RELINK_NOTE % len(dead) if dead else "",
+        *ledger_notes) if x)
 
 
 def _template_label(lm, ref):
@@ -549,3 +570,65 @@ def stray_cards(root, wanted, ids):
             continue                     # 在对的位置上，或者不是卡片：都不归这里管
         (orphans if cid and cid not in ids else others).append(rel)
     return orphans, others
+
+
+# ---------------------------------------------------------------- 依赖台账：卡片的另一种过期
+
+# 「过期」说明的开头：台账里这个功能的切片变了（cards 按这个开头认出来报数）
+LEDGER_STALE = "依赖台账变了"
+LEDGER_NONE_NOTE = "没记依赖台账摘要——不拦，下次改到这张卡重新盖戳时记上，之后台账变了会报过期"
+DEP_CAP = 4             # 「没提到」的提醒里点名几个，其余报个数
+UNRESOLVED = "unresolved:"     # 台账里解不出来的值的节点名前缀（ledger._value）
+
+
+def ledger_of(root):
+    """依赖台账 knowledge/ledger.json → 文档；没有、读不了、形状坏了都给 None（卡片这边：没记摘要的只提醒、不拦；
+    文件坏了 ledger 命令自己会说，这里不替它报）。"""
+    p = Path(root) / LEDGER_NAME
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(doc, dict) or not isinstance(doc.get("edges"), list) or not isinstance(doc.get("nodes"), list)
+            or not isinstance(doc.get("features"), dict)):
+        return None
+    return doc
+
+
+def ledger_slice(doc, fid):
+    """台账里一个功能的切片 → {"digest": 切片摘要, "edges": [边…], "deps": [(关系, 对象类型, 对象名, [别的叫法…])…], "nodes": {id: 节点}}；
+    没有台账、台账里没有这个功能给 None。deps 不含「属于系统」。别的叫法给「卡里提没提到」用：契约方法另认简名
+    （够长才认——get、send 这种谁都有）与路由，解不出来的值另认表达式本身；表、主题、缓存只有名字本身。"""
+    feat = doc.get("features", {}).get(fid) if doc is not None else None
+    if not isinstance(feat, dict):
+        return None
+    nodes = {n.get("id"): n for n in doc["nodes"] if isinstance(n, dict)}
+    edges = [e for e in doc["edges"] if isinstance(e, dict) and e.get("from") == "feature:" + fid]
+    deps = []
+    for e in edges:
+        if e.get("rel") in ("part_of", "belongs_to"):
+            continue
+        n = nodes.get(e.get("to")) or {}
+        name = str(n.get("name") or str(e.get("to")).split(":", 1)[-1])
+        simple = name.rsplit(".", 1)[-1].split("#")[0]
+        also = [simple] if n.get("type") == "contract_method" and len(simple) >= 5 else []
+        also += [x for x in (n.get("trigger"), name[len(UNRESOLVED):] if name.startswith(UNRESOLVED) else None) if x]
+        deps.append((e["rel"], n.get("type") or "", name, also))
+    return {"digest": feat.get("digest"), "edges": edges, "deps": deps, "nodes": nodes}
+
+
+def unmentioned(deps, text):
+    """台账里有、卡片里一次都没提到的依赖 → [(关系, 对象类型, 对象名)]，按关系的展示次序排（调出契约在前）。只做提醒：
+    「提到了」不等于写对了、写全了。"""
+    m = FRONT_RE.match(text)                # 开头的 front matter 不算：功能 id、标题里碰巧带着表名、缓存名（card: foo 与表 foo）
+    body = _blank_fenced(text[m.end():] if m else text)
+    return sorted((d[:3] for d in deps if d[2] not in body and not any(a in body for a in d[3])),
+                  key=lambda d: (REL_ORDER.index(d[0]) if d[0] in REL_ORDER else 99, d[2]))
+
+
+def more_deps(deps, cap=DEP_CAP):
+    """「没提到」的清单：只列前 cap 个、多出来的报总数——裸截断会让清单看起来已经列全。"""
+    return "、".join("%s %s" % (REL_NAMES.get(rel, rel), name) for rel, _, name in deps[:cap]) + (
+        " …共 %d 项" % len(deps) if len(deps) > cap else "")

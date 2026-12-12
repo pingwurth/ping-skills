@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .codegraph import open_graph
+from .ontology import CORE_NAME, bindings, check_binding, load as load_ontology
 from .roles import assign_roles, load_roles, stack_exts
 from .util import (CONFIG_NAME, DEFAULT_IGNORE, EXT_LANG, IndexUnavailable, KW_HOME, KW_VERSION, KwError,
     MANIFEST_NAMES, detect_host, glob_regex, lang_of, load_config, matches, module_of, read_text, repo_files,
@@ -119,6 +120,75 @@ def _check_fallback(st_id, ed):
         raise KwError("%s 的正则写错了（%s）：%s" % (where, e, fb["pattern"]))
 
 
+# stacks/<栈>.json 的 facts（依赖台账的识别配方）认的六个键
+FACT_KEYS = ("contract", "persistence", "table", "named", "called", "write_prefixes")
+
+
+def _strs(v):
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+
+
+def _norm_facts(d):
+    """facts 的形状不对给一句话（与 _norm_rules 同一口径）——悄悄滤掉的话，这类事实一条都抽不出来，改了一轮还以为生效了。
+    关系与概念的搭配对着本体核：`rel` 的起点必须是 feature、终点必须是这条规则的 concept（台账的边只能长成本体里声明的样子）。"""
+    f = d.get("facts")
+    if f is None:
+        return
+    where = "stacks/%s.json 的 facts" % d["id"]
+
+    def bad(why, v):
+        raise KwError("%s%s：%s" % (where, why, json.dumps(v, ensure_ascii=False)[:120]))
+
+    def is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    if not isinstance(f, dict):
+        bad(" 要是对象", f)
+    stray = sorted(set(f) - set(FACT_KEYS))
+    if stray:
+        bad(" 有不认识的键 ", "、".join(stray))
+    core = load_ontology()
+    rels = core["relations"]
+    c = f.get("contract")
+    if c is not None and (not isinstance(c, dict) or c.get("on") not in ("interface", "class") or not _strs(c.get("annotations"))
+                          or not all(isinstance(c.get(k, ""), str) for k in ("service", "url"))):
+        bad(' 的 contract 要是 {"on": "interface" 或 "class", "annotations": [注解名…][, "service": 属性名][, "url": 属性名]}', c)
+    p = f.get("persistence")
+    if p is not None and (not isinstance(p, dict) or not isinstance(p.get("extends"), str) or not p["extends"] or not is_int(p.get("generic"))):
+        bad(' 的 persistence 要是 {"extends": 正则, "generic": 第几个类型实参}', p)
+    if p is not None:
+        try:
+            re.compile(p["extends"])
+        except re.error as e:
+            bad(" 的 persistence 的 extends 正则写错了（%s）" % e, p["extends"])
+    t = f.get("table")
+    if t is not None and (not isinstance(t, dict) or not _strs(t.get("annotations")) or not isinstance(t.get("value", ""), str)
+                          or t.get("fallback", "snake_case") not in ("snake_case", "class_name", None)):
+        bad(' 的 table 要是 {"annotations": [注解名…][, "value": 属性名][, "fallback": "snake_case" 或 "class_name" 或 null]}', t)
+    for key in ("named", "called"):
+        lst = f.get(key)
+        if lst is None:
+            continue
+        if not isinstance(lst, list):
+            bad(" 的 %s 要是规则列表" % key, lst)
+        for i, r in enumerate(lst):
+            ok = (isinstance(r, dict) and r.get("concept") in core["concepts"] and r.get("rel") in rels
+                  and rels[r["rel"]] == ["feature", r["concept"]])
+            if ok and key == "named":
+                ok = (isinstance(r.get("annotations"), dict) and bool(r["annotations"])
+                      and all(isinstance(k, str) and k and (v is None or isinstance(v, str)) for k, v in r["annotations"].items()))
+            elif ok:
+                ok = (_strs(r.get("types")) and isinstance(r.get("methods", []), list)
+                      and all(isinstance(m, str) and m for m in r.get("methods", []))
+                      and (r.get("arg") is None or is_int(r["arg"])))
+            if not ok:
+                bad(" 的 %s 第 %d 条不对：concept / rel 要对得上本体（rel 从 feature 指到这个 concept），另外要写好 %s"
+                    % (key, i + 1, "annotations（{注解名: 属性名}）" if key == "named" else "types、methods、arg"), r)
+    w = f.get("write_prefixes")
+    if w is not None and not _strs(w):
+        bad(" 的 write_prefixes 要是字符串列表（数据访问方法的名字以它们开头的算写表）", w)
+
+
 def load_registry(only=None):
     out = []
     for p in sorted((KW_HOME / "stacks").glob("*.json")):
@@ -130,6 +200,7 @@ def load_registry(only=None):
             _norm_globs(d, d["id"])
             _norm_rules(d)
             _norm_lists(d, "stacks/%s.json" % d["id"], ("imports", "languages"))
+            _norm_facts(d)
             exts = d.get("entry_exts")
             if not isinstance(exts, list) or not exts or not all(isinstance(e, str) and e for e in exts):
                 # 少了这个键，认出这个栈的模块里所有文件都成了「没参与」，提示语却指向「还没登记的栈」
@@ -141,6 +212,8 @@ def load_registry(only=None):
                     _norm_globs(ed, "%s 的 %s" % (d["id"], ed.get("kind", "")))
                     _norm_lists(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")),
                                 ("imports_exclude", "node_kinds", "annotations", "decorators", "ext"))
+                    if ed.get("concept") is not None or ed.get("channel") is not None:   # 绑到本体的哪一类：拼错的话这类入口跨仓库归不了类
+                        check_binding(ed.get("concept"), ed.get("channel"), "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
                     if ed.get("fallback") is not None:
                         _check_fallback(d["id"], ed)
                     if ed.get("external_members") is not None:
@@ -610,3 +683,57 @@ def open_context(args):
     except IndexUnavailable:
         pass
     return root, files, cfg, registry, graph
+
+
+def report_ontology(doc, got, heading="绑定："):
+    """kw.py ontology 的正文：本体里有什么、各栈的入口种类与角色绑到了哪一类、哪些还没绑。→ 报告行"""
+    out = ["本体：%s（版本 %s），所有仓库共用这一份" % (CORE_NAME, doc["version"])]
+    out.append("  台账概念 %d 类：%s" % (len(doc["concepts"]),
+                                    "、".join("%s %s" % (k, v["display"]) for k, v in doc["concepts"].items())))
+    out.append("  代码角色 %d 类：%s" % (len(doc["roles"]),
+                                    "、".join("%s %s" % (k, v["display"]) for k, v in doc["roles"].items())))
+    out.append("  关系 %d 种：%s" % (len(doc["relations"]),
+                                    "、".join("%s（%s → %s）" % (k, v[0], v[1]) for k, v in doc["relations"].items())))
+    out.append("  来源 %d 种：%s" % (len(doc["provenance"]),
+                                    "、".join("%s %s" % (k, v) for k, v in doc["provenance"].items())))
+    out.append("  规则种类 %d 种：%s" % (len(doc["rules"]), "、".join(doc["rules"])))
+    out.append(heading)
+    for st in got["stacks"]:
+        out.append("  %s · %s" % (st["id"], st["display"]))
+        if st["entries"]:
+            out.append("    入口种类")
+            for e in st["entries"]:
+                out.append("      %s → %s" % (pad(e["kind"] or "—", 20), _bound(e["concept"], e["channel"])))
+        if st["roles"]:
+            out.append("    角色")
+            for r in st["roles"]:
+                out.append("      %s → %s" % (pad(r["id"], 20), r["concept"] or "没绑"))
+    if got["unbound"]:
+        out.append("没绑定的 %d 处（登记表里有、没写 concept；要让它进台账就补一行）：" % len(got["unbound"]))
+        out += ["  - %s" % u for u in got["unbound"]]
+    else:
+        out.append("没绑定的：无")
+    return out
+
+
+def _bound(concept, channel):
+    if concept is None:
+        return "没绑"
+    return "%s · 通道 %s" % (concept, channel) if channel else concept
+
+
+def cmd_ontology(args):
+    """kw.py ontology：本体里有什么、每个入口种类和角色绑到了哪一类、哪些还没绑。只看不写，退出码 0。
+    默认只列这个仓库认出的栈（读 knowledge/wiki.json 的 stacks）；还没有配置、或加 --all 时列全部技术栈。"""
+    doc = load_ontology()
+    cfg = {} if args.all else existing_config(Path(args.repo).resolve())
+    registry = load_registry(list(cfg.get("stacks") or []) or None)
+    got = bindings(registry, cfg)
+    if args.json:
+        got["ontology"] = doc
+        sys.stdout.write(stable_json(got))
+        return 0
+    heading = ("绑定（这个仓库认出的栈：%s；看全部技术栈加 --all）：" % "、".join(cfg["stacks"])) if cfg.get("stacks") \
+        else "绑定（全部技术栈）："
+    sys.stdout.write("\n".join(report_ontology(doc, got, heading)) + "\n")
+    return 0

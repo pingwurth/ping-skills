@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import re
 import unicodedata
@@ -203,6 +204,14 @@ def cards_gate(repo: Path, ledger: dict, require_done: bool = True) -> str | Non
     return None
 
 
+def _tags_text(cards: dict) -> str:
+    """status 里「提取 tag」的一段：没给 tag 写「无」；按业务域检索的（--domain 单独记在 kb.cards.domain）接在后面。"""
+    text = "、".join(cards["tags"]) or "无"
+    if cards.get("domain"):
+        text += f"；业务域：{cards['domain']}"
+    return text
+
+
 def cards_status_lines(repo: Path, ledger: dict) -> list[str]:
     """status 的「关联知识卡」行；没索引又没做过时不占行（旧台账、没有知识库的仓库）。"""
     cards = ledger["kb"].get("cards")
@@ -213,7 +222,7 @@ def cards_status_lines(repo: Path, ledger: dict) -> list[str]:
         todo = ("phase=done 后不可再关联，如需修订先 dd.py reopen --reason \"<原因>\"" if ledger["phase"] == "done"
                 else "dd.py cards --tags \"<tag,…>\"")
         return [f"关联知识卡：未检索（索引 {CARDS_INDEX}：{len(rows)} 张卡）→ {todo}"]
-    tags = "、".join(cards["tags"]) or "无"
+    tags = _tags_text(cards)
     if cards["status"] == "pending":
         lines = [f"关联知识卡：候选 {len(cards['candidates'])} 张待用户确认（提取 tag：{tags}）"]
         for c in cards["candidates"]:
@@ -256,8 +265,9 @@ def intake_guide(repo: Path, ledger: dict) -> str | None:
                 "dd.py cards --use <id,id> --because \"<原话摘要>\""
                 " 或 dd.py cards --none --because \"<原话摘要>\"")
     if cards:      # 记过「无关联」，但当时索引不可用、现在可用了
+        dom = f" --domain \"{cards['domain']}\"" if cards.get("domain") else ""     # 业务域单独记着，重查建议照样带上它
         return (f"目标库的知识卡索引现在可用了：把新 tag 并上原来的（{'、'.join(cards['tags']) or '无'}），"
-                "dd.py cards --tags \"<a,b,c>\" 重新检索关联知识卡")
+                f"dd.py cards --tags \"<a,b,c>\"{dom} 重新检索关联知识卡")
     return ("先从需求提取 3~8 个关键 tag（业务对象 / 动作 / 业务域的短词；复合词拆开，同义说法各给一个），"
             "dd.py cards --tags \"<a,b,c>\" 检索关联知识卡")
 
@@ -266,15 +276,157 @@ def _next(repo: Path, ledger: dict) -> str:
     return intake_guide(repo, ledger) or _phase_guide(ledger)
 
 
-def _lookup(repo: Path, ledger: dict, tags: str) -> tuple[int, str]:
+def _load_workspace(repo: Path, ws_arg: str | None = None) -> dict | None:
+    """读 knowledge-wiki 的工作区文件（vocab 词表与 domains 业务域）。显式 --workspace 读不了报 DDError；
+    从 knowledge/wiki.json 的 workspace 兜底读时尽力而为，缺失或损坏返回 None，不挡设计流程。"""
+    if ws_arg:
+        p = Path(ws_arg)
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as e:
+            raise DDError(f"工作区文件读不出：{ws_arg}（{e}）", next_="检查 --workspace 路径与 JSON 格式后重试")
+        if not isinstance(doc, dict):
+            raise DDError(f"工作区文件须是 JSON 对象：{ws_arg}", next_="检查 --workspace 内容后重试")
+        return doc
+    wiki_cfg = repo / "knowledge" / "wiki.json"
+    if not wiki_cfg.is_file():
+        return None
+    try:
+        cfg = json.loads(wiki_cfg.read_text(encoding="utf-8-sig"))
+        rel = cfg.get("workspace") if isinstance(cfg, dict) else None
+        if not isinstance(rel, str) or not rel:
+            return None
+        p = (repo / rel).resolve()
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def expand_vocab(qs: list[str], ws: dict | None) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """按工作区 vocab（规范名 → [别名…]）双向展开查询 tag → (展开后的 tag 列表, 新增的同义词列表, {原 tag → 它那一组的词})。
+
+    第三个返回值给「命中 / 未命中」用：原词自己没命中、它经词表展开出的同义词命中了，也算这个原词命中。"""
+    vocab = ws.get("vocab") if isinstance(ws, dict) else None
+    if not isinstance(vocab, dict) or not vocab:
+        return list(qs), [], {q: [q] for q in qs}
+    groups: list[list[str]] = []
+    for canon, aliases in vocab.items():
+        if not isinstance(canon, str) or not canon.strip():
+            continue
+        grp = [canon.strip()]
+        if isinstance(aliases, list):
+            grp += [a.strip() for a in aliases if isinstance(a, str) and a.strip()]
+        groups.append(grp)
+    out = list(qs)
+    seen = {norm_tag(q) for q in qs}
+    added: list[str] = []
+    own: dict[str, list[str]] = {}
+    for q in qs:
+        nq = norm_tag(q)
+        own[q] = [q]
+        for grp in groups:
+            if any(norm_tag(w) == nq for w in grp):
+                for w in grp:
+                    nw = norm_tag(w)
+                    if w != q:
+                        own[q].append(w)
+                    if len(nw) >= MIN_TAG_LEN and nw not in seen:
+                        seen.add(nw)
+                        out.append(w)
+                        added.append(w)
+    return out, added, own
+
+
+def load_domains(repo: Path) -> dict[str, set[str]]:
+    """每张卡片对应的业务域集合（id / 显示名）→ {card_id: {域名…}}。
+    综合 knowledge/cards/index.md 的「## 业务域 → 卡片」与 knowledge/cards.json 的 domain 声明。"""
+    out: dict[str, set[str]] = {}
+    idx = repo / CARDS_INDEX
+    if idx.is_file():
+        try:
+            in_dom = False
+            for line in idx.read_text(encoding="utf-8-sig").splitlines():
+                s = line.strip()
+                if s.startswith("## "):
+                    in_dom = "业务域" in s
+                    continue
+                if in_dom and s.startswith("- "):
+                    dom_label, sep, rest = s[2:].partition("：")
+                    if not sep:
+                        dom_label, sep, rest = s[2:].partition(":")
+                    dom_label = dom_label.strip()
+                    if sep and dom_label:
+                        for cid in re.findall(r"\[`([^`]+)`\]", rest):
+                            out.setdefault(cid.strip(), set()).add(dom_label)
+        except (OSError, UnicodeDecodeError):
+            pass
+    reg = repo / "knowledge" / "cards.json"
+    if reg.is_file():
+        try:
+            doc = json.loads(reg.read_text(encoding="utf-8-sig"))
+            for f in (doc.get("features") if isinstance(doc, dict) else []) or []:
+                if isinstance(f, dict) and isinstance(f.get("id"), str) and isinstance(f.get("domain"), str) and f["domain"]:
+                    out.setdefault(f["id"], set()).add(f["domain"])
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def _domain_keys(domain_query: str, ws: dict | None) -> tuple[set[str], str]:
+    """把用户给的业务域词（id / 显示名 / 别名）展开成归一化匹配集合 → (匹配集合, 展示名)。
+
+    对上几个业务域时报歧义（exit 2）：工作区里 id / 显示名 / 别名跨域重名时按文件顺序取第一个，另一个域的知识卡会被静默排除。"""
+    raw = domain_query.strip()
+    nq = norm_tag(raw)
+    keys = {nq} if nq else set()
+    label = raw
+    hits: list[tuple[dict, list[str]]] = []
+    domains = ws.get("domains") if isinstance(ws, dict) else None
+    for d in domains if isinstance(domains, list) else []:
+        names = [x.strip() for x in [d.get("id"), d.get("display"), *(d.get("aliases") or [])] if isinstance(x, str) and x.strip()]
+        if any(norm_tag(x) == nq for x in names):
+            hits.append((d, names))
+    if len(hits) > 1:
+        raise DDError(f"业务域「{raw}」对上 {len(hits)} 个业务域：{'、'.join(str(d.get('id')) for d, _ in hits)}"
+                      "（工作区里 id / 显示名 / 别名跨域重名）", next_="改用业务域 id 重跑 dd.py cards --domain \"<域 id>\"")
+    if hits:
+        keys.update(norm_tag(x) for x in hits[0][1] if norm_tag(x))
+        label = hits[0][0].get("display") or hits[0][0].get("id") or raw
+    return keys, label
+
+
+def match_domain_cards(rows: list[dict], dom_label: str, dom_keys: set[str], card_domains: dict[str, set[str]]) -> list[dict]:
+    """按业务域筛选候选卡（匹配集合与展示名由 _domain_keys 给）→ 候选卡列表，按 id 排。"""
+    cands = []
+    for row in rows:
+        doms = card_domains.get(row["id"]) or set()
+        hit = next((d for d in sorted(doms) if norm_tag(d) in dom_keys), None)
+        if hit is not None:
+            cands.append({"id": row["id"], "title": row["title"], "path": row["path"], "score": 2,
+                          "hits": [{"tag": f"业务域:{dom_label}", "index": hit, "how": "exact"}]})
+    cands.sort(key=lambda c: c["id"])
+    return cands
+
+
+def _lookup(repo: Path, ledger: dict, tags: str | None, domain: str | None = None,
+            ws_arg: str | None = None) -> tuple[int, str]:
     kb = ledger["kb"]
-    given = [t for t in _SPLIT.split(tags.strip()) if t]
-    if not given:
-        raise DDError("--tags 不能为空", next_="从需求里提取 3~8 个关键 tag 后重跑 dd.py cards --tags \"<a,b,c>\"")
-    qs = clean_tags(given)     # 先校验再探索引：有没有索引，--tags 的校验都是同一套
-    if not qs:
-        raise DDError("--tags 里没有够 2 个字的 tag（%s）" % "、".join(given),
-                      next_="换更具体的短词重跑 dd.py cards --tags \"<a,b,c>\"")
+    qs: list[str] = []
+    if tags is not None:
+        given = [t for t in _SPLIT.split(tags.strip()) if t]
+        if not given:
+            raise DDError("--tags 不能为空", next_="从需求里提取 3~8 个关键 tag 后重跑 dd.py cards --tags \"<a,b,c>\"")
+        qs = clean_tags(given)     # 先校验再探索引：有没有索引，--tags 的校验都是同一套
+        if not qs:
+            raise DDError("--tags 里没有够 2 个字的 tag（%s）" % "、".join(given),
+                          next_="换更具体的短词重跑 dd.py cards --tags \"<a,b,c>\"")
+    dom = domain.strip() if isinstance(domain, str) else ""
+    if domain is not None and not dom:
+        raise DDError("--domain 不能为空", next_="给出业务域 id / 显示名 / 别名后重跑 dd.py cards --domain \"<域>\"")
+    ws = _load_workspace(repo, ws_arg)
+    # 业务域的歧义在打印任何东西之前报：报了错的一次检索不该留半截输出
+    dom_keys, dom_label = _domain_keys(dom, ws) if dom else (set(), "")
     rows, notes = load_index(repo)
     print("== 知识卡关联 ==")
     if rows is None or not rows:
@@ -287,9 +439,21 @@ def _lookup(repo: Path, ledger: dict, tags: str) -> tuple[int, str]:
         reason = "no-index" if rows is None else "index-unusable"
         print(f"{where}——跳过知识卡关联")
         kb["cards"] = {"status": "none", "reason": reason, "tags": qs, "candidates": [], "confirmed": []}
+        if dom:
+            kb["cards"]["domain"] = dom
         add_history(ledger, "cards-lookup", reason)
         return EXIT_OK, _next(repo, ledger)
-    _, cands = match(rows, qs)
+    expanded, added_aliases, own = expand_vocab(qs, ws) if qs else ([], [], {})
+    _, tag_cands = match(rows, expanded) if expanded else ([], [])
+    dom_cands = match_domain_cards(rows, dom_label, dom_keys, load_domains(repo)) if dom else []
+    by_id: dict[str, dict] = {c["id"]: c for c in tag_cands}
+    for dc in dom_cands:
+        if dc["id"] in by_id:
+            by_id[dc["id"]]["score"] += dc["score"]
+            by_id[dc["id"]]["hits"].extend(dc["hits"])
+        else:
+            by_id[dc["id"]] = dc
+    cands = sorted(by_id.values(), key=lambda c: (-c["score"], -sum(h["how"] == "exact" for h in c["hits"]), c["id"]))
     shown, hidden = cands[:MAX_CANDIDATES], max(len(cands) - MAX_CANDIDATES, 0)
     prev = kb.get("cards") or {}
     # 零命中的重查不清待确认的候选：候选只能经用户确认（--use / --none）落定，换一组 tag 没命中不等于用户否决
@@ -300,21 +464,34 @@ def _lookup(repo: Path, ledger: dict, tags: str) -> tuple[int, str]:
                   "仍要关联的请把 tag 并上重查）")
         kb["cards"] = {"status": "pending" if cands else "none", "reason": None if cands else "zero-hit",
                        "tags": qs, "candidates": shown, "confirmed": []}
+        if dom:
+            kb["cards"]["domain"] = dom      # 业务域单独记：混进 tags 的话，之后的重查建议会把它当成 --tags 的词
         add_history(ledger, "cards-lookup", f"tags={'/'.join(qs)} candidates={len(cands)}"
-                    + (f" shown={len(shown)}" if hidden else ""))
-
+                    + (f" domain={dom}" if dom else "") + (f" shown={len(shown)}" if hidden else ""))
 
     vocab = sorted({t for r in rows for t in r["tags"]})
     print(f"索引：{CARDS_INDEX}（{len(rows)} 张卡、{len(vocab)} 个标签）")
     for n in notes:
         print(f"  提醒：{n}")
-    print(f"提取 tag（{len(qs)}）：{'、'.join(qs)}")
+    if qs:
+        print(f"提取 tag（{len(qs)}）：{'、'.join(qs)}")
+    if added_aliases:
+        print(f"工作区词表展开：+{'、'.join(added_aliases)}")
+    if dom:
+        print(f"业务域检索：{dom_label}（命中 {len(dom_cands)} 张）")
     triples = list(dict.fromkeys(_hit_text(h) for c in cands for h in c["hits"]))
-    hit = [q for q in qs if any(h["tag"] == q for c in cands for h in c["hits"])]
-    print(f"命中 tag（{len(hit)}/{len(qs)}）：{'、'.join(triples) or '（无）'}")
-    miss = [q for q in qs if q not in hit]
-    if miss:
-        print(f"未命中 tag（{len(miss)}）：{'、'.join(miss)}（多半是词表里没有这个词；有同义写法可并上重查）")
+
+    def group_hit(q: str) -> bool:      # 原词或它经词表展开出的同义词命中了就算命中
+        return any(h["tag"] == w for w in own.get(q, [q]) for c in cands for h in c["hits"])
+
+    hit = [q for q in qs if group_hit(q)]
+    if qs:
+        print(f"命中 tag（{len(hit)}/{len(qs)}）：{'、'.join(triples) or '（无）'}")
+        miss = [q for q in qs if q not in hit]
+        if miss:
+            print(f"未命中 tag（{len(miss)}）：{'、'.join(miss)}（多半是词表里没有这个词；有同义写法可并上重查）")
+    elif triples:
+        print(f"命中：{'、'.join(triples)}")
     if not cands:
         rest = vocab[VOCAB_CAP:]
         if kept:
@@ -382,18 +559,20 @@ def _settle(repo: Path, ledger: dict, ids: str | None, because: str) -> str:
 
 def cmd_cards(args, repo: Path) -> tuple[int, str]:
     ledger = load_ledger(repo, _arg_feature(args))
-    modes = [name for name, on in (("--tags", args.tags), ("--use", args.use), ("--none", args.none)) if on]
+    lookup_on = args.tags is not None or getattr(args, "domain", None) is not None
+    modes = [name for name, on in (("--tags/--domain", lookup_on), ("--use", args.use), ("--none", args.none)) if on]
     if len(modes) != 1:
-        raise DDError("--tags / --use / --none 须且只能给一个（本次：%s）" % ("、".join(modes) or "无"),
-                      next_="检索：dd.py cards --tags \"<a,b,c>\"；确认：dd.py cards --use <id,id> --because \"<原话摘要>\""
+        raise DDError("--tags / --domain 与 --use / --none 须且只能选一种模式（本次：%s）" % ("、".join(modes) or "无"),
+                      next_="检索：dd.py cards --tags \"<a,b,c>\"（或 --domain \"<域>\"）；确认：dd.py cards --use <id,id> --because \"<原话摘要>\""
                             " 或 dd.py cards --none --because \"<原话摘要>\"")
     if ledger["phase"] == "done":
         raise DDError("phase=done 已终态，关联知识卡不可再改", next_="如需修订请先 dd.py reopen --reason \"<原因>\"")
     because = (args.because or "").strip()
-    if modes[0] == "--tags":
+    if modes[0] == "--tags/--domain":
         if args.because:
             raise DDError("--because 只配合 --use / --none", next_="去掉 --because 后重试")
-        code, nxt = _lookup(repo, ledger, args.tags)
+        code, nxt = _lookup(repo, ledger, args.tags, domain=getattr(args, "domain", None),
+                            ws_arg=getattr(args, "workspace", None))
     else:
         if not because:
             raise DDError("--because 必填（记录用户确认原话摘要，供审计）")

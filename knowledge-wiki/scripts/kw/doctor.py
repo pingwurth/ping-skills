@@ -16,11 +16,13 @@ from .cards import cards_summary, index_stale, page_moves
 from .evidence import ADDED, LABEL, SCHEME, _external, _outside
 from .stale import openwiki_stale
 from .render import OWNED, agents_block, plan_render, unfenced_find
+from .rules import evaluate as evaluate_rules
 from .stacks import _width, pad
-from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, IndexUnavailable,
+from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, LEDGER_NAME, IndexUnavailable,
                    TEMPLATE_DIR, KwError, agents_pointer, detect_host, entry_groups, fence_state, gitignored, load_config, open_fence,
                    read_exact, read_text,
                    repo_files, repo_root, run, stable_json, to_lf, _strs,)
+from .workspace import find as find_workspace
 
 
 # 链接目标：成对的括号是路径的一部分（[a](订单(新).md) 在 GitHub 上点得开）——裸「(」不进第一段、括号只成对进，不然截在第一个「)」误报目标不存在
@@ -152,7 +154,7 @@ def _node_ok():
     return bool(m) and tuple(int(x) for x in m.groups()) >= (22, 22, 0)
 
 
-def doctor(root, preflight=False, at=None):
+def doctor(root, preflight=False, at=None, ws_hint=None):
     """→ [(状态, 检查项, 说明)]。状态：ok / warn / fail / skip。at 是用户指的目录，root 是上升到的 git 顶层。"""
     rows = []
 
@@ -182,11 +184,22 @@ def doctor(root, preflight=False, at=None):
 
     cfg = Path(root) / CONFIG_NAME
     need(cfg.exists(), CONFIG_NAME, "缺配置：kw.py stack --write")
+    loaded_cfg = None
     if cfg.exists():
         try:
-            load_config(root)
+            loaded_cfg = load_config(root)
         except KwError as e:                      # 手改坏的配置（JSON 坏了、键的形状不对）：别的命令都因此退出，体检不能只说 ok
             add("fail", CONFIG_NAME, "%s：改回去，或 kw.py stack --write --force 重建" % e)
+    ws_obj = None
+    if ws_hint or (loaded_cfg and loaded_cfg.get("workspace")):
+        try:
+            ws_obj = find_workspace(ws_hint, loaded_cfg, root)
+        except KwError as e:
+            add("fail", "工作区", str(e))
+        else:
+            if ws_obj is not None:
+                add("ok", "工作区", "%s（业务域 %d，词表 %d，仓库 %d）" % (
+                    ws_obj.get("name") or "未命名", len(ws_obj["domains"]), len(ws_obj["vocab"]), len(ws_obj["repos"])))
     entries = Path(root) / ENTRIES_NAME
     need(entries.exists(), ENTRIES_NAME, "缺入口索引：kw.py entries --write")
     try:
@@ -285,7 +298,7 @@ def doctor(root, preflight=False, at=None):
         add("warn", "引擎版本", "当前引擎是 kw %s；%s" %
             (KW_VERSION, "；".join(stale_gen)))
     try:
-        cards = cards_summary(root, groups)
+        cards = cards_summary(root, groups, ws_hint)
     except KwError as e:
         add("fail", "知识卡片", str(e))
     else:
@@ -318,9 +331,23 @@ def doctor(root, preflight=False, at=None):
             if untagged:                                    # 加 tags 之前盖的戳：新鲜，只缺开头一行标签——同样只提醒
                 state += "；缺标签 %d 张：不拦，改到哪张补哪张" % untagged
             add("warn" if todo or missing or old or untagged else "ok", "知识卡片", state)
-            behind = index_stale(root)                      # 索引落后于盘上的卡：提醒（体检只在 FAIL 时才非零），--write 一次重写
+            behind = index_stale(root, ws_obj)              # 索引落后于盘上的卡：提醒（体检只在 FAIL 时才非零），--write 一次重写；与 cards_summary 用同一份工作区
+
             add("warn" if behind else "ok", "卡片索引", "" if not behind else
                 "落后于盘上的卡（卡片手挪、手删、改了开头的标签没跑 --write，或索引被手改）：kw.py cards --write")
+    if (Path(root) / LEDGER_NAME).is_file():
+        try:
+            rres = evaluate_rules(root, ws=ws_obj, graph=graph, open_index=False)
+        except KwError as e:
+            add("fail", "治理规则", str(e))
+        else:
+            rs = rres["summary"]
+            if not rres["has_baseline"] and rs["total"]:
+                add("warn", "治理规则", "%d 条发现（还没冻基线：kw.py rules --freeze --write）" % rs["total"])
+            elif rs["new"]:
+                add("warn", "治理规则", "新增 %d 条违规（基线内 %d 条）：kw.py rules 看明细" % (rs["new"], rs["known"]))
+            else:
+                add("ok", "治理规则", "全部通过" if not rs["known"] else "0 条新增（基线内 %d 条）" % rs["known"])
     pages, info = openwiki_stale(root)
     if info["exists"]:
         status = info["last"].get("status") or ""      # 值是 null（半截写盘）与没这个键同样当「未知」，不打出字面的 None
@@ -434,7 +461,7 @@ def doctor(root, preflight=False, at=None):
 def cmd_doctor(args):
     at = Path(args.repo).resolve()
     root = repo_root(at)
-    rows, findings = doctor(root, preflight=args.preflight, at=at)
+    rows, findings = doctor(root, preflight=args.preflight, at=at, ws_hint=getattr(args, "workspace", None))
     if args.json:
         sys.stdout.write(stable_json({"rows": rows, "links": findings}))
         return 1 if any(r[0] == "fail" for r in rows) else 0

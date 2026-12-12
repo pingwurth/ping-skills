@@ -24,6 +24,8 @@
     {
       "kind": "migration",
       "source": "file",
+      "concept": "entry",
+      "channel": "process",
       "trigger": "{file}",
       "group_by": "dir"
     }

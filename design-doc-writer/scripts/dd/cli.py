@@ -64,9 +64,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="登记补充参考文档路径（PRD / 接口约定等；可多次，相对路径按目标库根解析，重扫保留手动项）")
     s.set_defaults(func=cmd_kb_scan)
 
-    s = sub.add_parser("cards", parents=[common], help="关联知识卡：按 tag 检索 knowledge/cards/index.md，经用户确认后落账")
+    s = sub.add_parser("cards", parents=[common], help="关联知识卡：按 tag 或业务域检索 knowledge/cards/index.md（自动按工作区词表展开别名），经用户确认后落账")
     s.add_argument("--tags", default=None, metavar="TAGS",
                    help="检索：从需求提取的关键 tag，逗号分隔（3~8 个短词；exit 1 = 有候选待确认）")
+    s.add_argument("--domain", default=None, metavar="DOMAIN",
+                   help="按业务域检索（id / 显示名 / 工作区别名，可单独使用或与 --tags 合并）")
+    s.add_argument("--workspace", default=None, metavar="PATH",
+                   help="工作区配置文件 kw-workspace.json（覆盖 knowledge/wiki.json 的 workspace，用于展开词表别名与业务域别名）")
     s.add_argument("--use", default=None, metavar="IDS",
                    help="确认：用户确认关联的卡片 id，逗号分隔（索引里现有的卡都能加，不限于候选）")
     s.add_argument("--none", action="store_true", help="确认：无关联（候选全不相关 / 被否决 / 用户明确不要）")

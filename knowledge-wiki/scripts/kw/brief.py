@@ -1,6 +1,6 @@
-"""给 agent 的起点材料（brief）：一个功能的入口表、上游调用点、要读的入口索引页。
+"""给 agent 的起点材料（brief）：一个功能的入口表、上游调用点、要读的入口索引页、依赖台账里它的切片。
 
-全是索引里已有的事实，零 token；跨语言的完整链路留给 agent 自己探索。"""
+全是索引与台账里已有的事实，零 token；跨语言的完整链路留给 agent 自己探索。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import re
 from pathlib import Path
 
 from .entries import usable
-from .evidence import TAGS_RULE, card_index, tags_problem
+from .evidence import TAGS_RULE, card_index, ledger_of, ledger_slice, tags_problem
+from .ontology import REL_NAMES, REL_ORDER
 from .pages import code, first_para
 from .scan import node_doc
 from .util import (FUNC_KINDS, KW_HOME, READ_CAP, TEST_GLOBS, call_depth, file_lines, lang_of, matches, read_text)
+from .workspace import VOCAB_CAP, display as display_name, match_domain
 
 
 UI_EXTS = ("vue", "nvue", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "svelte", "html")
@@ -21,6 +23,7 @@ CALLER_CAP = 3      # brief 里每一处上游调用点最多带几个调用方�
 TEST_CAP = 5        # 「测试里另有 N 处」最多列几个测试文件（原来全列，大仓库里一行列几百个）
 SCAN_CAP = READ_CAP     # 搜索只认前 4MB：显式传 cap，read_text 不打「行号不准」的告警（那是给要行号对齐的调用方看的）
 KNOWN_CAP = 40         # 「本仓库已有的标签」最多列这么多：标签会收敛，列不全时报总数
+LEDGER_ROWS = 60       # brief 里依赖台账的边最多列这么多：够写卡起步，多出来的指到 ledger.md
 PLACE = re.compile(r"\$\{[^}]*\}|\{[^}]*\}|:[A-Za-z_]\w*")       # 路由里的占位符：${id}、{id}、:id
 
 
@@ -166,7 +169,75 @@ def known_tags(root):
     return sorted({t for _, _, tags, _ in card_index(root) if not tags_problem(tags) for t in tags})
 
 
-def brief(root, files, cfg, graph, features, feat, problems):
+def ledger_section(root, feat):
+    """brief 的「依赖台账」一节：脚本从索引与源码 join 出来的这个功能的依赖——调出 / 提供哪些契约、读写哪些表、收发哪些主题、
+    用了哪些缓存、属于哪个系统，每条带来源、最浅第几层够到、一处证据；再加谁调了本功能提供的契约。→ 报告行"""
+    fid = feat["id"]
+    doc = ledger_of(root)
+    cut = ledger_slice(doc, fid)
+    if cut is None:
+        return ["## 依赖台账", "",
+                "还没有这个功能的依赖台账（仓库没建过台账，或登记表里刚加的功能）。有索引就先 `kw.py ledger --write` 建一份再写卡："
+                "调出哪些契约、读写哪些表、用了哪些缓存都在里面，第 3、10、11 节省一半探索。没有索引的仓库跳过这一节，照「接下来」自己找。", ""]
+    L = ["## 依赖台账", "",
+         "脚本从索引与源码 join 出来的依赖（`kw.py ledger --feature %s` 是同一份，正本 `knowledge/ledger.json`）。" % fid,
+         "来源：`extracted` 是源码里明写的（注解、字面量），`inferred` 是沿调用边推得的；深度是最浅第几层够到，"
+         "到了 `call_depth` 的那些再深的链路看不到。",
+         "**先照它写第 3、10、11 节，再读代码补它没有的**；哪条核过不成立，在那一节写明理由。调用边是启发式的，没列到的不等于没有。", ""]
+    edges = cut["edges"]
+    if not edges:
+        L += ["台账里这个功能没有依赖边：入口沿调用边没走到契约、表、主题、缓存。写「不涉及」之前照「接下来」的办法找过。", ""]
+        return L
+    nodes = cut["nodes"]
+
+    def tick(s, cap=None):
+        s = " ".join(str(s).split()).replace("|", "\\|").replace("`", "'")
+        return "`%s`" % (s if cap is None or len(s) <= cap else s[:cap - 1] + "…")
+
+    def order(e):
+        return (REL_ORDER.index(e["rel"]) if e["rel"] in REL_ORDER else 99, nodes.get(e["to"], {}).get("name") or e["to"], e["to"])
+
+    by_rel = {}
+    for e in sorted(edges, key=order):
+        by_rel.setdefault(e["rel"], []).append(e)
+    shown = 0
+    for rel in sorted(by_rel, key=lambda r: REL_ORDER.index(r) if r in REL_ORDER else 99):
+        if shown >= LEDGER_ROWS:            # 到了上限就不再发节头：光有「### 读表（15）」、下面一行都没有，读的人会当成没有依赖
+            break
+        es = by_rel[rel]
+        L += ["### %s（%d）" % (REL_NAMES.get(rel, rel), len(es)), ""]
+        for e in es:
+            if shown >= LEDGER_ROWS:
+                break
+            shown += 1
+            n = nodes.get(e["to"], {})
+            obj = tick(n.get("name") or e["to"])
+            if n.get("trigger"):
+                obj += "（%s）" % tick(n["trigger"], 80)
+            how = " ｜ ".join(x for x in (e.get("provenance"), "第 %s 层够到" % e["depth"] if "depth" in e else "") if x)
+            ev = e.get("evidence") or []
+            where = "%s:L%s-L%s" % (tick(ev[0][0])[1:-1], ev[0][1], ev[0][2]) if ev and len(ev[0]) >= 3 else "—"
+            L.append("- %s ｜ %s ｜ `%s`" % (obj, how or "—", where))
+        L.append("")
+    if len(edges) > shown:
+        L += ["（只列了前 %d 条，另有 %d 条：`kw.py ledger --feature %s` 看全部）" % (shown, len(edges) - shown, fid), ""]
+    provided = {e["to"] for e in edges if e["rel"] == "provides"}
+    who = {}
+    for e in doc["edges"]:
+        if e.get("rel") == "consumes" and e.get("to") in provided and e.get("from") != "feature:" + fid:
+            who.setdefault(e["to"], []).append(e["from"][len("feature:"):])
+    if who:
+        feats = doc.get("features", {})
+        L += ["", "### 谁调了本功能提供的契约", "", "按契约调进来的（沿调用边推得的；前端经 HTTP 调进来的看上面「上游调用点」）：", ""]
+        for mid in sorted(who):
+            names = sorted({feats.get(f, {}).get("title") or f for f in who[mid]})
+            L.append("- `%s`：%s%s" % (nodes.get(mid, {}).get("name") or mid, "、".join(names[:6]),
+                                       " 等 %d 个功能" % len(names) if len(names) > 6 else ""))
+    L.append("")
+    return L
+
+
+def brief(root, files, cfg, graph, features, feat, problems, ws=None):
     """一个功能的 brief（Markdown，打到标准输出）。graph 必须非 None——cmd_cards 调用前已拦。"""
     ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
     # 登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让 agent 照抄的围栏块和 H1 被它弄坏
@@ -175,6 +246,13 @@ def brief(root, files, cfg, graph, features, feat, problems):
     known_line = (("- 本仓库已有的标签（能沿用就沿用，别另造同义词）："
                    + "、".join(known[:KNOWN_CAP]) + (" …共 %d 个" % len(known) if len(known) > KNOWN_CAP else ""))
                   if known else "- 本仓库已有的标签：还没有别的卡带标签——你起的词是后来者沿用的参照")
+    if ws and ws["vocab"]:
+        known_line += "；工作区的词表（标签优先从这里挑，写规范名、不写别名）：" + "、".join(sorted(ws["vocab"])[:VOCAB_CAP]) + (
+            " …共 %d 个" % len(ws["vocab"]) if len(ws["vocab"]) > VOCAB_CAP else "")
+    did, how = (feat["domain"], "declared") if feat.get("domain") else (match_domain(ws, [e["file"] for _, e in feat["picked"]], feat["title"]) if ws else (None, ""))
+    domain_line = ("- 业务域：%s（登记表里声明的）" % display_name(ws, did) if did and how == "declared" else
+                   "- 业务域：%s（登记表没写 domain，这是按工作区的规则认的；认对了就把 `\"domain\": \"%s\"` 加进登记表这一项）" % (display_name(ws, did), did)
+                   if did else "- 业务域：规则认不出，不写（想归域就把 `domain` 写进登记表这一项）") if ws else ""
     L = ["# 功能卡 brief：%s —— %s" % (feat["id"], title), "",
          "- 卡片落盘：`%s`" % feat["card"],
          "- 证据链接的相对前缀：卡片在 knowledge/cards/ 下，从卡片到仓库根是 `%s`、到 knowledge/ 根是 `%s`"
@@ -189,7 +267,7 @@ def brief(root, files, cfg, graph, features, feat, problems):
          "tags: [〈主题词〉, 〈主题词〉]",
          "---",
          "```",
-         known_line,
+         known_line] + ([domain_line] if domain_line else []) + [
          "",
          "## 入口（%d 条）" % len(feat["picked"]), "",
          "| 入口 | 签名 | 现有说明 | 位置 |", "|---|---|---|---|"]
@@ -263,6 +341,7 @@ def brief(root, files, cfg, graph, features, feat, problems):
     L += ["## 入口索引页", "", "逐入口的调用链、边界点、测试、契约都在那里，写卡时指向它们，不重复抄；"
           "「边界点」按名字认缓存、消息、远程客户端，是第 10、11 节的线索：", ""]
     L += ["- `%s`" % p for p in sorted({g["page"] for g, _ in feat["picked"]})]
+    L += ledger_section(root, feat)
     shared = {}
     for f in features:
         if f["id"] != feat["id"]:
@@ -281,9 +360,11 @@ def brief(root, files, cfg, graph, features, feat, problems):
     if wrong:
         L += ["", "## 登记表里这个功能的错", ""] + ["- %s" % p for p in wrong]
     L += ["", "## 接下来", "",
-          "1. 往下探索：入口 → 内核 / 服务 → 存储或网络，直到摸到表、文件、外部接口；调了哪些系统的什么接口、用了哪些中间件，"
+          "1. 先核「依赖台账」：照它写第 3、10、11 节（调出 / 提供哪些契约、读写哪些表、收发哪些主题、用了哪些缓存），"
+          "每条点开证据行看一眼；核过不成立的写明理由。",
+          "2. 往下探索补台账没有的：入口 → 内核 / 服务 → 存储或网络，直到摸到表、文件、外部接口；调了哪些系统的什么接口、用了哪些中间件，"
           "两头都找（调出去的、被调进来的），记下来写第 10、11 节。",
-          "2. 往上探索：上游调用点 → 界面或调用方，直到摸到用户从哪进来。",
-          "3. 按卡片模板写卡，写到 `%s`。" % feat["card"],
-          "4. 写完跑 `kw.py cards --repo .`：各节的标题照模板、证据链接要能解析，状态应是「待盖戳」。", ""]
+          "3. 往上探索：上游调用点 → 界面或调用方，直到摸到用户从哪进来。",
+          "4. 按卡片模板写卡，写到 `%s`。" % feat["card"],
+          "5. 写完跑 `kw.py cards --repo .`：各节的标题照模板、证据链接要能解析，状态应是「待盖戳」。", ""]
     return "\n".join(L)
