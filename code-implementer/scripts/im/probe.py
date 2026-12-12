@@ -17,10 +17,42 @@ def _normalize_ws(s: str) -> str:
     return re.sub(r"\s+", " ", s.strip())
 
 
+def _compile_token_regex(kind: str, val: str) -> re.Pattern:
+    """按探针类别构造带边界的正则：避免 t_order 被 t_order_item 误满足，同时兼容完整 URL 内的路由。"""
+    esc = re.escape(val)
+    if kind == "route":
+        # 路由以 `/` 开头，允许嵌在完整 URL（https://host/api/exports）中，仅限制右侧标识符边界防误匹配 /api/exports_v2
+        return re.compile(rf"{esc}(?![A-Za-z0-9_-])", re.I)
+    return re.compile(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])", re.I)
+
+
+_CJK_COMPOUND_SUFFIX_RE = re.compile(r"^(?:单|号|名|列|编|类|信|清|据|表|数|量|率|值|码|态|日|期|时|间|ID|Id|id)")
+
+
+def _alias_hit_in_line(alias: str, line: str, canonical: str = "", glossary_canonicals: set[str] | None = None) -> bool:
+    """禁用术语边界匹配：ASCII 词用标识符边界；中文短词排除规范词自身及常见合法复合词后缀（如 退款单号/退款单编号）。"""
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", alias):
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(alias)}(?![A-Za-z0-9_])", line))
+    target = line
+    for term in sorted(({canonical} if canonical else set()) | (glossary_canonicals or set()), key=len, reverse=True):
+        if term and alias in term and term != alias:
+            target = target.replace(term, " ")
+    start = 0
+    while True:
+        pos = target.find(alias, start)
+        if pos < 0:
+            return False
+        after = target[pos + len(alias):]
+        if not _CJK_COMPOUND_SUFFIX_RE.match(after):
+            return True
+        start = pos + len(alias)
+
+
 def run_probe(
     repo: Path,
     file_entries: list[dict[str, Any]],
     obligations: dict[str, Any],
+    base_ref: str | None = None,
 ) -> dict[str, Any]:
     """扫描目标实现文件，返回按 item_id 索引的探针结果（PROBE_MISS / AVOID_HIT）。"""
     corpus_all: list[tuple[str, str]] = []
@@ -36,26 +68,33 @@ def run_probe(
         lines = raw.split("\n")
         added = None
         if fe.get("action") == "modify" and not odd_breaks(repo, rel):
-            added = git_added_lines(repo, rel)
+            added = git_added_lines(repo, rel, base_ref=base_ref)
         scoped = [(i, ln) for i, ln in enumerate(lines, 1) if added is None or i in added]
         corpus_added.append((rel, scoped))
 
-    joined_lower = "\n".join(txt.lower() for _, txt in corpus_all)
     misses: dict[str, list[dict[str, str]]] = {}
     hits: dict[str, list[dict[str, Any]]] = {}
     avoid_hits: dict[str, list[dict[str, Any]]] = {}
+
+    # 汇总所有术语规范词，防止短别名误伤其他合法规范词
+    glossary_canonicals = {
+        str(it.get("canonical") or "").strip()
+        for b in ("design", "spec")
+        for it in (obligations.get(b) or {}).get("items", [])
+        if it.get("kind") == "AVOID" and it.get("canonical")
+    }
 
     for bucket in ("design", "spec"):
         for item in (obligations.get(bucket) or {}).get("items", []):
             iid = item["id"]
             for tok in item.get("probe_tokens") or []:
                 val = tok["value"]
+                rx = _compile_token_regex(tok["kind"], val)
                 found_at = None
                 for rel, raw in corpus_all:
-                    if val in raw or val.lower() in raw.lower():
-                        # 找首行号
+                    if rx.search(raw):
                         for lineno, ln in enumerate(raw.split("\n"), 1):
-                            if val.lower() in ln.lower():
+                            if rx.search(ln):
                                 found_at = {"file": rel, "line": lineno, "kind": tok["kind"], "value": val}
                                 break
                         if found_at:
@@ -67,12 +106,13 @@ def run_probe(
 
             # 术语表禁用别名检查（只在新增代码行查，不翻历史旧账）
             if item.get("kind") == "AVOID":
+                canonical = str(item.get("canonical") or "")
                 for alias in item.get("avoid_terms") or []:
                     if len(alias) < 2:
                         continue
                     for rel, scoped in corpus_added:
                         for lineno, ln in scoped:
-                            if alias in ln:
+                            if _alias_hit_in_line(alias, ln, canonical=canonical, glossary_canonicals=glossary_canonicals):
                                 avoid_hits.setdefault(iid, []).append({
                                     "file": rel, "line": lineno, "alias": alias, "snippet": ln.strip()[:100],
                                 })
@@ -96,6 +136,7 @@ def verify_evidence_list(
     probe_misses_for_item: list[dict[str, str]],
     probe_override_reason: str | None,
     allowed_files: set[str] | None = None,
+    avoid_hits_for_item: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """校验单条复核裁决的盘面证据真实性，返回错误消息列表（空列表 = 通过）。"""
     errors: list[str] = []
@@ -108,6 +149,12 @@ def verify_evidence_list(
             errors.append(
                 f"{item_id}: 硬探针未在代码中检出 [{vals}]，却标为 MATCH——"
                 "必须补齐代码，或在确属等价写法时附 `probe_override_reason` 说明并给出真实源码 evidence"
+            )
+        if avoid_hits_for_item and not (probe_override_reason or "").strip():
+            vals = ", ".join(f"{h['alias']}@{h['file']}:L{h['line']}" for h in avoid_hits_for_item)
+            errors.append(
+                f"{item_id}: 硬探针在新增代码中检出禁用术语 [{vals}]，却无理由标为 MATCH——"
+                "必须改为规范术语（判 MISMATCH），或在确属误报时附 `probe_override_reason` 说明"
             )
 
     if not evidence_list:
@@ -135,6 +182,11 @@ def verify_evidence_list(
             rel = rel_inside(repo, raw_file, f"{item_id} evidence[{idx}].file")
         except Exception as e:
             errors.append(f"{item_id}: {e}")
+            continue
+        if allowed_files is not None and rel not in allowed_files:
+            errors.append(
+                f"{item_id}: evidence[{idx}] 文件 `{rel}` 不在目标实现文件白名单内（禁止引用设计/需规文档或无关文件充当源码证据）"
+            )
             continue
         fp = repo / rel
         if not fp.is_file():

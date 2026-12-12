@@ -19,6 +19,7 @@ from .common import (
     atomic_write_text,
     feature_path,
     git_dirty_files,
+    git_head_sha,
     ledger_lock,
     next_step,
     now_iso,
@@ -44,7 +45,9 @@ from .gates import (
     MAX_FULL_ROUNDS,
     PASS,
     SKIPPED,
+    WAIVABLE_GATES,
     WAIVED,
+    _BUILD_CONFIG_NAMES,
     failure_signature,
     format_gate_lines,
     guard_gate,
@@ -87,6 +90,45 @@ from .rules_brief import (
 )
 
 _MUTATING_CMDS = {"init", "obligations", "plan", "next", "probe", "review-next", "review-submit", "resolve", "check", "amend", "finish"}
+
+
+def _resolve_frozen_doc_path(repo: Path, entry: dict[str, Any]) -> Path:
+    """优先按仓内相对路径解析（支持克隆/换目录复用产物目录），仓外参考文档才回退 abs_path。"""
+    rel_s = str(entry.get("path") or "")
+    if rel_s and entry.get("in_repo", not Path(rel_s).is_absolute()):
+        cand = repo / rel_s
+        if cand.is_file() or not entry.get("abs_path"):
+            return cand
+    if entry.get("abs_path"):
+        return Path(entry["abs_path"])
+    return repo / rel_s
+
+
+def _check_doc_drift(repo: Path, st: dict[str, Any]) -> list[str]:
+    """核验详设与需规文档自 init 之后是否被修改或删除（防义务账本与行号静默过期）。"""
+    drifts: list[str] = []
+    d = st.get("design") or {}
+    if d.get("sha256"):
+        dp = _resolve_frozen_doc_path(repo, d)
+        cur = sha256_file(dp)
+        if cur != d["sha256"]:
+            drifts.append(f"详设 `{d.get('path')}` " + ("已不存在" if cur is None else "正文已变更"))
+    for sp in st.get("specs") or []:
+        if sp.get("sha256"):
+            p = _resolve_frozen_doc_path(repo, sp)
+            cur = sha256_file(p)
+            if cur != sp["sha256"]:
+                drifts.append(f"需规 `{sp.get('path')}` " + ("已不存在" if cur is None else "正文已变更"))
+    return drifts
+
+
+def _enter_delta_review(st: dict[str, Any], delta_ids: list[str]) -> None:
+    """统一进入 delta-review，同时把所有受影响项写入 reviews['delta'].dirty_ids（确保二次及以上精修不跳过）。"""
+    st["delta_dirty_ids"] = list(delta_ids)
+    delta_store = st.setdefault("reviews", {}).setdefault("delta", {"verdicts": {}, "dirty_ids": [], "snapshot": {}})
+    delta_store["dirty_ids"] = sorted(set(delta_store.get("dirty_ids") or []) | set(delta_ids))
+    delta_store["active_batch_ids"] = []
+    st["phase"] = "delta-review"
 
 
 def _derive_slug_from_design(design_path: Path) -> str:
@@ -239,9 +281,9 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
     if not raw_specs and dd_ctx["specs"]:
         raw_specs = list(dd_ctx["specs"])
 
-    spec_entries: list[tuple[Path, str, str, str]] = []
+    spec_entries: list[tuple[Path, str, bool, str, str]] = []
     for sp_raw in raw_specs:
-        sp_abs, sp_disp, _ = resolve_doc_path(repo, sp_raw, "需规文档")
+        sp_abs, sp_disp, sp_in_repo = resolve_doc_path(repo, sp_raw, "需规文档")
         sp_txt = read_raw(sp_abs)
         sp_st = doc_status(sp_txt)
         if sp_st == "Draft" and not args.accept_draft:
@@ -250,7 +292,7 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
                 f"需规文档 `{sp_disp}` 为 Draft：请先确认或带 `--accept-draft --because \"<原话>\"`",
                 {"lines": [f"拦截：需规文档 `{sp_disp}` 状态为 Draft"]},
             )
-        spec_entries.append((sp_abs, sp_disp, sp_st, sha256_file(sp_abs) or ""))
+        spec_entries.append((sp_abs, sp_disp, sp_in_repo, sp_st, sha256_file(sp_abs) or ""))
 
     if not spec_entries and not args.single_doc:
         return (
@@ -261,17 +303,21 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
     if args.single_doc and not (args.because or "").strip():
         raise ImError("--single-doc 必须带 --because（用户确认无独立需规文档的原话摘要）")
 
-    # 目标文件列表
+    # 目标文件列表（禁止登记构建配置文件，防止建出无法过 guard 的死台账）
     file_entries: list[dict[str, Any]] = []
     if args.files:
         for rf in args.files:
             rel = rel_inside(repo, rf, "目标文件")
+            if Path(rel).name in _BUILD_CONFIG_NAMES:
+                raise ImError(f"禁止将构建配置文件 `{rel}` 登记为实现目标文件（pom.xml/package.json 等一律禁改）")
             if not (repo / rel).is_file():
                 raise ImError(f"目标文件不存在：`{rel}`")
             file_entries.append({"path": rel, "action": "modify" if args.modify_mode else "create"})
     elif sk_handoff and sk_handoff["files"]:
         for fe in sk_handoff["files"]:
             rel = rel_inside(repo, fe["path"], "骨架目标文件")
+            if Path(rel).name in _BUILD_CONFIG_NAMES:
+                raise ImError(f"骨架台账包含禁止修改的构建配置文件：`{rel}`")
             file_entries.append({"path": rel, "action": fe.get("action") or "create", "role": fe.get("role")})
     else:
         raise ImError("缺少目标实现文件清单", "传 `--from-skeleton` 继承骨架清单，或显式传 `--files <文件...>`")
@@ -284,12 +330,25 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
     standards_sources = collect_standards_sources(repo, design_abs, sk_rules_file, dd_ctx["standards"])
     brief_path = render_rules_brief(out_dir, slug, standards_sources, infra)
 
-    # 确定性拆解详设 & 需规义务账本 + 提取骨架 TODO + 冻结公共契约签名
+    # 确定性拆解详设 & 需规义务账本 + 提取骨架 TODO + 冻结公共契约签名 + 冻结 git 基准
     design_ob = extract_design_obligations(design_abs, design_disp)
-    spec_ob = extract_spec_obligations([(p, d) for p, d, _, _ in spec_entries], design_fallback=design_ob)
-    todos = extract_todos(repo, file_entries)
+    spec_ob = extract_spec_obligations([(p, d) for p, d, _, _, _ in spec_entries], design_fallback=design_ob)
+    if not design_ob["items"]:
+        raise ImError(
+            f"详设文档 `{design_disp}` 未拆出任何义务项（缺少 `##` 二级章节或有效条款），无法支撑 Round 1 复核",
+            "补充 `##` 章节结构后重试 init",
+        )
+    if not spec_ob["items"]:
+        raise ImError(
+            f"需规文档未拆出任何义务项（缺少 `##` 二级章节或有效条款），禁止让 Round 2 空转通过",
+            "为需规文档补充 `##` 章节结构后重试 init",
+        )
+
+    baseline_head = git_head_sha(repo)
+    todos = extract_todos(repo, file_entries, base_ref=baseline_head)
     contract_snap = capture_contract_snapshot(repo, file_entries)
     baseline_dirty = sorted(git_dirty_files(repo) or set())
+    baseline_dirty_hashes = {rel: sha256_file(repo / rel) for rel in baseline_dirty}
 
     st: dict[str, Any] = {
         "version": STATE_VERSION,
@@ -306,8 +365,8 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
             "sha256": sha256_file(design_abs),
         },
         "specs": [
-            {"path": d, "abs_path": str(p), "status": s, "sha256": h}
-            for p, d, s, h in spec_entries
+            {"path": d, "abs_path": str(p), "in_repo": ir, "status": s, "sha256": h}
+            for p, d, ir, s, h in spec_entries
         ],
         "single_doc_because": args.because.strip() if args.single_doc else None,
         "files": file_entries,
@@ -324,7 +383,9 @@ def cmd_init(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
         "contract_snapshot": contract_snap,
         "contract_changes": [],
         "allow_suppress": False,
+        "baseline_head": baseline_head,
         "baseline_dirty_files": baseline_dirty,
+        "baseline_dirty_hashes": baseline_dirty_hashes,
         "obligations": {"design": design_ob, "spec": spec_ob},
         "plan": None,
         "plan_approved": None,
@@ -451,7 +512,7 @@ def cmd_next(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, 
 def cmd_probe(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, str, dict[str, Any]]:
     slug = resolve_feature(out_dir, getattr(args, "feature", None))
     st = load_ledger(out_dir, slug)
-    probe = run_probe(repo, all_target_file_entries(st), st.get("obligations") or {})
+    probe = run_probe(repo, all_target_file_entries(st), st.get("obligations") or {}, base_ref=st.get("baseline_head"))
     st["last_probe"] = probe
     save_ledger(out_dir, st)
     lines = [
@@ -468,17 +529,27 @@ def cmd_probe(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
 def cmd_review_next(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, str, dict[str, Any]]:
     slug = resolve_feature(out_dir, getattr(args, "feature", None))
     st = load_ledger(out_dir, slug)
-    st.setdefault("out_dir", str(out_dir))
     rname = str(args.round)
 
-    # 强制复核次序：不得跳过编写或跳过 Round 1 直接跑 Round 2
-    if rname == "1" and st["phase"] in ("init", "planned", "approved", "implementing"):
-        pending_b = [b for b in ((st.get("plan") or {}).get("batches") or []) if b.get("status") != "done"]
-        if pending_b or st["phase"] in ("init", "planned"):
-            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"禁止跳步：当前阶段 `{st['phase']}` 尚未完成全部批次编写与最小编译验证"]}
-        st["phase"] = "review-1"
+    drifts = _check_doc_drift(repo, st)
+    if drifts:
+        return (
+            EXIT_FLOW,
+            f"文档指纹漂移（{'；'.join(drifts)}）：义务账本与行号已过期，请核对文档变更后执行 `im.py init --reset ...` 重新对齐",
+            {"lines": ["拦截（doc-drift）：" + "；".join(drifts)]},
+        )
+
+    # 严格阶段门禁：绝不允许在 review-2 / polishing / delta-review / done 重跑 --round 1 覆盖快照或复活终态
+    if rname == "1":
+        if st["phase"] in ("approved", "implementing"):
+            pending_b = [b for b in ((st.get("plan") or {}).get("batches") or []) if b.get("status") != "done"]
+            if pending_b:
+                return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"禁止跳步：仍有 {len(pending_b)} 个编写批次未过最小编译验证"]}
+            st["phase"] = "review-1"
+        elif st["phase"] != "review-1":
+            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"复核次序门禁：Round 1 仅允许在 `review-1` 阶段执行（当前阶段：`{st['phase']}`）"]}
     elif rname == "2":
-        if st["phase"] not in ("review-2",):
+        if st["phase"] != "review-2":
             return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"复核次序门禁：必须先清零第一轮详设一致性复核（review-1），当前阶段 `{st['phase']}`"]}
     elif rname == "delta":
         if st["phase"] != "delta-review":
@@ -488,11 +559,17 @@ def cmd_review_next(args: argparse.Namespace, repo: Path, out_dir: Path) -> tupl
     if not rem:
         adv = try_advance_review_phase(repo, st, rname)
         save_ledger(out_dir, st)
+        if adv.get("same_round_dirty_ids"):
+            ids = ", ".join(adv["same_round_dirty_ids"])
+            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"检测到同轮次后续批次修改了已验文件，自动重标脏以下项：{ids}"]}
+        if adv.get("r1_backcheck_ids"):
+            ids = ", ".join(adv["r1_backcheck_ids"])
+            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"检测到 Round 2 期间修改了代码，回切 `review-1` 补验：{ids}"]}
         if adv["open_conflicts"]:
             return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"Round {rname} 无待审新项，但仍有 {adv['open_conflicts']} 条 DOC_CONFLICT 待人工仲裁"]}
         return EXIT_OK, next_hint_for_state(st), {"lines": [f"Round {rname} 全部义务项已清零，阶段推进至 `{st['phase']}`"]}
 
-    prompt_path, batch, probe = emit_review_prompt(repo, st, rname)
+    prompt_path, batch, probe = emit_review_prompt(repo, st, rname, out_dir=out_dir)
     save_ledger(out_dir, st)
     prompt_str = str(prompt_path)
     out_p = str(prompts_dir(out_dir, slug) / f"review-r{rname}-result.json")
@@ -508,6 +585,13 @@ def cmd_review_next(args: argparse.Namespace, repo: Path, out_dir: Path) -> tupl
 def cmd_review_submit(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int, str, dict[str, Any]]:
     slug = resolve_feature(out_dir, getattr(args, "feature", None))
     st = load_ledger(out_dir, slug)
+    drifts = _check_doc_drift(repo, st)
+    if drifts:
+        return (
+            EXIT_FLOW,
+            f"文档指纹漂移（{'；'.join(drifts)}）：请重新对齐文档与义务账本",
+            {"lines": ["拦截（doc-drift）：" + "；".join(drifts)]},
+        )
     rname = str(args.round)
     raw_sub = read_json(Path(args.batch), "复核结果 JSON")
     res = submit_review_batch(repo, st, rname, raw_sub)
@@ -517,12 +601,19 @@ def cmd_review_submit(args: argparse.Namespace, repo: Path, out_dir: Path) -> tu
     lines = [
         f"Round {rname} 复核批次验真并入账：MATCH {c['MATCH']} / MISMATCH {c['MISMATCH']} / MISSING {c['MISSING']} / DOC_CONFLICT {c['DOC_CONFLICT']}"
     ]
+    if res.get("same_round_dirty_ids"):
+        lines.append(
+            f"检测到同轮次后续修复改了已验证文件，自动重标脏并要求复验：{', '.join(res['same_round_dirty_ids'])}"
+        )
+        return EXIT_FLOW, next_hint_for_state(st), {"lines": lines, "result": res}
     if res["r1_backcheck_ids"]:
         lines.append(
             f"检测到 Round 2 期间修改了代码，自动标脏受影响的 Round 1 详设项（{', '.join(res['r1_backcheck_ids'])}），阶段回切 `review-1` 补验"
         )
         return EXIT_FLOW, next_hint_for_state(st), {"lines": lines, "result": res}
     if res["round_completed"]:
+        if res.get("r2_backcheck_ids"):
+            lines.append(f"检测到 Round 1 回检期间修改了代码，已同步标脏 Round 2 受影响需规项：{', '.join(res['r2_backcheck_ids'])}")
         lines.append(f"Round {rname} 全部义务项已清零并锁定代码指纹！阶段推进至 `{st['phase']}`")
         return EXIT_OK, next_hint_for_state(st), {"lines": lines, "result": res}
     if c["MISMATCH"] or c["MISSING"]:
@@ -556,6 +647,25 @@ def cmd_check(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
     st = load_ledger(out_dir, slug)
     stage = args.stage
 
+    # 先校验阶段门禁与文档指纹，拒绝的调用绝不写副作用（不提前落盘 --waive / --compile-cmd）
+    if stage == "build":
+        if st["phase"] not in ("approved", "implementing"):
+            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"当前阶段 `{st['phase']}` 不适合运行 --stage build"]}
+    else:
+        if st["phase"] in ("init", "planned", "approved", "implementing", "review-1", "review-2", "delta-review"):
+            return (
+                EXIT_FLOW,
+                next_hint_for_state(st),
+                {"lines": [f"门禁次序拦截：规范与架构精修必须在当前复核阶段清零后执行（当前阶段：`{st['phase']}`）"]},
+            )
+        drifts = _check_doc_drift(repo, st)
+        if drifts:
+            return (
+                EXIT_FLOW,
+                f"文档指纹漂移（{'；'.join(drifts)}）：请先对齐文档与义务账本",
+                {"lines": ["拦截（doc-drift）：" + "；".join(drifts)]},
+            )
+
     if args.compile_cmd is not None:
         st["compile_cmd"] = args.compile_cmd or None
     if args.classes is not None:
@@ -563,20 +673,18 @@ def cmd_check(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
     if args.test_cmd is not None:
         st["test_cmd"] = args.test_cmd or None
 
-    # 放行登记
+    # 放行登记（仅允许放行 rules/compile/arch/verify，guard 不可放行）
     if args.waive:
         if not (args.because or "").strip():
             raise ImError("--waive 必须带 --because（用户同意放行的原话摘要）")
-        bad = [w for w in args.waive.split(",") if w and w not in ALL_GATES]
+        bad = [w for w in args.waive.split(",") if w and w not in WAIVABLE_GATES]
         if bad:
-            raise ImError(f"--waive 只认 {', '.join(ALL_GATES)}，不认 {', '.join(bad)}")
+            raise ImError(f"--waive 只认 {', '.join(WAIVABLE_GATES)}，不认 {', '.join(bad)}（guard 守卫不可放行）")
         for w in filter(None, args.waive.split(",")):
             st.setdefault("waived", {})[w] = {"because": args.because.strip(), "at": now_iso()}
     save_ledger(out_dir, st)
 
     if stage == "build":
-        if st["phase"] not in ("approved", "implementing"):
-            return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"当前阶段 `{st['phase']}` 不适合运行 --stage build"]}
         batches = (st.get("plan") or {}).get("batches") or []
         target_batch = next((b for b in batches if b["id"] == args.batch), None) if args.batch else next((b for b in batches if b.get("status") != "done"), None)
         if target_batch is None:
@@ -620,14 +728,6 @@ def cmd_check(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
             lines.append(f"批次 {target_batch['id']} 通过！剩余 {len(remaining_b)} 批待编写。")
         save_ledger(out_dir, st)
         return EXIT_OK, next_hint_for_state(st), {"lines": lines, "gates": [g.to_dict() for g in gates]}
-
-    # stage == "full"：必须先通过双轮独立复核！
-    if st["phase"] in ("init", "planned", "approved", "implementing", "review-1", "review-2"):
-        return (
-            EXIT_FLOW,
-            next_hint_for_state(st),
-            {"lines": [f"门禁次序拦截：规范与架构精修必须在两轮独立业务复核（review-1 详设一致性 + review-2 需规全覆盖）全过后执行（当前阶段：`{st['phase']}`）"]},
-        )
 
     if st.get("full_check_rounds", 0) >= MAX_FULL_ROUNDS and not args.reset_rounds:
         return EXIT_FLOW, f"规范与架构门禁已修 {MAX_FULL_ROUNDS} 轮未过：请人介入确认后带 `--reset-rounds` 重跑", {"lines": [f"触发精修轮次上限（{MAX_FULL_ROUNDS} 轮）"]}
@@ -686,13 +786,12 @@ def cmd_check(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
             hint = f"按上述 `{first.name}` 清单修正代码（禁止加 @SuppressWarnings/eslint-disable 绕过），再重跑 `im.py check --feature {slug} --stage full`"
         return EXIT_FLOW, hint, {"lines": lines, "gates": [g.to_dict() for g in gates]}
 
-    # 5 道门禁全过！检查精修是否改了代码文件 → 若改了触发轻量增量复核
+    # 5 道门禁全过！检查精修是否改了代码文件 → 若改了触发轻量增量复核（含二次及以上精修标脏）
     st["same_fail_streak"] = 0
     st["last_fail_sig"] = ""
     delta_ids = detect_post_polish_delta(repo, st)
     if delta_ids:
-        st["delta_dirty_ids"] = delta_ids
-        st["phase"] = "delta-review"
+        _enter_delta_review(st, delta_ids)
         save_ledger(out_dir, st)
         lines.append(f"5 道门禁全过！检测到精修改动了代码，需对受影响的 {len(delta_ids)} 条业务义务（{', '.join(delta_ids[:8])}）做一次轻量增量复核确认未改丢逻辑。")
         return EXIT_FLOW, next_hint_for_state(st), {"lines": lines, "gates": [g.to_dict() for g in gates], "delta_dirty_ids": delta_ids}
@@ -712,6 +811,8 @@ def cmd_amend(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
         if not (args.reason or "").strip():
             raise ImError("--add-file 必须带 --reason 说明新增/修改原因")
         rel = rel_inside(repo, args.add_file, "--add-file")
+        if Path(rel).name in _BUILD_CONFIG_NAMES:
+            raise ImError(f"禁止通过 amend 将构建配置文件 `{rel}` 加入写入白名单（pom.xml/package.json 等一律禁改）")
         action = "modify" if (repo / rel).is_file() else "create"
         if rel not in set(all_target_paths(st)):
             st.setdefault("extra_files", []).append({"path": rel, "action": action, "reason": args.reason.strip()})
@@ -720,14 +821,23 @@ def cmd_amend(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int,
     if args.contract_change:
         if not (args.because or "").strip():
             raise ImError("--contract-change 必须带 --because（用户确认调整公共契约的原话）")
+        old_snap = st.get("contract_snapshot") or {}
+        new_snap = capture_contract_snapshot(repo, all_target_file_entries(st))
+        removed_summary = []
+        for f, old_sigs in old_snap.items():
+            diff = sorted(set(old_sigs) - set(new_snap.get(f, [])))
+            if diff:
+                removed_summary.append(f"{f}: {', '.join(diff)}")
         st.setdefault("contract_changes", []).append({
             "change": args.contract_change.strip(),
             "because": args.because.strip(),
+            "removed_signatures": removed_summary,
             "at": now_iso(),
         })
-        # 刷新当前契约快照
-        st["contract_snapshot"] = capture_contract_snapshot(repo, all_target_file_entries(st))
-        changed_notes.append(f"登记公共契约变更并刷新快照（提醒：收工后同步设计文档）：{args.contract_change.strip()}")
+        # 刷新快照为当前批准后的基线；此后 guard_gate 仍持续检测新的未声明签名漂移
+        st["contract_snapshot"] = new_snap
+        diff_note = f"（已批准变更签名：{'；'.join(removed_summary)}）" if removed_summary else ""
+        changed_notes.append(f"登记公共契约变更并刷新基线快照{diff_note}（后续未声明漂移仍会拦截，收工后同步设计文档）：{args.contract_change.strip()}")
 
     if args.defer:
         if not (args.because or "").strip():
@@ -751,6 +861,14 @@ def cmd_finish(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int
     slug = resolve_feature(out_dir, getattr(args, "feature", None))
     st = load_ledger(out_dir, slug)
 
+    drifts = _check_doc_drift(repo, st)
+    if drifts:
+        return (
+            EXIT_FLOW,
+            f"文档指纹漂移（{'；'.join(drifts)}）：请核对变更并重新对齐义务账本后再收工",
+            {"lines": ["拦截（doc-drift）：" + "；".join(drifts)]},
+        )
+
     # 终态闸门校验
     if st["phase"] not in ("polishing", "done"):
         return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"未到收工阶段（当前：`{st['phase']}`），须先过双轮复核与完整规范检查"]}
@@ -769,8 +887,7 @@ def cmd_finish(args: argparse.Namespace, repo: Path, out_dir: Path) -> tuple[int
         )
     delta_ids = detect_post_polish_delta(repo, st)
     if delta_ids:
-        st["delta_dirty_ids"] = delta_ids
-        st["phase"] = "delta-review"
+        _enter_delta_review(st, delta_ids)
         save_ledger(out_dir, st)
         return EXIT_FLOW, next_hint_for_state(st), {"lines": [f"拦截：精修改动影响 {len(delta_ids)} 条业务义务，须先完成 delta 复核"]}
 

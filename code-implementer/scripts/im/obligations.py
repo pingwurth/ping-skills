@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .common import ImError, parse_fences, read_raw
+from .common import ImError, parse_fences_with_status, read_raw
 
 _H2_RE = re.compile(r"^##\s+(.+?)\s*$")
 _H3_RE = re.compile(r"^###\s+(.+?)\s*$")
@@ -21,7 +21,14 @@ _STATE_EDGE_RE = re.compile(r"^\s*([A-Za-z0-9_\[\]*]+)\s*-->\s*([A-Za-z0-9_\[\]*
 _AVOID_RE = re.compile(r"^_Avoid_\s*[:：]\s*(.+)$", re.I)
 
 # 硬探针字面量提取
-_ROUTE_RE = re.compile(r"(?:GET|POST|PUT|DELETE|PATCH)?\s*(/[a-zA-Z0-9_./{}-]{3,})")
+_HTTP_VERB_ROUTE_RE = re.compile(r"\b(?:GET|POST|PUT|DELETE|PATCH)\s+(/[a-zA-Z0-9_./{}-]{2,})")
+_API_ROUTE_RE = re.compile(r"(?<![A-Za-z0-9_.-])(/(?:api|admin-api|app-api|open-api|rpc|v\d+)(?:/[a-zA-Z0-9_.{}-]+)+)")
+_BACKTICK_ROUTE_RE = re.compile(r"`(/[a-zA-Z][a-zA-Z0-9_.{}-]*(?:/[a-zA-Z0-9_.{}-]+)+)`")
+_BARE_ROUTE_RE = re.compile(r"(?<![A-Za-z0-9_.-])(/[a-zA-Z][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9_.{}-]+)+)")
+_FS_ROOT_PREFIXES = ("/var/", "/etc/", "/tmp/", "/opt/", "/usr/", "/home/", "/data/", "/mnt/", "/proc/", "/dev/", "/logs/", "/root/")
+_FILE_EXT_RE = re.compile(r"\.(?:csv|log|txt|json|xml|md|yml|yaml|sql|java|ts|tsx|js|jsx|py|go|pdf|xlsx|xls|docx|zip|tar|gz|png|jpg|html)$", re.I)
+_SCOPE_IN_RE = re.compile(r"\bIN\b|本期", re.I)
+_SCOPE_OUT_RE = re.compile(r"\bOUT\b|不做", re.I)
 _TABLE_NAME_RE = re.compile(r"\b(t_[a-z][a-z0-9_]{2,}|sys_[a-z][a-z0-9_]{2,}|biz_[a-z][a-z0-9_]{2,})\b")
 _CACHE_KEY_RE = re.compile(r"`([a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)+)(?::\{[^}]+\})?`")
 _PERM_RE = re.compile(r"\b([a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?)\b")
@@ -31,10 +38,24 @@ _Q_ID_RE = re.compile(r"\b(Q\d{2,4})\b")
 _ADR_ID_RE = re.compile(r"\b(ADR-\d{3,4})\b")
 
 
-def _split_sections(text: str) -> list[dict[str, Any]]:
-    """围栏感知切分 Markdown H2 章节，保留精确起止行号（1-indexed）。"""
+def _split_sections(text: str, doc_display: str = "") -> list[dict[str, Any]]:
+    """围栏感知切分 Markdown H2 章节，保留精确起止行号（1-indexed）；任意未闭合围栏吞掉后续内容时立即报错拦截。"""
     lines = text.split("\n")
-    fences = parse_fences(lines)
+    fences, unclosed_line = parse_fences_with_status(lines)
+    if unclosed_line is not None:
+        tail_lines = [ln for ln in lines[unclosed_line:] if ln.strip()]
+        if tail_lines:
+            swallowed_h2 = [
+                f"L{idx} `{ln.strip()}`"
+                for idx, ln in enumerate(lines[unclosed_line:], unclosed_line + 1)
+                if _H2_RE.match(ln)
+            ]
+            where = f"`{doc_display}` " if doc_display else ""
+            detail = f"吞掉了后续章节（{', '.join(swallowed_h2[:5])}）" if swallowed_h2 else f"吞掉了末尾 {len(tail_lines)} 行正文/表格"
+            raise ImError(
+                f"文档 {where}第 {unclosed_line} 行的代码块围栏未闭合，{detail}，会导致相关义务项与探针静默丢失",
+                "补齐未闭合的 ``` / ~~~ 围栏后重试",
+            )
     sections: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     for idx, (ln, in_fence) in enumerate(zip(lines, fences), 1):
@@ -105,8 +126,8 @@ def _parse_tables(sec: dict[str, Any]) -> list[dict[str, Any]]:
     return tables
 
 
-def _extract_probe_tokens(text: str) -> list[dict[str, str]]:
-    """从一条义务文本中抽取确定性硬探针字面量（路由、表名、缓存键前缀、权限串）。"""
+def _extract_probe_tokens(text: str, *, allow_bare_route: bool = False) -> list[dict[str, str]]:
+    """从一条义务文本中抽取确定性硬探针字面量（路由、表名、缓存键前缀、权限串；排除文件系统路径与带扩展名路径）。"""
     tokens: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -117,15 +138,18 @@ def _extract_probe_tokens(text: str) -> list[dict[str, str]]:
         seen.add((kind, v))
         tokens.append({"kind": kind, "value": v})
 
-    for m in _ROUTE_RE.finditer(text):
-        route = m.group(1).rstrip(".,;)`\"'")
-        if route.startswith("//") or route.startswith("/tmp/") or "/" not in route[1:]:
-            if not re.match(r"^/[a-zA-Z][a-zA-Z0-9_-]{2,}$", route):
+    route_rxs = [_HTTP_VERB_ROUTE_RE, _API_ROUTE_RE, _BACKTICK_ROUTE_RE]
+    if allow_bare_route:
+        route_rxs.append(_BARE_ROUTE_RE)
+    for rx in route_rxs:
+        for m in rx.finditer(text):
+            route = m.group(1).rstrip(".,;)`\"'")
+            if route.startswith("//") or route.lower().startswith(_FS_ROOT_PREFIXES) or _FILE_EXT_RE.search(route):
                 continue
-        # 去掉末尾占位符段便于匹配静态前缀
-        static = re.sub(r"/\{[^}]+\}.*$", "", route)
-        if len(static) >= 4:
-            add("route", static)
+            # 去掉末尾占位符段便于匹配静态前缀
+            static = re.sub(r"/\{[^}]+\}.*$", "", route)
+            if len(static) >= 4:
+                add("route", static)
 
     for m in _TABLE_NAME_RE.finditer(text):
         add("table", m.group(1))
@@ -170,7 +194,7 @@ def _make_item(
         "text": clean[:360],
         "line_start": line_start,
         "line_end": line_end,
-        "probe_tokens": _extract_probe_tokens(clean) if kind == "MUST" else [],
+        "probe_tokens": _extract_probe_tokens(clean, allow_bare_route=(category == "interface")) if kind == "MUST" else [],
     }
     if extra:
         item.update(extra)
@@ -180,7 +204,7 @@ def _make_item(
 def extract_design_obligations(doc_path: Path, doc_display: str) -> dict[str, Any]:
     """从详设文档确定性抽取 D001..D0nn 原子义务项与章节索引。"""
     text = read_raw(doc_path)
-    sections = _split_sections(text)
+    sections = _split_sections(text, doc_display)
     items: list[dict[str, Any]] = []
     seq = 0
 
@@ -252,22 +276,28 @@ def extract_design_obligations(doc_path: Path, doc_display: str) -> dict[str, An
                         items.append(_make_item(next_id(), "design", doc_display, title, "state_transition",
                                                 f"状态迁移：{me.group(1)} -> {me.group(2)}{lbl}", lineno, lineno))
 
-        # 3. 数据库设计：每张表 + 迁移要点
+        # 3. 数据库设计：每张表按其紧邻前置粗体表名归属 + 迁移要点
         elif "数据库" in title or "表设计" in title or "存储" in title:
-            last_table_name = ""
+            table_headings: list[tuple[int, str]] = []
             for (lineno, raw), inf in zip(sec["lines"], sec["fences"]):
                 if inf:
                     continue
                 mb = _BOLD_LEAD_RE.match(raw)
                 if mb and _TABLE_NAME_RE.search(mb.group(1)):
-                    last_table_name = mb.group(1).strip()
+                    table_headings.append((lineno, mb.group(1).strip()))
                 elif raw.strip().startswith(("迁移：", "迁移:", "索引：", "索引:")):
                     items.append(_make_item(next_id(), "design", doc_display, title, "db_migration", raw.strip(), lineno, lineno))
             for tbl in tables:
                 cols = [r[1][0] for r in tbl["rows"] if r[1]]
                 ls = tbl["rows"][0][0]
                 le = tbl["rows"][-1][0]
-                prefix = f"表 {last_table_name} " if last_table_name else "数据表 "
+                matched_name = ""
+                for hline, hname in table_headings:
+                    if hline < ls:
+                        matched_name = hname
+                    else:
+                        break
+                prefix = f"表 {matched_name} " if matched_name else "数据表 "
                 items.append(_make_item(next_id(), "design", doc_display, title, "database",
                                         f"{prefix}字段/码值：{'、'.join(cols[:16])}", ls, le))
 
@@ -358,30 +388,35 @@ def extract_spec_obligations(
         return f"R{seq:03d}"
 
     if not spec_docs and design_fallback is not None:
-        # --single-doc 模式：从功能概述 / TDD / 非功能性 / 决策反向派生端到端验收义务（绝不跳过 Round 2）
-        for d in design_fallback.get("items", []):
-            if d["category"] in ("tdd_case", "decision", "ui", "interface", "general", "section"):
-                items.append(_make_item(
-                    next_id(), "spec-derived", d["doc_path"], d["section"], f"derived_{d['category']}",
-                    f"[单文档验收] {d['text']}", d["line_start"], d["line_end"],
-                    extra={"source_design_id": d["id"]},
-                ))
+        # --single-doc 模式：优先从功能概述 / TDD / 决策 / UI / 接口派生端到端验收义务；
+        # 若精简详设仅含核心逻辑/数据库/缓存，则兜底从全部详设义务派生（绝不空转或报不存在的“需规文档”错）
+        preferred = [
+            d for d in design_fallback.get("items", [])
+            if d["category"] in ("tdd_case", "decision", "ui", "interface", "general", "section")
+        ]
+        source_items = preferred or list(design_fallback.get("items", []))
+        for d in source_items:
+            items.append(_make_item(
+                next_id(), "spec-derived", d["doc_path"], d["section"], f"derived_{d['category']}",
+                f"[单文档验收] {d['text']}", d["line_start"], d["line_end"],
+                extra={"source_design_id": d["id"]},
+            ))
         return {"docs": [design_fallback["doc_path"]], "mode": "single-doc", "sections": design_fallback.get("sections", []), "items": items}
 
     for doc_path, doc_display in spec_docs:
         text = read_raw(doc_path)
-        sections = _split_sections(text)
+        sections = _split_sections(text, doc_display)
         for sec in sections:
             title = sec["title"]
             all_sections.append({"doc": doc_display, "title": title, "line_start": sec["line_start"], "line_end": sec["line_end"]})
             tables = _parse_tables(sec)
             before_cnt = len(items)
 
-            # 1. 范围 IN / OUT（IN 必实现，OUT 禁越界）
-            if "范围" in title or "IN" in title.upper():
+            # 1. 范围 IN / OUT（按词边界匹配；标题含 范围 或独立词 IN/OUT 且表头命中 IN/OUT 列即识别）
+            if "范围" in title or _SCOPE_IN_RE.search(title) or _SCOPE_OUT_RE.search(title):
                 for tbl in tables:
-                    in_col = next((i for i, h in enumerate(tbl["headers"]) if "IN" in h.upper() or "本期" in h), None)
-                    out_col = next((i for i, h in enumerate(tbl["headers"]) if "OUT" in h.upper() or "不做" in h), None)
+                    in_col = next((i for i, h in enumerate(tbl["headers"]) if _SCOPE_IN_RE.search(h)), None)
+                    out_col = next((i for i, h in enumerate(tbl["headers"]) if _SCOPE_OUT_RE.search(h)), None)
                     for lineno, cells in tbl["rows"]:
                         if in_col is not None and in_col < len(cells) and cells[in_col] and cells[in_col] not in ("—", "-", "……"):
                             items.append(_make_item(next_id(), "spec", doc_display, title, "scope_in",

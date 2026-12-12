@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .common import ImError, read_json, read_raw, rel_inside
+from .common import ImError, mask_comments_and_strings, read_json, read_raw, rel_inside
 
 _BANNED_EXTRA_FILES = {
     "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
@@ -17,8 +17,56 @@ _SKIP_DIRS = {".git", "agentspace", "node_modules", "target", "build", "dist", "
 _FALLBACK_DIR_PARTS = {"util", "utils", "helper", "helpers", "kit", "common", "shared", "composables", "hooks"}
 _FALLBACK_STEM_RE = re.compile(r"(?:Utils?|Helpers?|Tools?|Kit|Assert|Convert|Formatter|Mask|Crypto|Lock|Cache)$|^use[A-Z]\w*$")
 _FALLBACK_EXTS = {".java", ".ts", ".tsx", ".js", ".jsx", ".py", ".go"}
-_KNOWN_LIB_MARKERS = ("hutool", "commons-lang3", "commons-collections4", "guava", "mapstruct", "easyexcel", "redisson",
+_KNOWN_LIB_MARKERS = ("hutool", "commons-lang3", "commons-collections4", "commons-io", "guava", "mapstruct", "easyexcel", "redisson",
                       "lodash-es", "lodash", "dayjs", "date-fns", "@vueuse/core", "zod")
+_POM_ARTIFACT_RE = re.compile(r"<artifactId>\s*([A-Za-z0-9_.-]+)\s*</artifactId>")
+_GRADLE_ARTIFACT_RE = re.compile(r"""['"][A-Za-z0-9_.-]+:([A-Za-z0-9_.-]+)(?::[^'"]+)?['"]""")
+
+
+def _extract_declared_deps(fn: str, txt: str) -> list[str]:
+    """从 pom.xml / build.gradle* / package.json 提取真实声明的依赖名（叠加常用库别名）。"""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(name: str):
+        n = name.strip().lower()
+        if n and n not in seen:
+            seen.add(n)
+            found.append(n)
+
+    if fn == "pom.xml":
+        for m in _POM_ARTIFACT_RE.finditer(txt):
+            add(m.group(1))
+    elif fn in ("build.gradle", "build.gradle.kts"):
+        for m in _GRADLE_ARTIFACT_RE.finditer(txt):
+            add(m.group(1))
+    elif fn == "package.json":
+        try:
+            pkg = json.loads(txt)
+            if isinstance(pkg, dict):
+                for sec in ("dependencies", "devDependencies", "peerDependencies"):
+                    d = pkg.get(sec)
+                    if isinstance(d, dict):
+                        for k in d:
+                            add(str(k))
+        except ValueError:
+            pass
+
+    low_txt = txt.lower()
+    for marker in _KNOWN_LIB_MARKERS:
+        if marker in low_txt:
+            add(marker)
+    return found
+
+
+def _lib_matches_known(lib: str, known_libs: set[str]) -> bool:
+    key = lib.strip().lower()
+    if not key:
+        return False
+    if key in known_libs:
+        return True
+    # 支持短名命中完整 artifactId（如 hutool 命中 hutool-all，mybatis-plus 命中 mybatis-plus-boot-starter）
+    return any(k.startswith(key + "-") or k.endswith("/" + key) for k in known_libs)
 
 
 def load_infra_catalog(repo: Path) -> dict[str, Any]:
@@ -45,10 +93,10 @@ def load_infra_catalog(repo: Path) -> dict[str, Any]:
         for fn in sorted(files):
             p = Path(root, fn)
             rel = p.relative_to(repo).as_posix()
-            if fn in ("pom.xml", "package.json"):
+            if fn in ("pom.xml", "package.json", "build.gradle", "build.gradle.kts"):
                 txt = read_raw(p)
-                for lib in _KNOWN_LIB_MARKERS:
-                    if lib in txt and lib not in seen_libs:
+                for lib in _extract_declared_deps(fn, txt):
+                    if lib not in seen_libs:
                         seen_libs.add(lib)
                         libs.append({"name": lib, "from": rel})
                 continue
@@ -91,10 +139,12 @@ def validate_reuse_plan(
     known_d = {d["id"]: d for d in ((ledger.get("obligations") or {}).get("design") or {}).get("items", [])}
     known_r = {r["id"]: r for r in ((ledger.get("obligations") or {}).get("spec") or {}).get("items", [])}
     known_libs = {lib["name"].lower() for lib in (infra.get("libraries") or [])}
-    target_paths = {e["path"] for e in (ledger.get("files") or [])}
+    # 既纳入 init 登记的 files，也保留已通过 amend --add-file 登记的 extra_files
+    existing_extra = [dict(e) for e in (ledger.get("extra_files") or [])]
+    target_paths = {e["path"] for e in (ledger.get("files") or [])} | {e["path"] for e in existing_extra}
 
-    # 额外新增文件校验
-    extra_files: list[dict[str, Any]] = []
+    # 额外新增文件校验（与既有 amend 项合并，绝不静默覆盖丢失）
+    extra_files: list[dict[str, Any]] = list(existing_extra)
     for ef in raw_plan.get("extra_files") or []:
         if not isinstance(ef, dict):
             raise ImError("`extra_files` 每项必须是对象 {path, action, reason}")
@@ -194,8 +244,9 @@ def validate_reuse_plan(
                     continue
                 norm_reuse.append({"symbol": sym, "path": rel_r, "library": lib, "usage": usage})
             elif lib:
-                if known_libs and lib.lower() not in known_libs:
-                    errors.append(f"批次 {bid} 声明复用库 `{lib}` 未在仓库依赖中发现（已知：{', '.join(sorted(known_libs))}）")
+                if not _lib_matches_known(lib, known_libs):
+                    known_disp = ", ".join(sorted(known_libs)[:20]) if known_libs else "无"
+                    errors.append(f"批次 {bid} 声明复用库 `{lib}` 未在仓库依赖中发现（已知：{known_disp}）")
                 norm_reuse.append({"symbol": sym, "path": "", "library": lib, "usage": usage})
             else:
                 errors.append(f"批次 {bid} 的 reuse `{sym}` 必须提供仓库内 `path` 或已引入 `library`")
@@ -247,28 +298,53 @@ def validate_reuse_plan(
     }
 
 
+def _symbol_referenced(symbol: str, code_no_comments: str) -> bool:
+    """在已屏蔽注释的代码上做整词/限定调用匹配：
+    - `Owner.member` / `Owner::member`：允许 Owner 大小写变体（兼容 TS/Java 驼峰实例 orderService.create），
+      或同时出现非注释 Owner 标识符与裸调用 `member(`（兼容 static import / 解构导入，不认无关对象的 `.member`）。
+    """
+    s = symbol.strip()
+    if not s:
+        return False
+    if "." in s or "::" in s:
+        parts = re.split(r"\.|::", s)
+        owner, member = parts[0].strip(), parts[-1].strip()
+        if not owner or not member:
+            return False
+        # 1. 直接限定调用（Owner 不分大小写，兼容 OrderService.create vs orderService.create）
+        direct_rx = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(owner)}\s*(?:\.|::)\s*{re.escape(member)}(?![A-Za-z0-9_])",
+            re.I,
+        )
+        if direct_rx.search(code_no_comments):
+            return True
+        # 2. static import / 解构导入：非注释中出现 Owner 且存在独立裸调用 member(（不以 `.` 开头，防 localMask.mask() 冒充）
+        owner_rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(owner)}(?![A-Za-z0-9_])", re.I)
+        bare_call_rx = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(member)}\s*\(")
+        return bool(owner_rx.search(code_no_comments) and bare_call_rx.search(code_no_comments))
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(s)}(?![A-Za-z0-9_])", code_no_comments))
+
+
 def check_reuse_landing(
     repo: Path,
     plan: dict[str, Any],
     batch_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """核验计划中声明的 reuse 符号是否真正在对应实现文件中被引用（防计划写复用、代码另造轮子）。"""
+    """核验计划中声明的 reuse 符号是否真正在对应实现文件中被引用（已屏蔽注释，防注释写名字+无关调用蒙混）。"""
     missing: list[dict[str, Any]] = []
     batches = plan.get("batches") or []
     for b in batches:
         if batch_id and b["id"] != batch_id:
             continue
-        texts = ""
+        code_chunks: list[str] = []
         for rel in b.get("files") or []:
             fp = repo / rel
             if fp.is_file():
-                texts += "\n" + read_raw(fp)
+                code_chunks.append(mask_comments_and_strings(read_raw(fp), fp.suffix, mask_strings=False))
+        code_no_comments = "\n".join(code_chunks)
         for r_item in b.get("reuse") or []:
             sym = r_item["symbol"]
-            # 支持 Class.method 或 Class 或 functionName 写法：只要核心符号名在源码中出现即算落地
-            base_sym = sym.split(".")[-1].split("::")[-1].strip()
-            owner_sym = sym.split(".")[0].split("::")[0].strip()
-            if (base_sym and base_sym in texts) or (owner_sym and owner_sym in texts):
+            if _symbol_referenced(sym, code_no_comments):
                 continue
             missing.append({
                 "batch": b["id"],

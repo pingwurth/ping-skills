@@ -102,8 +102,11 @@ $IM review-next --round 1 --repo <repo> -o "$OUT_DIR"                           
 $IM review-submit --round 1 --batch "$OUT_DIR/prompts/<slug>/review-r1-result.json" --repo <repo> -o "$OUT_DIR"  # 4 重盘面验真入账
 ```
 
+- **每次提交前必先 `review-next`**：`review-submit` 强校验当前阶段与本轮已下发的 `active_batch_ids`，禁止跳过 `review-next` 或越阶段直接提交。
+- **文档漂移门禁（`doc-drift`）**：`review-next` / `review-submit` / `check --stage full` / `finish` 均会复算详设与需规的 SHA-256 指纹；若文档在 `init` 后发生正文变更将拦截（exit 1），核对变更后须用 `init --reset` 重新拆解义务账本并对齐复核。
+- **同轮次跨批与双向回检**：同一复核轮次内若后续批次修改了前批已验文件（或同 `plan` 批次同伴文件），过关前会自动重标脏前批 `MATCH` 项；Round 2 改码会自动标脏受影响的 Round 1 详设项，反之 Round 1 回检改码也会对称标脏受影响的 Round 2 需规项。
 - `MISMATCH` / `MISSING`：修正代码后重跑 `review-next --round 1` 复验失败项直到清零；
-- `DOC_CONFLICT`：呈现给用户裁决后执行 `$IM resolve --id <ID> --decision <code|doc|waive> --because "<原话>" --repo <repo> -o "$OUT_DIR"`；
+- `DOC_CONFLICT`：呈现给用户裁决后执行 `$IM resolve --id <ID> --decision <code|doc|waive> --because "<原话>" --repo <repo> -o "$OUT_DIR"`（裁决 `code` 时会自动回退到对应复核阶段并标脏该项）；
 - 全部清零并 0 待仲裁后自动锁指纹并解锁 `review-2`。
 
 ## 阶段 5 — 第二轮独立复核：代码 vs 需规全覆盖（`review-2`）
@@ -125,8 +128,8 @@ $IM check --stage full --repo <repo> -o "$OUT_DIR" [--test-cmd "<既有单测命
 ```
 
 - 遇 `FAIL` 按清单修复后重跑（预算 8 轮；连续 2 轮同错未收敛自动熔断交人工）。
-- `SKIPPED` / `ERROR` 须补工具或经用户同意后 `--waive <gates> --because "<原话>"`；`FAIL` 绝不可放行。
-- 若本阶段因拆细/重构改动了代码文件，脚本比对双轮复核快照后自动切入 `delta-review`，对受影响义务项执行一次轻量 `$IM review-next --round delta --repo <repo> -o "$OUT_DIR"` + `review-submit --round delta` 确认未改丢业务逻辑。
+- `SKIPPED` / `ERROR` 须补工具或经用户同意后 `--waive <gates> --because "<原话>"`（仅限 `rules,compile,arch,verify`；`guard` 守卫与 `FAIL` 绝不可放行）。
+- 若本阶段因拆细/重构改动了代码文件，脚本比对双轮复核快照后自动切入 `delta-review`，对受影响义务项执行一次轻量 `$IM review-next --round delta --repo <repo> -o "$OUT_DIR"` + `review-submit --round delta` 确认未改丢业务逻辑（多次精修改码会每次重新触发）。
 
 ## 阶段 7 — 终验交付（`finish`）
 
@@ -159,7 +162,7 @@ im.py finish
 | 退出码 | 含义 | 处置 |
 |---|---|---|
 | 0 | 完成 / 本步通过 | 按末行 `next_step:` 推进 |
-| 1 | **正常流转信号，非失败**（Draft 待确认、计划待批、存在偏差/待仲裁、门禁未过、需 delta 复核） | 按 `next_step:` 修正或请示用户后重试 |
+| 1 | **正常流转信号，非失败**（Draft 待确认、文档指纹漂移 `doc-drift`、计划待批、存在偏差/待仲裁、门禁未过、同轮/双向回检或需 delta 复核） | 按 `next_step:` 修正、重同步或请示用户后重试 |
 | 2 | 执行异常（参数错、复核盘面验真失败、台账缺失或损坏、路径越界） | 读错误明细修正后重跑 |
 
 ## Reference map

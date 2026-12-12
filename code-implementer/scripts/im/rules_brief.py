@@ -26,8 +26,10 @@ _HOST_LINT_PATS = (
 _SKIP_DIRS = {"node_modules", "target", "build", "dist", ".git", "agentspace", "knowledge", "__pycache__"}
 
 _TODO_COMMENT_RE = re.compile(r"//\s*TODO\b[:：\s]*(.*)")
+# 支持跨多行书写的骨架桩 throw new UnsupportedOperationException(\n "TODO..."\n)
 _STUB_THROW_RE = re.compile(
-    r'throw\s+new\s+(?:UnsupportedOperationException|Error)\s*\(\s*["\']TODO[^"\']*["\']\s*\)'
+    r'throw\s+new\s+(?:UnsupportedOperationException|Error)\s*\(\s*["\']TODO[^"\']*["\']\s*\)',
+    re.DOTALL,
 )
 
 # 公共契约签名抽取（顶层 public Java 方法 / export TS 函数 / 顶层 Python def）
@@ -160,8 +162,16 @@ def render_rules_brief(out_dir: Path, slug: str, sources: dict[str, Any], infra_
     return out
 
 
-def extract_todos(repo: Path, file_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """提取目标文件中所有待实现骨架 TODO / 桩（modify 文件仅看新增行，忽略历史 TODO）。"""
+def normalize_todo_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def extract_todos(
+    repo: Path,
+    file_entries: list[dict[str, Any]],
+    base_ref: str | None = None,
+) -> list[dict[str, Any]]:
+    """提取目标文件中所有待实现骨架 TODO / 桩（支持多行桩；modify 文件按冻结基线行集扫描）。"""
     todos: list[dict[str, Any]] = []
     idx = 0
     for fe in file_entries:
@@ -169,35 +179,57 @@ def extract_todos(repo: Path, file_entries: list[dict[str, Any]]) -> list[dict[s
         fp = repo / rel
         if not fp.is_file():
             continue
-        lines = read_raw(fp).split("\n")
+        raw = read_raw(fp)
+        lines = raw.split("\n")
         added = None
         if fe.get("action") == "modify" and not odd_breaks(repo, rel):
-            added = git_added_lines(repo, rel)
-        seen_lines: set[int] = set()
+            added = git_added_lines(repo, rel, base_ref=base_ref)
+
+        # 先收集全部多行桩位置 [(start_line, end_line, normalized_text)]
+        stub_spans: list[tuple[int, int, str]] = []
+        for m in _STUB_THROW_RE.finditer(raw):
+            ls = raw.count("\n", 0, m.start()) + 1
+            le = raw.count("\n", 0, m.end()) + 1
+            if added is not None and not any(ln in added for ln in range(ls, le + 1)):
+                continue
+            stub_spans.append((ls, le, normalize_todo_text(m.group(0))))
+
+        paired_stub_starts: set[int] = set()
         for lineno, line in enumerate(lines, 1):
             if added is not None and lineno not in added:
                 continue
             m_todo = _TODO_COMMENT_RE.search(line)
             if m_todo:
                 idx += 1
-                seen_lines.add(lineno)
+                todo_txt = normalize_todo_text(m_todo.group(1) or line)
+                # 关联紧随其后（3 行内）的骨架桩，便于 defer 时整对豁免
+                paired_stub = None
+                for sls, sle, stxt in stub_spans:
+                    if lineno < sls <= lineno + 3:
+                        paired_stub = stxt
+                        paired_stub_starts.add(sls)
+                        break
                 todos.append({
                     "id": f"T{idx:03d}",
                     "file": rel,
                     "line": lineno,
                     "kind": "todo",
-                    "text": m_todo.group(1).strip() or line.strip(),
+                    "text": todo_txt,
+                    "paired_stub": paired_stub,
                 })
+
+        for sls, _, stxt in stub_spans:
+            if sls in paired_stub_starts:
                 continue
-            if _STUB_THROW_RE.search(line) and (lineno - 1) not in seen_lines:
-                idx += 1
-                todos.append({
-                    "id": f"T{idx:03d}",
-                    "file": rel,
-                    "line": lineno,
-                    "kind": "stub",
-                    "text": line.strip(),
-                })
+            idx += 1
+            todos.append({
+                "id": f"T{idx:03d}",
+                "file": rel,
+                "line": sls,
+                "kind": "stub",
+                "text": stxt,
+                "paired_stub": stxt,
+            })
     return todos
 
 

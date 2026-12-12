@@ -212,15 +212,96 @@ def odd_breaks(repo: Path, rel: str) -> bool:
     except OSError:
         return False
     text = raw.decode("utf-8", errors="replace")
-    return " " in text or " " in text or "\r" in text.replace("\r\n", "")
+    return chr(0x2028) in text or chr(0x2029) in text or "\r" in text.replace("\r\n", "")
 
 
-def git_added_lines(repo: Path, rel: str) -> set[int] | None:
-    """返回相对 HEAD（含已暂存）的新增行号集合；非 git 仓或无 diff 返回 None。"""
+def git_head_sha(repo: Path) -> str | None:
+    """返回当前 git HEAD 的提交哈希（用于冻结 modify 模式行级检查基准）；无 HEAD 或非 git 仓返回 None。"""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    val = (proc.stdout or "").strip()
+    return val if proc.returncode == 0 and val else None
+
+
+def git_head_file_sha256(repo: Path, rel: str) -> str | None:
+    """计算 git HEAD 中指定文件的 blob SHA-256（与 sha256_file 同口径，用于识别已还原的 WIP 文件）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"HEAD:{rel}"],
+            cwd=repo,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return sha256_bytes(proc.stdout)
+
+
+def git_added_lines(
+    repo: Path,
+    rel: str,
+    base_ref: str | None = None,
+    degraded: list[str] | None = None,
+) -> set[int] | None:
+    """返回相对 base_ref（默认 HEAD）的新增行号集合；非 git 仓、未入库或基线不可达时保守返回 None（整文件扫描）。"""
+    if base_ref:
+        try:
+            proc = subprocess.run(
+                ["git", "-c", "core.quotePath=off", "diff", "-U0", base_ref, "--", rel],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            if degraded is not None:
+                degraded.append(f"基线 {base_ref[:8]} 对比失败，已保守退回整文件扫描")
+            return None
+        if proc.returncode != 0:
+            # 基线 commit 不可达（如 rebase/gc/shallow fetch）：绝不静默退回 HEAD 放过已提交改动，直接保守退回整文件扫描并上报
+            if degraded is not None:
+                degraded.append(f"冻结基线 {base_ref[:8]} 已不可达，modify 文件已保守退回整文件检查")
+            return None
+        if not proc.stdout:
+            try:
+                tracked = subprocess.run(
+                    ["git", "ls-files", "--error-unmatch", "--", rel],
+                    cwd=repo,
+                    capture_output=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return set() if tracked.returncode == 0 else None
+        added: set[int] = set()
+        for line in proc.stdout.split("\n"):
+            m = _HUNK_RE.match(line)
+            if not m:
+                continue
+            start = int(m.group(1))
+            count = 1 if m.group(2) is None else int(m.group(2))
+            for ln in range(start, start + count):
+                added.add(ln)
+        return added
+
     for refs in (("HEAD",), ()):
         try:
             proc = subprocess.run(
-                ["git", "diff", "-U0", *refs, "--", rel],
+                ["git", "-c", "core.quotePath=off", "diff", "-U0", *refs, "--", rel],
                 cwd=repo,
                 capture_output=True,
                 text=True,
@@ -233,8 +314,17 @@ def git_added_lines(repo: Path, rel: str) -> set[int] | None:
         if proc.returncode != 0:
             continue
         if not proc.stdout:
-            return set()
-        added: set[int] = set()
+            try:
+                tracked = subprocess.run(
+                    ["git", "ls-files", "--error-unmatch", "--", rel],
+                    cwd=repo,
+                    capture_output=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return set() if tracked.returncode == 0 else None
+        added = set()
         for line in proc.stdout.split("\n"):
             m = _HUNK_RE.match(line)
             if not m:
@@ -248,10 +338,10 @@ def git_added_lines(repo: Path, rel: str) -> set[int] | None:
 
 
 def git_dirty_files(repo: Path) -> set[str] | None:
-    """列出当前工作区相对 HEAD 已修改/新增的仓库相对路径；非 git 仓返回 None。"""
+    """列出当前工作区相对 HEAD 已修改/新增的仓库相对路径（禁用八进制转义以支持中文路径）。"""
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-uall"],
+            ["git", "-c", "core.quotePath=off", "status", "--porcelain=v1", "-uall"],
             cwd=repo,
             capture_output=True,
             text=True,
@@ -276,13 +366,161 @@ def git_dirty_files(repo: Path) -> set[str] | None:
     return out
 
 
+_JS_TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".vue"}
+_REGEX_PREV_CHARS = frozenset("(=,:[!&|?;{}")
+
+
+def _can_start_js_regex(raw: str, pos: int) -> bool:
+    """判断 JS/TS 中位于 pos 的 `/` 是否可作为正则字面量起点（避免把 `/['\"]/` 误判成字符串起点）。"""
+    j = pos - 1
+    while j >= 0 and raw[j] in " \t":
+        j -= 1
+    if j < 0 or raw[j] == "\n":
+        return True
+    if raw[j] in _REGEX_PREV_CHARS:
+        return True
+    # return /.../、case /.../、typeof /.../ 等关键字后
+    m = re.search(r"\b(?:return|case|throw|in|of|typeof|void|delete|yield|await)$", raw[: j + 1])
+    return bool(m)
+
+
+def mask_comments_and_strings(raw: str, ext: str = ".java", *, mask_strings: bool = True) -> str:
+    """保留全部换行符，将注释（及可选字符串/正则字面量）替换为空格。
+
+    防失步设计：
+    - 三引号块字符串（Java 文本块 `\"\"\"` / Python `\"\"\"`/`'''`）按整体配对；
+    - 单行引号（`\"` / `'`）绝不跨换行，彻底避免 JSX 文本撇号（Operator's）把后文整文件吃成字符串；
+    - JS/TS/JSX/TSX 识别正则字面量（如 `/['\"]/`）不触发引号失步。
+    """
+    out: list[str] = []
+    i, n = 0, len(raw)
+    ext_l = ext.lower()
+    is_py = ext_l == ".py"
+    is_js = ext_l in _JS_TS_EXTS
+    while i < n:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        # 行注释
+        if (not is_py and ch == "/" and nxt == "/") or (is_py and ch == "#"):
+            while i < n and raw[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # 块注释 /* ... */
+        if not is_py and ch == "/" and nxt == "*":
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n:
+                if raw[i] == "*" and i + 1 < n and raw[i + 1] == "/":
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    break
+                out.append("\n" if raw[i] == "\n" else " ")
+                i += 1
+            continue
+        if not mask_strings:
+            out.append(ch)
+            i += 1
+            continue
+        # JS/TS 正则字面量 /.../
+        if is_js and ch == "/" and nxt not in ("/", "*") and _can_start_js_regex(raw, i):
+            j = i + 1
+            in_cls = False
+            closed = False
+            while j < n and raw[j] != "\n":
+                c = raw[j]
+                if c == "\\" and j + 1 < n and raw[j + 1] != "\n":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_cls = True
+                elif c == "]":
+                    in_cls = False
+                elif c == "/" and not in_cls:
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if closed:
+                out.extend(" " * (j - i))
+                i = j
+                continue
+        # 三引号块字符串（Java 文本块 """ / Python """ 或 '''）
+        if ch in ('"', "'") and raw[i : i + 3] == ch * 3 and (is_py or ch == '"'):
+            delim = ch * 3
+            out.extend("   ")
+            i += 3
+            while i < n:
+                if raw[i] == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if raw[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if raw[i : i + 3] == delim:
+                    out.extend("   ")
+                    i += 3
+                    break
+                out.append("\n" if raw[i] == "\n" else " ")
+                i += 1
+            continue
+        # 反引号模板字符串（仅 JS/TS 可跨行）
+        if is_js and ch == "`":
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = raw[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if raw[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == "`":
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        # 单行字符串字面量（绝不跨换行，防止 JSX 撇号或未闭合引号污染后续代码行）
+        if ch in ('"', "'"):
+            quote = ch
+            # 预检同行内是否存在配对闭合引号；不存在（如 JSX <p>Operator's manual</p>）则按普通字符保留
+            j = i + 1
+            closed_line = False
+            while j < n and raw[j] != "\n":
+                if raw[j] == "\\" and j + 1 < n and raw[j + 1] != "\n":
+                    j += 2
+                    continue
+                if raw[j] == quote:
+                    closed_line = True
+                    j += 1
+                    break
+                j += 1
+            if closed_line:
+                out.extend(" " * (j - i))
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def parse_fences(lines: list[str]) -> list[bool]:
     """逐行判断是否位于 Markdown 围栏代码块内（支持 ``` 与 ~~~，长度匹配防嵌套误判）。"""
+    flags, _ = parse_fences_with_status(lines)
+    return flags
+
+
+def parse_fences_with_status(lines: list[str]) -> tuple[list[bool], int | None]:
+    """返回 (每行是否在围栏内, 若 EOF 仍未闭合则为开围栏的 1-indexed 行号，否则 None)。"""
     in_fence = False
     fence_char = ""
     fence_len = 0
+    open_line: int | None = None
     flags: list[bool] = []
-    for raw in lines:
+    for idx, raw in enumerate(lines, 1):
         s = raw.lstrip()
         if not in_fence:
             m = re.match(r"^(`{3,}|~{3,})", s)
@@ -290,6 +528,7 @@ def parse_fences(lines: list[str]) -> list[bool]:
                 in_fence = True
                 fence_char = m.group(1)[0]
                 fence_len = len(m.group(1))
+                open_line = idx
                 flags.append(True)
                 continue
             flags.append(False)
@@ -300,4 +539,5 @@ def parse_fences(lines: list[str]) -> list[bool]:
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-    return flags
+                open_line = None
+    return flags, (open_line if in_fence else None)

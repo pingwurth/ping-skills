@@ -98,6 +98,8 @@ def load_ledger(out_dir: Path, slug: str) -> dict[str, Any]:
     st = read_json(fp, f"台账 {fp.name}")
     if not isinstance(st, dict) or st.get("version") != STATE_VERSION:
         raise ImError("台账版本不匹配或已损坏", "请检查台账文件或带 --reset 重新初始化")
+    # 始终以当前 -o out_dir 为准，避免跨机/迁移产物目录后 prompt 与提示路径分裂
+    st["out_dir"] = str(out_dir.resolve())
     return st
 
 

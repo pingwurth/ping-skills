@@ -18,6 +18,7 @@ from .common import (
     now_iso,
     prompts_dir,
     read_raw,
+    rel_inside,
     resolve_output_dir,
 )
 from .ledger import all_target_file_entries, all_target_paths, compute_files_snapshot
@@ -37,7 +38,9 @@ def _active_items_for_round(ledger: dict[str, Any], round_name: str) -> list[dic
         items = (ob.get("spec") or {}).get("items", [])
         return [it for it in items if it.get("kind") != "NON_CODE"]
     if round_name == "delta":
-        dirty_ids = set(ledger.get("delta_dirty_ids") or [])
+        # 并集取 ledger['delta_dirty_ids'] 与 reviews['delta']['dirty_ids']，防止二次仲裁改判 code 被清空
+        delta_rev_dirty = ((ledger.get("reviews") or {}).get("delta") or {}).get("dirty_ids") or []
+        dirty_ids = set(ledger.get("delta_dirty_ids") or []) | set(delta_rev_dirty)
         out = []
         for bucket in ("design", "spec"):
             for it in (ob.get(bucket) or {}).get("items", []):
@@ -95,14 +98,19 @@ def _render_numbered_source(repo: Path, rel: str, max_lines: int = 350) -> str:
     return body
 
 
-def emit_review_prompt(repo: Path, ledger: dict[str, Any], round_name: str) -> tuple[Path, list[dict[str, Any]], dict[str, Any]]:
+def emit_review_prompt(
+    repo: Path,
+    ledger: dict[str, Any],
+    round_name: str,
+    out_dir: Path | None = None,
+) -> tuple[Path, list[dict[str, Any]], dict[str, Any]]:
     """生成本批独立审查 prompt 文件并返回 (prompt_path, batch_items, probe_data)。"""
     batch = next_review_batch(ledger, round_name)
     if not batch:
         raise ImError(f"Round {round_name} 已无待审义务项")
 
     entries = all_target_file_entries(ledger)
-    probe = run_probe(repo, entries, ledger.get("obligations") or {})
+    probe = run_probe(repo, entries, ledger.get("obligations") or {}, base_ref=ledger.get("baseline_head"))
     ledger["last_probe"] = probe
 
     role_banner = {
@@ -180,9 +188,11 @@ def emit_review_prompt(repo: Path, ledger: dict[str, Any], round_name: str) -> t
         lines.append("```")
         lines.append("")
 
-    # 输出 JSON 格式说明
-    out_dir = Path(ledger["out_dir"]) if ledger.get("out_dir") else resolve_output_dir()
-    out_file = prompts_dir(out_dir, ledger["feature"]) / f"review-r{round_name}-result.json"
+    # 输出 JSON 格式说明（优先使用调用方当前 -o out_dir，防迁移后路径分裂）
+    eff_out_dir = out_dir.resolve() if out_dir is not None else (
+        Path(ledger["out_dir"]).resolve() if ledger.get("out_dir") else resolve_output_dir()
+    )
+    out_file = prompts_dir(eff_out_dir, ledger["feature"]) / f"review-r{round_name}-result.json"
     lines += [
         "## 输出格式（严格写为一个 JSON 文件，提交给 `im.py review-submit`）",
         "",
@@ -206,7 +216,7 @@ def emit_review_prompt(repo: Path, ledger: dict[str, Any], round_name: str) -> t
         "",
     ]
 
-    pdir = prompts_dir(out_dir, ledger["feature"])
+    pdir = prompts_dir(eff_out_dir, ledger["feature"])
     pdir.mkdir(parents=True, exist_ok=True)
     batch_tag = f"{batch[0]['id']}-{batch[-1]['id']}"
     prompt_path = pdir / f"review-r{round_name}-{batch_tag}.md"
@@ -219,13 +229,24 @@ def emit_review_prompt(repo: Path, ledger: dict[str, Any], round_name: str) -> t
     return prompt_path, batch, probe
 
 
+_ROUND_REQUIRED_PHASE = {"1": "review-1", "2": "review-2", "delta": "delta-review"}
+
+
 def submit_review_batch(
     repo: Path,
     ledger: dict[str, Any],
     round_name: str,
     raw_sub: Any,
 ) -> dict[str, Any]:
-    """执行 4 重验真并入账复核结果；任何校验失败整批退回（不落账）。"""
+    """执行阶段/批次闭环校验 + 4 重盘面验真并入账复核结果；任何校验失败整批退回（不落账）。"""
+    if round_name not in _ROUND_REQUIRED_PHASE:
+        raise ImError(f"不支持的复核轮次：{round_name}（可选 1 / 2 / delta）")
+    want_phase = _ROUND_REQUIRED_PHASE[round_name]
+    if ledger.get("phase") != want_phase:
+        raise ImError(
+            f"阶段门禁拦截：Round {round_name} 仅允许在 `{want_phase}` 阶段提交（当前阶段：`{ledger.get('phase')}`），禁止跳过前置步骤",
+            "按 `im.py status` 的 next_step 顺序推进",
+        )
     if not isinstance(raw_sub, dict):
         raise ImError("复核提交文件必须是 JSON 对象")
     raw_items = raw_sub.get("items")
@@ -233,14 +254,18 @@ def submit_review_batch(
         raise ImError("复核提交必须包含非空数组 `items`")
 
     rev_store = ledger.setdefault("reviews", {}).setdefault(round_name, {"verdicts": {}, "dirty_ids": [], "snapshot": {}})
-    expected_ids = rev_store.get("active_batch_ids") or [it["id"] for it in next_review_batch(ledger, round_name)]
+    expected_ids = rev_store.get("active_batch_ids") or []
     if not expected_ids:
-        raise ImError(f"Round {round_name} 当前没有待提交的批次")
+        raise ImError(
+            f"Round {round_name} 尚未通过 `im.py review-next --round {round_name}` 下发待审批次，禁止直接提交",
+            f"先执行 `im.py review-next --round {round_name}` 生成独立审查 prompt 后再提交",
+        )
 
     # 实时重跑探针（防止提交前代码已被改动而沿用旧探针）
-    probe = run_probe(repo, all_target_file_entries(ledger), ledger.get("obligations") or {})
+    probe = run_probe(repo, all_target_file_entries(ledger), ledger.get("obligations") or {}, base_ref=ledger.get("baseline_head"))
     ledger["last_probe"] = probe
     misses_map = probe.get("probe_misses") or {}
+    avoid_map = probe.get("avoid_hits") or {}
     allowed_files = set(all_target_paths(ledger))
 
     errors: list[str] = []
@@ -277,7 +302,14 @@ def submit_review_batch(
             errors.append(f"{iid}: 判定 {verdict} 必须填写 `fix_hint` 修复指引")
 
         ev_errs = verify_evidence_list(
-            repo, iid, verdict, evidence, misses_map.get(iid) or [], override_reason, allowed_files=allowed_files
+            repo,
+            iid,
+            verdict,
+            evidence,
+            misses_map.get(iid) or [],
+            override_reason,
+            allowed_files=allowed_files,
+            avoid_hits_for_item=avoid_map.get(iid) or [],
         )
         errors.extend(ev_errs)
 
@@ -301,7 +333,9 @@ def submit_review_batch(
             "逐条补齐真实源码证据与遗漏项后重新执行 `im.py review-submit`",
         )
 
-    # 全部验真通过 → 原子入账
+    # 全部验真通过 → 规范化 evidence 路径、记录盘面文件哈希（含同批 plan 依赖文件）并原子入账
+    cur_snap = compute_files_snapshot(repo, all_target_paths(ledger))
+    plan_batches = (ledger.get("plan") or {}).get("batches") or []
     verdicts = rev_store.setdefault("verdicts", {})
     dirty = set(rev_store.get("dirty_ids") or [])
     conflicts = ledger.setdefault("conflicts", [])
@@ -310,6 +344,19 @@ def submit_review_batch(
     counts = {v: 0 for v in VALID_VERDICTS}
     for rec in parsed:
         iid = rec["item_id"]
+        norm_ev_files: set[str] = set()
+        for ev in (rec.get("evidence") or []):
+            if isinstance(ev, dict) and ev.get("file"):
+                norm_rel = rel_inside(repo, str(ev["file"]), f"{iid} evidence.file")
+                ev["file"] = norm_rel
+                norm_ev_files.add(norm_rel)
+        if rec["verdict"] == "MATCH":
+            # 既绑定 evidence 文件，也绑定 plan 批次中与该条款同批的同伴文件（如 Helper.java），防同轮次跨文件改坏未标脏
+            tracked_files = set(norm_ev_files)
+            for pb in plan_batches:
+                if iid in (pb.get("design_ids") or []) or iid in (pb.get("req_ids") or []):
+                    tracked_files.update(pb.get("files") or [])
+            rec["verified_files"] = {f: cur_snap[f] for f in sorted(tracked_files) if f in cur_snap}
         verdicts[iid] = rec
         counts[rec["verdict"]] += 1
         dirty.discard(iid)
@@ -340,7 +387,14 @@ def submit_review_batch(
 
 
 def try_advance_review_phase(repo: Path, ledger: dict[str, Any], round_name: str) -> dict[str, Any]:
-    """检查当前复核轮次是否已全部清零（无待审项且无待仲裁项），满足则推进阶段并处理 R2→R1 脏项回检。"""
+    """检查当前复核轮次是否清零（含同轮次跨批次源码变更标脏 + R1↔R2 双向回检），满足才推进阶段。"""
+    all_items = _active_items_for_round(ledger, round_name)
+    if round_name in ("1", "2") and not all_items:
+        raise ImError(
+            f"Round {round_name} 义务账本为空（0 条），禁止空转放行",
+            "请检查文档章节或执行 `im.py obligations --batch <extra.json>` 补充义务项",
+        )
+
     rem_pending = pending_items_for_round(ledger, round_name)
     open_conflicts = [c for c in (ledger.get("conflicts") or []) if c.get("status") == "待仲裁"]
     if rem_pending or open_conflicts:
@@ -349,14 +403,53 @@ def try_advance_review_phase(repo: Path, ledger: dict[str, Any], round_name: str
             "open_conflicts": len(open_conflicts),
             "round_completed": False,
             "r1_backcheck_ids": [],
+            "r2_backcheck_ids": [],
+            "same_round_dirty_ids": [],
         }
 
     rev_store = ledger.setdefault("reviews", {}).setdefault(round_name, {"verdicts": {}, "dirty_ids": [], "snapshot": {}})
     snap = compute_files_snapshot(repo, all_target_paths(ledger))
+
+    # 同轮次跨批次防过期：若后续批次修复改了文件，前面批次在该文件上判过 MATCH 的项必须重新标脏核验
+    waived = _resolved_doc_waived_ids(ledger)
+    verdicts = rev_store.get("verdicts") or {}
+    stale_same_round: list[str] = []
+    for it in all_items:
+        iid = it["id"]
+        if iid in waived:
+            continue
+        rec = verdicts.get(iid) or {}
+        if rec.get("verdict") != "MATCH":
+            continue
+        vfiles = rec.get("verified_files") or {}
+        if any(snap.get(f) != h for f, h in vfiles.items()):
+            stale_same_round.append(iid)
+    if stale_same_round:
+        rev_store["dirty_ids"] = sorted(set(rev_store.get("dirty_ids") or []) | set(stale_same_round))
+        return {
+            "remaining": len(stale_same_round),
+            "open_conflicts": 0,
+            "round_completed": False,
+            "r1_backcheck_ids": [],
+            "r2_backcheck_ids": [],
+            "same_round_dirty_ids": sorted(stale_same_round),
+        }
+
     rev_store["snapshot"] = snap
     rev_store["completed_at"] = now_iso()
 
+    r2_backcheck_ids: list[str] = []
     if round_name == "1":
+        # 若 Round 2 之前已跑过且本轮回检期间改动了代码，对称标脏受影响的 Round 2 需规项！
+        r2_store = (ledger.get("reviews") or {}).get("2") or {}
+        r2_snap = r2_store.get("snapshot") or {}
+        if r2_snap:
+            changed_since_r2 = _diff_snapshots(r2_snap, snap)
+            if changed_since_r2:
+                dirty_r = _items_affected_by_files(ledger, changed_since_r2, bucket="spec")
+                if dirty_r:
+                    r2_store["dirty_ids"] = sorted(set(r2_store.get("dirty_ids") or []) | set(dirty_r))
+                    r2_backcheck_ids = dirty_r
         ledger["phase"] = "review-2"
     elif round_name == "2":
         r1_snap = ((ledger.get("reviews") or {}).get("1") or {}).get("snapshot") or {}
@@ -372,11 +465,14 @@ def try_advance_review_phase(repo: Path, ledger: dict[str, Any], round_name: str
                     "open_conflicts": 0,
                     "round_completed": False,
                     "r1_backcheck_ids": dirty_d,
+                    "r2_backcheck_ids": [],
+                    "same_round_dirty_ids": [],
                 }
         ledger["phase"] = "polishing"
         ledger["reviewed_snapshot"] = snap
     elif round_name == "delta":
         ledger["delta_dirty_ids"] = []
+        rev_store["dirty_ids"] = []
         ledger["reviewed_snapshot"] = snap
         ledger["phase"] = "polishing"
 
@@ -385,11 +481,15 @@ def try_advance_review_phase(repo: Path, ledger: dict[str, Any], round_name: str
         "open_conflicts": 0,
         "round_completed": True,
         "r1_backcheck_ids": [],
+        "r2_backcheck_ids": r2_backcheck_ids,
+        "same_round_dirty_ids": [],
     }
 
 
 def resolve_conflict(ledger: dict[str, Any], item_id: str, decision: str, because: str) -> dict[str, Any]:
-    """人工裁决 DOC_CONFLICT：code（改代码并重审） / doc（按代码为准并记录待更新文档） / waive（确认豁免）。"""
+    """人工裁决 DOC_CONFLICT：code（改代码并回退对应复核阶段重审） / doc（按代码为准并待更新文档） / waive（豁免）。"""
+    if ledger.get("phase") == "done":
+        raise ImError("特性已处于 done 终态，禁止直接修改仲裁记录")
     if not (because or "").strip():
         raise ImError("--because 不能为空（须记录用户裁决原话摘要）")
     if decision not in ("code", "doc", "waive"):
@@ -405,10 +505,15 @@ def resolve_conflict(ledger: dict[str, Any], item_id: str, decision: str, becaus
     rname = target.get("round") or ("1" if item_id.startswith("D") else "2")
     rev_store = ledger.setdefault("reviews", {}).setdefault(rname, {"verdicts": {}, "dirty_ids": [], "snapshot": {}})
     if decision == "code":
-        # 裁决以文档为准改代码 → 标脏该项，要求改完代码重审过关
+        # 裁决以文档为准改代码 → 标脏该项并回退到该冲突所属的复核阶段（delta 冲突同步写回 delta_dirty_ids，防即时清零并洗白快照）
         dirty = set(rev_store.get("dirty_ids") or [])
         dirty.add(item_id)
         rev_store["dirty_ids"] = sorted(dirty)
+        rev_store["active_batch_ids"] = []
+        if rname == "delta":
+            ledger["delta_dirty_ids"] = sorted(set(ledger.get("delta_dirty_ids") or []) | {item_id})
+        ledger["phase"] = _ROUND_REQUIRED_PHASE.get(rname, "review-1")
+        ledger["full_passed_snapshot"] = {}
     return target
 
 

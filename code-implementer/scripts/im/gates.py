@@ -16,17 +16,21 @@ from .common import (
     SKILL_HOME,
     git_added_lines,
     git_dirty_files,
+    git_head_file_sha256,
+    mask_comments_and_strings,
     odd_breaks,
     read_raw,
+    sha256_file,
 )
 from .ledger import all_target_file_entries, all_target_paths
 from .reuse import check_reuse_landing
-from .rules_brief import capture_contract_snapshot
+from .rules_brief import capture_contract_snapshot, normalize_todo_text
 
 PASS, WAIVED, SKIPPED, FAIL, ERROR = "PASS", "WAIVED", "SKIPPED", "FAIL", "ERROR"
 _WORST = {PASS: 0, WAIVED: 0, SKIPPED: 1, FAIL: 2, ERROR: 3}
 
 ALL_GATES = ("guard", "rules", "compile", "arch", "verify")
+WAIVABLE_GATES = ("rules", "compile", "arch", "verify")
 BUILD_GATES = ("guard", "compile")
 GATE_LABELS = {
     "guard": "守卫",
@@ -41,15 +45,18 @@ MAX_FULL_ROUNDS = 8
 DEFAULT_COMPILE_TIMEOUT = 900
 DEFAULT_TEST_TIMEOUT = 300
 
-_TODO_LINE_RE = re.compile(r"//\s*TODO\b")
-_STUB_RE = re.compile(r'throw\s+new\s+(?:UnsupportedOperationException|Error)\s*\(\s*["\']TODO[^"\']*["\']\s*\)')
+_TODO_LINE_RE = re.compile(r"//\s*TODO\b[:：\s]*(.*)")
+_STUB_RE = re.compile(
+    r'throw\s+new\s+(?:UnsupportedOperationException|Error)\s*\(\s*["\']TODO[^"\']*["\']\s*\)',
+    re.DOTALL,
+)
 _SUPPRESS_PATTERNS = [
     ("ANTI_SUPPRESS", re.compile(r"@SuppressWarnings\b")),
     ("ANTI_SUPPRESS", re.compile(r"//\s*CHECKSTYLE:OFF\b", re.I)),
     ("ANTI_SUPPRESS", re.compile(r"(?://|/\*)\s*eslint-disable\b")),
     ("ANTI_SUPPRESS", re.compile(r"//\s*@ts-(?:ignore|expect-error|nocheck)\b")),
 ]
-_EMPTY_CATCH_RE = re.compile(r"catch\s*\([^)]*\)\s*\{\s*(?://[^\n]*)?\s*\}")
+_EMPTY_CATCH_RE = re.compile(r"catch\s*\([^)]*\)\s*\{\s*\}")
 _BUILD_CONFIG_NAMES = {
     "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
     "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pyproject.toml",
@@ -125,8 +132,21 @@ def guard_gate(
     else:
         scoped_entries = entries
 
-    # 1. 目标文件存在性 + TODO / 桩残留 + 防作弊抑制注释 / 空 catch
-    todo_by_loc = {(t["file"], t["line"]): t["id"] for t in (ledger.get("todos") or [])}
+    # 1. 目标文件存在性 + TODO / 多行桩残留 + 防作弊抑制注释 / 空 catch（按冻结 baseline_head 算 modify 行集）
+    base_ref = ledger.get("baseline_head")
+    # 延期 TODO 按 (file, 规范化文本) 建“精确配额列表 [init_line, ...]”，
+    # 同文件多条相同文案时优先按最接近原行号逐一消费配额，延期 T001 绝不连带放行同文案的 T002 及其桩！
+    deferred_todo_slots: dict[tuple[str, str], list[int]] = {}
+    deferred_stub_slots: dict[tuple[str, str], list[int]] = {}
+    for t in (ledger.get("todos") or []):
+        if t["id"] in deferred_todos:
+            init_ln = int(t.get("line") or 0)
+            if t.get("kind") == "stub":
+                deferred_stub_slots.setdefault((t["file"], normalize_todo_text(t.get("text") or "")), []).append(init_ln)
+            else:
+                deferred_todo_slots.setdefault((t["file"], normalize_todo_text(t.get("text") or "")), []).append(init_ln)
+
+    degraded_notes: list[str] = []
     for fe in scoped_entries:
         rel = fe["path"]
         fp = repo / rel
@@ -140,18 +160,16 @@ def guard_gate(
         lines = raw.split("\n")
         added = None
         if fe.get("action") == "modify" and not odd_breaks(repo, rel):
-            added = git_added_lines(repo, rel)
+            added = git_added_lines(repo, rel, base_ref=base_ref, degraded=degraded_notes)
 
+        # 先收集本文件所有候选 TODO 行，按文本分组并按最接近 init 行号匹配精确配额
+        todo_hits: list[tuple[int, str]] = []
         for lineno, line in enumerate(lines, 1):
             if added is not None and lineno not in added:
                 continue
-            tid = todo_by_loc.get((rel, lineno))
-            if _STUB_RE.search(line):
-                if not (tid and tid in deferred_todos):
-                    g.items.append(GateItem(rel, lineno, "STUB_RESIDUE", "残留骨架桩 throw TODO，请补齐真实逻辑"))
-            elif _TODO_LINE_RE.search(line):
-                if not (tid and tid in deferred_todos):
-                    g.items.append(GateItem(rel, lineno, "TODO_RESIDUE", "残留骨架 // TODO，请实现或通过 `im.py amend --defer` 显式延期"))
+            m_todo = _TODO_LINE_RE.search(line)
+            if m_todo:
+                todo_hits.append((lineno, normalize_todo_text(m_todo.group(1) or line)))
             if not allowed_suppress:
                 for rule_id, rx in _SUPPRESS_PATTERNS:
                     if rx.search(line):
@@ -160,9 +178,55 @@ def guard_gate(
                             f"禁止新增规则抑制标记（{line.strip()[:50]}）来绕过门禁；确有正当理由请经用户同意后用 `im.py amend --allow-suppress --because`",
                         ))
 
-        # 空 catch 检查（在整文件或新增行范围内）
-        for m in _EMPTY_CATCH_RE.finditer(raw):
-            lineno = raw.count("\n", 0, m.start()) + 1
+        deferred_todo_lines: set[int] = set()
+        hits_by_text: dict[str, list[int]] = {}
+        for lineno, t_norm in todo_hits:
+            hits_by_text.setdefault(t_norm, []).append(lineno)
+        for t_norm, cand_lines in hits_by_text.items():
+            slots = list(deferred_todo_slots.get((rel, t_norm)) or [])
+            remaining = list(cand_lines)
+            for init_ln in slots:
+                if not remaining:
+                    break
+                best = min(remaining, key=lambda ln: (abs(ln - init_ln), ln))
+                deferred_todo_lines.add(best)
+                remaining.remove(best)
+            for unexempt_ln in remaining:
+                g.items.append(GateItem(rel, unexempt_ln, "TODO_RESIDUE", "残留骨架 // TODO，请实现或通过 `im.py amend --defer` 显式延期"))
+
+        # 多行骨架桩检查：每个已豁免的 deferred_todo_line 最多豁免其后 3 行内的 1 个配对桩；独立 stub 同样按精确配额消费
+        used_paired_todos: set[int] = set()
+        stub_hits: list[tuple[int, str]] = []
+        for m in _STUB_RE.finditer(raw):
+            ls = raw.count("\n", 0, m.start()) + 1
+            le = raw.count("\n", 0, m.end()) + 1
+            if added is not None and not any(ln in added for ln in range(ls, le + 1)):
+                continue
+            stub_hits.append((ls, normalize_todo_text(m.group(0))))
+
+        unpaired_stubs_by_text: dict[str, list[int]] = {}
+        for ls, stxt in stub_hits:
+            paired_owner = next((dln for dln in sorted(deferred_todo_lines) if dln not in used_paired_todos and dln < ls <= dln + 3), None)
+            if paired_owner is not None:
+                used_paired_todos.add(paired_owner)
+                continue
+            unpaired_stubs_by_text.setdefault(stxt, []).append(ls)
+
+        for stxt, cand_lines in unpaired_stubs_by_text.items():
+            slots = list(deferred_stub_slots.get((rel, stxt)) or [])
+            remaining = list(cand_lines)
+            for init_ln in slots:
+                if not remaining:
+                    break
+                best = min(remaining, key=lambda ln: (abs(ln - init_ln), ln))
+                remaining.remove(best)
+            for unexempt_ln in remaining:
+                g.items.append(GateItem(rel, unexempt_ln, "STUB_RESIDUE", "残留骨架桩 throw TODO，请补齐真实逻辑"))
+
+        # 空 catch 检查：先剔除注释、字符串与 JS 正则字面量（保留行号），避免注释示例或 JSX 撇号失步
+        masked = mask_comments_and_strings(raw, fp.suffix)
+        for m in _EMPTY_CATCH_RE.finditer(masked):
+            lineno = masked.count("\n", 0, m.start()) + 1
             if added is not None and lineno not in added:
                 continue
             g.items.append(GateItem(rel, lineno, "EMPTY_CATCH", "发现空 catch 块吞异常：请记录日志、转换业务异常或显式处理"))
@@ -177,8 +241,13 @@ def guard_gate(
                     warn=True,
                 ))
 
-    # 2. 写入白名单检查（相对 init 时工作区脏文件基线，防止擅改计划外文件或构建配置）
-    baseline_dirty = set(ledger.get("baseline_dirty_files") or [])
+    if degraded_notes:
+        ledger["baseline_degraded"] = True
+        g.items.append(GateItem("", 0, "BASELINE_DEGRADED", degraded_notes[0], warn=True))
+
+    # 2. 写入白名单检查（按基线哈希识别 init 后对既有脏文件的二次修改；还原回 HEAD 或删除草稿不误报；构建文件红线优先于白名单）
+    baseline_dirty_hashes: dict[str, str | None] = ledger.get("baseline_dirty_hashes") or {}
+    baseline_dirty_legacy = set(ledger.get("baseline_dirty_files") or [])
     cur_dirty = git_dirty_files(repo)
     if cur_dirty is not None:
         allowed_set = set(all_target_paths(ledger))
@@ -188,25 +257,36 @@ def guard_gate(
                 out_rel_prefix = Path(ledger["out_dir"]).resolve().relative_to(repo.resolve()).as_posix().rstrip("/") + "/"
             except ValueError:
                 out_rel_prefix = None
-        for changed in sorted(cur_dirty - baseline_dirty):
+        for changed in sorted(cur_dirty):
+            # 产物目录始终忽略
             if (
                 changed.startswith("docs/agentspace/")
+                or changed.startswith(".agent/")
                 or (out_rel_prefix and changed.startswith(out_rel_prefix))
             ):
                 continue
-            if changed in allowed_set:
+            # init 时即已脏的文件：未改动、已删除草稿、或已 git restore 回 HEAD 内容均视为清理 WIP 豁免；仅当改出新内容才拦截
+            if baseline_dirty_hashes:
+                if changed in baseline_dirty_hashes:
+                    cur_h = sha256_file(repo / changed)
+                    if cur_h is None or cur_h == baseline_dirty_hashes[changed] or cur_h == git_head_file_sha256(repo, changed):
+                        continue
+            elif changed in baseline_dirty_legacy:
                 continue
+            # 构建配置文件红线优先于 allowed_set（绝不可通过 amend 白名单绕过）
             if Path(changed).name in _BUILD_CONFIG_NAMES:
                 g.items.append(GateItem(changed, 0, "BUILD_FILE_TOUCHED", "禁止修改项目构建配置文件（pom.xml/package.json 等）"))
-            else:
-                g.items.append(GateItem(
-                    changed, 0, "OUT_OF_SCOPE_EDIT",
-                    "修改了计划外文件：请撤销无关改动，或通过 `im.py amend --add-file <path> --reason \"...\"` 登记",
-                ))
+                continue
+            if changed in allowed_set:
+                continue
+            g.items.append(GateItem(
+                changed, 0, "OUT_OF_SCOPE_EDIT",
+                "修改了计划外文件：请撤销无关改动，或通过 `im.py amend --add-file <path> --reason \"...\"` 登记",
+            ))
 
-    # 3. 公共契约签名漂移检测（禁止擅改冻结的 public/export 签名，除非显式 amend --contract-change）
+    # 3. 公共契约签名漂移检测（amend --contract-change 刷新快照后仍持续生效，绝不因历史变更永久关闸）
     frozen_snap: dict[str, list[str]] = ledger.get("contract_snapshot") or {}
-    if frozen_snap and not contract_changes:
+    if frozen_snap:
         cur_snap = capture_contract_snapshot(repo, scoped_entries)
         for fe in scoped_entries:
             rel = fe["path"]
@@ -314,16 +394,16 @@ def run_sk_bridge(
             timeout=timeout + 120,
         )
     except (OSError, subprocess.SubprocessError) as e:
-        return [GateResult(requested[0], GATE_LABELS[requested[0]], ERROR, f"调用 sk.py 失败：{e}")]
+        return [GateResult(k, GATE_LABELS[k], ERROR, f"调用 sk.py 失败：{e}") for k in requested]
 
     try:
         payload = json.loads(proc.stdout.strip())
     except ValueError:
         tail = (proc.stderr or proc.stdout or "").strip()[-300:]
-        return [GateResult(requested[0], GATE_LABELS[requested[0]], ERROR, f"sk.py 输出非 JSON（exit={proc.returncode}）：{tail}")]
+        return [GateResult(k, GATE_LABELS[k], ERROR, f"sk.py 输出非 JSON（exit={proc.returncode}）：{tail}") for k in requested]
 
     if "error" in payload and not payload.get("gates"):
-        return [GateResult(requested[0], GATE_LABELS[requested[0]], ERROR, str(payload["error"]))]
+        return [GateResult(k, GATE_LABELS[k], ERROR, str(payload["error"])) for k in requested]
 
     results: list[GateResult] = []
     for gd in payload.get("gates") or []:
