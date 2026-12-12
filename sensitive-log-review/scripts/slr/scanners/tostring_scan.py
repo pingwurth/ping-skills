@@ -78,23 +78,91 @@ def _check_exposed_fields(
     return findings
 
 
+_MANUAL_MASK_RE = re.compile(
+    r"\b(?:(?:MaskUtil|MaskUtils|DesensitizeUtil|DesensitizeUtils|DesensitizedUtil|DesensitizedUtils"
+    r"|SensitiveUtil|DataMasker|PrivacyUtil|EncryptUtil|CipherUtil|DigestUtils|SecureUtil|CryptoUtil)\s*\.\s*"
+    r"(?!(?:decrypt|unmask|decode|unescape|reveal)\b)\w+|StringUtils\s*\.\s*overlay"
+    r"|(?:mask|desensitize|desensitise|redact|anonymize|obfuscate|hide|encrypt|digest|hash|md5|sha1|sha256|sha512|hmac)\w*)\s*\(",
+    re.IGNORECASE,
+)
+_MANUAL_SAFE_CALL_RE = re.compile(
+    r"\b[\w.]+\s*\.\s*(?:length|size|isEmpty|isBlank)\s*\(\s*\)"
+    r"|\b[\w.]+\s*(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)\s*[\w.]+\b"
+)
+
+
+def _strip_balanced_mask_calls(body: str) -> str:
+    out = body
+    while True:
+        m = _MANUAL_MASK_RE.search(out)
+        if not m:
+            break
+        start = m.start()
+        open_p = m.end() - 1
+        depth = 0
+        end = len(out)
+        for i in range(open_p, len(out)):
+            if out[i] == "(":
+                depth += 1
+            elif out[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        out = out[:start] + " " + out[end:]
+    return _MANUAL_SAFE_CALL_RE.sub(" ", out)
+
+
+def _check_manual_tostring_body(
+    rel_file: str,
+    source_lines: list[str],
+    cls: JavaClassInfo,
+    catalog: SensitiveCatalog,
+    cls_sensitive: set[str],
+) -> list[Finding]:
+    """检查手写 toString() 方法体是否直接拼接了本类未脱敏敏感字段。"""
+    if not cls.manual_tostring_body or not cls_sensitive:
+        return []
+    cleaned = _strip_balanced_mask_calls(cls.manual_tostring_body)
+    leaked: list[str] = []
+    for fname in sorted(cls_sensitive):
+        # 匹配直接引用字段名（this.pwd / pwd）或对应 getter（getPwd()）
+        getter = "get" + fname[0].upper() + fname[1:] if fname else ""
+        if re.search(rf"\b{re.escape(fname)}\b", cleaned) or (getter and re.search(rf"\b{re.escape(getter)}\s*\(", cleaned)):
+            leaked.append(fname)
+    if not leaked:
+        return []
+    return _check_exposed_fields(
+        rel_file, source_lines, cls, leaked, catalog, cls_sensitive,
+        "manual toString()", "手写 toString()",
+    )
+
+
 def scan_tostring(
     rel_file: str,
     source_lines: list[str],
     classes: list[JavaClassInfo],
     catalog: SensitiveCatalog,
     sensitive_by_class: dict[str, set[str]],
+    added_lines: set[int] | None = None,
 ) -> list[Finding]:
-    """检查 POJO 类/record 的 @ToString 合规性，识别手写 toString() 与安全白名单写法。"""
+    """检查 POJO 类/record 的 @ToString 合规性，识别手写 toString() 泄露与安全白名单写法。"""
     findings: list[Finding] = []
 
     for cls in classes:
-        if cls.kind in ("interface", "enum"):
+        if cls.kind in ("interface", "enum") or cls.is_spring_bean_only:
             continue
-        if cls.has_manual_tostring:
-            continue
+        if added_lines is not None:
+            cls_end = cls.end_line if cls.end_line >= cls.line else cls.line
+            cls_start = max(1, cls.line - len(cls.annotations) - 1)
+            if not any(cls_start <= ln <= cls_end for ln in added_lines):
+                continue
 
         cls_sensitive = sensitive_by_class.get(cls.name, set())
+
+        if cls.has_manual_tostring:
+            findings.extend(_check_manual_tostring_body(rel_file, source_lines, cls, catalog, cls_sensitive))
+            continue
 
         # record 默认 toString() 会输出全部组件：仅当含敏感字段时告警
         if cls.kind == "record":
@@ -120,8 +188,12 @@ def scan_tostring(
                 )
             continue
 
-        excluded_on_fields = {f.name for f in cls.fields if f.has_tostring_exclude}
-        included_on_fields = [f.name for f in cls.fields if f.has_tostring_include]
+        # 未标注 @Data/@Value/@ToString 的普通类继承 Object.toString()（仅输出类名@哈希），不泄露字段
+        if not cls.generates_tostring:
+            continue
+
+        excluded_on_fields = {f.name for f in cls.fields if not f.is_static and f.has_tostring_exclude}
+        included_on_fields = [f.name for f in cls.fields if not f.is_static and f.has_tostring_include]
 
         tostring_annot = next((a for a in cls.annotations if _TOSTRING_RE.match(a)), None)
         if tostring_annot is not None:
@@ -160,11 +232,11 @@ def scan_tostring(
         else:
             if cls_sensitive and cls_sensitive.issubset(excluded_on_fields):
                 continue
-            reason = "POJO 类缺少 `@ToString(of = {...})` 白名单注解"
+            reason = "`@Data`/`@Value` 默认生成的 `toString()` 会输出全部字段，缺少 `@ToString(of = {...})` 白名单或 `@ToString.Exclude`"
 
         sev = "P1" if cls_sensitive else "P2"
         conf = "high" if cls_sensitive else "medium"
-        safe_fields = [f.name for f in cls.fields if f.name not in cls_sensitive][:4]
+        safe_fields = [f.name for f in cls.fields if not f.is_static and f.name not in cls_sensitive][:4]
         if safe_fields:
             of_example = ", ".join(f'"{n}"' for n in safe_fields)
             fix = f"在类 `{cls.name}` 上添加 `@ToString(of = {{{of_example}}})`，或为敏感字段添加 `@ToString.Exclude`。"

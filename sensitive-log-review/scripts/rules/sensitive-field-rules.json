@@ -24,8 +24,8 @@
     "category": "密钥与证书",
     "level": "C3",
     "severity": "P0",
-    "tokens": ["privatekey", "secretkey", "masterkey", "workkey", "apikey", "appsecret", "clientsecret", "accesstoken", "refreshtoken", "sessiontoken", "jwt", "keystore", "truststore"],
-    "token_pairs": [["private", "key"], ["secret", "key"], ["master", "key"], ["work", "key"], ["api", "key"], ["app", "secret"], ["client", "secret"], ["access", "token"], ["refresh", "token"], ["session", "token"], ["sign", "key"], ["encrypt", "key"], ["aes", "key"], ["rsa", "key"]],
+    "tokens": ["privatekey", "secretkey", "masterkey", "workkey", "apikey", "apisecret", "appsecret", "clientsecret", "apiv3key", "apivkey", "mchkey", "accesstoken", "refreshtoken", "sessiontoken", "jwt", "keystore", "truststore"],
+    "token_pairs": [["private", "key"], ["secret", "key"], ["master", "key"], ["work", "key"], ["api", "key"], ["api", "secret"], ["app", "secret"], ["client", "secret"], ["mch", "key"], ["v3", "key"], ["access", "token"], ["refresh", "token"], ["session", "token"], ["sign", "key"], ["encrypt", "key"], ["aes", "key"], ["rsa", "key"]],
     "comment_keywords": ["私钥", "密钥", "主密钥", "工作密钥", "访问令牌", "签名密钥", "证书密码"],
     "reason": "密钥与证书数据（私钥/密钥/访问令牌）"
   },
@@ -44,8 +44,8 @@
     "category": "金融账户信息",
     "level": "C3",
     "severity": "P0",
-    "tokens": ["cardno", "cardnum", "bankcard", "bankcardno", "accountno", "acctno", "iban", "pan"],
-    "token_pairs": [["card", "no"], ["card", "num"], ["card", "number"], ["bank", "card"], ["account", "no"], ["account", "num"], ["account", "number"], ["acct", "no"], ["acct", "num"], ["debit", "card"], ["credit", "card"]],
+    "tokens": ["cardno", "cardnum", "bankcard", "bankcardno", "accountno", "acctno", "bankaccount", "useraccount", "payaccount", "fundaccount", "iban", "pan"],
+    "token_pairs": [["card", "no"], ["card", "num"], ["card", "number"], ["bank", "card"], ["account", "no"], ["account", "num"], ["account", "number"], ["acct", "no"], ["acct", "num"], ["bank", "account"], ["user", "account"], ["pay", "account"], ["fund", "account"], ["debit", "card"], ["credit", "card"]],
     "comment_keywords": ["银行卡号", "借记卡号", "信用卡号", "资金账号", "主账号", "银行账号", "卡号"],
     "reason": "金融账户信息（银行卡号/资金账号）"
   },

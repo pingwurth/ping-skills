@@ -11,34 +11,40 @@ description: 审查 Java 变更代码是否存在敏感信息泄露到日志的�
 
 ## 快速开始
 
-```bash
-# 1. 增量 Diff 扫描（默认自动探测 main/master）
-python3 scripts/slr.py scan -r <项目根目录> -o <输出目录>
+> 以下 `<SLR>` 表示技能目录内的 `scripts/slr.py`（安装到项目后通常为 `.claude/skills/sensitive-log-review/scripts/slr.py`）。
 
-# 2. 指定基准分支或全量扫描
-python3 scripts/slr.py scan -r . -b develop -o ./slr-out
-python3 scripts/slr.py scan -r . --full-scan -o ./slr-out
+```bash
+# 1. 增量 Diff 扫描（自动按 origin/HEAD、main、master 的 merge-base 对比，默认排除 src/test）
+python3 <SLR> scan -r <项目根目录> -o <输出目录>
+
+# 2. 指定基准分支、纳入测试代码、指定覆盖配置或全量扫描
+python3 <SLR> scan -r . -b develop -o ./slr-out
+python3 <SLR> scan -r . --full-scan --include-tests --config .slr.json -o ./slr-out
 
 # 3. 环境自检（Python / Git / Java / Checkstyle SHA256 / 规则词典）
-python3 scripts/slr.py doctor -r .
+python3 <SLR> doctor -r .
 ```
+
+- 若当前分支相对默认分支无 `.java` 变更（`files=0`），可通过 `-b <commit/branch>` 指定对比基线或使用 `--full-scan` 做基线审计。
+- 项目级覆盖配置：在仓库根目录放 `.slr.json`（或传 `--config`），支持 `whitelist`、`blacklist`、`en_us_whitelist`、`mask_call_patterns`、`logger_names`、`pojo_dirs`、`pojo_suffixes`、`exclude_paths`。
 
 ## AI 语义复核与误报仲裁（可选增强）
 
 在 AI 会话中执行完 `scan` 后，可按以下步骤做语义复核并将结论合并进同一份 HTML 报告：
 
 ```bash
-# 1. 导出待复核包（仅含 low/medium 置信待仲裁项 + 变更 POJO 字段与注释）
-python3 scripts/slr.py review-export -o <输出目录>
+# 1. 导出待复核包（含高危阻断项 + 低/中置信语义项 + 变更 POJO 字段与注释，默认按上限截断并在 JSON 中标明 total/truncated）
+python3 <SLR> review-export -o <输出目录>
 ```
 
-2. 读取 `<输出目录>/llm-review-input.json` 并对照 `scripts/rules/sensitive-data-classification.md`：
+2. 读取 `<输出目录>/llm-review-input.json` 并对照 `<技能目录>/scripts/rules/sensitive-data-classification.md`：
    - 对 `adjudicate_candidates` 逐条判断是 `confirmed` 还是 `false_positive`（给出简短中文依据）。
    - 对 `pojo_summaries` 识别规则未覆盖的拼音/缩写/无意义命名敏感字段，写入 `new_findings`。
-3. 将结果写为 JSON 文件后执行合并与重渲染：
+   - 若 `adjudicate_truncated > 0` 或 `pojo_summaries_truncated > 0`，先复核高危前 100 项，必要时直接按模块分批阅读 `findings.json`。
+3. 将结果写为 JSON 文件后执行合并与重渲染（自动按 `repo_root` 或 `-r` 为新增项填充源码片段，并把 LLM 发现纳入最终门禁）：
 
 ```bash
-python3 scripts/slr.py merge-llm --input <llm-result.json> -o <输出目录>
+python3 <SLR> merge-llm --input <llm-result.json> -o <输出目录>
 ```
 
 ## 退出码契约
@@ -46,28 +52,30 @@ python3 scripts/slr.py merge-llm --input <llm-result.json> -o <输出目录>
 | 退出码 | 含义 | 说明 |
 |-------|------|------|
 | `0` | 通过 | 未触发 `--fail-on` 门禁（状态为 `PASS` 或 `WARN`） |
-| `1` | 门禁拦截 | 命中 `--fail-on` 指定的严重级别（默认 `P0,P1`，仅计活跃的规则发现） |
-| `2` | 执行错误 | 参数/Git/规则错误，或开启 `--strict` 时存在解析失败文件 |
+| `1` | 门禁拦截 | 命中 `--fail-on` 指定的严重级别（默认 `P0,P1`；`scan` 仅计活跃规则发现，`merge-llm` 后纳入活跃 LLM 发现） |
+| `2` | 执行错误 | 参数/Git/规则/Checkstyle 环境错误，或开启 `--strict` 时存在解析失败文件 |
 
 ## 核心检测维度与准确性机制
 
-1. **日志输出合规性（`LOG_SENSITIVE_VAR` / `LOG_JSON_SERIALIZE` / `LOG_WHOLE_POJO`）**：
-   - 自动豁免脱敏函数包裹（`MaskUtil.mask*`、`desensitize*`、`StringUtils.overlay`、`encrypt*` 等，可在 `scripts/rules/log-scanner.json` 扩展）。
-   - 自动豁免安全元数据表达式（`.length()`、`.size()`、`!= null`、`StringUtils.isEmpty(...)`、`Objects.nonNull(...)`）。
-   - 多行日志按 `[start_line, end_line]` 区间与 `git diff` 新增行号求交集，避免漏报。
-   - 联动本仓库 POJO 敏感字段索引，识别整对象打印敏感 POJO。
+1. **日志输出合规性（`LOG_SENSITIVE_VAR` / `LOG_JSON_SERIALIZE` / `LOG_WHOLE_POJO` / `LOG_SENSITIVE_TEMPLATE` / `LOG_HTTP_PAYLOAD`）**：
+   - 自动豁免脱敏函数包裹（`MaskUtil.mask*`、`DesensitizedUtil.*`、`desensitize*`、`StringUtils.overlay`、`encrypt*` 等，排除 `decrypt`/`unmask`/`decode` 反向调用，可在 `.slr.json` 扩展）。
+   - 自动豁免安全元数据表达式（`.length()`、`.size()`、`!= null`、`StringUtils.isEmpty(...)`、`Objects.nonNull(...)`、`is*/has*` 谓词）并区分成员访问（豁免 `session.getId()`、`model.getId()` 等安全 receiver）。
+   - 支持多行日志 diff 区间匹配、SLF4J 2.0 Fluent API（`log.atInfo().addArgument(...)`）、方法内 1 跳局部字符串污点传播与作用域隔离变量类型解析。
+   - 联动全仓 POJO（含领域接口实现与嵌套字段 3 跳传递）识别整对象打印敏感 POJO，默认排除 `src/test/` 测试代码。
 2. **POJO `@ToString` 检查（`TOSTRING_SENSITIVE_FIELD` / `TOSTRING_MISSING`）**：
-   - 类作用域注解解析（多类/内部类不串位）+ 驼峰词元拆分。
-   - 自动识别手写 `toString()`、`@ToString(exclude=...)` 与字段级 `@ToString.Exclude` / `@JsonIgnore`。
+   - 按类作用域与 diff 区间隔离检查，仅针对会生成字段输出的类（`@Data`/`@Value`/`@ToString`/`record`）与手写 `toString()` 泄露体告警（不误报无 Lombok 的普通类，也不把 `@JsonIgnore` 误当作 `@ToString.Exclude`）。
+   - 自动识别 `@ToString(onlyExplicitlyIncluded = true)`、`@ToString(of = ...)`、`@ToString(exclude = ...)` 与字段级 `@ToString.Exclude`。
 3. **POJO 字段敏感性与中文注释初筛（`FIELD_SENSITIVE` / `FIELD_COMMENT_SENSITIVE` / `FIELD_UNQUALIFIED`）**：
-   - 词元/词边界匹配 JR/T 0171 规则（消除 `interfaceName`→`face`、`ipAddress`→`address` 等裸子串误报）。
-   - 确定性中文注释关键词初筛，无 LLM 也能抓出带注释的拼音/无意义命名敏感字段。
+   - 支持带参注解（含 `{...}` 与多行注解）、多声明符与 Java `record` 解析；自动跳过 Spring 非 POJO Bean 与 `static` 常量。
+   - 词边界匹配 JR/T 0171 规则并过滤非敏感元数据后缀（`*Id`/`*Count`/`*Status`/`*Length` 等）；同步提取 Javadoc、行注释与 `@Schema(description)`/`@ApiModelProperty` 中文语义初筛。
 4. **POJO 文档注释检查（`POJO_MISSING_COMMENT`）**：
-   - 复用 Checkstyle 13.7.0（SHA256 校验），仅对变更行输出 `P2` 提示。
+   - 复用 Checkstyle 13.7.0（SHA256 校验、500 文件分批与异常 stderr 检测），自动豁免 `static final` 常量及已通过 `@Schema(description)`/`@ApiModelProperty` 说明的字段。
 
-## 产物说明
+## 产物说明与汇报要求（每次执行必做）
 
 所有产物写入 `-o/--output-dir`（或环境变量 `SLR_OUTPUT_DIR`，默认系统临时目录 `sensitive-log-review/`，支持 `--run-id` 并行隔离）：
 - `findings.json`：结构化审查结果（唯一数据源）
-- `report.html`：单文件自包含交互式 HTML 报告（零外部依赖，支持浅/深色主题、多维筛选、风险/文件双视图、代码上下文高亮、一键复制 PR Markdown 摘要）
+- `report.html`：单文件自包含交互式 HTML 报告（零外部依赖，支持浅/深色主题、多维筛选、100 条分页、风险/文件双视图、代码上下文高亮、一键复制 PR Markdown 摘要）
 - `llm-review-input.json`（可选）：`review-export` 导出的紧凑待复核包
+
+**强制汇报规则**：每次执行完 `scan` / `review-export` / `merge-llm` / `render` 后，**必须在给用户的回复中明确列出输出目录以及每个生成或更新产物的完整绝对路径**（直接取 CLI 打印的 `OUT_DIR:` / `HTML:` / `JSON:` / `BUNDLE:` 路径），不得只给统计数字而省略产物路径。

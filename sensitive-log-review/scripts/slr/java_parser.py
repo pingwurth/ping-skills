@@ -27,6 +27,22 @@ _CONTROL_KEYWORDS = frozenset({
 })
 
 
+_SPRING_NON_POJO_RE = re.compile(
+    r"@(?:\w+\.)*(?:Controller|RestController|Service|Repository|Mapper|Configuration|AutoConfiguration"
+    r"|Aspect|Component|SpringBootApplication|ControllerAdvice|RestControllerAdvice|WebFilter)\b"
+)
+_POJO_MARKER_RE = re.compile(r"@(?:\w+\.)*(?:ConfigurationProperties|Data|Value)\b")
+_LOMBOK_TOSTRING_RE = re.compile(r"@(?:\w+\.)*(?:Data|Value|ToString)\b")
+_SCHEMA_DOC_RE = re.compile(
+    r'@(?:\w+\.)*Schema\s*\([^)]*(?:description|title)\s*=\s*"([^"]+)"',
+    re.S,
+)
+_API_MODEL_DOC_RE = re.compile(
+    r'@(?:\w+\.)*ApiModelProperty\s*\(\s*(?:value\s*=\s*)?"([^"]+)"',
+    re.S,
+)
+
+
 @dataclass
 class JavaFieldInfo:
     name: str
@@ -34,6 +50,9 @@ class JavaFieldInfo:
     line: int
     annotations: list[str] = field(default_factory=list)
     comment: str = ""
+    is_static: bool = False
+    is_final: bool = False
+    has_doc_annotation: bool = False
 
     @property
     def has_tostring_exclude(self) -> bool:
@@ -49,9 +68,22 @@ class JavaClassInfo:
     name: str
     kind: str                   # class | interface | enum | record
     line: int
+    end_line: int = 0
     annotations: list[str] = field(default_factory=list)
+    parents: list[str] = field(default_factory=list)
     has_manual_tostring: bool = False
+    manual_tostring_body: str = ""
     fields: list[JavaFieldInfo] = field(default_factory=list)
+
+    @property
+    def generates_tostring(self) -> bool:
+        return self.kind == "record" or any(_LOMBOK_TOSTRING_RE.search(a) for a in self.annotations)
+
+    @property
+    def is_spring_bean_only(self) -> bool:
+        return any(_SPRING_NON_POJO_RE.search(a) for a in self.annotations) and not any(
+            _POJO_MARKER_RE.search(a) for a in self.annotations
+        )
 
 
 def mask_comments_and_literals(source: str) -> str:
@@ -273,12 +305,118 @@ def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], l
     return " ".join(p for p in parts if p).strip()
 
 
-def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str]] | None:
-    """解析单条字段声明（支持多声明符如 `private String a, b = "x";`），返回 (type_name, [field_names])。"""
+def _extract_annotations_in_text(raw: str, masked: str) -> list[str]:
+    """基于掩码文本的括号配平提取原始文本中的全部 `@Name` / `@Name(...)` 注解。"""
+    annots: list[str] = []
+    n = len(masked)
+    i = 0
+    while i < n:
+        if masked[i] == "@":
+            start = i
+            i += 1
+            while i < n and (masked[i].isalnum() or masked[i] in "._$"):
+                i += 1
+            j = i
+            while j < n and masked[j].isspace():
+                j += 1
+            if j < n and masked[j] == "(":
+                depth = 1
+                j += 1
+                while j < n and depth > 0:
+                    if masked[j] == "(":
+                        depth += 1
+                    elif masked[j] == ")":
+                        depth -= 1
+                    j += 1
+                i = j
+            annots.append(raw[start:i].strip())
+            continue
+        i += 1
+    return annots
+
+
+def _extract_doc_annotation_text(annots: list[str]) -> str:
+    """提取 @Schema(description/title=...) / @ApiModelProperty(...) 中的说明文本。"""
+    texts: list[str] = []
+    for a in annots:
+        m = _SCHEMA_DOC_RE.search(a) or _API_MODEL_DOC_RE.search(a)
+        if m:
+            txt = m.group(1).strip()
+            if txt and txt not in texts:
+                texts.append(txt)
+    return " ".join(texts)
+
+
+def _extract_parents(header_masked: str) -> list[str]:
+    """提取类/接口声明头中的 extends / implements 父类型简单类名。"""
+    # 剥离泛型 <...>
+    out: list[str] = []
+    depth = 0
+    for ch in header_masked:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    flat = "".join(out)
+    parents: list[str] = []
+    for kw in ("extends", "implements"):
+        m = re.search(rf"\b{kw}\s+([^;{{]+?)(?=\b(?:extends|implements|permits)\b|$)", flat)
+        if not m:
+            continue
+        for item in m.group(1).split(","):
+            tok = item.strip().rsplit(".", 1)[-1]
+            if _IDENT_NAME_RE.match(tok) and tok not in parents:
+                parents.append(tok)
+    return parents
+
+
+def _extract_manual_tostring(masked: str, body_start: int, body_end: int) -> tuple[bool, str]:
+    """仅在当前类体顶层（排除嵌套内部类）检测手写 toString() 并返回其掩码方法体。"""
+    depth = 0
+    top_chars: list[str] = []
+    top_positions: list[int] = []
+    i = body_start + 1
+    while i < body_end:
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+            if depth == 1:
+                top_chars.append("{")
+                top_positions.append(i)
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            if depth == 0:
+                top_chars.append("}")
+                top_positions.append(i)
+        elif depth == 0:
+            top_chars.append(ch)
+            top_positions.append(i)
+        i += 1
+    top_str = "".join(top_chars)
+    m = _MANUAL_TOSTRING_RE.search(top_str)
+    if not m:
+        return False, ""
+    brace_rel = top_str.find("{", m.end())
+    if brace_rel == -1:
+        return True, ""
+    open_abs = top_positions[brace_rel]
+    close_abs = _find_matching_delim(masked, open_abs, "{", "}")
+    return True, masked[open_abs + 1:close_abs]
+
+
+def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str], bool, bool] | None:
+    """解析单条字段声明（支持多声明符），返回 (type_name, [field_names], is_static, is_final)。"""
     s = decl_no_annots.strip()
     if s.endswith(";"):
         s = s[:-1].strip()
-    s = _MODIFIERS_PREFIX_RE.sub("", s).strip()
+    m_mod = _MODIFIERS_PREFIX_RE.match(s)
+    mod_tokens = set(m_mod.group(0).split()) if m_mod else set()
+    is_static = "static" in mod_tokens
+    is_final = "final" in mod_tokens
+    s = s[m_mod.end():].strip() if m_mod else s
     if not s:
         return None
     # 按顶层逗号拆分多声明符
@@ -301,7 +439,7 @@ def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str]] | Non
         lhs = extra.split("=", 1)[0].strip().rstrip("[]")
         if _IDENT_NAME_RE.match(lhs):
             names.append(lhs)
-    return type_name, names
+    return type_name, names, is_static, is_final
 
 
 def _extract_class_fields(
@@ -315,27 +453,41 @@ def _extract_class_fields(
 ) -> list[JavaFieldInfo]:
     """在类体顶层（depth == 0）提取字段声明及其注解与注释。"""
     fields: list[JavaFieldInfo] = []
-    depth = 0
+    brace_depth = 0
+    paren_depth = 0
+    brace_is_initializer = False
     stmt_start = body_start + 1
     i = body_start + 1
     while i < body_end:
         ch = masked[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            if depth > 0:
-                depth -= 1
-            if depth == 0:
-                stmt_start = i + 1
-        elif ch == ";" and depth == 0:
+        if ch == "(" and brace_depth == 0:
+            paren_depth += 1
+        elif ch == ")" and brace_depth == 0 and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "{" and paren_depth == 0:
+            if brace_depth == 0:
+                # 若在 `{` 之前出现顶层 `=`（如数组/匿名内部类字段初始化），不因 `}` 重置 stmt_start
+                prefix_no_annots = _strip_annotations(masked[stmt_start:i])
+                brace_is_initializer = "=" in prefix_no_annots
+            brace_depth += 1
+        elif ch == "}" and paren_depth == 0:
+            if brace_depth > 0:
+                brace_depth -= 1
+            if brace_depth == 0:
+                if not brace_is_initializer:
+                    stmt_start = i + 1
+                brace_is_initializer = False
+        elif ch == ";" and brace_depth == 0 and paren_depth == 0:
             stmt_masked = masked[stmt_start:i + 1]
             decl_no_annots = _strip_annotations(stmt_masked).strip()
             if decl_no_annots and "(" not in decl_no_annots.split("=", 1)[0]:
                 parsed = _parse_field_declarators(decl_no_annots)
                 if parsed is not None:
-                    type_name, names = parsed
+                    type_name, names, is_static, is_final = parsed
                     raw_stmt = original[stmt_start:i + 1]
-                    annots = [a.strip() for a in re.findall(r"@[\w.$]+(?:\s*\([^)]*\))?", raw_stmt)]
+                    annots = _extract_annotations_in_text(raw_stmt, stmt_masked)
+                    doc_annot_text = _extract_doc_annotation_text(annots)
+                    has_doc_annot = bool(doc_annot_text)
                     search_pos = stmt_start
                     for fname in names:
                         if fname == "serialVersionUID":
@@ -346,6 +498,8 @@ def _extract_class_fields(
                             search_pos = search_pos + m_name.end()
                         line_no = bisect.bisect_right(line_starts, pos_for_line)
                         comment = _extract_preceding_comment(orig_lines, masked_lines, line_no)
+                        if doc_annot_text and doc_annot_text not in comment:
+                            comment = f"{comment} {doc_annot_text}".strip() if comment else doc_annot_text
                         fields.append(
                             JavaFieldInfo(
                                 name=fname,
@@ -353,6 +507,9 @@ def _extract_class_fields(
                                 line=line_no,
                                 annotations=annots,
                                 comment=comment,
+                                is_static=is_static,
+                                is_final=is_final,
+                                has_doc_annotation=has_doc_annot,
                             )
                         )
             stmt_start = i + 1
@@ -389,10 +546,20 @@ def _extract_record_components(
                 pos = offset + (m_name.start() if m_name else 0)
                 line_no = bisect.bisect_right(line_starts, pos)
                 raw_part = header_orig[offset - (paren_pos + 1):offset - (paren_pos + 1) + len(part)]
-                annots = [a.strip() for a in re.findall(r"@[\w.$]+(?:\s*\([^)]*\))?", raw_part)]
+                annots = _extract_annotations_in_text(raw_part, part)
+                doc_annot_text = _extract_doc_annotation_text(annots)
                 comment = _extract_preceding_comment(orig_lines, masked_lines, line_no)
+                if doc_annot_text and doc_annot_text not in comment:
+                    comment = f"{comment} {doc_annot_text}".strip() if comment else doc_annot_text
                 fields.append(
-                    JavaFieldInfo(name=fname, type_name=ftype, line=line_no, annotations=annots, comment=comment)
+                    JavaFieldInfo(
+                        name=fname,
+                        type_name=ftype,
+                        line=line_no,
+                        annotations=annots,
+                        comment=comment,
+                        has_doc_annotation=bool(doc_annot_text),
+                    )
                 )
         offset += len(part) + 1
     return fields
@@ -415,25 +582,35 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
         annotations = _extract_annotations_before(masked, source, pos)
 
         brace_pos = masked.find("{", match.end())
+        header_end = brace_pos if brace_pos != -1 else len(masked)
+        parents = _extract_parents(masked[match.end():header_end])
         record_fields = (
             _extract_record_components(masked, source, orig_lines, masked_lines, line_starts, match.end(), brace_pos)
             if kind == "record"
             else []
         )
         if brace_pos == -1:
-            classes.append(JavaClassInfo(name=name, kind=kind, line=line_no, annotations=annotations, fields=record_fields))
+            classes.append(
+                JavaClassInfo(
+                    name=name, kind=kind, line=line_no, end_line=line_no,
+                    annotations=annotations, parents=parents, fields=record_fields,
+                )
+            )
             continue
         body_end = _find_matching_delim(masked, brace_pos, "{", "}")
-        body_masked = masked[brace_pos:body_end + 1]
-        has_manual_tostring = bool(_MANUAL_TOSTRING_RE.search(body_masked))
+        end_line = bisect.bisect_right(line_starts, body_end)
+        has_manual_tostring, manual_tostring_body = _extract_manual_tostring(masked, brace_pos, body_end)
         body_fields = _extract_class_fields(masked, source, orig_lines, masked_lines, line_starts, brace_pos, body_end)
         classes.append(
             JavaClassInfo(
                 name=name,
                 kind=kind,
                 line=line_no,
+                end_line=end_line,
                 annotations=annotations,
+                parents=parents,
                 has_manual_tostring=has_manual_tostring,
+                manual_tostring_body=manual_tostring_body,
                 fields=record_fields + body_fields,
             )
         )

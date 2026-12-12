@@ -15,8 +15,30 @@ CHECKSTYLE_JAR = SCRIPTS_DIR / "checkstyle" / "checkstyle-13.7.0-all.jar"
 CHECKSTYLE_SHA256 = SCRIPTS_DIR / "checkstyle" / "checkstyle-13.7.0-all.jar.sha256"
 CHECKSTYLE_CONFIG = SCRIPTS_DIR / "checkstyle" / "pojo-field-doc.xml"
 CHECKSTYLE_TIMEOUT = 120
+CHECKSTYLE_BATCH_SIZE = 500
 
 _CS_LINE_RE = re.compile(r"^\[(?:WARN|ERROR)\]\s+(?P<path>.+?):(?P<line>\d+)(?::\d+)?:\s+(?P<msg>.+)$")
+_DOC_ANNOT_RE = re.compile(r"@(?:\w+\.)*(?:Schema\s*\([^)]*(?:description|title)\s*=|ApiModelProperty\s*\()")
+_STATIC_FINAL_RE = re.compile(r"\bstatic\s+final\b|\bfinal\s+static\b")
+_CS_EXCEPTION_RE = re.compile(r"CheckstyleException|Got an exception|Exception in thread")
+
+
+def _is_exempt_comment_line(lines: list[str], line_no: int) -> bool:
+    """豁免 static final 常量以及已通过 @Schema(description=...)/@ApiModelProperty 记录语义的字段。"""
+    if not lines or line_no < 1 or line_no > len(lines):
+        return False
+    cur = lines[line_no - 1]
+    if _STATIC_FINAL_RE.search(cur):
+        return True
+    # 向上检查紧邻的注解块（最多 10 行，遇空行/分号/花括号停止）
+    block: list[str] = [cur]
+    for i in range(line_no - 2, max(-1, line_no - 12), -1):
+        s = lines[i].strip()
+        if not s or s.endswith(";") or s.endswith("{") or s.endswith("}"):
+            break
+        block.append(lines[i])
+    joined = "\n".join(reversed(block))
+    return bool(_DOC_ANNOT_RE.search(joined))
 
 
 def verify_checkstyle_jar() -> tuple[bool, str]:
@@ -51,71 +73,80 @@ def scan_pojo_comments(
     if not abs_files:
         return [], []
 
-    try:
-        proc = subprocess.run(
-            ["java", "-jar", str(CHECKSTYLE_JAR), "-c", str(CHECKSTYLE_CONFIG), *abs_files],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=CHECKSTYLE_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        return [], [FailureRecord("comment_scan", "<checkstyle>", f"Checkstyle 执行超时 ({CHECKSTYLE_TIMEOUT}s)")]
-    except OSError as exc:
-        return [], [FailureRecord("comment_scan", "<checkstyle>", f"启动 Checkstyle 失败: {exc}")]
-
     findings: list[Finding] = []
+    failures: list[FailureRecord] = []
     repo_resolved = repo.resolve()
     file_lines_cache: dict[str, list[str]] = {}
-    matched_any = False
 
-    for raw in proc.stdout.splitlines():
-        m = _CS_LINE_RE.match(raw.strip())
-        if not m:
-            continue
-        matched_any = True
-        hit_path = Path(m.group("path")).resolve()
+    for start in range(0, len(abs_files), CHECKSTYLE_BATCH_SIZE):
+        batch = abs_files[start:start + CHECKSTYLE_BATCH_SIZE]
         try:
-            rel = hit_path.relative_to(repo_resolved).as_posix()
-        except ValueError:
-            rel = m.group("path").replace("\\", "/")
-        line_no = int(m.group("line"))
-        if added_lines_map is not None:
-            file_added = added_lines_map.get(rel)
-            if file_added is not None and line_no not in file_added:
+            proc = subprocess.run(
+                ["java", "-jar", str(CHECKSTYLE_JAR), "-c", str(CHECKSTYLE_CONFIG), *batch],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=CHECKSTYLE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            failures.append(FailureRecord("comment_scan", "<checkstyle>", f"Checkstyle 执行超时 ({CHECKSTYLE_TIMEOUT}s)"))
+            break
+        except OSError as exc:
+            failures.append(FailureRecord("comment_scan", "<checkstyle>", f"启动 Checkstyle 失败: {exc}"))
+            break
+
+        matched_any = False
+        for raw in proc.stdout.splitlines():
+            m = _CS_LINE_RE.match(raw.strip())
+            if not m:
+                continue
+            matched_any = True
+            hit_path = Path(m.group("path")).resolve()
+            try:
+                rel = hit_path.relative_to(repo_resolved).as_posix()
+            except ValueError:
+                rel = m.group("path").replace("\\", "/")
+            line_no = int(m.group("line"))
+            if added_lines_map is not None:
+                file_added = added_lines_map.get(rel)
+                if file_added is not None and line_no not in file_added:
+                    continue
+
+            if rel not in file_lines_cache:
+                try:
+                    file_lines_cache[rel] = hit_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                except OSError:
+                    file_lines_cache[rel] = []
+
+            if _is_exempt_comment_line(file_lines_cache[rel], line_no):
                 continue
 
-        if rel not in file_lines_cache:
-            try:
-                file_lines_cache[rel] = hit_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-            except OSError:
-                file_lines_cache[rel] = []
-
-        findings.append(
-            Finding(
-                id=make_finding_id("POJO_MISSING_COMMENT", rel, line_no, "javadoc"),
-                rule_id="POJO_MISSING_COMMENT",
-                category="comment",
-                severity="P2",
-                data_level="NONE",
-                data_category="",
-                confidence="high",
-                file=rel,
-                line=line_no,
-                end_line=line_no,
-                symbol=f"line:{line_no}",
-                reason=f"POJO 字段缺少文档注释（{m.group('msg').strip()}）",
-                fix_suggestion="补充清晰字段注释，便于人工与工具判断该字段是否涉及敏感数据。",
-                snippet=extract_snippet(file_lines_cache[rel], line_no, line_no),
-                evidence=m.group("msg").strip(),
+            findings.append(
+                Finding(
+                    id=make_finding_id("POJO_MISSING_COMMENT", rel, line_no, "javadoc"),
+                    rule_id="POJO_MISSING_COMMENT",
+                    category="comment",
+                    severity="P2",
+                    data_level="NONE",
+                    data_category="",
+                    confidence="high",
+                    file=rel,
+                    line=line_no,
+                    end_line=line_no,
+                    symbol=f"line:{line_no}",
+                    reason=f"POJO 字段缺少文档注释（{m.group('msg').strip()}）",
+                    fix_suggestion="补充清晰字段注释，便于人工与工具判断该字段是否涉及敏感数据。",
+                    snippet=extract_snippet(file_lines_cache[rel], line_no, line_no),
+                    evidence=m.group("msg").strip(),
+                )
             )
-        )
 
-    # Checkstyle 有违规时退出码为非 0 且 stdout 有 [ERROR]/[WARN] 行；若非 0 且无命中行，说明 JVM/配置执行失败
-    if proc.returncode != 0 and not matched_any:
-        err_msg = (proc.stderr or proc.stdout).strip().splitlines()[:2]
-        detail = " | ".join(err_msg) if err_msg else f"exit code {proc.returncode}"
-        return [], [FailureRecord("comment_scan", "<checkstyle>", f"Checkstyle 执行异常: {detail}")]
+        # Checkstyle 有违规时退出码非 0 且 stdout 有命中行；若存在异常 stderr 或无命中行但退出非 0，则记录失败
+        stderr_text = proc.stderr.strip()
+        if (proc.returncode != 0 and not matched_any) or (stderr_text and _CS_EXCEPTION_RE.search(stderr_text)):
+            err_lines = (stderr_text or proc.stdout).strip().splitlines()[:2]
+            detail = " | ".join(err_lines) if err_lines else f"exit code {proc.returncode}"
+            failures.append(FailureRecord("comment_scan", "<checkstyle>", f"Checkstyle 执行异常: {detail}"))
 
-    return findings, []
+    return findings, failures

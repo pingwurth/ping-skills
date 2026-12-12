@@ -67,6 +67,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             full_scan=args.full_scan,
             fail_on=fail_on,
             skip_comments=args.skip_comments,
+            include_tests=args.include_tests,
+            config_path=Path(args.config) if args.config else None,
         )
         findings_path = out_dir / "findings.json"
         html_path = out_dir / "report.html"
@@ -84,6 +86,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         f"[{report.meta.gate_status}] repo={report.meta.repo} branch={report.meta.branch} "
         f"files={report.meta.scanned_java_files} P0={p0} P1={p1} P2={p2} failures={len(report.failures)}"
     )
+    print(f"OUT_DIR: {out_dir}")
     print(f"JSON: {findings_path}")
     print(f"HTML: {html_path}")
 
@@ -105,9 +108,11 @@ def _cmd_review_export(args: argparse.Namespace) -> int:
         bundle = export_review_bundle(report, bundle_path)
         print(
             f"已导出 LLM 待复核包: {bundle_path} "
-            f"(待仲裁={len(bundle['adjudicate_candidates'])}, 变更POJO={len(bundle['pojo_summaries'])}"
-            f"/{bundle['pojo_summaries_total']})"
+            f"(待仲裁={len(bundle['adjudicate_candidates'])}/{bundle['adjudicate_total']}, "
+            f"变更POJO={len(bundle['pojo_summaries'])}/{bundle['pojo_summaries_total']})"
         )
+        print(f"OUT_DIR: {out_dir}")
+        print(f"BUNDLE: {bundle_path}")
         return 0
     except Exception as exc:
         print(f"错误: {exc}", file=sys.stderr)
@@ -123,11 +128,14 @@ def _cmd_merge_llm(args: argparse.Namespace) -> int:
             return 2
         report = ReportData.load(findings_path)
         payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
-        report, n_verdicts, n_added = merge_llm_results(report, payload)
+        repo_override = Path(args.repo) if args.repo else None
+        report, n_verdicts, n_added = merge_llm_results(report, payload, repo_path=repo_override)
         report.save(findings_path)
         html_path = out_dir / "report.html"
         write_html_report(report, html_path)
         print(f"已合并 LLM 复核: 仲裁={n_verdicts}, 新增={n_added}, 门禁={report.meta.gate_status}")
+        print(f"OUT_DIR: {out_dir}")
+        print(f"JSON: {findings_path}")
         print(f"HTML: {html_path}")
         return 1 if report.meta.gate_status == "BLOCKED" else 0
     except Exception as exc:
@@ -142,6 +150,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         report = ReportData.load(findings_path)
         html_path = out_dir / "report.html"
         write_html_report(report, html_path)
+        print(f"OUT_DIR: {out_dir}")
+        print(f"JSON: {findings_path}")
         print(f"HTML: {html_path}")
         return 0
     except Exception as exc:
@@ -162,6 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--fail-on", default="P0,P1", help="触发门禁拦截的严重级别（P0/P1/P2，逗号分隔；空串关闭）")
     p_scan.add_argument("--strict", action="store_true", help="存在任意文件解析失败时以退出码 2 结束")
     p_scan.add_argument("--skip-comments", action="store_true", help="跳过 Checkstyle POJO 注释检查")
+    p_scan.add_argument("--include-tests", action="store_true", help="将 src/test/ 下的测试代码纳入日志扫描")
+    p_scan.add_argument("--config", default=None, help="项目级覆盖配置 JSON 路径（默认自动读取 <repo>/.slr.json）")
     p_scan.set_defaults(func=_cmd_scan)
 
     p_exp = sub.add_parser("review-export", help="导出待 LLM 复核的紧凑数据包")
@@ -171,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_merge = sub.add_parser("merge-llm", help="合并 LLM 复核结果并重渲染报告")
     p_merge.add_argument("--input", required=True, help="LLM 输出的 JSON 文件路径")
+    p_merge.add_argument("-r", "--repo", default=None, help="Git 仓库路径（用于为 LLM 新增发现填充代码上下文）")
     p_merge.add_argument("-o", "--output-dir", default=None)
     p_merge.add_argument("--run-id", default=None)
     p_merge.set_defaults(func=_cmd_merge_llm)

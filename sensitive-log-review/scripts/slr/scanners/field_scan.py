@@ -9,6 +9,12 @@ from slr.java_parser import JavaClassInfo
 from slr.models import Finding, extract_snippet, make_finding_id
 
 
+_NON_SENSITIVE_SINGLE_NAMES = frozenset({
+    "id", "ids", "type", "status", "state", "count",
+    "sort", "order", "version", "enabled", "disabled", "deleted",
+})
+
+
 def scan_pojo_fields(
     rel_file: str,
     source_lines: list[str],
@@ -22,19 +28,23 @@ def scan_pojo_fields(
     summaries: list[dict[str, Any]] = []
 
     for cls in classes:
-        if cls.kind in ("interface", "enum"):
+        if cls.kind in ("interface", "enum") or cls.is_spring_bean_only:
             continue
         cls_sensitive: set[str] = set()
         cls_fields_summary: list[dict[str, Any]] = []
 
         for f in cls.fields:
+            if f.is_static:
+                continue
             in_diff = added_lines is None or f.line in added_lines
             words = split_field_name(f.name)
 
             # 1. 标识符规则/词典判定
             ident_res = catalog.classify_identifier(f.name)
-            # 2. 中文注释确定性初筛（跳过明确计数/状态类元数据字段）
-            comment_res = None if has_metadata_suffix(words) else catalog.match_comment_rule(f.comment)
+            # 2. 中文注释确定性初筛（跳过明确计数/状态/主键类元数据字段及布尔开关字段）
+            is_bool_type = f.type_name.rsplit(".", 1)[-1] in ("boolean", "Boolean")
+            skip_comment = is_bool_type or has_metadata_suffix(words) or f.name.lower() in _NON_SENSITIVE_SINGLE_NAMES
+            comment_res = None if skip_comment else catalog.match_comment_rule(f.comment)
 
             is_sensitive = False
             if ident_res is not None:

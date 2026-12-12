@@ -2,7 +2,7 @@
   "_comment": "SLR 日志扫描配置：支持自定义日志变量名、脱敏函数模式（排除 decrypt/unmask/decode 等还原调用）、安全元数据方法和可选检测项。",
   "logger_names": ["log", "logger", "LOG", "LOGGER", "LogHelper", "LogUtil"],
   "mask_call_patterns": [
-    "\\b(?:MaskUtil|MaskUtils|DesensitizeUtil|DesensitizeUtils|SensitiveUtil|DataMasker|PrivacyUtil|EncryptUtil|CipherUtil|DigestUtils|SecureUtil|CryptoUtil)\\s*\\.\\s*(?!(?:decrypt|unmask|decode|unescape|reveal)\\b)\\w+\\s*\\(",
+    "\\b(?:MaskUtil|MaskUtils|DesensitizeUtil|DesensitizeUtils|DesensitizedUtil|DesensitizedUtils|SensitiveUtil|DataMasker|PrivacyUtil|EncryptUtil|CipherUtil|DigestUtils|SecureUtil|CryptoUtil)\\s*\\.\\s*(?!(?:decrypt|unmask|decode|unescape|reveal)\\b)\\w+\\s*\\(",
     "\\bStringUtils\\s*\\.\\s*overlay\\s*\\(",
     "\\b(?:mask|desensitize|desensitise|redact|anonymize|obfuscate|hide|encrypt|digest|hash|md5|sha1|sha256|sha512|hmac)\\w*\\s*\\("
   ],

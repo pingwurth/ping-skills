@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from slr.dictionary import load_catalog
 from slr.git_diff import (
@@ -14,7 +18,7 @@ from slr.git_diff import (
     resolve_default_branch,
     resolve_repo,
 )
-from slr.java_parser import parse_java_file
+from slr.java_parser import JavaClassInfo, parse_java_file
 from slr.models import (
     SEVERITY_ORDER,
     FailureRecord,
@@ -22,11 +26,90 @@ from slr.models import (
     ReportData,
     ScanMeta,
 )
-from slr.pojo_config import is_pojo_file, load_pojo_config
+from slr.pojo_config import is_pojo_file, is_test_java_file, load_pojo_config
 from slr.scanners.comment_scan import scan_pojo_comments
 from slr.scanners.field_scan import scan_pojo_fields
 from slr.scanners.log_scan import load_log_config, scan_logs
 from slr.scanners.tostring_scan import scan_tostring
+
+_SIMPLE_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)\b")
+_PROJECT_CONFIG_NAME = ".slr.json"
+
+
+def _load_project_config(repo: Path, config_path: Path | None = None) -> dict[str, Any]:
+    """加载项目级配置覆盖（默认 <repo>/.slr.json，或 --config 显式路径）。"""
+    path = config_path if config_path is not None else (repo / _PROJECT_CONFIG_NAME)
+    if config_path is not None and not path.is_file():
+        raise FileNotFoundError(f"指定的配置文件不存在: {path}")
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"项目配置文件格式错误（需为 JSON 对象）: {path}")
+    return data
+
+
+def _is_excluded_path(rel: str, exclude_patterns: list[str]) -> bool:
+    for pat in exclude_patterns:
+        p = pat.strip().replace("\\", "/")
+        if not p:
+            continue
+        if rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p):
+            return True
+    return False
+
+
+def _record_class_relations(
+    classes: list[JavaClassInfo],
+    pojo_interfaces: set[str],
+    impl_to_interfaces: dict[str, set[str]],
+    class_field_types: dict[str, list[tuple[str, str]]],
+) -> None:
+    for cls in classes:
+        if cls.kind == "interface":
+            pojo_interfaces.add(cls.name)
+            continue
+        if cls.kind == "enum" or cls.is_spring_bean_only:
+            continue
+        if cls.parents:
+            impl_to_interfaces.setdefault(cls.name, set()).update(cls.parents)
+        for f in cls.fields:
+            if f.is_static:
+                continue
+            for t in _SIMPLE_TYPE_RE.findall(f.type_name):
+                if t != cls.name:
+                    class_field_types.setdefault(cls.name, []).append((f.name, t))
+
+
+def _propagate_nested_pojo_sensitivity(
+    pojo_sensitive_index: dict[str, set[str]],
+    pojo_interfaces: set[str],
+    impl_to_interfaces: dict[str, set[str]],
+    class_field_types: dict[str, list[tuple[str, str]]],
+    max_hops: int = 3,
+) -> None:
+    """将敏感度沿领域接口实现（Impl->Interface）与字段组合（Outer->FieldType）最多传递 3 跳。"""
+    # 1. 实现类敏感 -> 仓内领域 POJO 接口敏感（如 AlipayPayClientConfig -> PayClientConfig）
+    for cls_name, parents in impl_to_interfaces.items():
+        if cls_name not in pojo_sensitive_index:
+            continue
+        for parent in parents:
+            if parent in pojo_interfaces:
+                pojo_sensitive_index.setdefault(parent, set()).update(pojo_sensitive_index[cls_name])
+
+    # 2. 组合字段类型敏感 -> 外层 POJO 敏感（如 PayChannelDO.config: PayClientConfig）
+    for _ in range(max_hops):
+        changed = False
+        for cls_name, ftypes in class_field_types.items():
+            for fname, ftype in ftypes:
+                if ftype in pojo_sensitive_index:
+                    tag = f"{fname}({ftype})"
+                    bucket = pojo_sensitive_index.setdefault(cls_name, set())
+                    if tag not in bucket:
+                        bucket.add(tag)
+                        changed = True
+        if not changed:
+            break
 
 
 def _collect_all_java_files(repo: Path) -> list[str]:
@@ -89,10 +172,14 @@ def run_scan(
     full_scan: bool = False,
     fail_on: list[str] | None = None,
     skip_comments: bool = False,
+    include_tests: bool = False,
+    config_path: Path | None = None,
 ) -> ReportData:
     t0 = time.monotonic()
     repo = resolve_repo(repo_path)
     fail_levels = fail_on if fail_on is not None else ["P0", "P1"]
+    proj_cfg = _load_project_config(repo, config_path)
+    exclude_paths = [str(p) for p in proj_cfg.get("exclude_paths", []) if str(p).strip()]
 
     if full_scan:
         base_ref = branch or "FULL_SCAN"
@@ -106,9 +193,32 @@ def run_scan(
         added_lines_map = get_added_line_numbers(repo, base_ref)
         mode = "diff"
 
-    catalog = load_catalog()
+    if not include_tests:
+        java_files = [rel for rel in java_files if not is_test_java_file(rel)]
+    if exclude_paths:
+        java_files = [rel for rel in java_files if not _is_excluded_path(rel, exclude_paths)]
+
+    catalog = load_catalog(
+        extra_whitelist=set(proj_cfg.get("whitelist", [])),
+        extra_blacklist=set(proj_cfg.get("blacklist", [])),
+        extra_en_us_whitelist=set(proj_cfg.get("en_us_whitelist", [])),
+    )
     log_cfg = load_log_config()
+    if proj_cfg.get("mask_call_patterns"):
+        log_cfg["mask_call_patterns"] = list(log_cfg.get("mask_call_patterns", [])) + list(proj_cfg["mask_call_patterns"])
+    if proj_cfg.get("logger_names"):
+        log_cfg["logger_names"] = list(dict.fromkeys(list(log_cfg.get("logger_names", [])) + list(proj_cfg["logger_names"])))
+    if "detect_system_out" in proj_cfg:
+        log_cfg["detect_system_out"] = bool(proj_cfg["detect_system_out"])
+    if "detect_print_stack_trace" in proj_cfg:
+        log_cfg["detect_print_stack_trace"] = bool(proj_cfg["detect_print_stack_trace"])
+
     pojo_dirs, pojo_suffixes = load_pojo_config()
+    if proj_cfg.get("pojo_dirs"):
+        pojo_dirs = pojo_dirs | frozenset(str(d).strip().lower() for d in proj_cfg["pojo_dirs"] if str(d).strip())
+    if proj_cfg.get("pojo_suffixes"):
+        extra_sufs = [str(s).strip().lower() for s in proj_cfg["pojo_suffixes"] if str(s).strip()]
+        pojo_suffixes = tuple(dict.fromkeys((*pojo_suffixes, *extra_sufs)))
 
     pojo_files = [
         rel for rel in java_files
@@ -119,6 +229,9 @@ def run_scan(
     findings: list[Finding] = []
     failures: list[FailureRecord] = []
     pojo_sensitive_index: dict[str, set[str]] = {}
+    pojo_interfaces: set[str] = set()
+    impl_to_interfaces: dict[str, set[str]] = {}
+    class_field_types: dict[str, list[tuple[str, str]]] = {}
     pojo_summaries: list[dict] = []
 
     def _file_added_lines(rel: str) -> set[int] | None:
@@ -144,16 +257,19 @@ def run_scan(
         findings.extend(f_findings)
         for cname, sfields in sens_map.items():
             pojo_sensitive_index.setdefault(cname, set()).update(sfields)
+        _record_class_relations(classes, pojo_interfaces, impl_to_interfaces, class_field_types)
         pojo_summaries.extend(summaries)
 
-        # 仅当该 POJO 有真实新增行（或全量/未跟踪）时才检查 @ToString
+        # 仅当该 POJO 有真实新增行（或全量/未跟踪）时才检查 @ToString，且按类区间过滤未改动内部类
         if file_added is None or len(file_added) > 0:
-            findings.extend(scan_tostring(rel, lines, classes, catalog, sens_map))
+            findings.extend(scan_tostring(rel, lines, classes, catalog, sens_map, added_lines=file_added))
 
     # 1b. diff 模式下补充索引仓库内未变更 POJO，确保 LOG_WHOLE_POJO 联动生效
     if mode == "diff" and java_files:
         for rel in _collect_all_java_files(repo):
-            if rel in changed_pojo_set:
+            if rel in changed_pojo_set or (not include_tests and is_test_java_file(rel)):
+                continue
+            if exclude_paths and _is_excluded_path(rel, exclude_paths):
                 continue
             if not is_pojo_file(repo / rel, repo, pojo_dirs, pojo_suffixes):
                 continue
@@ -167,6 +283,9 @@ def run_scan(
             _, sens_map, _ = scan_pojo_fields(rel, source.splitlines(), classes, catalog, added_lines=set())
             for cname, sfields in sens_map.items():
                 pojo_sensitive_index.setdefault(cname, set()).update(sfields)
+            _record_class_relations(classes, pojo_interfaces, impl_to_interfaces, class_field_types)
+
+    _propagate_nested_pojo_sensitivity(pojo_sensitive_index, pojo_interfaces, impl_to_interfaces, class_field_types)
 
     # 2. 日志扫描（全部变更 Java 文件）
     for rel in java_files:
@@ -201,5 +320,6 @@ def run_scan(
         scanned_pojo_files=len(pojo_files),
         fail_on=fail_levels,
         gate_status=gate_status,
+        repo_root=str(repo),
     )
     return ReportData(meta=meta, findings=findings, failures=failures, pojo_summaries=pojo_summaries)

@@ -10,8 +10,10 @@ from slr.dictionary import (
     BLACKLIST_FILE,
     CORE_FILE,
     EN_US_DICT_FILE,
+    EN_US_WHITELIST_FILE,
     EXTENDED_FILE,
     FIELD_RULES_FILE,
+    RULES_DIR,
     WHITELIST_FILE,
     load_field_rules,
     load_word_set,
@@ -53,6 +55,7 @@ def run_doctor(repo_path: Path) -> int:
         ("log-scanner.json", LOG_SCANNER_CONFIG),
         ("sensitive-field-rules.json", FIELD_RULES_FILE),
         ("pojo.config", POJO_CONFIG_FILE),
+        ("sensitive-data-classification.md", RULES_DIR / "sensitive-data-classification.md"),
     ):
         report("OK" if path.is_file() else "FAIL", label, str(path))
 
@@ -63,6 +66,7 @@ def run_doctor(repo_path: Path) -> int:
         ("sensitive-words.blacklist", BLACKLIST_FILE, True),
         ("sensitive-words.whitelist", WHITELIST_FILE, False),
         ("en_US-large.txt", EN_US_DICT_FILE, True),
+        ("en_US.whitelist", EN_US_WHITELIST_FILE, False),
     ):
         if not path.is_file():
             report("FAIL", label, f"文件缺失: {path}")

@@ -95,7 +95,8 @@ class ScanMeta:
     fail_on: list[str]
     gate_status: str       # PASS | BLOCKED | WARN
     llm_merged: bool = False
-    version: str = "2.0.0"
+    version: str = "2.1.0"
+    repo_root: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScanMeta:

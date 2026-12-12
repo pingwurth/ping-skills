@@ -58,11 +58,20 @@ def resolve_default_branch(repo: Path, requested: str | None) -> str:
     raise ValueError("无法自动探测对比基准分支（未找到 origin/HEAD、main 或 master），请通过 --branch 显式指定")
 
 
+def resolve_diff_base(repo: Path, base_ref: str) -> str:
+    """解析与 HEAD 的共同祖先（merge-base），避免分支落后主干时把主干新提交反向计入本分支改动。"""
+    proc = run_git(repo, ["merge-base", base_ref, "HEAD"])
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return base_ref
+
+
 def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[str]]:
     """返回 (变更 .java 相对路径列表, 未跟踪 .java 相对路径集合)。"""
+    diff_base = resolve_diff_base(repo, base_ref)
     proc = run_git(
         repo,
-        ["diff", "--name-only", "--diff-filter=ACMR", "-z", base_ref, "--"],
+        ["diff", "--name-only", "--diff-filter=ACMR", "-z", diff_base, "--"],
         text=False,
     )
     if proc.returncode != 0:
@@ -85,9 +94,10 @@ def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[st
 
 def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
     """一次 git diff -U0 批量提取每个 .java 文件的新增/修改行号集合（1-indexed）。"""
+    diff_base = resolve_diff_base(repo, base_ref)
     proc = run_git(
         repo,
-        ["diff", "-U0", "--diff-filter=ACMR", base_ref, "--", "*.java"],
+        ["diff", "-U0", "--diff-filter=ACMR", diff_base, "--", "*.java"],
         text=True,
     )
     if proc.returncode != 0:

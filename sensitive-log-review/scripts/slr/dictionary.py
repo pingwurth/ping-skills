@@ -24,13 +24,16 @@ _DIGIT_SPLIT_RE = re.compile(r"(\d+)")
 _CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z])([A-Z])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
-# 元数据后缀：用于降低「词典单词元命中」在非敏感状态/计数/类型字段上的误报
+# 元数据后缀：用于降低非敏感状态/计数/类型/关联 ID/Spring Bean 字段的误报
 METADATA_SUFFIXES = frozenset({
-    "type", "status", "state", "count", "cnt", "times", "num",
+    "id", "ids", "type", "status", "state", "count", "cnt", "times", "num",
     "flag", "enabled", "disabled", "expire", "expired", "seconds", "millis",
-    "timeout", "ttl", "path", "url", "uri", "dir", "mode", "level",
-    "length", "len", "size", "limit", "max", "min", "prefix", "suffix",
-    "format", "pattern", "version", "ver", "yin",
+    "timeout", "ttl", "time", "date", "at", "path", "url", "uri", "dir",
+    "mode", "level", "length", "len", "size", "limit", "max", "min",
+    "prefix", "suffix", "format", "pattern", "version", "ver", "yin",
+    "alias", "name", "names", "rule", "group", "category", "sort", "index",
+    "service", "mapper", "dao", "filter", "handler", "manager", "client",
+    "config", "factory", "provider", "adapter", "top", "pinned",
 })
 
 
@@ -153,8 +156,14 @@ class SensitiveCatalog:
         rule_match = self.match_field_rule(ident, words)
         if rule_match is not None:
             rule, hit = rule_match
-            # 单词元命中（非复合词对）且末尾为明确元数据后缀（如 mobileType / emailFlag / pinYin）时降为低置信
-            if "_" not in hit and len(words) >= 2 and has_metadata_suffix(words) and "".join(words) not in rule.tokens:
+            # 非整词精确命中且末尾为独立元数据后缀（非命中词元本身，如 apiKeyId / mobileType / pinMaxCount）时降为低置信
+            hit_tail = hit.rsplit("_", 1)[-1]
+            if (
+                len(words) >= 2
+                and has_metadata_suffix(words)
+                and "".join(words) not in rule.tokens
+                and words[-1] != hit_tail
+            ):
                 return "low", hit, None
             return "high", hit, rule
 
@@ -204,13 +213,28 @@ def load_field_rules(path: Path = FIELD_RULES_FILE) -> tuple[FieldRule, ...]:
     return tuple(rules)
 
 
-def load_catalog(rules_path: Path = FIELD_RULES_FILE) -> SensitiveCatalog:
+def load_catalog(
+    rules_path: Path = FIELD_RULES_FILE,
+    *,
+    extra_whitelist: set[str] | None = None,
+    extra_blacklist: set[str] | None = None,
+    extra_en_us_whitelist: set[str] | None = None,
+) -> SensitiveCatalog:
+    wl = load_word_set(WHITELIST_FILE)
+    bl = load_word_set(BLACKLIST_FILE)
+    en_wl = load_word_set(EN_US_WHITELIST_FILE)
+    if extra_whitelist:
+        wl = wl | frozenset(w.strip().lower() for w in extra_whitelist if w.strip())
+    if extra_blacklist:
+        bl = bl | frozenset(w.strip().lower() for w in extra_blacklist if w.strip())
+    if extra_en_us_whitelist:
+        en_wl = en_wl | frozenset(w.strip().lower() for w in extra_en_us_whitelist if w.strip())
     return SensitiveCatalog(
         core=load_word_set(CORE_FILE),
         extended=load_word_set(EXTENDED_FILE),
-        blacklist=load_word_set(BLACKLIST_FILE),
-        whitelist=load_word_set(WHITELIST_FILE),
+        blacklist=bl,
+        whitelist=wl,
         en_us=load_word_set(EN_US_DICT_FILE),
-        en_us_whitelist=load_word_set(EN_US_WHITELIST_FILE),
+        en_us_whitelist=en_wl,
         field_rules=load_field_rules(rules_path),
     )

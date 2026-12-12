@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 from html import escape
 from pathlib import Path
@@ -21,7 +22,13 @@ def _safe_json_for_script(obj: object) -> str:
 
 
 def render_html(report: ReportData) -> str:
-    data_json = _safe_json_for_script(report.to_dict())
+    # HTML 不消费 pojo_summaries，剔除以大幅缩减大仓报告体积
+    html_payload = {
+        "meta": asdict(report.meta),
+        "findings": [asdict(f) for f in report.findings],
+        "failures": [asdict(e) for e in report.failures],
+    }
+    data_json = _safe_json_for_script(html_payload)
     title = escape(f"敏感日志审查报告 · {report.meta.repo}")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -279,7 +286,34 @@ details.drawer summary {{ cursor: pointer; font-weight: 600; font-size: 14px; }}
 const REPORT = {data_json};
 const CAT_LABELS = {{ all: "全部类别", log: "日志输出", tostring: "@ToString", field: "敏感字段", comment: "POJO 注释" }};
 const SRC_LABELS = {{ all: "全部来源", rule: "确定性规则", llm: "LLM 复核" }};
-const state = {{ sev: "ALL", cat: "all", src: "all", q: "", view: "severity", checked: {{}} }};
+const PAGE_SIZE = 100;
+const state = {{ sev: "ALL", cat: "all", src: "all", q: "", view: "severity", limit: PAGE_SIZE, checked: {{}} }};
+
+function copyText(text, okMsg) {{
+  // file:// 等非安全上下文下直接同步走 execCommand，避免异步 reject 后丢失用户点击手势
+  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(text).then(() => toast(okMsg)).catch(() => fallbackCopy(text, okMsg));
+  }} else {{
+    fallbackCopy(text, okMsg);
+  }}
+}}
+function fallbackCopy(text, okMsg) {{
+  try {{
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(ok ? okMsg : "复制失败，请手动选中复制");
+  }} catch (_) {{
+    toast("复制失败，请手动选中复制");
+  }}
+}}
 
 try {{
   const saved = localStorage.getItem("slr_checked_" + REPORT.meta.repo);
@@ -290,11 +324,13 @@ function saveChecked() {{
   try {{ localStorage.setItem("slr_checked_" + REPORT.meta.repo, JSON.stringify(state.checked)); }} catch (_) {{}}
 }}
 
+let toastTimer = null;
 function toast(msg) {{
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 1800);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 1800);
 }}
 
 function esc(s) {{
@@ -411,36 +447,46 @@ function renderList() {{
     return;
   }}
 
+  const visible = items.slice(0, state.limit);
+  const moreBtn = items.length > visible.length
+    ? `<div style="text-align:center;margin:18px 0;"><button class="btn" id="loadMoreBtn">显示更多（已展示 ${{visible.length}} / ${{items.length}} 条）</button></div>`
+    : "";
+
   if (state.view === "file") {{
     const groups = new Map();
-    for (const f of items) {{
+    for (const f of visible) {{
       if (!groups.has(f.file)) groups.set(f.file, []);
       groups.get(f.file).push(f);
     }}
     root.innerHTML = Array.from(groups.entries()).map(([file, arr]) =>
       `<div class="group-title">${{esc(file)}} (${{arr.length}})</div>` + arr.map(renderCard).join("")
-    ).join("");
+    ).join("") + moreBtn;
   }} else {{
     const groups = new Map([["P0", []], ["P1", []], ["P2", []]]);
-    for (const f of items) (groups.get(f.severity) || groups.get("P2")).push(f);
+    for (const f of visible) (groups.get(f.severity) || groups.get("P2")).push(f);
     const names = {{ P0: "P0 阻断级（必须修复）", P1: "P1 高危级（强烈建议修复）", P2: "P2 提示级（建议复核）" }};
     root.innerHTML = Array.from(groups.entries())
       .filter(([, arr]) => arr.length)
       .map(([sev, arr]) => `<div class="group-title">${{names[sev]}} · ${{arr.length}}</div>` + arr.map(renderCard).join(""))
-      .join("");
+      .join("") + moreBtn;
   }}
 }}
 
 document.addEventListener("click", e => {{
+  if (e.target && e.target.id === "loadMoreBtn") {{
+    state.limit += PAGE_SIZE;
+    renderList();
+    return;
+  }}
   const sevBtn = e.target.closest("[data-sev]");
-  if (sevBtn) {{ state.sev = sevBtn.dataset.sev; renderChips(); renderList(); return; }}
+  if (sevBtn) {{ state.sev = sevBtn.dataset.sev; state.limit = PAGE_SIZE; renderChips(); renderList(); return; }}
   const catBtn = e.target.closest("[data-cat]");
-  if (catBtn) {{ state.cat = catBtn.dataset.cat; renderChips(); renderList(); return; }}
+  if (catBtn) {{ state.cat = catBtn.dataset.cat; state.limit = PAGE_SIZE; renderChips(); renderList(); return; }}
   const srcBtn = e.target.closest("[data-src]");
-  if (srcBtn) {{ state.src = srcBtn.dataset.src; renderChips(); renderList(); return; }}
+  if (srcBtn) {{ state.src = srcBtn.dataset.src; state.limit = PAGE_SIZE; renderChips(); renderList(); return; }}
   const loc = e.target.closest("[data-copy]");
   if (loc) {{
-    navigator.clipboard?.writeText(loc.dataset.copy).then(() => toast("已复制: " + loc.dataset.copy));
+    copyText(loc.dataset.copy, "已复制: " + loc.dataset.copy);
     return;
   }}
 }});
@@ -455,11 +501,13 @@ document.addEventListener("change", e => {{
 
 document.getElementById("searchInput").addEventListener("input", e => {{
   state.q = e.target.value;
+  state.limit = PAGE_SIZE;
   renderList();
 }});
 
 document.getElementById("viewBtn").addEventListener("click", e => {{
   state.view = state.view === "severity" ? "file" : "severity";
+  state.limit = PAGE_SIZE;
   e.target.textContent = state.view === "severity" ? "视图：按风险级别" : "视图：按文件分组";
   renderList();
 }});
@@ -484,7 +532,7 @@ document.getElementById("copyMdBtn").addEventListener("click", () => {{
   if (active.length > 20) {{
     lines.push(`- ... 其余 ${{active.length - 20}} 条见完整 HTML 报告`);
   }}
-  navigator.clipboard?.writeText(lines.join("\\n")).then(() => toast("已复制 Markdown 摘要"));
+  copyText(lines.join("\\n"), "已复制 Markdown 摘要");
 }});
 
 renderHeader();

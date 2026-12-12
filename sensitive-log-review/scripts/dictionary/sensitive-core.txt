@@ -50,8 +50,6 @@ cardno
 cardnum
 cardholder
 cardholders
-account
-accounts
 accountno
 balance
 balances
@@ -71,7 +69,6 @@ birthplace
 secret
 secrets
 token
-tokens
 credential
 credentials
 cred
@@ -86,7 +83,6 @@ ssh
 pgp
 salt
 salts
-session
 cookie
 cookies
 nonce

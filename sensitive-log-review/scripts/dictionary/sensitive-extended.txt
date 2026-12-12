@@ -227,3 +227,8 @@ crime
 crimes
 conviction
 convictions
+# ---- 泛化上下文词（需结合业务语义确认，具体高敏形式由 JR 规则覆盖）----
+session
+tokens
+account
+accounts

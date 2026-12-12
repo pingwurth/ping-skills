@@ -7,13 +7,32 @@ from pathlib import Path
 POJO_CONFIG_FILE = Path(__file__).resolve().parent.parent / "rules" / "pojo.config"
 
 DEFAULT_DIRS = frozenset({
-    "config", "configuration", "pojo", "po", "do", "dto",
-    "bo", "vo", "entity", "model", "reqvo", "respvo",
+    "config", "pojo", "po", "do", "dto",
+    "bo", "vo", "entity", "model", "reqvo", "respvo", "dataobject",
 })
 DEFAULT_SUFFIXES = (
-    "config.java", "configuration.java", "po.java", "do.java",
+    "config.java", "po.java", "do.java",
     "dto.java", "bo.java", "vo.java", "entity.java",
-    "model.java", "properties.java",
+    "model.java", "properties.java", "message.java",
+    "notification.java", "event.java", "request.java",
+    "response.java", "param.java", "params.java",
+)
+
+# 位于 model/config 等业务包下的 Spring Bean / 工具 / 服务类不是 POJO
+NON_POJO_SUFFIXES = (
+    "controller.java", "service.java", "serviceimpl.java",
+    "mapper.java", "dao.java", "repository.java",
+    "configuration.java", "autoconfiguration.java",
+    "filter.java", "aspect.java", "interceptor.java",
+    "handler.java", "typehandler.java", "listener.java",
+    "consumer.java", "producer.java", "subscriber.java",
+    "factory.java", "factoryimpl.java", "manager.java",
+    "util.java", "utils.java", "helper.java",
+    "convert.java", "converter.java", "adapter.java",
+    "advisor.java", "provider.java", "job.java",
+    "task.java", "runner.java", "decorator.java",
+    "client.java", "clientimpl.java", "validator.java",
+    "test.java", "tests.java", "integrationtest.java",
 )
 
 
@@ -47,6 +66,11 @@ def _src_main_java_index(parts: tuple[str, ...]) -> int | None:
     return None
 
 
+def is_test_java_file(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lower()
+    return norm.startswith("src/test/") or "/src/test/" in norm
+
+
 def is_pojo_file(
     rel_or_abs: Path,
     repo: Path,
@@ -60,5 +84,8 @@ def is_pojo_file(
     java_idx = _src_main_java_index(parts)
     if java_idx is None:
         return False
+    fname_lower = rel_or_abs.name.lower()
+    if fname_lower.endswith(NON_POJO_SUFFIXES):
+        return False
     source_parts = parts[java_idx + 1:-1]
-    return any(p.lower() in directories for p in source_parts) or rel_or_abs.name.lower().endswith(suffixes)
+    return any(p.lower() in directories for p in source_parts) or fname_lower.endswith(suffixes)

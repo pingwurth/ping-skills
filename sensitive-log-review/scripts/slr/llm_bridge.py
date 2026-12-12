@@ -9,19 +9,35 @@ from typing import Any
 
 from slr.engine import deduplicate_and_sort, evaluate_gate
 from slr.models import (
+    SEVERITY_ORDER,
     VALID_CATEGORIES,
     VALID_SEVERITIES,
     VALID_VERDICTS,
     Finding,
     ReportData,
+    extract_snippet,
     make_finding_id,
 )
 
 MAX_POJO_SUMMARIES = 50
+MAX_ADJUDICATE = 100
+_HIGH_CONF_ADJUDICABLE_RULES = frozenset({"LOG_SENSITIVE_VAR", "LOG_JSON_SERIALIZE", "FIELD_SENSITIVE"})
 
 
 def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
-    """导出紧凑的 LLM 待复核包：低/中置信待仲裁项 + 变更 POJO 字段与注释摘要。"""
+    """导出紧凑的 LLM 待复核包：高危阻断项 + 低/中置信语义项（排除机械 P2 项）+ 变更 POJO 摘要。"""
+    raw_cands = [
+        f for f in report.findings
+        if f.source == "rule"
+        and f.verdict == "open"
+        and not (f.severity == "P2" and f.rule_id in ("TOSTRING_MISSING", "POJO_MISSING_COMMENT"))
+        and (
+            f.confidence in ("low", "medium")
+            or (f.severity in ("P0", "P1") and f.rule_id in _HIGH_CONF_ADJUDICABLE_RULES)
+        )
+    ]
+    raw_cands.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.file, f.line, f.rule_id))
+    adjudicate_total = len(raw_cands)
     adjudicate = [
         {
             "id": f.id,
@@ -34,8 +50,7 @@ def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
             "reason": f.reason,
             "snippet": f.snippet,
         }
-        for f in report.findings
-        if f.source == "rule" and f.verdict == "open" and f.confidence in ("low", "medium")
+        for f in raw_cands[:MAX_ADJUDICATE]
     ]
     total_pojos = len(report.pojo_summaries)
     truncated = max(0, total_pojos - MAX_POJO_SUMMARIES)
@@ -43,6 +58,8 @@ def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
         "repo": report.meta.repo,
         "branch": report.meta.branch,
         "adjudicate_candidates": adjudicate,
+        "adjudicate_total": adjudicate_total,
+        "adjudicate_truncated": max(0, adjudicate_total - MAX_ADJUDICATE),
         "pojo_summaries": report.pojo_summaries[:MAX_POJO_SUMMARIES],
         "pojo_summaries_total": total_pojos,
         "pojo_summaries_truncated": truncated,
@@ -79,8 +96,29 @@ def _parse_positive_int(val: Any) -> int | None:
     return n if n >= 1 else None
 
 
-def merge_llm_results(report: ReportData, llm_payload: dict[str, Any]) -> tuple[ReportData, int, int]:
+def _load_snippet_for_llm(repo_root: Path | None, rel_file: str, line: int, cache: dict[str, list[str]]) -> list[dict[str, Any]]:
+    if repo_root is None or not repo_root.is_dir():
+        return []
+    if rel_file not in cache:
+        try:
+            root_resolved = repo_root.resolve()
+            target = (root_resolved / rel_file).resolve()
+            target.relative_to(root_resolved)
+            cache[rel_file] = target.read_text(encoding="utf-8-sig", errors="replace").splitlines() if target.is_file() else []
+        except (OSError, ValueError):
+            cache[rel_file] = []
+    return extract_snippet(cache[rel_file], line, line)
+
+
+def merge_llm_results(
+    report: ReportData,
+    llm_payload: dict[str, Any],
+    *,
+    repo_path: Path | None = None,
+) -> tuple[ReportData, int, int]:
     """将 LLM 仲裁与补漏合并到 ReportData，返回 (更新后的 ReportData, 仲裁数, 新增数)。"""
+    effective_repo = repo_path or (Path(report.meta.repo_root) if report.meta.repo_root else None)
+    file_lines_cache: dict[str, list[str]] = {}
     by_id = {f.id: f for f in report.findings}
     verdict_count = 0
     for item in llm_payload.get("verdicts", []):
@@ -115,6 +153,7 @@ def merge_llm_results(report: ReportData, llm_payload: dict[str, Any]) -> tuple[
         category = str(item.get("category", "field")).lower()
         if category not in VALID_CATEGORIES:
             category = "field"
+        snippet = _load_snippet_for_llm(effective_repo, rel_file, line, file_lines_cache)
         report.findings.append(
             Finding(
                 id=make_finding_id("LLM_SEMANTIC", rel_file, line, symbol),
@@ -130,6 +169,7 @@ def merge_llm_results(report: ReportData, llm_payload: dict[str, Any]) -> tuple[
                 symbol=symbol,
                 reason=str(item.get("reason", "LLM 语义复核发现敏感字段")),
                 fix_suggestion=str(item.get("fix_suggestion", "请核实该字段并采取脱敏或 @ToString 白名单防护。")),
+                snippet=snippet,
                 evidence=str(item.get("evidence", "LLM semantic review")),
                 source="llm",
                 verdict="open",
