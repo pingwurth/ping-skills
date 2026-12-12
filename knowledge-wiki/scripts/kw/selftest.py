@@ -4883,8 +4883,11 @@ def _repo_write(ok, st):
     ok("# 原有说明" in agents and agents.index("# 原有说明") < agents.index(AGENTS_START) and AGENTS_END in agents,
        "render: AGENTS.md 原内容在前、路由块在后")
     ok("新增 0，修改 0" in buf, "render: 第二遍零改动（幂等）")
+    mk_text = (st.d / "Makefile").read_text(encoding="utf-8")
     ok((st.d / "openwiki/INSTRUCTIONS.md").exists() and (st.d / ".openwikiignore").exists() and (st.d / "knowledge/README.md").exists()
-       and "knowledge-wiki:start" in (st.d / "Makefile").read_text(encoding="utf-8"), "render: 说明、忽略、索引、Makefile 目标都写了")
+       and "knowledge-wiki:start" in mk_text
+       and all(t in mk_text for t in ("wiki-check:", "wiki-refresh:", "wiki-ledger:", "wiki-rules:")),
+       "render: 说明、忽略、索引、Makefile 目标（含 wiki-check / wiki-refresh / wiki-ledger / wiki-rules）都写了")
     instr = (st.d / "openwiki/INSTRUCTIONS.md").read_text(encoding="utf-8")
     ok("internal/tsconfig" not in instr and "（单模块仓库）" not in instr and "ui" in instr,
        "render: INSTRUCTIONS 的模块清单按忽略项过滤、只留还有代码的——没代码的配置包不列（照抄 wiki.json 会列上）")
@@ -7027,6 +7030,61 @@ def _repo_refresh(ok, st):
             ok(rc == 0 and "卡片索引落后" in out and "缺卡 1 张" in out,
                "refresh --write: cards 那一步没事时只留几行汇总——「卡片索引落后」「缺卡」的提醒照留，不静默吞掉（rc=%s）" % rc)
             (st.d / card).write_text(keep_card, encoding="utf-8")
+            # ---- refresh --check / --json / --sync 与 CodeGraph 修改/新增漂移检测
+            rc, out = _run(["refresh", "--write", "--check"], st.d)
+            ok(rc == 3 and "--check 只检查" in out, "refresh: --write 与 --check 互斥，退出码 3")
+            rc, out = _run(["refresh", "--write", "--json"], st.d)
+            ok(rc == 3 and "--json 只输出结果" in out, "refresh: --write 与 --json 互斥，退出码 3")
+            # 先填完问题清单待补行并同步索引 + 写齐各层，验证全层同步时 --check 返回 0
+            fdoc = st.d / FINDINGS_NAME
+            if fdoc.exists():
+                fdoc.write_text(fdoc.read_text(encoding="utf-8").replace("待补", "没有新发现"), encoding="utf-8")
+            _run(["refresh", "--sync", "--write"], st.d)
+            rc, out = _run(["refresh", "--check"], st.d)
+            ok(rc == 0 and "全部同步" in out, "refresh --check: 全层同步时退出码 0（rc=%s；%s）" % (rc, out.strip().splitlines()[-1]))
+            rc, js = _run(["refresh", "--check", "--json"], st.d)
+            data = json.loads(js)
+            ok(rc == 0 and data["drifted"] is False and data["reasons"] == []
+               and data["codegraph"]["stale"] is False and "openwiki" in data,
+               "refresh --check --json: 同步时返回结构化摘要且 drifted=False（%s）" % data["reasons"])
+            # 改写已被索引的源码文件但不跑 codegraph sync：doctor 与 refresh --check 都要抓出来
+            ping_file = st.d / ent["file"]
+            orig_ping = ping_file.read_bytes()
+            new_java = st.d / "svc/src/main/java/demo/api/UnindexedHelper.java"
+            try:
+                ping_file.write_bytes(orig_ping + b"\n// stale-index-check\n")
+                drows = doctor(st.d)[0]
+                ok(any(r[1] == "索引与文件对得上" and r[0] == "warn" and "已修改未同步" in r[2] for r in drows),
+                   "doctor: 已索引文件被修改且未 codegraph sync 时告警「已修改未同步」")
+                rc, js = _run(["refresh", "--check", "--json"], st.d)
+                d2 = json.loads(js)
+                ok(rc == 1 and d2["drifted"] is True and "codegraph_stale" in d2["reasons"] and d2["codegraph"]["modified"] >= 1,
+                   "refresh --check --json: 索引落后于已修改文件时退 1 并报 codegraph_stale（%s）" % d2["reasons"])
+                new_java.write_text("package demo.api;\npublic class UnindexedHelper {}\n", encoding="utf-8")
+                drows2 = doctor(st.d)[0]
+                rc3, js3 = _run(["refresh", "--check", "--json"], st.d)
+                d3 = json.loads(js3)
+                ok(any(r[1] == "索引与文件对得上" and r[0] == "warn" and "新源文件未进索引" in r[2] for r in drows2)
+                   and rc3 == 1 and d3["codegraph"]["added"] >= 1,
+                   "doctor / refresh --check: 新增未索引源文件时告警「新源文件未进索引」且 refresh --check 退 1")
+            finally:
+                ping_file.write_bytes(orig_ping)
+                new_java.unlink(missing_ok=True)
+            # --sync 同步索引后恢复干净状态
+            rc, out = _run(["refresh", "--sync", "--check"], st.d)
+            ok(rc == 0 and "已执行 codegraph sync" in out and "全部同步" in out,
+               "refresh --sync --check: 先同步 CodeGraph 索引再核对，同步后退出码 0（rc=%s）" % rc)
+            # 接线文件漂移：refresh --check 退出码 1 并报 render_changed
+            ag_file = st.d / "AGENTS.md"
+            orig_ag = ag_file.read_bytes()
+            try:
+                ag_file.write_text(orig_ag.decode("utf-8").replace("改动顺带提醒", "改坏的一行"), encoding="utf-8")
+                rc, js = _run(["refresh", "--check", "--json"], st.d)
+                d4 = json.loads(js)
+                ok(rc == 1 and "render_changed" in d4["reasons"] and "AGENTS.md" in d4["render"]["changed"],
+                   "refresh --check: AGENTS.md 路由块漂移时退出码 1 并报 render_changed（%s）" % d4["reasons"])
+            finally:
+                ag_file.write_bytes(orig_ag)
         finally:
             LINE_CACHE.clear()
             shutil.rmtree(str(K), ignore_errors=True)
@@ -8152,6 +8210,61 @@ def _t_refresh_parts(ok):
             d, ["knowledge", "openwiki"], moves={"knowledge/entries/backend/Old.md": "knowledge/entries/backend/New.md"})}
         ok(len(hs) == 2 and all("本页的要手改" in h for h in hs.values()),
            "doctor: 挪走的索引页——提示说清 cards --write 只自动改功能卡，本页（openwiki 叙事页这类）要手改（%s）" % hs)
+
+    # ---- graph_staleness 与无 CodeGraph 索引时的 refresh --check（不依赖 codegraph 可执行文件）
+    import hashlib as _hl
+    import sqlite3 as _sq
+    from .codegraph import graph_staleness, open_graph
+    with _tmp("kw-selftest-gfresh-") as d:
+        (d / "src").mkdir()
+        a = d / "src/A.java"
+        b = d / "src/B.java"
+        a.write_text("class A {}\n", encoding="utf-8")
+        b.write_text("class B {}\n", encoding="utf-8")
+        db_dir = d / ".codegraph"
+        db_dir.mkdir()
+        conn = _sq.connect(str(db_dir / "codegraph.db"))
+        conn.executescript("""
+            CREATE TABLE nodes(id TEXT, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT,
+                language TEXT, start_line INT, end_line INT, signature TEXT, docstring TEXT, decorators TEXT);
+            CREATE TABLE edges(source TEXT, target TEXT, kind TEXT);
+            CREATE TABLE files(path TEXT, content_hash TEXT, language TEXT, modified_at REAL, generated INT);
+            CREATE TABLE unresolved_refs(from_node_id TEXT, reference_name TEXT, reference_kind TEXT);
+            CREATE TABLE project_metadata(key TEXT, value TEXT);
+        """)
+        conn.execute("INSERT INTO project_metadata VALUES('index_state','complete')")
+        conn.execute("INSERT INTO files VALUES(?,?,?,?,0)", (
+            "src/A.java", _hl.sha256(a.read_bytes()).hexdigest(), "java", a.stat().st_mtime * 1000.0))
+        conn.execute("INSERT INTO files VALUES(?,?,?,?,0)", (
+            "src/Gone.java", "deadbeef", "java", 1.0))
+        conn.commit()
+        conn.close()
+        g = open_graph(d)
+        st0 = graph_staleness(d, g, ["src/A.java", "src/B.java"], {})
+        ok(st0["gone"] == ["src/Gone.java"] and st0["modified"] == [] and st0["added"] == ["src/B.java"],
+           "codegraph: graph_staleness 同时识别已删、未改（mtime 命中）与新增未索引源文件（%s）" % st0)
+        a.write_text("class A { int x; }\n", encoding="utf-8")
+        os.utime(str(a), (a.stat().st_atime, a.stat().st_mtime + 5))
+        st1 = graph_staleness(d, g, ["src/A.java"], {})
+        ok(st1["modified"] == ["src/A.java"] and st1["added"] == [],
+           "codegraph: mtime 变动且内容哈希变化时检出 modified（%s）" % st1)
+        g.conn.close()
+
+    with _tmp("kw-selftest-noidx-") as d:
+        run(["git", "-C", str(d), "init", "-q"])
+        (d / "src").mkdir()
+        (d / "src/A.java").write_text("public class A {}\n", encoding="utf-8")
+        (d / "knowledge/entries").mkdir(parents=True)
+        (d / CONFIG_NAME).write_text(json.dumps({
+            "kw_version": KW_VERSION, "stacks": ["java-spring"], "modules": [{"path": "."}],
+            "tiers": [], "roles": [], "ignore_globs": [],
+        }), encoding="utf-8")
+        (d / ENTRIES_NAME).write_text(json.dumps({"kw_version": KW_VERSION, "index": "regex", "groups": []}), encoding="utf-8")
+        (d / CARDS_NAME).write_text(json.dumps({"tiers": [], "features": [], "skip": {}}), encoding="utf-8")
+        rc, js = _run(["refresh", "--check", "--json"], d)
+        dn = json.loads(js)
+        ok(rc == 1 and "codegraph_missing" in dn["reasons"] and dn["codegraph"]["available"] is False and dn["ledger"] is None,
+           "refresh --check: 有登记表但缺 CodeGraph 索引时不静默跳过台账退 0——退出码 1 并报 codegraph_missing（%s）" % dn["reasons"])
 
     # ---- resolve 的 report 一个词只整读一遍 entries.json：不逐功能重读重校验几 MB 的索引
     from . import resolve as _rz

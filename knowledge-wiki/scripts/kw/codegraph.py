@@ -5,15 +5,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 from types import MappingProxyType
 
 from .scan import decl_top
-from .util import CLASS_KINDS, FUNC_KINDS, READ_CAP, IndexUnavailable, cut_utf8, lang_of
+from .util import CLASS_KINDS, DEFAULT_IGNORE, FUNC_KINDS, READ_CAP, IndexUnavailable, KwError, cut_utf8, lang_of, matches, run
 
 
 REQUIRED_COLUMNS = {
@@ -78,6 +81,7 @@ def _loose_pkg(loose_dir, pkg):
 class Graph(object):
     # 不连索引的子类（自检的手写节点）用只读空表兜底，避免多个名字别名同一个可变 dict 互相污染
     calls = callers = calls_weak = callers_weak = extends = route_ref = instantiates = files = meta = _EMPTY
+    file_hashes = file_mtimes = _EMPTY
     _decorates = _by_annot = _EMPTY
     root = None
 
@@ -94,6 +98,8 @@ class Graph(object):
         self.route_ref = {}
         self.instantiates = {}
         self.files = {}
+        self.file_hashes = {}
+        self.file_mtimes = {}
         self.meta = {}
         self._decorates = {}      # 节点 id → frozenset(注解简名)（合并 unresolved_refs 与 edges(decorates)）
         self._by_annot = {}       # 注解简名 → [节点]（按路径/行号/名字排好序）
@@ -187,8 +193,18 @@ class Graph(object):
             self._decorates = {nid: frozenset(s) for nid, s in deco_by_node.items()}
             self._by_annot = {name: sorted((self.nodes[nid] for nid in nids), key=lambda n: (n.path, n.start, n.name))
                               for name, nids in by_annot.items()}
-            for path, lang, gen in cur.execute("select path, language, generated from files"):
+            fcols = {c[1] for c in cur.execute('pragma table_info("files")')}
+            fextra = [c for c in ("content_hash", "modified_at") if c in fcols]
+            fq = "select path, language, generated" + "".join(", " + c for c in fextra) + " from files"
+            hi = 3 + fextra.index("content_hash") if "content_hash" in fextra else -1
+            ti = 3 + fextra.index("modified_at") if "modified_at" in fextra else -1
+            for row in cur.execute(fq):
+                path, lang, gen = row[0], row[1], row[2]
                 self.files[path] = (lang or "", bool(gen))
+                if hi >= 0 and isinstance(row[hi], str) and row[hi]:
+                    self.file_hashes[path] = row[hi]
+                if ti >= 0 and isinstance(row[ti], (int, float)):
+                    self.file_mtimes[path] = float(row[ti])
             for k, v in cur.execute("select key, value from project_metadata"):
                 self.meta[k] = v
         finally:
@@ -550,3 +566,123 @@ def decorates_of(graph):
     if graph is None:
         return {}
     return dict(graph._decorates)
+
+
+def _added_since_index(root, graph, files, cfg):
+    """找出索引建立后新增、尚未进 graph.files 的源文件。
+    有 indexed_at_commit 时只看该提交之后新增/重命名与工作区新增的文件，避免把 CodeGraph 自身按规则跳过的存量文件（如 **/build/**）误报成过期。"""
+    if not graph.files:
+        return []
+    indexed_exts = {
+        "." + p.rsplit(".", 1)[-1].lower()
+        for p in graph.files
+        if "." in p.rsplit("/", 1)[-1] and lang_of(p)
+    }
+    if not indexed_exts:
+        return []
+    ignore = list((cfg or {}).get("ignore_globs", [])) + DEFAULT_IGNORE
+    base_sha = graph.meta.get("indexed_at_commit", "")
+    candidates = None
+    if re.fullmatch(r"[0-9a-f]{7,40}", base_sha or ""):
+        head = (run(["git", "-C", str(root), "rev-parse", "HEAD"]) or "").strip()
+        if head:
+            cands = set()
+            if head != base_sha:
+                diff = run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                            "diff", "--name-only", "--diff-filter=AR", "%s..%s" % (base_sha, head)])
+                if diff is not None:
+                    cands.update(ln.strip() for ln in diff.splitlines() if ln.strip())
+            status = run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                          "status", "--porcelain", "-uall"])
+            if status is not None:
+                db = root / ".codegraph" / "codegraph.db"
+                try:
+                    db_mtime = db.stat().st_mtime
+                except OSError:
+                    db_mtime = None
+                for ln in status.splitlines():
+                    if len(ln) <= 3:
+                        continue
+                    code, path = ln[:2], ln[3:].strip()
+                    cand = None
+                    if code in ("??", "A ", "AM", " A"):
+                        cand = path
+                    elif code[0] == "R" and " -> " in path:
+                        cand = path.split(" -> ", 1)[1]
+                    if cand is None:
+                        continue
+                    # 索引落盘前就存在的未跟踪文件若不在 graph.files，说明是 CodeGraph 按自身规则跳过（如 **/build/**），不误报
+                    if db_mtime is not None:
+                        try:
+                            if (root / cand).stat().st_mtime <= db_mtime:
+                                continue
+                        except OSError:
+                            continue
+                    cands.add(cand)
+            candidates = cands & set(files)
+    pool = candidates if candidates is not None else files
+    added = []
+    for f in pool:
+        if f in graph.files or matches(f, ignore):
+            continue
+        tail = f.rsplit("/", 1)[-1]
+        ext = "." + tail.rsplit(".", 1)[-1].lower() if "." in tail else ""
+        if ext in indexed_exts and lang_of(f):
+            added.append(f)
+    return sorted(added)
+
+
+def graph_staleness(root, graph, files, cfg=None):
+    """比对 CodeGraph 索引与盘上源码：返回 {"gone": [...], "modified": [...], "added": [...], "state": str}。
+    老/最小夹具库没有 content_hash 列时跳过 modified；没有 files 记录时跳过 added，不误报。"""
+    root = Path(root)
+    repo_set = set(files)
+    gone = sorted(({n.path for n in graph.nodes.values()} | set(graph.files)) - repo_set)
+    modified = []
+    for path, digest in sorted(graph.file_hashes.items()):
+        if path not in repo_set:
+            continue
+        p = root / path
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        mt = graph.file_mtimes.get(path)
+        # mtime（毫秒）未变直接跳过读盘，变了再核 SHA-256，避免 git checkout / touch 误报
+        if mt is not None and abs(st.st_mtime * 1000.0 - mt) < 1.0:
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(raw).hexdigest() != digest:
+            modified.append(path)
+    added = _added_since_index(root, graph, files, cfg)
+    return {
+        "gone": gone,
+        "modified": modified,
+        "added": added,
+        "state": graph.meta.get("index_state", ""),
+    }
+
+
+def sync_graph(root):
+    """同步本地 CodeGraph 索引：已有索引跑 codegraph sync，否则跑 codegraph init -y。返回 'sync' 或 'init'。"""
+    if shutil.which("codegraph") is None:
+        raise KwError("未安装 codegraph，无法执行 --sync：先安装 codegraph 或去掉 --sync")
+    root = Path(root)
+    has_db = (root / ".codegraph" / "codegraph.db").exists()
+    cmd = ["codegraph", "sync", str(root)] if has_db else ["codegraph", "init", "-y", str(root)]
+    verb = "sync" if has_db else "init"
+    try:
+        done = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise KwError("codegraph %s 执行失败：%s" % (verb, e))
+    if done.returncode != 0:
+        tail = (done.stdout or "").strip().splitlines()
+        msg = tail[-1] if tail else "无输出"
+        raise KwError("codegraph %s 失败（退出码 %d）：%s" % (verb, done.returncode, msg))
+    return verb

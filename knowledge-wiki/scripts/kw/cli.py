@@ -97,10 +97,13 @@ def main(argv=None):
     p.add_argument("--makefile", action="store_true", help="顺带加 wiki-* 目标")
     p.add_argument("--claude-md", action="store_true", help="没有 CLAUDE.md 时建一个只有 @AGENTS.md 指针的（冷启动仓库）")
     p.set_defaults(fn="cmd_render")
-    p = sub.add_parser("refresh", help="保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响；--write 再按顺序重生成（入口 → 索引页 → 模板 → 接线 → 台账 → 卡片）")
+    p = sub.add_parser("refresh", help="保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响；--check 只检不写（有漂移退 1）；--sync 先同步 CodeGraph；--write 依次重生成")
     p.add_argument("--repo", default=".")
     p.add_argument("--workspace", metavar="PATH", help="工作区配置 kw-workspace.json（覆盖 wiki.json 的 workspace）")
     p.add_argument("--write", action="store_true")
+    p.add_argument("--check", action="store_true", help="只检不写：有入口、台账、接线、卡片或 CodeGraph 索引漂移时退出码 1（供 hook / CI 使用）")
+    p.add_argument("--json", action="store_true", help="输出结构化 JSON 摘要（不写文件；可与 --check 联用）")
+    p.add_argument("--sync", action="store_true", help="保鲜前先同步 CodeGraph 索引（已有索引跑 codegraph sync，否则 init -y）")
     p.add_argument("--force", action="store_true", help="重生成会让登记表多出「认不出 / 有歧义」的写法时照常写（默认停下，先改登记表）")
     p.set_defaults(fn="cmd_refresh")
     p = sub.add_parser("selftest", help="自检：临时目录里搭夹具仓，把全部子命令跑一遍")
@@ -119,24 +122,88 @@ def main(argv=None):
         return 3
 
 
+def _render_drift(root, files, cfg):
+    """检查接线文件是否落后于当前配置/入口，返回 (changed_paths, error_msg)。"""
+    from .render import OWNED, plan_render
+    from .util import read_exact
+    try:
+        plan = plan_render(root, files, cfg, wiring=True)
+    except KwError as e:
+        return [], str(e)
+    changed = []
+    for rel, new in plan:
+        if new is None:
+            continue
+        p = root / rel
+        try:
+            old = ((p.read_bytes().decode("utf-8", "replace") if p.exists() else "")
+                   if rel in OWNED or rel == "knowledge/README.md"
+                   else (read_exact(p) if p.exists() else ""))
+        except KwError as e:
+            return changed, str(e)
+        if new != old:
+            changed.append(rel)
+    return changed, ""
+
+
+def _template_drift(root):
+    """检查已生成的模板 manifest 是否有缺产物或损坏；未生成模板时返回 ([], "")。"""
+    # shortcut: --check 只核对 manifest 完整性与产物是否在盘，不重跑模板 AST 比对；内容刷新由 --write 完成
+    import json
+    from .util import TEMPLATE_DIR, _strs
+    mf = root / TEMPLATE_DIR / "manifest.json"
+    if not mf.exists():
+        return [], ""
+    try:
+        doc = json.loads(mf.read_text(encoding="utf-8"))
+        listed = doc.get("files") if isinstance(doc, dict) else None
+        if not _strs(listed):
+            return [], "manifest.json 形状不对"
+    except (OSError, ValueError) as e:
+        return [], str(e)
+    return [r for r in listed if not (root / r).is_file()], ""
+
+
 def cmd_refresh(args):
     """保鲜的确定性部分：入口 → 索引页 → 代码模板 → 接线 → 依赖台账 → 卡片，按顺序重生成；落盘前先把这一轮入口对登记表、卡片与台账的影响算给人看。
-    空跑只出影响；--write 才写，每一步起一个 kw.py 子进程（子命令之间不互相调用，照旧靠盘上的文件交接）。
+    空跑只出影响；--check 只检不写、有漂移退 1；--json 出结构化摘要；--sync 先同步 CodeGraph；--write 才写。
     重生成会让登记表多出「认不出 / 有歧义」的写法时 --write 停下：先照预演改 cards.json、空跑核对无误再来，确认要带着它们重生成加 --force。
     卡片里要人判断的（登记表怎么改、哪张卡重写）与叙事层照旧走 references/refresh.md。"""
     import os
     import subprocess
-    from .cards import registry_impact
+    from pathlib import Path
+    from .cards import cards_check_state, registry_impact
+    from .codegraph import graph_staleness, sync_graph
     from .entries import index_entries
     from .ledger import build as build_ledger, delta, previous
     from .stacks import open_context
-    from .util import CARDS_NAME, KW_HOME
+    from .stale import _printable, _uncompared, openwiki_stale
+    from .util import CARDS_NAME, KW_HOME, repo_root, stable_json
     from .workspace import find as find_workspace
+    if args.write and args.check:
+        raise KwError("--check 只检查、不落盘：要写就去掉 --check")
+    if args.write and args.json:
+        raise KwError("--json 只输出结果、不落盘：要写就去掉 --json")
+    synced = ""
+    if args.sync:
+        raw = Path(args.repo)
+        if not raw.is_dir():
+            raise KwError("--repo 目录不存在：%s" % args.repo)
+        synced = sync_graph(repo_root(raw.resolve()))
     root, files, cfg, registry, graph = open_context(args)
     ws = find_workspace(args, cfg, root)
     scan = index_entries(root, files, cfg, registry, graph)
     doc, old, d, had = scan["doc"], scan["old"], scan["diff"], scan["old"].get("groups") or []
+    tiers = [t.get("id") for t in cfg.get("tiers", [])]
     out = ["保鲜预演（未写文件；确认后加 --write）：" if not args.write else "保鲜："]
+    if synced:
+        out.append("  CodeGraph 索引：已执行 codegraph %s" % synced)
+    if graph is None:
+        graph_info = {"available": False, "stale": True, "state": "missing", "gone": [], "modified": [], "added": []}
+    else:
+        st = graph_staleness(root, graph, files, cfg)
+        idx_stale = bool(st["gone"] or st["modified"] or st["added"] or (st["state"] and st["state"] != "complete"))
+        graph_info = {"available": True, "stale": idx_stale, **st}
     if had:
         out.append("  入口 %d → %d 条；索引页 %d → %d；新增 %d，移除 %d，内容变化 %d，仅行号变化 %d；新页 %d，消失的页 %d" % (
             sum(len(g["entries"]) for g in had), sum(len(g["entries"]) for g in doc["groups"]), len(had), len(doc["groups"]),
@@ -152,19 +219,134 @@ def cmd_refresh(args):
     if scan["moved"]:
         out.append("  消失的页里 %d 页的入口挪到了别的页（cards --write 会把卡片的入口索引页链接改指过去）：%s" % (
             len(scan["moved"]), "、".join("%s → %s" % tuple(p.rsplit("/", 1)[-1] for p in kv) for kv in sorted(scan["moved"].items())[:6])))
-    impact = registry_impact(root, doc["groups"], [t.get("id") for t in cfg.get("tiers", [])], doc["page_moves"], ws=ws)
+    impact = registry_impact(root, doc["groups"], tiers, doc["page_moves"], ws=ws)
     if impact is None:
         out.append("  对登记表与卡片的影响：还没有 %s，算不了，也不替你建（确认点 ③，见 references/cards.md）" % CARDS_NAME)
     else:
         out.append("  对登记表与卡片的影响（按这一轮的入口算）：" + ("" if impact[0] else "无"))
         out += impact[0]
+    if graph is None and impact is not None:
+        out.append("  CodeGraph 索引：缺失，依赖台账这一步会被跳过——先运行 codegraph init -y 或加 --sync")
+    elif graph is not None and graph_info["stale"]:
+        gparts = []
+        if graph_info["gone"]:
+            gparts.append("已删未清 %d" % len(graph_info["gone"]))
+        if graph_info["modified"]:
+            gparts.append("已改未同步 %d" % len(graph_info["modified"]))
+        if graph_info["added"]:
+            gparts.append("新增未索引 %d" % len(graph_info["added"]))
+        if graph_info["state"] and graph_info["state"] != "complete":
+            gparts.append("状态 %s" % graph_info["state"])
+        out.append("  CodeGraph 索引：落后（%s）——先运行 codegraph sync 或加 --sync" % "、".join(gparts))
     run_ledger = graph is not None and impact is not None      # 功能级的边要索引里的调用边、要登记表；缺一样台账这一步跳过
+    led, ld = None, None
     if run_ledger:
         led = build_ledger(root, files, cfg, registry, graph, doc["groups"], ws=ws)
-        d = delta(led, previous(root))
-        out.append("  对依赖台账的影响：" + ("还没有 ledger.json，这一轮建第一份" if d is None else
+        ld = delta(led, previous(root))
+        out.append("  对依赖台账的影响：" + ("还没有 ledger.json，这一轮建第一份" if ld is None else
                                            "新增 %d 条边，移除 %d 条；依赖切片变了的功能 %d 个（写过的卡要核第 10、11 节）"
-                                           % (len(d["added"]), len(d["removed"]), len(d["changed"]))))
+                                           % (len(ld["added"]), len(ld["removed"]), len(ld["changed"]))))
+    if args.check or args.json:
+        entries_changed = (not had) or any(
+            d[k] for k in ("added", "removed", "changed", "moved", "groups_new", "groups_gone"))
+        ledger_changed = run_ledger and (
+            ld is None or any(ld[k] for k in ("added", "removed", "changed")))
+        render_changed, render_err = _render_drift(root, files, cfg)
+        tpl_missing, tpl_err = _template_drift(root)
+        cards_state = cards_check_state(root, doc["groups"], tiers, doc["page_moves"], ws=ws, ledger_doc=led)
+        cards_drift = bool(
+            (impact is not None and impact[0]) or (cards_state is not None and (
+                cards_state["stale"] or cards_state["invalid"] or cards_state["unstamped"]
+                or cards_state["line_drift"] or cards_state["uncovered"] or cards_state["wrong"]
+                or cards_state["findings_pending"] or cards_state["stray"] or cards_state["index_stale"]
+            ))
+        )
+        ow_pages, ow_info = openwiki_stale(root)
+        ow_summary = {
+            "exists": ow_info["exists"],
+            "stale": ow_info["stale"],
+            "stale_pages": [p["page"] for p in ow_pages if p["stale"]],
+            "uncompared": bool(_uncompared(ow_info)),
+        }
+        reasons = []
+        if graph is None and impact is not None:
+            reasons.append("codegraph_missing")
+        elif graph is not None and graph_info["stale"]:
+            reasons.append("codegraph_stale")
+        if entries_changed:
+            reasons.append("entries_changed")
+        if ledger_changed:
+            reasons.append("ledger_changed")
+        if render_changed or render_err:
+            reasons.append("render_changed")
+        if tpl_missing or tpl_err:
+            reasons.append("template_missing")
+        if cards_drift:
+            reasons.append("cards_attention")
+        drifted = bool(reasons)
+        if args.json:
+            payload = {
+                "drifted": drifted,
+                "reasons": reasons,
+                "synced": synced or None,
+                "codegraph": {
+                    "available": graph_info["available"],
+                    "stale": graph_info["stale"],
+                    "state": graph_info["state"],
+                    "gone": len(graph_info["gone"]),
+                    "modified": len(graph_info["modified"]),
+                    "added": len(graph_info["added"]),
+                },
+                "entries": {
+                    "changed": entries_changed,
+                    "had_index": bool(had),
+                    "total": sum(len(g["entries"]) for g in doc["groups"]),
+                    "pages": len(doc["groups"]),
+                    "added": len(d["added"]),
+                    "removed": len(d["removed"]),
+                    "content_changed": len(d["changed"]),
+                    "moved": len(d["moved"]),
+                    "groups_new": len(d["groups_new"]),
+                    "groups_gone": len(d["groups_gone"]),
+                },
+                "ledger": None if not run_ledger else {
+                    "changed": ledger_changed,
+                    "had_ledger": ld is not None,
+                    "added": 0 if ld is None else len(ld["added"]),
+                    "removed": 0 if ld is None else len(ld["removed"]),
+                    "features_changed": [] if ld is None else sorted(ld["changed"]),
+                },
+                "render": {"changed": render_changed, "error": render_err or None},
+                "template": {"missing": tpl_missing, "error": tpl_err or None},
+                "cards": cards_state,
+                "openwiki": ow_summary,
+            }
+            sys.stdout.write(_printable(stable_json(payload)))
+            return 1 if (args.check and drifted) else 0
+        if render_changed or render_err:
+            out.append("  接线文件：" + (render_err if render_err else "落后（%s）" % "、".join(render_changed)))
+        if tpl_missing or tpl_err:
+            out.append("  代码模板：" + (tpl_err if tpl_err else "缺 %d 个产物" % len(tpl_missing)))
+        if cards_state is not None and cards_drift:
+            cparts = []
+            if cards_state["stale"]:
+                cparts.append("过期 %d（%s）" % (len(cards_state["stale"]), "、".join(cards_state["stale"][:6])))
+            if cards_state["invalid"]:
+                cparts.append("开头不对 %d" % len(cards_state["invalid"]))
+            if cards_state["unstamped"]:
+                cparts.append("待盖戳 %d" % len(cards_state["unstamped"]))
+            if cards_state["line_drift"]:
+                cparts.append("行号漂移 %d" % len(cards_state["line_drift"]))
+            if cards_state["index_stale"]:
+                cparts.append("卡片索引落后")
+            if cards_state["findings_pending"]:
+                cparts.append("问题清单待填 %d" % len(cards_state["findings_pending"]))
+            if cparts:
+                out.append("  卡片状态：%s" % "、".join(cparts))
+        out.append("检查结果：全部同步，无需刷新。" if not drifted else
+                   "检查结果：存在漂移（%s），请按需运行 kw.py refresh --write。" % "、".join(reasons))
+        sys.stdout.write("\n".join(out) + "\n")
+        return 1 if drifted else 0
     if not args.write:
         out.append("  依次会跑：entries → pages → template → render" + (" → ledger" if run_ledger else "")
                    + ("" if impact is None else " → cards"))

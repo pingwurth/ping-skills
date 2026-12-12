@@ -7,12 +7,14 @@
 目标：确定性层零 token 重算，agent 写的层只重写证据变了的东西。按顺序：
 
 ```bash
-"$KW" doctor --repo .            # 1. 先体检
-"$KW" refresh --repo .           # 2. 保鲜预演（不写）：这一轮入口的增减——移除的每条去哪了、哪几页挪了家——和对登记表、卡片、依赖台账的影响
-"$KW" refresh --repo . --write   #    确认后：依次重生成 entries → pages → template → render → ledger（依赖台账，有索引与登记表才出），
-                                 #    再跑一遍 cards --write（盖戳、自动改行号漂移、把指向已挪走索引页的链接改指过去）；
-                                 #    卡有问题、入口没归功能或问题清单没填退出码 1
-"$KW" stale --repo .             # 3. 叙事层：有过期页、或有没比对过的退出码 1
+"$KW" doctor --repo .                 # 1. 先体检
+"$KW" refresh --repo .                # 2. 保鲜预演（不写）：这一轮入口的增减——移除的每条去哪了、哪几页挪了家——和对登记表、卡片、依赖台账的影响
+                                      #    加 --sync 会先同步 CodeGraph 索引（已有索引跑 codegraph sync，否则 init -y）；
+                                      #    加 --check 只检不写、有漂移退出码 1；加 --json 输出结构化摘要（供 hook / CI 使用）
+"$KW" refresh --repo . --sync --write #    确认后：先同步索引，再依次重生成 entries → pages → template → render → ledger（有索引与登记表才出），
+                                      #    再跑一遍 cards --write（盖戳、自动改行号漂移、把指向已挪走索引页的链接改指过去）；
+                                      #    卡有问题、入口没归功能或问题清单没填退出码 1
+"$KW" stale --repo .                  # 3. 叙事层：有过期页、或有没比对过的退出码 1
 ```
 
 1. 体检有 FAIL：先修（回到 bootstrap.md 对应阶段），修不了就告诉用户卡在哪，不要继续。
@@ -36,7 +38,7 @@
 | 工具（git / codegraph / graphify / openwiki / Node） | 给安装命令 | — |
 | `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write`；`entries.json` 坏了（读不了、不是合法 JSON，或被手改得缺键）：重跑 `entries --write`，它会把坏文件当没有、直接重建；`wiki.json` 读不了（没有读权限、该是文件的地方是目录）：先照说明里的原因修好；手改坏了（JSON 坏了、键的形状不对，如 `tiers` 写成字符串、列表清成 `null`）：改回去，或 `stack --write --force` 重建 | — |
 | 仓库根 | `--repo` 指的不是 git 仓库根（体检是上升到 git 顶层之后做的）：在真正的仓库根重跑 | — |
-| CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete：索引在同步或上次没建完，重跑 `codegraph init` |
+| CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete（索引未建完），或「索引与文件对得上」检测到已删除、已修改未同步、新增未索引源文件：`codegraph sync`（或 `kw.py refresh --sync`） |
 | 入口索引 | — | 索引要的页数和盘上不一致：`pages --write` |
 | 代码模板 | `manifest.json` 读不了、不是合法 JSON，或 `files` 不是路径列表（被手改坏）：`template --write` | manifest 里有产物不在盘上：`template --write` |
 | 知识卡片 | 登记表坏了，或登记表 / `evidence.json` 读不了 | 过期、有入口没归功能、登记表写错（认不出的入口、拼错的档……`kw.py cards` 看是哪几处），或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；老骨架的卡（加第 10、11 节之前写的，只缺这两节）同样点名提醒、不拦；缺标签的卡（加 `tags` 之前盖的戳，只缺开头一行标签）也一样；`skip` = 没启用 |
@@ -79,3 +81,98 @@ graphify query "<问题>" --budget 4000  # BFS 遍历；默认 2,000 token 在�
 提议的页面改动先给用户看，同意后走 `openwiki` skill 改，不要直接编辑 `openwiki/*.md`（会破坏证据指纹）。
 
 Graphify 的钩子默认不装（它会在每次提交后重写 `graphify-out/`）；地图是按需重建的。
+
+## 自动保鲜接入（Agent Hook 与 CI）
+
+**边界**：`knowledge/` 是入库资产，**不要用本地 `post-commit` 自动跑 `--write`**（会把工作区弄脏并引发多分支合并冲突）。本地只做只读提醒，确定性层的自动写盘放 CI 主干后置任务，LLM 层（卡片 / OpenWiki）按需顺带或低频汇总处理。
+
+### 1. 编程 Agent 会话启动只读提醒
+
+底层统一调用 `kw.py refresh --repo . --check --json`（只读、零 LLM，同时返回确定性漂移与 OpenWiki 过期页），无漂移时保持静默，有漂移时输出一行摘要注入会话上下文。
+
+- **Claude Code / Qwen Code / Qoder**：三者共用同一套 `hooks.SessionStart` JSON 协议，按工具放到对应项目的 `.claude/settings.json`、`.qwen/settings.json` 或 `.qoder/settings.json`（用户级则放 `~/.<tool>/settings.json`；项目级 hook 需信任目录或审批生效）：
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c 'import json,subprocess,sys; r=subprocess.run([sys.executable,\"<kw.py 绝对路径>\",\"refresh\",\"--repo\",\".\",\"--check\",\"--json\"],capture_output=True,text=True); d=json.loads(r.stdout) if r.stdout.startswith(\"{\") else {}; ow=d.get(\"openwiki\",{}).get(\"stale_pages\",[]); rs=d.get(\"reasons\",[]); (rs or ow) and print(\"[knowledge-wiki] 检测到知识库漂移:\", \",\".join(rs), (f\"openwiki过期:{len(ow)}页\" if ow else \"\"), \"→ 按需运行 /knowledge-wiki --refresh\")' 2>/dev/null || true",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- **OpenCode**：不走 `settings.json`，改用零依赖插件 `.opencode/plugins/kw-freshness.js`（全局放 `~/.config/opencode/plugins/`），无需安装 `@opencode/plugin`（装不上的非 JS 仓库也能直接加载）；同时兼容 V2（`setup` + `ctx.location.directory` + `ctx.session.hook("context", ...)`）与 V1（`server` + `experimental.chat.system.transform`）：
+
+```js
+import { execFileSync } from "node:child_process"
+
+const KW = "<kw.py 绝对路径>"
+
+function checkDrift(dir) {
+  try {
+    const out = execFileSync("python3", [KW, "refresh", "--repo", dir, "--json"], {
+      encoding: "utf-8",
+      timeout: 15000,
+    })
+    const d = JSON.parse(out)
+    const rs = d.reasons || []
+    const ow = (d.openwiki && d.openwiki.stale_pages) || []
+    if (!rs.length && !ow.length) return ""
+    return "[knowledge-wiki] 检测到知识库漂移: " + rs.join(", ")
+      + (ow.length ? " openwiki过期:" + ow.length + "页" : "")
+      + " → 按需运行 /knowledge-wiki --refresh"
+  } catch {
+    return ""
+  }
+}
+
+export default {
+  id: "kw-freshness",
+  async setup(ctx) {
+    const dir = (ctx && ctx.location && ctx.location.directory) || process.cwd()
+    const notice = checkDrift(dir)
+    if (!notice) return
+    await ctx.session.hook("context", (event) => {
+      event.system.push({ type: "text", text: notice })
+    })
+  },
+  async server({ directory } = {}) {
+    const notice = checkDrift(directory || process.cwd())
+    if (!notice) return {}
+    return {
+      "experimental.chat.system.transform": async (_input, output) => {
+        output.system.push(notice)
+      },
+    }
+  },
+}
+```
+
+### 2. CI 自动保鲜（GitLab CI / GitHub Actions 通用）
+
+- **业务 MR / PR 门禁**：跑 `python3 "$KW" rules --repo .`（前 5 条纯 JSON，无需 CodeGraph 索引），守住架构红线。
+- **主干合入后 / 夜间定时刷新（确定性层）**：
+
+```yaml
+# .gitlab-ci.yml 示例（仅在主干合入或定时流水线运行；有改动时提 MR，不直推业务分支）
+wiki-refresh:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - python3 "$KW_PATH" refresh --repo . --sync --check && exit 0 || true
+    - python3 "$KW_PATH" refresh --repo . --write
+    - git diff --quiet knowledge/ AGENTS.md .openwikiignore openwiki/INSTRUCTIONS.md && exit 0
+    # 此处用团队既有 bot 凭据提交到 chore/wiki-refresh 分支并创建 MR
+```
+

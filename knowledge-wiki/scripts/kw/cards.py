@@ -695,6 +695,51 @@ def registry_impact(root, groups, tiers, moves, ws=None):
     return lines, worse
 
 
+def cards_check_state(root, groups, tiers, moves, ws=None, ledger_doc=None):
+    """不写盘评估卡片当前漂移状态（供 refresh --check / --json 使用）。未启用登记表返回 None。"""
+    reg = load_registry(root)
+    if reg is None:
+        return None
+    features, problems = check_registry(reg, groups, tiers, ws)
+    evidence = load_evidence(root)
+    led = ledger_doc if ledger_doc is not None else ledger_of(root)
+    counts, states = {}, []
+    stale_ids, invalid_ids, unstamped_ids, drift_ids = [], [], [], []
+    for f in features:
+        state, _, drift, _ = inspect(
+            root, f["card"], f["id"], evidence.get(f["id"]),
+            moves=moves, ledger=ledger_slice(led, f["id"]), ws=ws,
+        )
+        states.append(state)
+        counts[state] = counts.get(state, 0) + 1
+        if state == "stale":
+            stale_ids.append(f["id"])
+        elif state == "invalid":
+            invalid_ids.append(f["id"])
+        elif state == "unstamped":
+            unstamped_ids.append(f["id"])
+        if drift:
+            drift_ids.append(f["id"])
+    ids = {f["id"] for f in features}
+    _, stray = stray_cards(root, {f["card"] for f in features}, ids)
+    unfilled = pending_findings(root, ids, stamped_ids(features, states, evidence))
+    wrong = sum(len(problems[k]) for k, _ in WRONG)
+    idx_behind = index_stale(root, ws)
+    return {
+        "total": len(features),
+        "counts": counts,
+        "stale": stale_ids,
+        "invalid": invalid_ids,
+        "unstamped": unstamped_ids,
+        "line_drift": drift_ids,
+        "uncovered": len(problems["uncovered"]),
+        "wrong": wrong,
+        "findings_pending": unfilled,
+        "stray": stray,
+        "index_stale": idx_behind,
+    }
+
+
 def page_moves(root):
     """entries.json 里记的「已经消失的索引页 → 它的入口挪去的页」（entries --write 维护）；没有、读不了都当没有。
     cards --write 据此把卡片里的入口索引页链接改指过去；体检、resolve 的说明也拿它说会不会自动改指。"""

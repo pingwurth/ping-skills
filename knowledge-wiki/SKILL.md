@@ -124,7 +124,8 @@ $KW stack [--write]        认识工作空间：栈、模块、角色；--write 
 $KW ontology [--all]      本体：概念、关系，与本仓库各栈的入口种类 / 角色绑到了哪一类、哪些还没绑（只看不写）
 $KW ledger [--workspace <文件>] [--write]  依赖台账：契约、表、主题、缓存、前端调后端（fetches）、业务域；--feature <id> 看单功能切片，--merge 出跨仓库合并视图，--json 给程序读
 $KW rules [--workspace <文件>] [--freeze [--write]]  架构治理规则：6 种内置规则 + 基线冻结（前 5 种只读已提交 JSON，CI 无需索引；有新增违规退出码 1）
-$KW refresh [--workspace <文件>] [--write] [--force]   保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响（移除的入口逐条说去哪了）；
+$KW refresh [--workspace <文件>] [--sync] [--check] [--json] [--write] [--force]   保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响（移除的入口逐条说去哪了）；
+                                 --sync 先同步 CodeGraph 索引；--check 只检不写（有漂移退 1，供 hook / CI）；--json 出结构化摘要（含 OpenWiki 过期页）；
                                  --write 依次重生成 entries → pages → template → render → ledger → cards（有索引与登记表才有 ledger），
                                  会让登记表多出「认不出」时停下
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差（移除的入口逐条说去哪了）

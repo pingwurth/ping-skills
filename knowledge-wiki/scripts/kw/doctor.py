@@ -11,7 +11,7 @@ from itertools import chain
 from pathlib import Path
 from urllib.parse import unquote
 
-from .codegraph import open_graph
+from .codegraph import graph_staleness, open_graph
 from .cards import cards_summary, index_stale, page_moves
 from .evidence import ADDED, LABEL, SCHEME, _external, _outside
 from .stale import openwiki_stale
@@ -212,13 +212,19 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
         add("ok" if state == "complete" else "warn", "CodeGraph 索引",
             "状态 %s，索引器版本 %s" % (state or "未知", graph.meta.get("indexed_with_version", "?")))
         try:
-            gone = {n.path for n in graph.nodes.values()} - \
-                set(repo_files(root)[0])
+            st = graph_staleness(root, graph, repo_files(root)[0], loaded_cfg)
         except KwError as e:                  # 代码全集列不出（git 出错、大仓库超时）：这一项跳过，别的项照查——体检不能自己先崩
             add("warn", "索引与文件对得上", "列不出代码全集，这项没查：%s" % e)
         else:
-            add("warn" if gone else "ok", "索引与文件对得上", "" if not gone else
-                "索引里有 %d 个文件已经不在代码全集里（索引过期：索引页会漏调用链、模板会跳过这些节点）：codegraph sync" % len(gone))
+            parts = []
+            if st["gone"]:
+                parts.append("%d 个已删除文件仍在索引里" % len(st["gone"]))
+            if st["modified"]:
+                parts.append("%d 个文件已修改未同步" % len(st["modified"]))
+            if st["added"]:
+                parts.append("%d 个新源文件未进索引" % len(st["added"]))
+            add("warn" if parts else "ok", "索引与文件对得上", "" if not parts else
+                "%s（索引过期：入口调用链、依赖台账与模板会读到旧图）：codegraph sync" % "、".join(parts))
     groups, broken = [], False
     if entries.exists():
         try:
