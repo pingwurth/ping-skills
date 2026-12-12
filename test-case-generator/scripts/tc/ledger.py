@@ -71,11 +71,12 @@ def load_ledger(repo: Path, slug: str) -> dict:
     return data
 
 
-def save_ledger(repo: Path, slug: str, state: dict) -> None:
+def save_ledger(repo: Path, slug: str, state: dict, update_active: bool = False) -> None:
     state["updated_at"] = now_iso()
     text = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     atomic_write_text(feature_path(repo, slug), text)
-    set_active_feature(repo, slug)
+    if update_active or get_active_feature(repo) is None:
+        set_active_feature(repo, slug)
 
 
 def scan_kb(repo: Path) -> dict:

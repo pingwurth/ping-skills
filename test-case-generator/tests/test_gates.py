@@ -257,5 +257,52 @@ def test_secrets_in_steps_and_smoke_http_and_chinese_tbd(tmp_path: Path):
     assert "placeholder-residue" not in _fail_codes(safe_cn, repo)
 
 
+def test_non_smoke_bad_json_and_cleanup_headers_and_fenced_secrets_and_step_bullet(tmp_path: Path):
+    """二轮复审 #4, #5, #6, #7: 非冒烟坏 JSON 须拦截、cleanup.headers 须为 dict、围栏与 smoke-cleanup 明文密码须拦截、步骤中顶格非别名 bullet 不截断。"""
+    repo = _make_repo(tmp_path)
+    orig = EXAMPLE_MD.read_text(encoding="utf-8")
+
+    # #5: 非冒烟用例 TC-005 含坏 smoke-http JSON -> smoke-executable FAIL
+    bad_non_smoke = orig.replace(
+        "### TC-005: 禁止删除系统内置超级管理员角色",
+        '### TC-005: 禁止删除系统内置超级管理员角色',
+    ).replace(
+        "  1. 以 `admin` 身份请求删除内置超级管理员角色 ID=1",
+        '  1. 以 `admin` 身份请求删除内置超级管理员角色 ID=1\n\n```smoke-http\n{"broken": \n```',
+    )
+    assert "smoke-executable" in _fail_codes(bad_non_smoke, repo)
+
+    # #4: smoke-cleanup 的 headers 写成数组 -> smoke-executable FAIL
+    bad_clean_hdr = orig.replace(
+        '"path": "/api/roles/{{created_id}}"',
+        '"path": "/api/roles/{{created_id}}",\n  "headers": ["X-Trace: 1"]',
+    )
+    assert "smoke-executable" in _fail_codes(bad_clean_hdr, repo)
+
+    # #6: smoke-cleanup body 含明文密码 + 步骤 ```json 含明文密码 -> 均报 no-secrets-leak
+    clean_pwd = orig.replace(
+        '"path": "/api/roles/{{created_id}}"',
+        '"path": "/api/roles/{{created_id}}",\n  "body": {"password": "LivePassword123!"}',
+    )
+    assert "no-secrets-leak" in _fail_codes(clean_pwd, repo)
+
+    fence_pwd = orig.replace(
+        "  3. 刷新列表，检索 `{{SMOKE_PREFIX}}_UI角色`",
+        '  3. 刷新列表，检索 `{{SMOKE_PREFIX}}_UI角色`\n```json\n{"password": "StepSecret999!"}\n```',
+    )
+    assert "no-secrets-leak" in _fail_codes(fence_pwd, repo)
+
+    # #7: 步骤中出现顶格非别名 `- 输入编码：xxx` 及后续步骤不得被截断
+    unindented_step = orig.replace(
+        "  1. 打开 `/system/role`，点击「新增角色」按钮\n  2. 输入角色名称",
+        "  1. 打开 `/system/role`，点击「新增角色」按钮\n- 输入编码：abc 后确认\n  2. 输入角色名称",
+    )
+    doc = parse_cases_doc(unindented_step)
+    tc1 = next(c for c in doc.cases if c.tc_id == "TC-001")
+    assert "输入编码：abc 后确认" in tc1.fields["steps"]
+    assert "输入角色名称" in tc1.fields["steps"]
+    assert "刷新列表" in tc1.fields["steps"]
+
+
 def test_all_gate_codes_documented():
     assert len(GATE_CODES) == 13

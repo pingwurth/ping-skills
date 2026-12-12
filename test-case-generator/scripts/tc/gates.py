@@ -52,6 +52,7 @@ SECRET_RES = [
 ]
 PLAIN_PWD_RE = re.compile(r"(?:密码|password|passwd)\s*[:：=]\s*([^\s,，;；|]+)", re.I)
 PWD_INPUT_RE = re.compile(r"(?:密码框输入|输入密码|密码填[写为]?)\s*[`\"'「]?([A-Za-z0-9!@#$%^&*_./-]{4,})[`\"'」]?")
+JSON_LINE_PWD_RE = re.compile(r'"(?:password|passwd|pwd|secret|token|accessToken|refreshToken|apiKey)"\s*:\s*"([^"]+)"', re.I)
 JSON_SECRET_KEYS = {"password", "passwd", "pwd", "secret", "token", "accesstoken", "refreshtoken", "apikey"}
 TEMPLATE_ONLY_RE = re.compile(r"^\{\{[A-Za-z0-9_.-]+\}\}$")
 SAFE_PWD_PLACEHOLDER_RE = re.compile(
@@ -208,6 +209,16 @@ def _check_cases_and_smoke(doc: ParsedDoc, items: list[GateItem]) -> None:
                 GateItem("case-schema", "FAIL", f"{c.tc_id} 执行方式非法 `{mode}`（允许 UI/HTTP/MANUAL）", c.line_no)
             )
 
+        # 所有用例（含非冒烟）只要写了 smoke-http / smoke-cleanup 围栏，都必须合法，避免 sm.py init 解析崩溃
+        if c.http_spec_error:
+            items.append(GateItem("smoke-executable", "FAIL", f"{c.tc_id} {c.http_spec_error}", c.line_no))
+        elif c.http_spec is not None:
+            _validate_http_spec(c.tc_id, c.http_spec, c.line_no, items)
+        if c.cleanup_spec_error:
+            items.append(GateItem("smoke-executable", "FAIL", f"{c.tc_id} {c.cleanup_spec_error}", c.line_no))
+        elif c.cleanup_spec is not None and mode != "HTTP":
+            _validate_cleanup_spec(c.tc_id, c.cleanup_spec, c.line_no, items)
+
         # 冒烟可执行性门禁
         if smoke == "是":
             entry = c.fields.get("entry", "").strip().strip("`")
@@ -225,9 +236,7 @@ def _check_cases_and_smoke(doc: ParsedDoc, items: list[GateItem]) -> None:
                             c.line_no,
                         )
                     )
-                if c.http_spec_error:
-                    items.append(GateItem("smoke-executable", "FAIL", f"{c.tc_id} {c.http_spec_error}", c.line_no))
-                elif c.http_spec is None:
+                if c.http_spec is None and not c.http_spec_error:
                     items.append(
                         GateItem(
                             "smoke-executable",
@@ -236,8 +245,6 @@ def _check_cases_and_smoke(doc: ParsedDoc, items: list[GateItem]) -> None:
                             c.line_no,
                         )
                     )
-                else:
-                    _validate_http_spec(c.tc_id, c.http_spec, c.line_no, items)
                 if c.cleanup_spec is not None or c.cleanup_spec_error:
                     items.append(
                         GateItem(
@@ -257,10 +264,6 @@ def _check_cases_and_smoke(doc: ParsedDoc, items: list[GateItem]) -> None:
                             c.line_no,
                         )
                     )
-                if c.cleanup_spec_error:
-                    items.append(GateItem("smoke-executable", "FAIL", f"{c.tc_id} {c.cleanup_spec_error}", c.line_no))
-                elif c.cleanup_spec is not None:
-                    _validate_cleanup_spec(c.tc_id, c.cleanup_spec, c.line_no, items)
 
     # 依赖 DAG 校验
     for c in doc.cases:
@@ -318,6 +321,9 @@ def _validate_cleanup_spec(tc_id: str, spec: dict, line_no: int, items: list[Gat
                 line_no,
             )
         )
+    _validate_kv_dict(tc_id, "cleanup.headers", spec.get("headers"), line_no, items)
+    if "role" in spec and spec["role"] is not None and not isinstance(spec["role"], str):
+        items.append(GateItem("smoke-executable", "FAIL", f"{tc_id} cleanup.role 必须是字符串", line_no))
 
 
 def _validate_kv_dict(tc_id: str, field_name: str, val: object, line_no: int, items: list[GateItem]) -> None:
@@ -498,7 +504,7 @@ def _check_conflicts(doc: ParsedDoc, strict: bool, items: list[GateItem]) -> Non
             )
 
 
-def _scan_json_secrets(obj: object, tc_id: str, line_no: int, items: list[GateItem]) -> None:
+def _scan_json_secrets(obj: object, tc_id: str, block_name: str, line_no: int, items: list[GateItem]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
             norm_k = re.sub(r"[^a-z0-9]", "", str(k).lower())
@@ -509,15 +515,15 @@ def _scan_json_secrets(obj: object, tc_id: str, line_no: int, items: list[GateIt
                         GateItem(
                             "no-secrets-leak",
                             "FAIL",
-                            f"{tc_id} 的 smoke-http 中 `{k}` 字段疑似写死明文凭据，请改用 `{{{{VAR}}}}` 模板占位",
+                            f"{tc_id} 的 {block_name} 中 `{k}` 字段疑似写死明文凭据，请改用 `{{{{VAR}}}}` 模板占位",
                             line_no,
                         )
                     )
             else:
-                _scan_json_secrets(v, tc_id, line_no, items)
+                _scan_json_secrets(v, tc_id, block_name, line_no, items)
     elif isinstance(obj, list):
         for x in obj:
-            _scan_json_secrets(x, tc_id, line_no, items)
+            _scan_json_secrets(x, tc_id, block_name, line_no, items)
 
 
 def _check_secrets(doc: ParsedDoc, items: list[GateItem]) -> None:
@@ -530,11 +536,25 @@ def _check_secrets(doc: ParsedDoc, items: list[GateItem]) -> None:
                 )
                 hit = True
                 break
-        if hit or in_fence:
+        if hit:
             continue
+        if in_fence:
+            jm = JSON_LINE_PWD_RE.search(line)
+            if jm:
+                val = jm.group(1).strip()
+                if val and not TEMPLATE_ONLY_RE.match(val) and not SAFE_PWD_PLACEHOLDER_RE.search(val):
+                    items.append(
+                        GateItem(
+                            "no-secrets-leak",
+                            "FAIL",
+                            "代码块内疑似写死明文凭据，请改为 `{{VAR}}` 或环境变量占位",
+                            idx,
+                        )
+                    )
+                    continue
         m = PLAIN_PWD_RE.search(line)
         if m:
-            val = m.group(1).strip("`\"'*")
+            val = m.group(1).strip("`\"'*,}")
             if val and not SAFE_PWD_PLACEHOLDER_RE.search(val):
                 items.append(
                     GateItem(
@@ -559,7 +579,9 @@ def _check_secrets(doc: ParsedDoc, items: list[GateItem]) -> None:
                 )
     for c in doc.cases:
         if isinstance(c.http_spec, dict):
-            _scan_json_secrets(c.http_spec, c.tc_id, c.line_no, items)
+            _scan_json_secrets(c.http_spec, c.tc_id, "smoke-http", c.line_no, items)
+        if isinstance(c.cleanup_spec, dict):
+            _scan_json_secrets(c.cleanup_spec, c.tc_id, "smoke-cleanup", c.line_no, items)
 
 
 def _check_confirmed_drift(doc: ParsedDoc, ledger: dict | None, items: list[GateItem]) -> None:

@@ -210,6 +210,51 @@ def test_rerunning_round1_invalidates_round2_and_external_spec_warns(tmp_path: P
     assert "review-rounds" in out
 
 
+def test_reset_corrupt_ledger_out_conflict_and_active_not_hijacked(tmp_path: Path, capsys):
+    """二轮复审 #15, #16, #20: 损坏/旧版本台账可用 --reset 自救；多特性不能共享 --out；显式 --feature 不劫持 active。"""
+    from tc.ledger import feature_path, get_active_feature
+
+    repo = _setup_project(tmp_path)
+    _run(
+        capsys,
+        ["init", "--repo", str(repo), "--feature", "alpha", "--spec", "docs/spec/role-manage.md", "--scope", "backend"],
+    )
+    # #16: beta 指向 alpha 占用的 --out 必须拒绝
+    code_dup, out_dup = _run(
+        capsys,
+        [
+            "init", "--repo", str(repo), "--feature", "beta",
+            "--spec", "docs/spec/role-manage.md", "--scope", "backend",
+            "--out", "docs/test-cases/alpha.md",
+        ],
+    )
+    assert code_dup == 2
+    assert "alpha" in out_dup
+
+    # 正常 init beta -> active 变为 beta
+    _run(
+        capsys,
+        ["init", "--repo", str(repo), "--feature", "beta", "--spec", "docs/spec/role-manage.md", "--scope", "backend"],
+    )
+    assert get_active_feature(repo) == "beta"
+
+    # #20: 显式对 --feature alpha 执行 kb-scan 不得把 active 切回 alpha
+    _run(capsys, ["kb-scan", "--repo", str(repo), "--feature", "alpha"])
+    assert get_active_feature(repo) == "beta"
+
+    # #15: 把 alpha 台账改成坏 version 99，--reset 必须能成功重建
+    feature_path(repo, "alpha").write_text('{"version": 99}', encoding="utf-8")
+    code_rst, out_rst = _run(
+        capsys,
+        [
+            "init", "--repo", str(repo), "--feature", "alpha",
+            "--spec", "docs/spec/role-manage.md", "--scope", "backend", "--reset",
+        ],
+    )
+    assert code_rst == 1
+    assert "旧台账损坏或版本不兼容" in out_rst
+
+
 def test_kb_scan_adds_ref_doc(tmp_path: Path, capsys):
     repo = _setup_project(tmp_path)
     extra = repo / "docs" / "extra.md"

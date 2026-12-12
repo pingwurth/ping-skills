@@ -224,10 +224,11 @@ def _parse_case_block(
                 cur_key = norm_k
                 val = m.group(2).strip()
                 buf[cur_key] = [val] if val else []
-            else:
-                # 未知顶层字段（如 `- **备注**: ...`）停止续写上一个字段，避免污染 entry 等关键字段
+                continue
+            # 标量字段（如 entry）遇未知顶层字段时停续写避免污染；steps/expected 中非别名行按正文续写避免静默截断
+            if cur_key not in ("steps", "expected"):
                 cur_key = None
-            continue
+                continue
         if cur_key is not None:
             stripped = line.strip()
             if stripped:

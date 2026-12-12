@@ -95,12 +95,18 @@ def _resolve_spec_file(repo: Path, raw: str) -> tuple[Path, str, bool]:
 def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     slug = validate_slug(args.feature)
     fp = feature_path(repo, slug)
+    reset_corrupt = False
     if fp.is_file():
-        existing = load_ledger(repo, slug)
         if not args.reset:
+            existing = load_ledger(repo, slug)
             print(f"特性 `{slug}` 台账已存在（阶段：{existing['phase']}），按恢复模式继续，不重置既有进度。")
             return EXIT_FLOW, _hint_for_phase(existing)
-        if existing.get("phase") == "done" or existing.get("confirmed"):
+        try:
+            existing = load_ledger(repo, slug)
+        except TcError:
+            existing = None
+            reset_corrupt = True
+        if existing is not None and (existing.get("phase") == "done" or existing.get("confirmed")):
             raise TcError(
                 f"特性 `{slug}` 已处于 Confirmed 终态，禁止直接 --reset 绕开 reopen 生命周期",
                 f"先执行 `tc.py reopen --reason \"<原因>\" --feature {slug}` 再按需 --reset",
@@ -109,6 +115,19 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     out_rel = rel_inside(repo, args.out or f"docs/test-cases/{slug}.md", "输出文档")
     if not out_rel.endswith(".md"):
         raise TcError(f"输出文档必须是 .md 文件：{out_rel}", "改用 .md 路径后重试")
+
+    for other_slug in list_features(repo):
+        if other_slug == slug:
+            continue
+        try:
+            other_st = load_ledger(repo, other_slug)
+        except TcError:
+            continue
+        if other_st.get("out_doc") == out_rel:
+            raise TcError(
+                f"输出路径 `{out_rel}` 已被特性 `{other_slug}` 占用，共用同一文档会破坏确认指纹",
+                f"改用独立路径（如 `--out docs/test-cases/{slug}.md`）后重试",
+            )
 
     spec_records: list[dict] = []
     accepted_drafts: list[dict] = []
@@ -159,8 +178,10 @@ def cmd_init(args: argparse.Namespace, repo: Path) -> tuple[int, str]:
     }
     fp.parent.mkdir(parents=True, exist_ok=True)
     with ledger_lock(lock_path(repo, slug)):
-        save_ledger(repo, slug, state)
+        save_ledger(repo, slug, state, update_active=True)
 
+    if reset_corrupt:
+        print(f"提示: 检测到特性 `{slug}` 旧台账损坏或版本不兼容，已按 --reset 重建。")
     print(f"已初始化特性 `{slug}` -> 输出文档 `{out_rel}`")
     print(f"需规文档: {', '.join(s['path'] + '(' + s['status'] + ')' for s in spec_records)}")
     if external_specs:
