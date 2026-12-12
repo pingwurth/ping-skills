@@ -1,5 +1,4 @@
-性能问题审查
-是否有相同操作重复执行
+✔ 性能问题审查 & 是否有相同操作重复执行（`perf-security-review`，2026-12-12 建成：`scripts/psr.py` 纯标准库单进程引擎 + 15 条可配置规则 `.psr.json` + 可选 `review-export`/`merge-llm` AI 仲裁 + 单文件交互 HTML 报告 + CI 退出码 0/1/2；覆盖循环查库/RPC、循环内高开销构造、同分支重复执行、无分页查询/左模糊 LIKE、事务内 RPC、SQL 拼接/MyBatis `${}`、跨语言硬编码密钥、反序列化/命令注入、Controller 缺鉴权、破坏性 DDL/锁表与对外 API 破坏性变更）
 
 
 ## 知识库技能

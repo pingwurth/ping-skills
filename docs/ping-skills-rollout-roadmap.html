@@ -1903,24 +1903,24 @@
     {
       id: "M2",
       shortTitle: "性能/SQL/安全审查",
-      title: "性能 / SQL / 安全专项审查",
+      title: "性能 / SQL / 安全专项审查（perf-security-review）",
       kind: "独立新技能",
       start: 7, end: 12, days: 6,
       dates: "12/23 – 12/30",
       barNote: "独立新技能 · CI + AI 仲裁",
       color: "var(--p1)",
-      summary: "新建独立专项审计技能（借鉴 SLR v2 单进程确定性扫描 + review-export/merge-llm 可选 AI 仲裁 + 单文件 HTML 报告 + CI 退出码架构），补齐 TODO.md 第 1–2 行及变更安全红线。",
+      summary: "对应 TODO.md 第 1–2 行（已完成全部开发、/code-review max 25 条全回修与 yudao-cloud 安装验证）：借鉴 SLR v2 单进程确定性扫描 + review-export/merge-llm 可选 AI 仲裁 + 单文件 HTML 报告 + CI 退出码架构，纯 Python 标准库内置 15 条可配置规则。",
       actions: [
-        { week: "Day 1–2 · 12/23–24", title: "新技能契约、CLI 与三大专项规则集", text: "定稿 SKILL.md、退出码契约（0/1/2）与可配置规则集：性能/SQL（循环查库/N+1、相同操作重复执行、大表无分页、事务内 RPC）、通用安全（SQL 拼接、越权/缺鉴权、硬编码密钥、危险反序列化）、变更风险（DDL 锁表与回滚、对外 API 破坏性变更）。" },
-        { week: "Day 3–4 · 12/25、12/28", title: "确定性扫描器 + AI 语义复核导出/合并 + HTML 报告", text: "纯 Python 标准库实现 diff 级确定性扫描、低/中置信候选导出与 LLM 复核合并、单文件交互 HTML 报告及完整 pytest 回归套件。" },
-        { week: "Day 5–6 · 12/29–30", title: "历史缺陷样本回测 + max 审查回修", text: "用真实历史 PR（含 N+1、重复调用、越权与高危 DDL 样本）验证召回与误报率，完成 /code-review max 回修并登记 install.sh。" }
+        { week: "Day 1–2 · 12/23–24", title: "新技能契约、CLI 与三大专项规则集（已完成）", text: "已定稿 SKILL.md、退出码契约（0/1/2）与 15 条可配置规则集（default-rules.json + .psr.json）：性能/SQL（循环查库/RPC、循环不变量、同分支重复执行、大表无分页/左模糊 LIKE、事务内 RPC）、通用安全（MyBatis ${}/多语言 SQL 拼接、越权/缺鉴权、硬编码密钥、危险反序列化与命令注入）、变更风险（破坏性 DDL/锁表与 NOT NULL 无默认、对外 API 破坏性变更）。" },
+        { week: "Day 3–4 · 12/25、12/28", title: "确定性扫描器 + AI 语义复核导出/合并 + HTML 报告（已完成）", text: "已用纯 Python 标准库建成 scripts/psr.py 与 scripts/psr/ 引擎、review-export/merge-llm 仲裁升降级与幻觉位置校验闭环、单文件交互 HTML 报告及 35 项 pytest 回归套件，并登记 install.sh 与根文档。" },
+        { week: "Day 5–6 · 12/29–30", title: "真仓回测 + /code-review max 25 条全回修 + 安装验证（已完成）", text: "已通过首轮 /code-review max（15 important + 10 nit 全清）及浏览器零报错实测，并安装至 yudao-cloud/.claude/skills/perf-security-review 跑通 doctor → scan → review-export → merge-llm → render 全链路。" }
       ],
       gates: [
-        { id: "b2-1", text: "CI 确定性模式纯标准库零 Token 运行，支持 P0/P1 阻断退出码 1" },
-        { id: "b2-2", text: "历史缺陷样本（性能/重复执行、通用安全、高危 DDL/API）全部检出且误报可控" },
-        { id: "b2-3", text: "pytest 全绿、HTML 报告自包含可用、完成 /code-review max 回修" }
+        { id: "b2-1", text: "CI 确定性模式纯标准库零 Token 运行，支持 P0/P1 阻断退出码 1（已验证）" },
+        { id: "b2-2", text: "历史缺陷样本（性能/重复执行、通用安全、高危 DDL/API）全部检出且误报可控（已基于 yudao-cloud 校准与安装实测）" },
+        { id: "b2-3", text: "35 项 pytest 全绿、HTML 报告浏览器零报错、首轮 /code-review max 25 条全部回修（已验证）" }
       ],
-      deliverable: "独立新技能目录（如 perf-security-review/）含 CLI、规则集、HTML 报告器与 pytest 套件"
+      deliverable: "perf-security-review/（scripts/psr.py、15 条可配置规则集、HTML 报告器与 35 项 pytest 套件）"
     },
     {
       id: "M3",

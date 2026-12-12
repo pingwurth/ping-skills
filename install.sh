@@ -31,6 +31,7 @@ INSTALLABLE_SKILLS=(
     "smoke-tester"
     "release-prep"
     "req-planner"
+    "perf-security-review"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────

@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-This repo is a collection of fourteen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of sixteen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
 
 ## Project Structure & Module Organization
 
@@ -20,6 +20,8 @@ This repo is a collection of fourteen **agent skills** (for Claude Code, Qwen, Q
 | `test-case-generator/` | Generate Confirmed Markdown test cases from spec docs + real code with two mandatory orthogonal review rounds, spec-vs-code conflict arbitration, and 13 deterministic gates via `scripts/tc.py` |
 | `smoke-tester/` | Execute hybrid UI (`agent-browser` / `playwright-mcp`) + HTTP (stdlib `urllib`) smoke tests from Confirmed test cases against an existing test environment with auto-login, anti-prod & anti-false-green guards, circuit breaker, and LIFO cleanup via `scripts/sm.py` |
 | `release-prep/` | Automated release-readiness TODO checklist (`<WORKSPACE>/docs/agentspace/release-prep/RELEASE_TODO.md`) from `git diff` against `main`/`master` using a two-layer TOML ruleset, separated unfinished/completed sections with fingerprint drift review, optional `post-commit` hook, template discovery, and pluggable generators via `scripts/rp.py` |
+| `req-planner/` | Requirement planning & WBS splitting (`scripts/rq.py`): deterministic cross-module/cross-repo impact surface over knowledge-wiki artifacts, forced PRD gap questions, SF-01.. DAG/grade/no-abs-effort gates, and Confirmed handoff to `design-doc-writer` |
+| `perf-security-review/` | Specialist Performance / SQL / Security / Change-Risk audit (`scripts/psr.py`): pure stdlib single-process engine with 15 configurable rules (`.psr.json`), CI exit codes 0/1/2, optional `review-export`/`merge-llm` AI adjudication, and self-contained interactive HTML report under `<WORKSPACE>/docs/agentspace/perf-security-review/` |
 
 > 旧的 wiki-plan-gen / qwiki / repowiki 三个 skill 的目录**不在本仓库**(历史版本只在开发者机器的 ~/Downloads 与
 > ~/.claude、~/.agents/skills 安装位), 不要再给它们加功能; 安装位的
@@ -32,7 +34,7 @@ Inside a skill: `SKILL.md` (triggers + workflow), `references/` and `protocol/` 
 No root-level runner exists; run tests from inside a skill directory:
 
 ```bash
-cd sensitive-log-review        # or java-unit-test-generator / batch-unit-test-generator / sensors-analyze / design-doc-writer / code-skeleton-generator / code-implementer / function-bug-finder / test-case-generator / smoke-tester / release-prep
+cd sensitive-log-review        # or perf-security-review / java-unit-test-generator / batch-unit-test-generator / sensors-analyze / design-doc-writer / code-skeleton-generator / code-implementer / function-bug-finder / test-case-generator / smoke-tester / release-prep / req-planner
 python3 -m pytest tests/                     # full suite
 python3 -m pytest tests/test_cli.py          # one file
 python3 -m pytest tests/test_cli.py::test_x  # one test
@@ -51,11 +53,11 @@ Scripts are Python 3 stdlib-only (pytest only for tests; `release-prep` is also 
 
 ## Testing Guidelines
 
-Use pytest, matching existing frameworks and conventions. Add focused tests beside related ones, name cases `test_<behavior>`, and cover failure paths, exit codes, and protocol `next_step` blocks. `sensors-analyze`'s suite is its `tests/test_p0..p4_regressions.py` + `tests/test_artifact_dir.py` (50 tests). `java-unit-test-generator`, `batch-unit-test-generator`, `sensitive-log-review`, `design-doc-writer`, `code-implementer`, `function-bug-finder`, `test-case-generator`, `smoke-tester`, and `release-prep` also carry pytest suites; `knowledge-wiki` runs `python3 scripts/kw.py selftest`; `code-skeleton-generator` skips (never silently passes) the cases that need java / the Checkstyle jar / javac + ArchUnit jars / the node toolchain / mvn when they are missing; `claude-review` and `diff-review` are prompt-only and have no `tests/` directory.
+Use pytest, matching existing frameworks and conventions. Add focused tests beside related ones, name cases `test_<behavior>`, and cover failure paths, exit codes, and protocol `next_step` blocks. `sensors-analyze`'s suite is its `tests/test_p0..p4_regressions.py` + `tests/test_artifact_dir.py` (50 tests). `java-unit-test-generator`, `batch-unit-test-generator`, `sensitive-log-review`, `perf-security-review`, `design-doc-writer`, `code-implementer`, `function-bug-finder`, `test-case-generator`, `smoke-tester`, `release-prep`, and `req-planner` also carry pytest suites; `knowledge-wiki` runs `python3 scripts/kw.py selftest`; `code-skeleton-generator` skips (never silently passes) the cases that need java / the Checkstyle jar / javac + ArchUnit jars / the node toolchain / mvn when they are missing; `claude-review` and `diff-review` are prompt-only and have no `tests/` directory.
 
 ## Architecture & Agent Notes
 
-- **Workspace artifact convention**: `sensitive-log-review`, `design-doc-writer`, `code-skeleton-generator`, `code-implementer`, `test-case-generator`, `smoke-tester`, and `release-prep` write all execution artifacts by default to `<WORKSPACE>/docs/agentspace/<skill-name>/` (`Path.cwd()/docs/agentspace/<skill-name>`, overridable via `-o/--output-dir` or `<PREFIX>_OUTPUT_DIR`). Their `SKILL.md` workflows always pass `-o "$OUT_DIR"` explicitly to stay anchored on the Agent's workspace root.
+- **Workspace artifact convention**: `sensitive-log-review`, `perf-security-review`, `design-doc-writer`, `code-skeleton-generator`, `code-implementer`, `test-case-generator`, `smoke-tester`, `release-prep`, and `req-planner` write all execution artifacts by default to `<WORKSPACE>/docs/agentspace/<skill-name>/` (`Path.cwd()/docs/agentspace/<skill-name>`, overridable via `-o/--output-dir` or `<PREFIX>_OUTPUT_DIR`). Their `SKILL.md` workflows always pass `-o "$OUT_DIR"` explicitly to stay anchored on the Agent's workspace root.
 - The unit-test skills drive scripts and an LLM through the **NEXT_STEP protocol**; exit codes: 0 = done, 1 = continue, 2 = script error, 3 = state/protocol error. On conflict: Schema > `references/UnitTestRules.md` > `SKILL.md` > judgment.
 - The two unit-test skills each carry a copy of the `jaut` engine that **has diverged** — diff both and run both suites after shared changes.
 - Only `src/test/java/**` may change; never production code, `pom.xml`, or a hand-edited `state.json`. Read `sensors-analyze/CLAUDE.md` before touching that skill.
