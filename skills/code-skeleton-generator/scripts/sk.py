@@ -359,8 +359,8 @@ def load_rules(override: str | None) -> dict:
                         raise SkError(f"覆盖 {where}.checkstyle 里 {it.get('name')} 的 {k} 类型不对")
 
         def _check_ts(where: str, t: dict):
-            """校验一份 ts 侧覆盖：eslint / skeleton_severity 要是非空字符串（渲染时直接取子串），opts 是列表或对象。"""
-            for k in ("eslint", "skeleton_severity"):
+            """校验一份 ts 侧覆盖：eslint / arch / skeleton_severity 要是非空字符串，opts 是列表或对象。"""
+            for k in ("eslint", "arch", "skeleton_severity"):
                 if k in t and not (isinstance(t[k], str) and t[k]):
                     raise SkError(f"覆盖 {where}.{k} 要是非空字符串，现在是 {t[k]!r:.60}")
             if "opts" in t and not isinstance(t["opts"], (list, dict)):
@@ -1553,18 +1553,290 @@ def compile_gate(repo: Path, rules: dict, files: list, custom: str | None, timeo
     return g
 
 
-# ==================== 关卡 4：架构（ArchUnit） ====================
+# ==================== 关卡 4：架构（Java ArchUnit + TS/Vue 依赖图） ====================
+
+_VUE_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.I)
+_TS_TOKEN_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/)'
+)
+_TS_FROM_RE = re.compile(
+    r'(?:^|[;\n}])\s*(import|export)\s+(type\s+)?([^;"\'\n]*(?:\n[^;"\'\n]*){0,8}?)\s+from\s+["\']([^"\']+)["\']'
+)
+_TS_SIDE_IMPORT_RE = re.compile(r'(?:^|[;\n}])\s*import\s+["\']([^"\']+)["\']')
+_TS_DYN_IMPORT_RE = re.compile(r'\b(?:import|require)\s*\(\s*["\']([^"\']+)["\']\s*\)')
+_TS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue")
+_JS_TO_TS_SWAP = {".js": (".ts", ".tsx"), ".jsx": (".tsx", ".ts"), ".mjs": (".mts",), ".cjs": (".cts",)}
+
+
+def _ts_clause_is_type_only(clause: str) -> bool:
+    """没写 `import type` 但花括号里每个成员都带行内 `type` 修饰（`import { type A } from "x"`）：同样是纯类型导入。"""
+    body = clause.strip()
+    if not (body.startswith("{") and body.endswith("}")):
+        return False
+    specs = [s.strip() for s in body[1:-1].split(",") if s.strip()]
+    return bool(specs) and all(s.split()[0] == "type" for s in specs)
+
+
+def _ts_clean_source(text: str, is_vue: bool) -> str:
+    """去掉非 <script> 区域与注释，保留原始换行数以保证行号准确。"""
+    if is_vue:
+        out, pos = [], 0
+        for m in _VUE_SCRIPT_RE.finditer(text):
+            out.append("\n" * text[pos:m.start(1)].count("\n"))
+            out.append(m.group(1))
+            pos = m.end(1)
+        text = "".join(out)
+
+    def _mask(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        return tok
+
+    return _TS_TOKEN_RE.sub(_mask, text)
+
+
+def _ts_extract_imports(text: str, is_vue: bool) -> list[tuple[int, str, bool]]:
+    """提取静态/动态 import 与 re-export → [(行号, specifier, is_type_only)]。"""
+    cleaned = _ts_clean_source(text, is_vue)
+    found: list[tuple[int, str, bool]] = []
+    seen: set[tuple[int, str, bool]] = set()
+
+    def _add(pos: int, spec: str, type_only: bool) -> None:
+        ln = cleaned.count("\n", 0, pos) + 1
+        key = (ln, spec, type_only)
+        if key not in seen:
+            seen.add(key)
+            found.append(key)
+
+    for m in _TS_FROM_RE.finditer(cleaned):
+        type_only = bool(m.group(2)) or _ts_clause_is_type_only(m.group(3))
+        _add(m.start(4), m.group(4), type_only)
+    for m in _TS_SIDE_IMPORT_RE.finditer(cleaned):
+        _add(m.start(1), m.group(1), False)
+    for m in _TS_DYN_IMPORT_RE.finditer(cleaned):
+        _add(m.start(1), m.group(1), False)
+    found.sort(key=lambda x: x[0])
+    return found
+
+
+def _load_tsconfig_aliases(repo: Path, pkg_root: str) -> list[tuple[str, list[Path]]]:
+    """读取 package 根目录下 tsconfig.json 的简单前缀 paths 映射，默认兜底 @/ → src/。"""
+    base_dir = repo if pkg_root == "." else repo / pkg_root
+    aliases: list[tuple[str, list[Path]]] = []
+    ts_cfg = base_dir / "tsconfig.json"
+    if ts_cfg.is_file():
+        try:
+            raw = _TS_TOKEN_RE.sub(lambda m: "" if m.group(0).startswith(("//", "/*")) else m.group(0),
+                                   ts_cfg.read_text(encoding="utf-8", errors="replace"))
+            raw = re.sub(r",\s*([}\]])", r"\1", raw)
+            data = json.loads(raw)
+            co = data.get("compilerOptions") if isinstance(data, dict) else None
+            if isinstance(co, dict) and isinstance(co.get("paths"), dict):
+                bu = base_dir / co["baseUrl"] if isinstance(co.get("baseUrl"), str) else base_dir
+                for k, targets in co["paths"].items():
+                    if isinstance(k, str) and k.endswith("/*") and isinstance(targets, list):
+                        pref = k[:-1]
+                        dirs = [bu / t[:-1] for t in targets if isinstance(t, str) and t.endswith("/*")]
+                        if dirs:
+                            aliases.append((pref, dirs))
+        except (OSError, ValueError):
+            pass
+    if not any(pref == "@/" for pref, _ in aliases):
+        aliases.append(("@/", [base_dir / "src"]))
+    aliases.sort(key=lambda x: -len(x[0]))
+    return aliases
+
+
+def _resolve_ts_spec(repo: Path, repo_res: Path, src_rel: str, spec: str,
+                     aliases: list[tuple[str, list[Path]]]) -> str | None:
+    """将相对或别名 import 解析为仓库相对 POSIX 路径；外部 npm 包返回 None。"""
+    candidates: list[Path] = []
+    if spec.startswith(("./", "../")):
+        candidates.append((repo / src_rel).parent / spec)
+    else:
+        for pref, dirs in aliases:
+            if spec.startswith(pref):
+                rest = spec[len(pref):]
+                candidates.extend(d / rest for d in dirs)
+                break
+        else:
+            return None
+
+    def _probe(base: Path) -> Path | None:
+        if base.is_file():
+            return base
+        if base.suffix in _JS_TO_TS_SWAP:
+            for ext in _JS_TO_TS_SWAP[base.suffix]:
+                alt = base.with_suffix(ext)
+                if alt.is_file():
+                    return alt
+        for ext in _TS_RESOLVE_EXTS:
+            alt = Path(str(base) + ext)
+            if alt.is_file():
+                return alt
+        if base.is_dir():
+            for ext in _TS_RESOLVE_EXTS:
+                idx = base / f"index{ext}"
+                if idx.is_file():
+                    return idx
+        return None
+
+    for cand in candidates:
+        hit = _probe(cand)
+        if hit is not None:
+            try:
+                return hit.resolve().relative_to(repo_res).as_posix()
+            except ValueError:
+                return None
+    return None
+
+
+def _deep_module_slot(rel: str, pkg_root: str, roots: list[str]) -> tuple[str | None, str]:
+    """判定 TS/Vue 文件在深度模块布局中的归属 → (模块根路径或 None, entry|internal|test|external)。"""
+    bases: list[str] = []
+    for r in roots:
+        clean = r.strip("/")
+        if not clean:
+            continue
+        bases.append(clean)
+        if pkg_root != ".":
+            bases.append(f"{pkg_root.strip('/')}/{clean}")
+    # 最长前缀优先，避免根路径截胡子工程下的同构目录
+    for base in sorted(set(bases), key=len, reverse=True):
+        prefix = base + "/"
+        if rel.startswith(prefix):
+            parts = rel[len(prefix):].split("/")
+            if len(parts) < 2:
+                return None, "external"
+            mod_id = f"{base}/{parts[0]}"
+            if len(parts) == 2:
+                return mod_id, "entry"
+            if parts[1] in ("tests", "__tests__"):
+                return mod_id, "test"
+            return mod_id, "internal"
+    return None, "external"
+
+
+def _arch_gate_ts(repo: Path, rules: dict, profile: str, ts_files: list[str]) -> Gate:
+    """TS / Vue 架构关卡（零外部依赖）：SRP-8 循环依赖 + DIP-4 深度模块边界。"""
+    g = Gate("架构")
+    enabled = [r["ts"]["arch"] for r in active(rules, profile) if (r.get("ts") or {}).get("arch")]
+    if not enabled:
+        g.note = "这个 profile 下没有 TS / Vue 架构规矩"
+        return g
+    repo_res = repo.resolve()
+    deep_roots = rules.get("ts", {}).get("deep_module_roots") or []
+    alias_cache: dict[str, list[tuple[str, list[Path]]]] = {}
+    root_cache: dict[str, str] = {}
+
+    def _pkg_root(rel: str) -> str:
+        if rel not in root_cache:
+            root_cache[rel] = build_module(repo, rel, ("package.json", "tsconfig.json")) or "."
+        return root_cache[rel]
+
+    def _aliases(rel: str) -> list[tuple[str, list[Path]]]:
+        pr = _pkg_root(rel)
+        if pr not in alias_cache:
+            alias_cache[pr] = _load_tsconfig_aliases(repo, pr)
+        return alias_cache[pr]
+
+    # 只解析计划内的文件；节点和边都只在计划内（与 Java 侧「只看计划里的类」同一口径，存量代码不进检查范围）
+    plan_set = set(ts_files)
+    edge_map: dict[str, list[tuple[int, str, bool]]] = {}
+    for src in ts_files:
+        try:
+            text = _read_raw(repo / src)
+        except OSError:
+            edge_map[src] = []
+            continue
+        aliases = _aliases(src)
+        edge_map[src] = [
+            (ln, tgt, type_only)
+            for ln, spec, type_only in _ts_extract_imports(text, src.endswith(".vue"))
+            if (tgt := _resolve_ts_spec(repo, repo_res, src, spec, aliases))
+        ]
+
+    # DIP-4：深度模块入口边界（只看计划内文件作为导入方的边，import type 同样算依赖）
+    if "DIP-4" in enabled and deep_roots:
+        for src in ts_files:
+            src_mod, src_kind = _deep_module_slot(src, _pkg_root(src), deep_roots)
+            for ln, tgt, _ in edge_map.get(src, []):
+                tgt_mod, tgt_kind = _deep_module_slot(tgt, _pkg_root(tgt), deep_roots)
+                if tgt_mod is None or tgt_kind == "entry":
+                    continue
+                if tgt_kind == "internal":
+                    if src_mod != tgt_mod:
+                        g.items.append(Item(
+                            src, ln, "DIP-4",
+                            f"深度模块边界：外部代码不得跨过入口文件直接导入 {tgt}，请改从 {tgt_mod} 根目录入口导入",
+                        ))
+                    elif src_kind == "test":
+                        g.items.append(Item(
+                            src, ln, "DIP-4",
+                            f"深度模块边界：测试须经由公开入口文件，不得直接导入内部实现 {tgt}",
+                        ))
+                elif tgt_kind == "test" and not (src_mod == tgt_mod and src_kind == "test"):
+                    g.items.append(Item(
+                        src, ln, "DIP-4",
+                        f"深度模块边界：不得导入其他模块的测试目录文件 {tgt}",
+                    ))
+
+    # SRP-8：计划内文件之间的运行时循环依赖（import type 在编译期被擦除，不算边；按最小旋转去重）
+    if "SRP-8" in enabled:
+        adj: dict[str, list[tuple[int, str]]] = {
+            u: [(ln, v) for ln, v, type_only in edges if not type_only and v in plan_set and v != u]
+            for u, edges in edge_map.items()
+        }
+        seen_cycles: set[tuple[str, ...]] = set()
+        state: dict[str, int] = {}      # 0 未访 / 1 在栈 / 2 已完
+        stack: list[str] = []
+        edge_lines: dict[tuple[str, str], int] = {}
+        for u, vs in adj.items():
+            for ln, v in vs:
+                edge_lines.setdefault((u, v), ln)
+
+        def _dfs(u: str) -> None:
+            state[u] = 1
+            stack.append(u)
+            for _, v in adj.get(u, []):
+                st_v = state.get(v, 0)
+                if st_v == 1:
+                    cyc = stack[stack.index(v):]
+                    k = min(range(len(cyc)), key=lambda i: cyc[i])
+                    canon = tuple(cyc[k:] + cyc[:k])
+                    if canon not in seen_cycles:
+                        seen_cycles.add(canon)
+                        nxt = canon[1]
+                        chain = " -> ".join([*canon, canon[0]])
+                        g.items.append(Item(
+                            canon[0], edge_lines.get((canon[0], nxt), 0), "SRP-8",
+                            f"TS / Vue 模块存在循环依赖：{chain}",
+                        ))
+                elif st_v == 0:
+                    _dfs(v)
+            stack.pop()
+            state[u] = 2
+
+        for start in sorted(ts_files):
+            if state.get(start, 0) == 0:
+                _dfs(start)
+
+    g.status = FAIL if g.items else PASS
+    g.note = f"TS / Vue 架构 {g.status}（计划内 {len(ts_files)} 个文件；规则 {'、'.join(enabled)}）"
+    return g
 
 
 def _java_array(values: list) -> str:
     return "{" + ", ".join(json.dumps(v, ensure_ascii=False) for v in values) + "}"
 
 
-def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str | None = None) -> Gate:
+def _arch_gate_java(repo: Path, rules: dict, profile: str, java: list[str],
+                    classes: str | None = None) -> Gate:
     """ArchUnit 跑在编译产物上：只查计划里的类，存量代码不进检查范围，所以用不着「冻结存量违规」。"""
     g = Gate("架构")
-    java = [f["path"] if isinstance(f, dict) else f for f in files if
-            (f["path"] if isinstance(f, dict) else f).endswith(tuple(rules["exts"]["java"]))]
     notes = []
     # 测试源编译到 target/test-classes（架构关卡只导 target/classes）；package-info / module-info 没有普通类
     skip = [f for f in java if re.search(r"(?:^|/)src/test/", f) or Path(f).stem in ("package-info", "module-info")]
@@ -1573,7 +1845,7 @@ def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str |
                      f"{'、'.join(Path(f).name for f in skip[:5])}")
         java = [f for f in java if f not in skip]
     if not java:
-        g.note = "计划内没有 Java 文件，不涉及" + ("（都在架构范围之外）" if skip else "")
+        g.note = "计划内没有 Java 文件，不涉及（都在架构范围之外）"
         return g
     enabled = [r["java"]["archunit"] for r in active(rules, profile) if (r.get("java") or {}).get("archunit")]
     if not enabled:
@@ -1676,6 +1948,28 @@ def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str |
             notes.append(f"{parts[1]}：{parts[2] if len(parts) > 2 else '没有这条规则'}")
     g.status = FAIL if g.items else PASS
     g.note = f"ArchUnit {g.status}（{scope or '没有类'}；规则 {'、'.join(enabled)}" + ("；" + "；".join(notes) if notes else "") + "）"
+    return g
+
+
+def arch_gate(repo: Path, rules: dict, profile: str, files: list, classes: str | None = None) -> Gate:
+    """架构关卡：Java 走 ArchUnit（编译产物），TS / Vue 走零依赖静态导入图（SRP-8 / DIP-4）。"""
+    paths = [f["path"] if isinstance(f, dict) else f for f in files]
+    java = [p for p in paths if p.endswith(tuple(rules["exts"]["java"]))]
+    ts_files = [p for p in paths if p.endswith(tuple(rules["exts"]["ts"]))]
+    if not java and not ts_files:
+        return Gate("架构", PASS, "计划内没有 Java / TS 文件，不涉及")
+    sub: list[Gate] = []
+    if java:
+        sub.append(_arch_gate_java(repo, rules, profile, java, classes))
+    if ts_files:
+        sub.append(_arch_gate_ts(repo, rules, profile, ts_files))
+    if len(sub) == 1:
+        return sub[0]
+    g = Gate("架构")
+    for s in sub:
+        _worse(g, s.status)
+        g.items.extend(s.items)
+    g.note = " ｜ ".join(s.note for s in sub if s.note)
     return g
 
 

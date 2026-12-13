@@ -390,7 +390,57 @@ def test_arch_gate_needs_jars_and_compiled_classes(repo, monkeypatch):
     monkeypatch.setattr(skm.shutil, "which", lambda name: "/usr/bin/java")
     g = skm.arch_gate(repo, RULES, "impl", files)
     assert g.status == ERROR and "还没有编译产物" in g.note
-    assert skm.arch_gate(repo, RULES, "impl", ["src/a.vue"]).note == "计划内没有 Java 文件，不涉及"
+    assert skm.arch_gate(repo, RULES, "impl", ["src/a.kt"]).note == "计划内没有 Java / TS 文件，不涉及"
+
+
+def test_ts_arch_gate_catches_deep_module_and_cycles(repo):
+    """TS / Vue 架构关卡：SRP-8 计划内循环依赖（默认开，跳过 type-only）；DIP-4 深度模块边界（默认关，打开才查）。"""
+    write(repo, "package.json", '{"name": "demo"}\n')
+    write(repo, "src/packages/auth/index.ts", 'export { login } from "./lib/core";\nexport type { Token } from "./lib/types";\n')
+    write(repo, "src/packages/auth/lib/core.ts", 'import { helper } from "./helper";\nexport function login() { return helper(); }\n')
+    write(repo, "src/packages/auth/lib/helper.ts", 'export function helper() { return "ok"; }\n')
+    write(repo, "src/packages/auth/lib/types.ts", 'export interface Token { id: string; }\n')
+    write(repo, "src/packages/auth/tests/fixture.ts", 'export const fx = 1;\n')
+    # 合法：外部走入口、包内互调、测试走入口和自己的 fixture
+    write(repo, "src/app.ts", 'import { login } from "./packages/auth";\nexport const x = login();\n')
+    write(repo, "src/packages/auth/tests/auth.test.ts", 'import { login } from "../index";\nimport { fx } from "./fixture";\nexport const t = [login, fx];\n')
+    clean = [
+        "src/app.ts",
+        "src/packages/auth/index.ts",
+        "src/packages/auth/lib/core.ts",
+        "src/packages/auth/lib/helper.ts",
+        "src/packages/auth/tests/auth.test.ts",
+    ]
+    dip4_on = {**RULES, "rules": [{**r, "enabled": True} if r["id"] == "DIP-4" else r for r in RULES["rules"]]}
+    g_ok = skm.arch_gate(repo, dip4_on, "impl", clean)
+    assert g_ok.status == PASS and not g_ok.items
+
+    # 违规 1：外部文件穿透导入子目录实现（含 Vue <script> 与 import type）
+    write(repo, "src/views/Login.vue", '<template><div/></template>\n<script setup lang="ts">\nimport type { Token } from "@/packages/auth/lib/types";\nimport { helper } from "../packages/auth/lib/helper";\n</script>\n')
+    # 违规 2：测试直接导入自己包内的 lib/
+    write(repo, "src/packages/auth/tests/bad.test.ts", 'import { helper } from "../lib/helper";\nexport const b = helper;\n')
+    # DIP-4 默认关：普通 monorepo（packages/foo/src/...）不会误报
+    assert skm.arch_gate(repo, RULES, "impl", ["src/views/Login.vue", "src/packages/auth/tests/bad.test.ts"]).status == PASS
+    # DIP-4 打开后精准拦截
+    g_dip = skm.arch_gate(repo, dip4_on, "impl", ["src/views/Login.vue", "src/packages/auth/tests/bad.test.ts"])
+    assert g_dip.status == FAIL
+    assert all(i.rule == "DIP-4" for i in g_dip.items)
+    assert any(i.file == "src/views/Login.vue" and i.line == 3 for i in g_dip.items)
+    assert any(i.file == "src/views/Login.vue" and i.line == 4 for i in g_dip.items)
+    assert any(i.file == "src/packages/auth/tests/bad.test.ts" and i.line == 1 for i in g_dip.items)
+
+    # 违规 3：计划内文件运行时循环依赖（SRP-8）；仅 import type 或行内 { type B } 互引不误报
+    write(repo, "src/cycle/a.ts", 'import { b } from "./b";\nexport const a = () => b;\n')
+    write(repo, "src/cycle/b.ts", 'import { a } from "./a";\nexport const b = () => a;\n')
+    g_cyc = skm.arch_gate(repo, RULES, "impl", ["src/cycle/a.ts", "src/cycle/b.ts"])
+    assert g_cyc.status == FAIL and any(i.rule == "SRP-8" for i in g_cyc.items)
+    # 计划只含 a.ts（b.ts 是计划外存量文件）：不把存量环算到计划头上
+    assert skm.arch_gate(repo, RULES, "impl", ["src/cycle/a.ts"]).status == PASS
+
+    write(repo, "src/typecyc/a.ts", 'import type { B } from "./b";\nexport interface A { b?: B }\n')
+    write(repo, "src/typecyc/b.ts", 'import { type A } from "./a";\nexport interface B { a?: A }\n')
+    g_tcyc = skm.arch_gate(repo, RULES, "impl", ["src/typecyc/a.ts", "src/typecyc/b.ts"])
+    assert g_tcyc.status == PASS and not g_tcyc.items
 
 
 # ==================== check 的流转 ====================

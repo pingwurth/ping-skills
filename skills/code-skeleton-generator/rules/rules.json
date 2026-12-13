@@ -64,10 +64,10 @@
     },
     {
       "id": "SRP-8", "principle": "单一职责", "name": "包间无环",
-      "metric": "计划内的包之间无循环依赖", "source": "ArchUnit 惯例",
+      "metric": "计划内的 Java 包或 TS / Vue 模块之间无循环依赖", "source": "ArchUnit / 深度模块惯例",
       "stages": ["skeleton", "impl"],
       "java": {"archunit": "SRP-8"},
-      "ts": null
+      "ts": {"arch": "SRP-8"}
     },
     {
       "id": "OCP-1", "principle": "开闭原则", "name": "类型分支",
@@ -106,6 +106,14 @@
       "stages": ["impl"], "enabled": false,
       "java": {"archunit": "DIP-3"},
       "ts": null
+    },
+    {
+      "id": "DIP-4", "principle": "依赖倒置", "name": "深度模块边界",
+      "metric": "TS / Vue 深度模块根目录（默认 src/packages、packages）下：包外代码与包内测试只能导入模块根目录入口文件，不得穿透导入子目录内部实现",
+      "source": "项目可选，默认关：只适用于「模块根目录文件即入口、子目录是私有实现」的深度模块布局，入口在 src/index.ts 这类布局的仓库不要开",
+      "stages": ["skeleton", "impl"], "enabled": false,
+      "java": null,
+      "ts": {"arch": "DIP-4"}
     },
     {
       "id": "BASE-1", "principle": "阿里强制项", "name": "命名",
@@ -178,7 +186,8 @@
     "view_globs": ["src/views/**", "src/pages/**", "src/components/**", "src/store/**", "src/stores/**", "src/composables/**", "src/hooks/**"],
     "view_banned_imports": ["axios", "*/views/**", "*/pages/**"],
     "api_globs": ["src/api/**", "src/http/**"],
-    "api_banned_imports": ["*/views/**", "*/pages/**", "*/components/**", "*/store/**", "*/stores/**"]
+    "api_banned_imports": ["*/views/**", "*/pages/**", "*/components/**", "*/store/**", "*/stores/**"],
+    "deep_module_roots": ["src/packages", "packages"]
   },
   "tools": {
     "checkstyle": {

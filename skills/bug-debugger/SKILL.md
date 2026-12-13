@@ -67,6 +67,9 @@ $BD status --repo <repo> -o "$OUT_DIR" [--case <slug>]
   $BD repro --case <slug> --cmd "<最小复现命令>" [--expect-error "<正则>"] [--repro-test <测试文件路径>] --repo <repo> -o "$OUT_DIR"
   ```
   复现不干净时可在 `rca` 阶段反复重跑 `repro`：历次红灯日志都留在证据清单里，RCA 脚手架的「复现证据」会跟着指向最新一份。
+- **红灯后先最小化（Minimise）**：首次跑红后，逐项删减无关输入、前置步骤、配置与数据并重跑 `repro`，直到**去掉任一剩余条件都会转绿**。最小化后的现场直接缩小排查范围，也能原样沉淀为干净的回归用例。
+- **性能/慢查询故障分支**：冒烟失败属于超时或明显变慢时，不靠盲目堆日志；先建立可重复的耗时基线（执行计划 `EXPLAIN`、接口/函数计时脚本或剖析采样），再逐段二分定位热点。
+- **人机协作（HITL）证据采集**：若现场受图形验证码、人工扫码或强交互页面阻断而无法无人值守复现，复制 `references/hitl-loop.template.sh` 到 `"$OUT_DIR/evidence/<slug>/"` 定制交互采集步骤，请用户在自己终端执行并落盘结构化日志，再将该日志作为下面的 `--unreproducible --evidence <文件>` 证据入账（绝不把交互脚本传给 `bd.py repro --cmd`，否则 `verify` 无人值守重跑无 TTY 会造成假绿灯；受控降级仍强制要求在 `verify` 补齐可自动跑绿的回归测试）。
 - **受控降级（仅限确无法本地复现）**：向用户说明已尝试的方式与阻断原因，获用户明确同意后执行：
   ```bash
   $BD repro --case <slug> --unreproducible --evidence <日志或堆栈文件> --because "<用户原话>" --repo <repo> -o "$OUT_DIR"

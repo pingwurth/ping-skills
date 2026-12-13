@@ -1,7 +1,7 @@
 ---
 name: diff-review
-description: Review the current diff, or a PR number/branch/path target, for correctness bugs (plus broken CLAUDE.md rules and cleanups), at an effort level low|medium|high|xhigh|max — few high-confidence findings to many, some uncertain. Reuses the level typed last when none is given. Supports --fix (apply findings to the working tree), --comment (post findings to a GitHub PR / GitLab MR), and --max-findings <n|all|default>. Use for "review this diff", "code review", "review my PR", or /diff-review.
-argument-hint: "[low|medium|high|xhigh|max] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]"
+description: Review the current diff, or a PR/MR/branch/path target, for correctness bugs, CLAUDE.md violations, and Fowler smell heuristics (plus optional --spec conformance check), at effort low|medium|high|xhigh|max. Supports --fix, --comment, --spec <path>, and --max-findings <n|all|default>. Use for "review this diff", "code review", "review my PR", or /diff-review.
+argument-hint: "[low|medium|high|xhigh|max] [--fix] [--comment] [--spec <path>] [<pr#>|<branch>|<path>] [--max-findings <n>|all]"
 ---
 
 # Diff review
@@ -23,9 +23,7 @@ Split the typed arguments into:
 - **ultra** — if `ultra` appears as a token, this skill has no cloud review:
   run a local `max`-effort review instead and say so in one short line as you
   begin.
-- **flags** — `--fix`, `--comment` (and `--max-findings <n|all|default>`,
-  last occurrence wins; values other than a positive whole number, `all`, or
-  `default` are ignored with a note).
+- **flags** — `--fix`, `--comment`, `--spec <path>` (originating spec/design/issue file to check conformance against on a separate Spec axis), and `--max-findings <n|all|default>` (last occurrence wins; values other than a positive whole number, `all`, or `default` are ignored with a note).
 - **target** — everything left: a PR/MR number (`123`, `!123`), a
   github.com or gitlab.com PR/MR URL, a branch name, or a file path.
 
@@ -85,17 +83,28 @@ Dispatch:
 Read the recipe file for the level and follow it exactly. Every recipe starts
 at Phase 0 (gather the diff — already adjusted if a target was passed).
 
+If `--spec <path>` was passed, also run an independent **Spec conformance axis**
+against that file (never let correctness/standards and spec mask or rerank each
+other): check for (a) requested requirements that are missing or partial,
+(b) unrequested behavior in the diff (scope creep), and (c) implemented behavior
+that contradicts the spec. Quote the spec line for every finding. In `max`
+effort, spawn Spec as its own parallel subagent with a fresh context window; in
+lower levels, run it as a dedicated inline pass after the recipe's angles.
+
 ## 6. Report
 
 - If the **ReportFindings** tool is available in this session, report through
   it as each recipe's Output section defines, and do not also print the
   findings as text, and do not create or publish an artifact of the review —
-  the tool call is the report.
+  the tool call is the report. Tag `--spec` findings with `category: "spec"`
+  and prefix `short_summary` with `[Spec] ` so the two axes remain distinct.
 - If it is not available, end with one fenced ```json block holding the
   findings array in the same shape (`file`, `line`, `summary`,
-  `short_summary`, `failure_scenario`, `severity` when the recipe assigns
-  it), most-severe first, then one line per finding:
-  `file:line — summary`.
+  `short_summary`, `failure_scenario`, `category`, `severity` when the recipe
+  assigns it), most-severe first, then one line per finding:
+  `file:line — summary`. When `--spec` was passed, print the summary lines
+  under two separate headings (`## Correctness & Standards` and `## Spec`) with
+  a count per axis — do not merge the two axes into one list.
 - In every ReportFindings call for this review, set `level` to the effort
   level this review ran at.
 - After applying fixes (see below), or whenever findings from this review get

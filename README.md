@@ -1,10 +1,10 @@
 # ping-skills 团队使用手册
 
-一套面向研发全流程的 **15 个工程化 Agent Skills**，适配 **Claude Code / Qwen / OpenCode / Codex / Grok / Qoder**，覆盖从**仓库摸底、需求拆解、详细设计、骨架搭建、业务实现、单元测试、代码与专项审查、测试案例与自动冒烟、故障排查到投产复核**的关键环节。
+一套面向研发全流程的 **19 个工程化 Agent Skills**（仓库共 21 个，另含 `claude-review` 与 `sensors-analyze`），适配 **Claude Code / Qwen / OpenCode / Codex / Grok / Qoder**，覆盖从**场景指路、仓库摸底、架构体检、需求拆解、详细设计、骨架搭建、业务实现、单元测试、代码与专项审查、PR/MR 说明、测试案例与自动冒烟、故障排查、投产复核到会话工程复盘**的关键环节。
 
 与“靠一段提示词碰运气”不同，这套技能遵循统一协作原则：**确定性脚本管台账、门禁、编译、复现、防假绿与 CI 退出码；AI 负责调研、编写与分析；人只在关键决策点拍板。** 每个技能既可独立单用，也能首尾衔接跑通完整需求交付。
 
-> **目录**：[全链路全景](#1-研发全链路全景) · [3 分钟安装与首试](#2-3-分钟快速安装与上手) · [场景速查与辨析](#3-我现在要做什么--用哪个-skill) · [15 个技能使用卡](#4-15-个技能分阶段使用卡) · [高频实战组合](#5-四条高频实战工作流) · [环境、目录与红线](#6-环境依赖目录约定与安全红线) · [FAQ](#7-常见问题-faq)
+> **目录**：[全链路全景](#1-研发全链路全景) · [3 分钟安装与首试](#2-3-分钟快速安装与上手) · [场景速查与辨析](#3-我现在要做什么--用哪个-skill) · [19 个技能使用卡](#4-19-个技能分阶段使用卡) · [高频实战组合](#5-四条高频实战工作流) · [环境、目录与红线](#6-环境依赖目录约定与安全红线) · [FAQ](#7-常见问题-faq)
 
 ---
 
@@ -69,12 +69,16 @@ flowchart TB
 # 方式 2：仅演练预览将改动的配置（零落盘）
 ./setup.sh --project /path/to/your-project --dry-run
 
-# 方式 3：内网纯离线模式（先在联网机跑 ./scripts/pack-offline.sh 生成 dist/offline-bundle/ 拷贝过去）
+# 方式 3：内网纯离线模式。先准备离线包目录：
+#   - codegraph / openwiki / graphify / agent-browser 四个工具用它们官方发布的自包含离线安装包，
+#     原文件名放进 dist/offline-bundle/packages/（每个工具只留一个版本）；
+#   - 在联网机跑 ./scripts/pack-offline.sh 生成其余包（gh / glab / cli-utils / sk 工具链）并登记清单；
+#   - 把整个 dist/offline-bundle/ 拷到内网机器后执行：
 ./setup.sh --offline --offline-dir ./dist/offline-bundle --project /path/to/your-project
 
 # 方式 4：只安装技能文件（直接调底层 ./install.sh，支持 claude/qwen/qoder/opencode/codex/grok/all）
 ./install.sh claude \
-  knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,java-unit-test-generator,batch-unit-test-generator,diff-review,function-bug-finder,perf-security-review,sensitive-log-review,test-case-generator,smoke-tester,bug-debugger,release-prep \
+  knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,java-unit-test-generator,batch-unit-test-generator,diff-review,function-bug-finder,perf-security-review,sensitive-log-review,test-case-generator,smoke-tester,bug-debugger,release-prep,ask-ping,improve-codebase-architecture,retro,pr \
   /path/to/your-project
 ```
 
@@ -82,7 +86,7 @@ flowchart TB
 
 ```bash
 # 轻量试用 / 日常审查与发版包（零知识库前置）
-./install.sh claude diff-review,perf-security-review,sensitive-log-review,function-bug-finder,release-prep /path/to/your-project
+./install.sh claude diff-review,perf-security-review,sensitive-log-review,function-bug-finder,pr,release-prep,ask-ping /path/to/your-project
 
 # 单元测试、冒烟测试与排障包
 ./install.sh claude java-unit-test-generator,batch-unit-test-generator,test-case-generator,smoke-tester,bug-debugger /path/to/your-project
@@ -120,20 +124,24 @@ flowchart TB
 | 你现在手头的事 | 推荐 Skill | 一句话理由 |
 |---|---|---|
 | 刚接手一个陌生/老仓库，想摸清结构与依赖 | `knowledge-wiki` | 零 LLM 生成入口索引、依赖台账、代码模板与公共设施清单 |
-| 拿到一份原始 PRD，要评审漏洞、算影响面、拆任务 | `req-planner` | 联动知识库算跨模块/跨仓影响面，强制 PRD 漏洞评审与 SF DAG 拆解 |
+| 不确定当前处境该用哪个技能、按什么顺序跑 | `ask-ping` (`/ask-ping`) | 零常驻上下文的场景路由器，按现状直接指路 |
+| 存量代码变碎/过度分层，想找最值当的重构切口 | `improve-codebase-architecture` | 按 git 热点 + 台账找深模块机会，出离线 HTML 对比图与 Design-It-Twice |
+| 拿到一份原始 PRD，要评审漏洞、算影响面、拆任务 | `req-planner` | 联动知识库算跨模块/跨仓影响面，强制 PRD 漏洞评审与 SF DAG 拆解（含广域重构 Expand–Contract） |
 | 要把一个特性写成规范的需求分析与详细设计文档 | `design-doc-writer` | 逐轮拷问澄清（每题带推荐答案），产出带 mermaid 与门禁校验的文档 |
-| 已有确认版详设，想先搭一版规范且可编译的框架代码 | `code-skeleton-generator` | 按模板起骨架 + 四道关卡（形态/Checkstyle+ESLint/编译/ArchUnit） |
+| 已有确认版详设，想先搭一版规范且可编译的框架代码 | `code-skeleton-generator` | 按模板起骨架 + 四道关卡（形态/Checkstyle+ESLint/编译/Java ArchUnit + TS 深度模块与无环） |
 | 要把骨架 `TODO` 或确认版详设完整落成业务代码 | `code-implementer` | 拆 `D/R` 义务账本、先双轮独立业务复核再多轮规范架构纠偏 |
 | 给单个 Java 类或单个方法补 JUnit5+Mockito 单测 | `java-unit-test-generator` | 支持快速出稿，也支持 mvn+JaCoCo 覆盖率达标闭环 |
 | 给当前分支改动涉及的一批 Java 类批量补单测 | `batch-unit-test-generator` | 独立 worktree 一次基线、逐类子代理迭代、最终批量终验 |
-| 日常提交/PR/MR 前做通用代码缺陷审查 | `diff-review` | 5 档投入度按需选，支持 `--fix` 回修与 `--comment` 评 PR/MR |
+| 日常提交/PR/MR 前做通用代码缺陷审查 | `diff-review` | 5 档投入度 + Fowler 坏味道基线 + 可选 `--spec` 对拍，支持 `--fix`/`--comment` |
+| 准备提 PR / MR，想写一份审阅人秒懂的合并说明 | `pr` | 最小可视化摘要 + Before/After 实证 + 单双向门与爆炸半径评估 |
 | 某个核心复杂函数心里没底，想彻底深挖潜在 bug | `function-bug-finder` | 固定清单 → 技术踩坑 → 7 角度终审与对抗验证，出 HTML 报告 |
 | 检查 N+1、重复查库、无分页、SQL 注入、密钥、锁表 DDL、API 破坏性变更 | `perf-security-review` | 15 条确定性规则 + 可选 LLM 仲裁，单文件 HTML 报告 + CI 退出码 |
 | 检查金融/银行 Java 代码是否把敏感信息打进日志 | `sensitive-log-review` | JR/T 0171-2020 合规、脱敏豁免、`@ToString` 与字段注释扫描 |
 | 根据需规和真实代码整理人审可读、可冒烟的测试案例 | `test-case-generator` | 强制需规追溯 + 代码实证两轮复核，需规与代码偏差单列仲裁 |
 | 对测试环境自动跑一遍 UI + HTTP 接口冒烟 | `smoke-tester` | 自动登录、防打生产白名单、防假绿改判、熔断与 LIFO 清理 |
-| 自动冒烟出现 FAIL，要定位根因并做最小修复（仅冒烟后使用，单测不用） | `bug-debugger` | 导入冒烟证据，强制红灯复现、多候选根因证据链、分级放行改码与回归锁指纹 |
+| 自动冒烟出现 FAIL，要定位根因并做最小修复（仅冒烟后使用，单测不用） | `bug-debugger` | 导入冒烟证据，强制红灯复现与最小化收敛、多候选证据链、分级放行改码与回归锁指纹 |
 | 要提测/上线了，检查需要准备哪些投产变更物料 | `release-prep` | 基于 diff 与 TOML 规则维护 `RELEASE_TODO.md`，代码再改自动标复核 |
+| 一次需求或排障踩坑后，想永久升级 AI 工程环境 | `retro` (`/retro`) | 修环境不修代码：机械失误建确定性规则/Hook/CI，补导航并瘦身 `CLAUDE.md` |
 
 ### 四组最易混淆的技能怎么选？
 
@@ -144,7 +152,7 @@ flowchart TB
 
 ---
 
-## 4. 15 个技能分阶段使用卡
+## 4. 19 个技能分阶段使用卡
 
 ### 阶段 0：代码知识库底座
 
@@ -285,6 +293,29 @@ flowchart TB
 
 ---
 
+### 阶段 7：PR/MR 协作、存量架构体检、复盘与路由
+
+#### 16. `pr` — PR / MR 说明编写
+- **能做什么**：读取真实分支 diff，结合 `GLOSSARY.md`、`knowledge/ledger.json` 与 `perf-security-review` 报告，输出三段克制清晰的 PR/MR 正文：按改动形态选最小可视化摘要（伪代码 / 调用树 diff / 组件树 diff / 文件树 diff / Mermaid）、Before/After 实证证据（绝不捏造未跑命令），以及单向门/双向门与爆炸半径评估。
+- **怎么唤起**：“帮我写个 PR 描述”“生成 MR 说明”“总结这个 PR”。
+- **交付产物 & 交互**：纯提示词、零外部依赖；默认输出 Markdown 正文，用户确认后才调 `gh`/`glab` 推送远端 · 详见 [`skills/pr/SKILL.md`](skills/pr/SKILL.md)。
+
+#### 17. `improve-codebase-architecture` — 存量代码架构体检与深模块重构顾问
+- **能做什么**：优先按 `git log` 热点与 `knowledge/ledger.json` 锁定常改区域，用删除测试识别过度切碎的浅模块与难测耦团，生成**离线零 CDN** 的单文件交互 HTML 视觉报告（含内联 SVG Before/After 对比与 Top 1 推荐）；选中候选后逐轮拷问并支持 **Design It Twice** 并行子代理对比多种接口形态。
+- **怎么唤起**：显式输入 `/improve-codebase-architecture`（`disable-model-invocation: true`，不占日常上下文）。
+- **交付产物 & 交互**：只读扫描，报告落盘 `<WORKSPACE>/docs/agentspace/improve-codebase-architecture/`；拍板后可移交 `design-doc-writer` · 详见 [`skills/improve-codebase-architecture/SKILL.md`](skills/improve-codebase-architecture/SKILL.md)。
+
+#### 18. `retro` — 会话后“修环境不修代码”的工程复盘
+- **能做什么**：复盘当前或指定会话中真实发生的摩擦、返工与耗时，按 7 个维度提炼面向 AI 环境的永久升级——机械错误优先沉淀成 Checkstyle/ESLint/ArchUnit/Hook/CI 确定性检查，判断类规范进评审文档，补 `AGENTS.md` 导航并清理 `CLAUDE.md` 废话（附 `references/writing-for-agents.md`）。
+- **怎么唤起**：显式输入 `/retro`（`disable-model-invocation: true`）。
+- **交付产物 & 交互**：按严重度列出候选清单，经用户勾选后才改动配置 · 详见 [`skills/retro/SKILL.md`](skills/retro/SKILL.md)。
+
+#### 19. `ask-ping` — 全套技能场景路由器
+- **能做什么**：不确定当前该用哪几个技能、先后顺序或前置依赖时，直接按现状指路，并附高频易混淆辨析与跨阶段开新会话建议。
+- **怎么唤起**：显式输入 `/ask-ping`（`disable-model-invocation: true`，零常驻上下文负载）· 详见 [`skills/ask-ping/SKILL.md`](skills/ask-ping/SKILL.md)。
+
+---
+
 ## 5. 四条高频实战工作流
 
 ### 场景 A：新接手老仓库快速摸底
@@ -315,7 +346,7 @@ flowchart TB
 
 ### 技能依赖清单
 
-> 全部脚本技能核心均为 **Python 3 标准库**（推荐 **≥ 3.11** 零三方依赖）；下表涵盖本仓库全部 17 个技能（含上述 15 个主推技能以及 `claude-review`、`sensors-analyze`）。
+> 全部脚本技能核心均为 **Python 3 标准库**（推荐 **≥ 3.11** 零三方依赖）；下表涵盖本仓库全部 21 个技能（含上述 19 个主推技能以及 `claude-review`、`sensors-analyze`）。
 
 | # | 技能 | 必需环境 / 工具 | 可选增强（无则降级） | 需配置的 Hook / Plugin / MCP / Agent |
 |---|---|---|---|---|
@@ -336,6 +367,10 @@ flowchart TB
 | 15 | `bug-debugger` | Python 3、`git`（可 `--allow-no-git`）、目标项目复现/回归运行环境 | `smoke-tester`（`--from-smoke`）、`.codegraph/`、`.repowise/`、`knowledge-wiki`、`openwiki/` | **Plugin/MCP（可选）**：`codegraph` / `repowise` / `openwiki`<br>**Hook**：无 |
 | 16 | `release-prep` | Python ≥ 3.11（3.8–3.10 需装 `tomli`）、`git` | `openpyxl`、`python-docx`（生成 `.xlsx`/`.docx`，`vendor/` 自带离线 wheel，跑 `skills/release-prep/install.sh` 安装） | **Git Hook（可选）**：`post-commit`（`rp.py hook install` 自动写入）<br>**Plugin/MCP**：无 |
 | 17 | `sensors-analyze` | Python 3 | `rg`（ripgrep，无则降级纯 Python 搜索） | 无 |
+| 18 | `pr` | `git`（纯 Prompt） | `gh` / `glab` CLI、`knowledge-wiki`、`perf-security-review` | 无 |
+| 19 | `improve-codebase-architecture` | `git`（纯 Prompt，离线零 CDN HTML） | `knowledge-wiki`（`ledger.json`）、`.codegraph/`、宿主 Subagent | 无（`disable-model-invocation: true`） |
+| 20 | `retro` | 无（纯 Prompt） | 项目 lint/CI 配置、`<WORKSPACE>/docs/agentspace/*/*.log` | 无（`disable-model-invocation: true`） |
+| 21 | `ask-ping` | 无（纯 Prompt 路由） | 无 | 无（`disable-model-invocation: true`） |
 
 ### 产物落盘与安全边界
 

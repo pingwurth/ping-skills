@@ -2,17 +2,26 @@
 # scripts/pack-offline.sh — 构建 ping-skills Linux x86_64 离线安装包
 #
 # 默认输出到 <repo>/dist/offline-bundle/（已在 .gitignore 的 dist/ 中忽略）
-# 包含用户复核确认的 7 组离线包：
-#   1. codegraph      (@colbymchenry/codegraph 独立包，自带 Node)
-#   2. openwiki       (openwiki 安装目录，附打包机 Node 主版本标记)
-#   3. graphify       (graphifyy[sql] Linux x86_64 wheelhouse)
-#   4. sk-toolchain   (archunit-1.5.1 + slf4j-api-2.0.19 + ESLint 10 缓存)
-#   5. agent-browser  (agent-browser 二进制与技能包，不含 Chromium)
+# 包含 7 组离线包。其中 4 组是工具官方的自包含离线安装器，不由本脚本构建 —— 先把官方发布的包
+# （保持原文件名，每个工具只留一个）放进 <out>/packages/，本脚本只负责校验并登记进清单：
+#   1. codegraph      官方离线包（自带 Node 运行时，目标机不需要 Node/npm）
+#   2. openwiki       官方离线包（better-sqlite3 按多个 Node ABI 预编译，目标机仍需 Node）
+#   3. graphify       官方离线包（多 Python wheelhouse + 自带 install.sh）
+#   4. agent-browser  官方离线包（二进制 + 内置 Chrome for Testing）
+# 另 3 组由本脚本现打：
+#   5. sk-toolchain   (archunit-1.5.1 + slf4j-api-2.0.19 + ESLint 10 缓存)
 #   6. gh / glab      (GitHub CLI & GitLab CLI 静态二进制)
 #   7. cli-utils      (uv + ripgrep/rg + jq 静态/通用二进制)
 #
 # 用法：
 #   ./scripts/pack-offline.sh [--out <dir>] [--only <pkg1,pkg2>]
+#
+# 官方离线包的文件名示例（版本号紧跟工具名，清单里的版本就是从这儿取的）：
+#   codegraph-offline-v1.6.7-linux-x64.tar.gz      openwiki-0.9.0-offline-linux-x64.tar.gz
+#   graphify-0.9.129-offline-linux-x86_64.tar.gz   agent-browser-0.42.0-offline-uos20-x64.tar.gz
+#
+# 环境变量：
+#   GITHUB_PROXY             GitHub 下载代理前缀
 
 set -euo pipefail
 
@@ -30,7 +39,12 @@ while [ $# -gt 0 ]; do
         --out)  OUT_DIR="$2"; shift 2 ;;
         --only) ONLY_PKGS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: ./scripts/pack-offline.sh [--out DIR] [--only codegraph,openwiki,graphify,sk-toolchain,agent-browser,gh,glab,cli-utils]"
+            cat <<EOF
+Usage: ./scripts/pack-offline.sh [--out DIR] [--only codegraph,openwiki,graphify,sk-toolchain,agent-browser,gh,glab,cli-utils]
+
+codegraph / openwiki / graphify / agent-browser 不在本机构建：先把工具官方的离线安装包放进 <out>/packages/
+（保持原文件名，每个工具只留一个），本脚本只校验并登记进清单。--only 只重打点名的包，其余沿用现有清单。
+EOF
             exit 0 ;;
         *) echo "错误: 未知参数 $1" >&2; exit 2 ;;
     esac
@@ -84,55 +98,73 @@ gh_latest_tag() {
     printf '%s' "$tag"
 }
 
-# ── 1. codegraph ────────────────────────────────────────────────────
+# ── 官方离线包登记（codegraph / openwiki / graphify / agent-browser） ───────
+# 这四个包是工具自己的自包含离线安装器，不由本脚本构建：官方包放进 packages/ 后在这里登记进清单，
+# setup.sh 安装时转调包内的安装脚本。
+
+# $1 包名，$2 文件名通配 → 输出离线包路径。必须恰好一个：几个版本堆在一起时清单会指向错的那个。
+official_offline_pkg() {
+    local name="$1" f listing
+    local hits=()
+    for f in "$OUT_DIR/packages/"$2; do      # 通配符留在引号外才会展开
+        [ -f "$f" ] && hits+=("$f")
+    done
+    if [ "${#hits[@]}" -ne 1 ]; then
+        echo "错误: $OUT_DIR/packages/ 下应当有且只有一个 $name 官方离线包（匹配 $2），实际找到 ${#hits[@]} 个。" >&2
+        echo "      请把工具官方发布的离线安装包放进去（保持原文件名）后重跑。" >&2
+        exit 1
+    fi
+    # setup.sh 靠包顶层的安装脚本转调安装，打包时就确认它在（先整份读出再匹配：pipefail 下 `tar | grep -q`
+    # 会在 grep 命中时让 tar 吃 SIGPIPE）
+    listing="$(tar -tzf "${hits[0]}")"
+    if ! grep -qE '^[^/]+/install(-offline)?\.sh$' <<< "$listing"; then
+        echo "错误: ${hits[0]} 顶层目录下没有 install.sh / install-offline.sh，不是自包含的离线安装包" >&2
+        exit 1
+    fi
+    printf '%s' "${hits[0]}"
+}
+
+# $1 包名，$2 离线包路径，其余 key=value 并入元数据。版本号取自文件名：官方包都把它嵌在工具名后面。
+add_offline_pkg() {
+    local name="$1" pkg="$2" base tok ver=""
+    shift 2
+    base="$(basename "$pkg" .tar.gz)"
+    for tok in ${base//-/ }; do
+        [[ "$tok" =~ ^v?[0-9]+(\.[0-9]+)+$ ]] && { ver="$tok"; break; }
+    done
+    if [ -z "$ver" ]; then
+        echo "错误: 从文件名里认不出 $name 的版本号: $(basename "$pkg")" >&2
+        exit 1
+    fi
+    add_meta "$(python3 -c '
+import json, sys
+name, ver, rel, arch, *extra = sys.argv[1:]
+print(json.dumps({"name": name, "version": ver, "file": rel, "arch": arch, **dict(kv.split("=", 1) for kv in extra)}))
+' "$name" "$ver" "packages/$(basename "$pkg")" "$ARCH" ${@+"$@"})"
+    ok "$name ($ver)"
+}
+
+# ── 1. codegraph（官方离线包：自带 Node 运行时） ──────────────────────
 if want_pkg codegraph; then
-    log "打包 codegraph..."
-    cg_ver_dir=""
-    if [ -L "$HOME/.codegraph/current" ] && [ -d "$HOME/.codegraph/current" ]; then
-        cg_ver_dir="$(readlink -f "$HOME/.codegraph/current")"
-    elif [ -d "$HOME/.codegraph/versions" ]; then
-        cg_ver_dir="$(find "$HOME/.codegraph/versions" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
-    fi
-    if [ -z "$cg_ver_dir" ] || [ ! -x "$cg_ver_dir/bin/codegraph" ]; then
-        echo "错误: 未在本机 ~/.codegraph/versions 找到已安装的 codegraph" >&2
-        exit 1
-    fi
-    cg_ver="$(basename "$cg_ver_dir")"
-    tar -C "$(dirname "$cg_ver_dir")" -czf "$OUT_DIR/packages/codegraph-$ARCH.tar.gz" "$cg_ver"
-    add_meta "$(python3 -c 'import json,sys; print(json.dumps({"name":"codegraph","version":sys.argv[1],"file":sys.argv[2],"arch":sys.argv[3]}))' \
-        "$cg_ver" "packages/codegraph-$ARCH.tar.gz" "$ARCH")"
-    ok "codegraph ($cg_ver)"
+    log "登记 codegraph 官方离线包..."
+    cg_pkg="$(official_offline_pkg codegraph 'codegraph-offline-v[0-9]*-*.tar.gz')"
+    add_offline_pkg codegraph "$cg_pkg"
 fi
 
-# ── 2. openwiki ─────────────────────────────────────────────────────
+# ── 2. openwiki（官方离线包：原生模块按多个 Node ABI 预编译） ──────────
 if want_pkg openwiki; then
-    log "打包 openwiki..."
-    ow_dir="$HOME/.local/share/openwiki"
-    if [ ! -f "$ow_dir/package.json" ] || [ ! -f "$ow_dir/dist/cli/cli.js" ]; then
-        echo "错误: 未在本机 ~/.local/share/openwiki 找到 openwiki 安装目录" >&2
-        exit 1
-    fi
-    ow_ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","unknown"))' "$ow_dir/package.json")"
-    ow_node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "")"
-    tar -C "$ow_dir" -czf "$OUT_DIR/packages/openwiki-$ARCH.tar.gz" .
-    add_meta "$(python3 -c 'import json,sys; print(json.dumps({"name":"openwiki","version":sys.argv[1],"file":sys.argv[2],"arch":sys.argv[3],"node_major":sys.argv[4]}))' \
-        "$ow_ver" "packages/openwiki-$ARCH.tar.gz" "$ARCH" "$ow_node_major")"
-    ok "openwiki ($ow_ver, node_major=$ow_node_major)"
+    log "登记 openwiki 官方离线包..."
+    ow_pkg="$(official_offline_pkg openwiki 'openwiki-[0-9]*-offline-*.tar.gz')"
+    ow_abis="$(tar -xzOf "$ow_pkg" --wildcards '*/manifest.env' | sed -n 's/^OPENWIKI_PACK_NODE_ABIS="\(.*\)"$/\1/p')"
+    [ -n "$ow_abis" ] || { echo "错误: $(basename "$ow_pkg") 的 manifest.env 里读不到 OPENWIKI_PACK_NODE_ABIS" >&2; exit 1; }
+    add_offline_pkg openwiki "$ow_pkg" "node_abis=$ow_abis"
 fi
 
-# ── 3. graphify (wheels) ────────────────────────────────────────────
+# ── 3. graphify（官方离线包：多 Python wheelhouse + 自带 install.sh） ──
 if want_pkg graphify; then
-    log "打包 graphifyy[sql] wheels..."
-    g_stage="$WORK_TMP/graphify"
-    mkdir -p "$g_stage/wheels"
-    pip_args=(download "graphifyy[sql]" --dest "$g_stage/wheels")
-    [ -n "${PIP_INDEX_URL:-}" ] && pip_args+=(-i "$PIP_INDEX_URL")
-    python3 -m pip "${pip_args[@]}" >/dev/null
-    g_ver="$(graphify --version 2>/dev/null | awk '{print $2}' || echo "latest")"
-    tar -C "$g_stage" -czf "$OUT_DIR/packages/graphify-wheels.tar.gz" wheels
-    add_meta "$(python3 -c 'import json,sys; print(json.dumps({"name":"graphify","version":sys.argv[1],"file":sys.argv[2],"arch":sys.argv[3]}))' \
-        "$g_ver" "packages/graphify-wheels.tar.gz" "$ARCH")"
-    ok "graphify wheels ($g_ver)"
+    log "登记 graphify 官方离线包..."
+    g_pkg="$(official_offline_pkg graphify 'graphify-[0-9]*-offline-*.tar.gz')"
+    add_offline_pkg graphify "$g_pkg"
 fi
 
 # ── 4. sk-toolchain (ArchUnit + slf4j + ESLint 10) ──────────────────
@@ -177,19 +209,11 @@ PY
     ok "sk-toolchain (archunit-1.5.1 + slf4j-api-2.0.19 + eslint-10)"
 fi
 
-# ── 5. agent-browser ────────────────────────────────────────────────
+# ── 5. agent-browser（官方离线包：二进制 + 内置 Chrome for Testing） ───
 if want_pkg agent-browser; then
-    log "打包 agent-browser（不含 Chromium）..."
-    ab_dir="$HOME/.local/opt/agent-browser"
-    if [ ! -x "$ab_dir/bin/agent-browser" ]; then
-        echo "错误: 未在本机 ~/.local/opt/agent-browser 找到 agent-browser" >&2
-        exit 1
-    fi
-    ab_ver="$("$ab_dir/bin/agent-browser" --version 2>/dev/null | awk '{print $2}' || echo "unknown")"
-    tar -C "$ab_dir" -czf "$OUT_DIR/packages/agent-browser-$ARCH.tar.gz" .
-    add_meta "$(python3 -c 'import json,sys; print(json.dumps({"name":"agent-browser","version":sys.argv[1],"file":sys.argv[2],"arch":sys.argv[3]}))' \
-        "$ab_ver" "packages/agent-browser-$ARCH.tar.gz" "$ARCH")"
-    ok "agent-browser ($ab_ver)"
+    log "登记 agent-browser 官方离线包..."
+    ab_pkg="$(official_offline_pkg agent-browser 'agent-browser-[0-9]*-offline-*.tar.gz')"
+    add_offline_pkg agent-browser "$ab_pkg"
 fi
 
 # ── 6. gh & glab（静态 Go 二进制） ──────────────────────────────────

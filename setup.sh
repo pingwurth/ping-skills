@@ -567,6 +567,34 @@ _extract_tar_verified() {
     run_logged "离线解包 $pkg → $dest" tar -o -xzf "$archive" -C "$dest"
 }
 
+# codegraph / openwiki / graphify / agent-browser 的离线包是工具官方的自包含安装器（自带运行时或依赖、
+# 校验和、自检），这里只解包并转调包内的安装脚本。$1 包名，$2 安装脚本文件名，其余参数原样转传给安装脚本。
+_install_offline_pkg() {
+    if [ "$DRY_RUN" = true ]; then
+        log "[dry-run] 解包 $1 官方离线包并执行其自带的安装脚本 $2"
+        return 0
+    fi
+    local pkg="$1" tmp inst rc=1
+    tmp="$(mktemp -d)"
+    if has_offline_pkg "$pkg" \
+        && run_logged "离线解包 $pkg → $tmp" tar -o -xzf "$OFFLINE_DIR/$(offline_pkg_field "$pkg" file)" -C "$tmp"; then
+        inst="$(find "$tmp" -mindepth 2 -maxdepth 2 -type f -name "$2" | head -n1)"
+        if [ -n "$inst" ] && [ -x "$inst" ]; then
+            shift 2
+            run_logged --may-fail "离线安装 $pkg（官方离线安装器）" "$inst" ${@+"$@"} && rc=0
+        else
+            log_error "$pkg 离线包顶层目录下没有可执行的 $2"
+        fi
+    fi
+    rm -rf "$tmp"
+    if [ "$rc" -eq 0 ]; then
+        hash -r
+        return 0
+    fi
+    log_warn "$pkg 离线安装失败：离线包缺失或校验不过，或目标机不满足安装器要求（原因见上方输出，完整日志 $SETUP_LOG）"
+    return 1
+}
+
 _install_cli_utils() {
     if [ "$FORCE_INSTALL" = false ] && command -v uv >/dev/null 2>&1 && command -v rg >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
         log_success "uv / rg / jq 均已安装，跳过"
@@ -606,21 +634,10 @@ _install_codegraph() {
         fi
         log_warn "codegraph 在线安装失败，尝试离线包降级..."
     fi
-    if _extract_tar_verified "codegraph" "$HOME/.codegraph/versions"; then
-        if [ "$DRY_RUN" = false ]; then
-            local ver_dir
-            ver_dir="$(find "$HOME/.codegraph/versions" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
-            if [ -n "$ver_dir" ] && [ -x "$ver_dir/bin/codegraph" ]; then
-                ln -sfn "$ver_dir" "$HOME/.codegraph/current"
-                mkdir -p "$HOME/.local/bin"
-                ln -sfn "$ver_dir/bin/codegraph" "$HOME/.local/bin/codegraph"
-            fi
-        fi
+    if _install_offline_pkg codegraph install.sh; then
         INSTALLED_ITEMS+=("codegraph(offline)")
         log_success "codegraph 离线安装完成 → ~/.local/bin/codegraph"
-        return 0
     fi
-    log_warn "codegraph 安装未完成：既无公网 npm 可用，也未找到有效离线包"
 }
 
 _install_openwiki() {
@@ -642,27 +659,12 @@ _install_openwiki() {
         fi
         log_warn "openwiki 在线安装失败，尝试离线包降级..."
     fi
-    if _extract_tar_verified "openwiki" "$HOME/.local/share/openwiki"; then
-        if [ "$DRY_RUN" = false ]; then
-            local node_bin cur_major pkg_major
-            node_bin="$(command -v node)"
-            cur_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "")"
-            pkg_major="$(offline_pkg_field openwiki node_major)"
-            if [ -n "$pkg_major" ] && [ -n "$cur_major" ] && [ "$cur_major" != "$pkg_major" ]; then
-                log_warn "openwiki 离线包构建于 Node $pkg_major，当前为 Node $cur_major（如遇原生模块 ABI 报错请切换对应 Node 版本或设置 OPENWIKI_NODE）"
-            fi
-            mkdir -p "$HOME/.local/bin"
-            cat > "$HOME/.local/bin/openwiki" <<EOF
-#!/bin/sh
-exec "\${OPENWIKI_NODE:-$node_bin}" "\$HOME/.local/share/openwiki/dist/cli/cli.js" "\$@"
-EOF
-            chmod +x "$HOME/.local/bin/openwiki"
-        fi
+    # --force：命令不在 PATH 上时安装目录可能还在，官方安装器遇到已有安装会拒绝覆盖。
+    # --no-configure：不进它的交互式模型配置向导（--verbose 下本向导的 stdin 是 tty，会被卡在半路）。
+    if _install_offline_pkg openwiki install.sh --force --no-configure; then
         INSTALLED_ITEMS+=("openwiki(offline)")
-        log_success "openwiki 离线安装完成 → ~/.local/bin/openwiki"
-        return 0
+        log_success "openwiki 离线安装完成 → ~/.local/bin/openwiki（生成 Wiki 前需在 ~/.openwiki/.env 配置模型接口，或直接运行 openwiki 进入配置向导）"
     fi
-    log_warn "openwiki 安装未完成：需要联网 npm 或有效离线包"
 }
 
 _install_graphify() {
@@ -687,41 +689,11 @@ _install_graphify() {
         fi
         log_warn "graphify 在线安装失败，尝试离线包降级..."
     fi
-    if has_offline_pkg "graphify"; then
-        if [ "$DRY_RUN" = true ]; then
-            log "[dry-run] 离线安装 graphifyy[sql] wheels"
-            return 0
-        fi
-        local tmp_w
-        tmp_w="$(mktemp -d)"
-        if _extract_tar_verified "graphify" "$tmp_w"; then
-            local ok=false
-            if command -v uv >/dev/null 2>&1; then
-                local py_bin
-                py_bin="$(command -v python3 2>/dev/null || echo python3)"
-                if run_logged --may-fail "离线安装 graphify (uv tool)" \
-                    uv tool install --force --no-index --find-links "$tmp_w/wheels" --python "$py_bin" "graphifyy[sql]"; then
-                    ok=true
-                fi
-            fi
-            if [ "$ok" = false ] && command -v python3 >/dev/null 2>&1; then
-                if run_logged --may-fail "离线安装 graphify (pip)" \
-                    python3 -m pip install --no-index --find-links "$tmp_w/wheels" --user "graphifyy[sql]" \
-                    || python3 -m pip install --no-index --find-links "$tmp_w/wheels" --user --break-system-packages "graphifyy[sql]"; then
-                    ok=true
-                fi
-            fi
-            rm -rf "$tmp_w"
-            if [ "$ok" = true ]; then
-                INSTALLED_ITEMS+=("graphify(offline)")
-                log_success "graphify 离线安装完成"
-                return 0
-            fi
-        else
-            rm -rf "$tmp_w"
-        fi
+    if _install_offline_pkg graphify install.sh; then
+        INSTALLED_ITEMS+=("graphify(offline)")
+        # 安装器把入口链到 ~/.local/bin（当前进程的 PATH 未必含它），显式带上再取版本
+        log_success "graphify 离线安装完成 → $(PATH="$HOME/.local/bin:$PATH" graphify --version 2>/dev/null | head -n1)"
     fi
-    log_warn "graphify 安装未完成：请检查网络或提供 graphify 离线 wheelhouse"
 }
 
 _install_sk_toolchain() {
@@ -773,16 +745,10 @@ _install_agent_browser() {
         fi
         log_warn "agent-browser 在线安装失败，尝试离线包降级..."
     fi
-    if _extract_tar_verified "agent-browser" "$HOME/.local/opt/agent-browser"; then
-        if [ "$DRY_RUN" = false ] && [ -x "$HOME/.local/opt/agent-browser/bin/agent-browser" ]; then
-            mkdir -p "$HOME/.local/bin"
-            ln -sfn "$HOME/.local/opt/agent-browser/bin/agent-browser" "$HOME/.local/bin/agent-browser"
-        fi
+    if _install_offline_pkg agent-browser install-offline.sh; then
         INSTALLED_ITEMS+=("agent-browser(offline)")
-        log_success "agent-browser 离线安装完成 → ~/.local/bin/agent-browser（UI 冒烟可复用本机 Chrome）"
-        return 0
+        log_success "agent-browser 离线安装完成 → ~/.local/bin/agent-browser（官方包已随包部署 Chrome for Testing，UI 冒烟无需联网下载浏览器）"
     fi
-    log_warn "agent-browser 未安装（纯 HTTP 冒烟不受影响，UI 冒烟可改用 playwright-mcp）"
 }
 
 _install_gh_glab() {
@@ -823,7 +789,7 @@ stage_cli_tools() {
     local picked
     picked="$(ask_multi_select \
         "请选择要安装/补齐的 CLI 工具与依赖（已安装项默认跳过，--force 可重装）：" \
-        "cli-utils,codegraph,sk-toolchain,release-prep,agent-browser,gh-glab" \
+        "cli-utils,codegraph,openwiki,graphify,sk-toolchain,release-prep,agent-browser,gh-glab" \
         "cli-utils|uv + rg + jq（Python 工具安装器与脚本加速）" \
         "codegraph|codegraph（knowledge-wiki / 单测技能必需）" \
         "openwiki|openwiki（knowledge-wiki 叙事层，需 Node >= 22.22）" \
@@ -880,35 +846,35 @@ stage_skills() {
         return 0
     fi
 
-    local bundle="main15"
+    local bundle="main19"
     local skills_csv=""
     if is_interactive; then
         printf '\n%s请选择技能组合：%s\n' "$C_BOLD" "$C_NC"
-        printf '  1) 全部 15 个主推技能（推荐）\n'
-        printf '  2) 轻量审查与发版包（diff-review, perf-security-review, sensitive-log-review, function-bug-finder, release-prep）\n'
-        printf '  3) 测试与排障包（java/batch-unit-test-generator, test-case-generator, smoke-tester, bug-debugger）\n'
-        printf '  4) 知识库 + 需求设计编码包（knowledge-wiki, req-planner, design-doc-writer, code-skeleton-generator, code-implementer）\n'
-        printf '  5) 全部 17 个技能（含 claude-review, sensors-analyze）\n'
+        printf '  1) 全部 19 个主推技能（推荐，含 ask-ping / pr / retro / improve-codebase-architecture）\n'
+        printf '  2) 轻量审查与发版包（diff-review, perf-security-review, sensitive-log-review, function-bug-finder, pr, release-prep, ask-ping）\n'
+        printf '  3) 测试与排障包（java/batch-unit-test-generator, test-case-generator, smoke-tester, bug-debugger, ask-ping）\n'
+        printf '  4) 知识库 + 需求设计编码包（knowledge-wiki, req-planner, design-doc-writer, code-skeleton-generator, code-implementer, improve-codebase-architecture, ask-ping）\n'
+        printf '  5) 全部 21 个技能（含 claude-review, sensors-analyze）\n'
         printf '  0) 跳过本阶段\n'
         local pick=""
         read -rp "  请输入编号 [默认: 1]: " pick </dev/tty || pick=""
         case "${pick:-1}" in
             0) log "跳过技能部署"; return 0 ;;
-            1) bundle="main15" ;;
+            1) bundle="main19" ;;
             2) bundle="review" ;;
             3) bundle="test" ;;
             4) bundle="delivery" ;;
-            5) bundle="all17" ;;
-            *) bundle="main15" ;;
+            5) bundle="all21" ;;
+            *) bundle="main19" ;;
         esac
     fi
 
     case "$bundle" in
-        main15)   skills_csv="knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,java-unit-test-generator,batch-unit-test-generator,diff-review,function-bug-finder,perf-security-review,sensitive-log-review,test-case-generator,smoke-tester,bug-debugger,release-prep" ;;
-        review)   skills_csv="diff-review,perf-security-review,sensitive-log-review,function-bug-finder,release-prep" ;;
-        test)     skills_csv="java-unit-test-generator,batch-unit-test-generator,test-case-generator,smoke-tester,bug-debugger" ;;
-        delivery) skills_csv="knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer" ;;
-        all17)    skills_csv="java-unit-test-generator,batch-unit-test-generator,sensitive-log-review,sensors-analyze,claude-review,diff-review,design-doc-writer,knowledge-wiki,code-skeleton-generator,code-implementer,function-bug-finder,test-case-generator,smoke-tester,release-prep,req-planner,perf-security-review,bug-debugger" ;;
+        main19)   skills_csv="knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,java-unit-test-generator,batch-unit-test-generator,diff-review,function-bug-finder,perf-security-review,sensitive-log-review,test-case-generator,smoke-tester,bug-debugger,release-prep,ask-ping,improve-codebase-architecture,retro,pr" ;;
+        review)   skills_csv="diff-review,perf-security-review,sensitive-log-review,function-bug-finder,pr,release-prep,ask-ping" ;;
+        test)     skills_csv="java-unit-test-generator,batch-unit-test-generator,test-case-generator,smoke-tester,bug-debugger,ask-ping" ;;
+        delivery) skills_csv="knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,improve-codebase-architecture,ask-ping" ;;
+        all21)    skills_csv="java-unit-test-generator,batch-unit-test-generator,sensitive-log-review,sensors-analyze,claude-review,diff-review,design-doc-writer,knowledge-wiki,code-skeleton-generator,code-implementer,function-bug-finder,test-case-generator,smoke-tester,release-prep,req-planner,perf-security-review,bug-debugger,ask-ping,improve-codebase-architecture,retro,pr" ;;
     esac
 
     local overwrite="no"
@@ -961,6 +927,16 @@ _sync_external_skill() {
     log_success "已同步 $skill_name skill → $dest"
 }
 
+# 已装 openwiki 自带的 skill 包目录：官方离线包装在 XDG 数据目录，npm 全局装在 npm root -g
+_openwiki_skill_dir() {
+    local d
+    for d in "${XDG_DATA_HOME:-$HOME/.local/share}/openwiki/integrations/openwiki" \
+             "$(npm root -g 2>/dev/null)/openwiki/integrations/openwiki"; do
+        [ -d "$d" ] && { printf '%s' "$d"; return 0; }
+    done
+    return 1
+}
+
 stage_agent_config() {
     section "阶段 4/6 · 配置编程 Agent (MCP / Hook / Plugin)"
     parse_agents_arg
@@ -982,7 +958,7 @@ stage_agent_config() {
             "opencode|OpenCode (~/.config/opencode/opencode.json + plugins/)" \
             "codex|Codex CLI (~/.codex/config.toml + hooks.json)" \
             "grok|Grok CLI (~/.grok/config.toml + hooks/)" \
-            "qoder|Qoder (~/.qoder/mcp.json + settings.json)")"
+            "qoder|Qoder (~/.qoder/settings.json)")"
         SELECTED_AGENTS=()
         [ -n "$picked_a" ] && read -ra SELECTED_AGENTS <<< "$picked_a"
     fi
@@ -1022,14 +998,16 @@ stage_agent_config() {
     # 2) Hook 选择
     local picked_hooks
     picked_hooks="$(ask_multi_select \
-        "请选择要接入的 Agent Hook（均只读、不改代码）：" \
+        "请选择要接入的 Agent Hook：" \
         "kw-freshness" \
         "kw-freshness|knowledge-wiki SessionStart 只读保鲜提醒（无漂移静默）" \
-        "codegraph-prompt|codegraph UserPromptSubmit 上下文提示钩子")"
+        "codegraph-prompt|codegraph UserPromptSubmit 上下文提示钩子" \
+        "git-guardrails|危险 Git 操作拦截 PreToolUse 护栏（拦 push / reset --hard / clean -f / branch -D / checkout .）")"
 
-    # 3) 外部 Skill / Plugin 同步
-    local want_ext_skills=false
-    if [ -d "$HOME/.local/share/openwiki/skills" ] || [ -d "$HOME/.claude/skills/graphify" ]; then
+    # 3) 外部 Skill 同步：openwiki / graphify 没有面向 qwen/qoder/grok 的原生接线器，把已装工具自带的 skill 拷给它们
+    local ow_skill gf_skill="$HOME/.claude/skills/graphify" want_ext_skills=false
+    ow_skill="$(_openwiki_skill_dir || true)"
+    if [ -n "$ow_skill" ] || [ -d "$gf_skill" ]; then
         if ask_yes_no "是否将已装工具自带的 openwiki/graphify skill 同步给所选 Agent？" "y"; then
             want_ext_skills=true
         fi
@@ -1049,8 +1027,8 @@ stage_agent_config() {
         if [ -n "$mcp_csv" ]; then
             local remaining_mcp=() srv
             for srv in $picked_mcp; do
-                if [ "$DRY_RUN" = false ] && [ "$srv" = "codegraph" ] && command -v codegraph >/dev/null 2>&1 \
-                    && [[ "$agent" == "claude" || "$agent" == "opencode" || "$agent" == "codex" ]]; then
+                # codegraph 自带的接线器认得全部六款 Agent；老版本不认的 id 会报错退出，自然落到下面的兜底
+                if [ "$DRY_RUN" = false ] && [ "$srv" = "codegraph" ] && command -v codegraph >/dev/null 2>&1; then
                     local loc="global"
                     [ "$CONFIG_SCOPE" = "project" ] && loc="local"
                     if (cd "${PROJECT_DIR:-$HOME}" && run_logged --may-fail "codegraph 原生接线 → $agent" \
@@ -1098,14 +1076,10 @@ stage_agent_config() {
             fi
         fi
 
-        # Plugin / 外部 Skill 同步（针对没有原生 openwiki 集成的 qwen/qoder/grok）
-        if [ "$want_ext_skills" = true ]; then
-            if [[ "$agent" == "qwen" || "$agent" == "qoder" || "$agent" == "grok" ]]; then
-                [ -d "$HOME/.local/share/openwiki/skills/openwiki" ] && \
-                    _sync_external_skill "$HOME/.local/share/openwiki/skills/openwiki" "openwiki" "$agent" "$CONFIG_SCOPE"
-                [ -d "$HOME/.claude/skills/graphify" ] && \
-                    _sync_external_skill "$HOME/.claude/skills/graphify" "graphify" "$agent" "$CONFIG_SCOPE"
-            fi
+        # 外部 Skill 同步
+        if [ "$want_ext_skills" = true ] && [[ "$agent" == "qwen" || "$agent" == "qoder" || "$agent" == "grok" ]]; then
+            [ -n "$ow_skill" ] && _sync_external_skill "$ow_skill" "openwiki" "$agent" "$CONFIG_SCOPE"
+            [ -d "$gf_skill" ] && _sync_external_skill "$gf_skill" "graphify" "$agent" "$CONFIG_SCOPE"
         fi
 
         # 只读展示当前 Agent 的插件生态状态（不强装无关第三方插件）

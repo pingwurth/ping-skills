@@ -64,9 +64,9 @@ through a registry/session/global — e.g. a caching provider holding a
 `delegate.get(...)` will re-enter the cache or recurse. Also check that the
 wrapper forwards all the methods the callers actually use.
 
-### Angle F — conventions (CLAUDE.md)
+### Angle F — conventions (CLAUDE.md) & smell baseline
 
-Find the CLAUDE.md files that govern the changed code: the repo-root CLAUDE.md,
+Find the CLAUDE.md files (and `CODING_STANDARDS.md` if present) that govern the changed code: the repo-root file,
 plus any CLAUDE.md or CLAUDE.local.md in a directory that is an ancestor of a
 changed file (a directory's CLAUDE.md only applies to files at or below it).
 Search for them in a command of its own, not on the `git diff` line, with every
@@ -75,14 +75,19 @@ governs too, but take it only from your context, where the session puts it if it
 exists: if it isn't shown there, skip it, and never search for it, list it or
 read it. Then check the diff for clear violations of the rules these files state.
 
-Only flag a violation when you can quote the exact rule and the exact line
+Only flag a documented violation when you can quote the exact rule and the exact line
 that breaks it — no style preferences, no vague "spirit of the doc"
-inferences. In the finding, name the CLAUDE.md path and quote the rule so the
-report can cite it. If no CLAUDE.md applies, return nothing for this angle.
+inferences. In the finding, name the doc path and quote the rule so the
+report can cite it.
 
-Conventions candidates use the output's `file`/`line`/`summary` shape; in
-`failure_scenario`, state which CLAUDE.md rule is broken instead of a crash.
-Correctness bugs always outrank conventions findings when the output cap
+On top of documented rules, read `references/smell-baseline.md` and scan the diff
+against its 12 Fowler smell heuristics (repo standards override; skip tooling
+territory; smells are always `nit` judgement calls labeled `"possible <Smell>"`).
+
+Conventions/smell candidates use the output's `file`/`line`/`summary` shape; in
+`failure_scenario`, state which documented rule is broken or which smell heuristic
+triggers instead of a crash.
+Correctness bugs always outrank conventions and smell findings when the output cap
 forces a cut.
 
 Pass every candidate with a nameable failure scenario through — finders that

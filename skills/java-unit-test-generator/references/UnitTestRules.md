@@ -202,14 +202,19 @@ class FooServiceTest {
 每个 @Test 方法必须以断言结尾；禁止为凑覆盖率编写必然失败的断言或无断言空跑用例。
 断言必须是独立于实现的预期值。
 
-**三条作弊禁令**（机器盲区——rules.py 查不出、surefire 判不红）：
+**四条作弊禁令**（机器盲区——rules.py 查不出、surefire 判不红）：
 
 1. **禁止跳过消红**：不得用 `@Disabled`/`@DisabledIf`/`assumeTrue` 跳过失败用例换取绿灯
    （skipped 不计入 Failures/Errors，但不算真实通过）；
 2. **禁止删除消红**：不得通过删除既有失败测试方法消除失败，只能修复；
    确属无法修复的由自动跳过机制处理并记录根因；
-3. **禁止同义反复断言**：禁止"抄答案"（先执行取实际返回值再把它同时当期望值与实际值）、
-   `assertEquals(x, x)`、断言两个字面量相等。
+3. **禁止同义反复断言（Tautological）**：禁止"抄答案"（先执行取实际返回值再把它同时当期望值与实际值）、
+   `assertEquals(x, x)`、断言两个字面量相等，以及**在测试里照抄生产代码计算公式来拼期望值**
+   （如 `assertEquals(price.multiply(rate), calc.discount(price, rate))`）；
+   期望值必须来自独立业务事实、具体字面量或手工算好的例题；
+4. **禁止 Mock 漂移（Mock Drift）**：`when(...).thenReturn(...)` / `thenThrow(...)` 构造的返回值、状态与异常
+   必须符合被依赖接口/文档/源码的真实契约（类型、空值语义、错误码、受检异常），
+   不得编造真实下游绝不会返回的数据形态或异常来让断言勉强通过。
 
 ```java
 // ✗ 违规: 为凑覆盖率写必然失败的断言
@@ -225,17 +230,24 @@ void testFoo_noAssertion() {
     service.foo("in");
 }
 
-// ✗ 违规: 抄答案——先取实际值再当期望值
+// ✗ 违规: 抄答案 / 复写生产公式——恒真, 永远抓不到公式错误
 @Test
 void testFoo_circularAssert() {
     String result = service.foo("in");
-    assertEquals(result, result);  // 恒真, 不验证任何预期
+    assertEquals(result, result);
+    assertEquals(price.multiply(rate), calc.discount(price, rate));
 }
 
-// ✓ 正确: 断言反映真实预期, 测试可稳定通过
+// ✗ 违规: Mock 漂移——真实接口只返回空列表永不返回 null，却 mock 返回 null 凑分支
 @Test
-void testFoo_validInput() {
-    assertEquals("ok", service.foo("in"));
+void testList_mockDrift() {
+    when(orderMapper.selectList(any())).thenReturn(null);  // MyBatis selectList 实际恒返回非 null List
+}
+
+// ✓ 正确: 独立字面量期望 + 贴合真实下游契约的 mock
+@Test
+void testDiscount_normal() {
+    assertEquals(new BigDecimal("85.00"), calc.discount(new BigDecimal("100.00"), new BigDecimal("0.85")));
 }
 ```
 

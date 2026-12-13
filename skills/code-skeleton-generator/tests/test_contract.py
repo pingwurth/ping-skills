@@ -29,7 +29,7 @@ def test_every_rule_is_well_formed():
         assert r["metric"].strip() and r["source"].strip() and r["stages"], r["id"]
         assert r["id"].split("-")[0] in {"SRP", "OCP", "DIP", "BASE", "SKEL"}, r["id"]
         java, ts = r.get("java"), r.get("ts")
-        assert (java and ("checkstyle" in java or "archunit" in java)) or (ts and "eslint" in ts) \
+        assert (java and ("checkstyle" in java or "archunit" in java)) or (ts and ("eslint" in ts or "arch" in ts)) \
             or r.get("tool") == "process", f"{r['id']} 没有落到任何工具上"
         if "{" in r["metric"]:          # 硬指标里引用了阈值，就得有 max
             assert r.get("max") is not None, r["id"]
@@ -86,5 +86,5 @@ def test_thresholds_are_the_documented_ones():
     by_id = {r["id"]: r.get("max") for r in RULES["rules"]}
     assert by_id == {"SRP-1": 80, "SRP-2": 10, "SRP-3": 3, "SRP-4": 5, "SRP-5": 750, "SRP-6": 35,
                      "SRP-7": 20, "SRP-8": None, "OCP-1": 3, "OCP-2": None, "DIP-1": None, "DIP-2": None,
-                     "DIP-3": None, "BASE-1": None, "BASE-2": None, "BASE-3": None, "BASE-4": None,
+                     "DIP-3": None, "DIP-4": None, "BASE-1": None, "BASE-2": None, "BASE-3": None, "BASE-4": None,
                      "BASE-5": None, "SKEL-1": None, "SKEL-2": 2}

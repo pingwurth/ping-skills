@@ -90,7 +90,7 @@ class PromptBuilder:
             "- 规则 c: 禁止 try/catch 异常捕获，异常场景用 assertThrows",
             "- 规则 d: 只能修改测试文件，不得修改 src/main/java 下的任何文件",
             "- 规则 f: 测试必须真实通过；每个 @Test 以断言结尾且断言独立预期值，",
-            "  禁止抄实际值/删除失败用例/@Disabled 跳过",
+            "  禁止抄实际值/复写生产公式/Mock 漂移(编造下游不存在的返回形态)/删除失败用例/@Disabled 跳过",
             "",
         ]
 
@@ -209,7 +209,7 @@ class PromptBuilder:
         return [
             "",
             "编写要求: 只针对上述方法补充或修改测试方法; 每个 @Test 方法以断言结尾且断言为独立预期值"
-            "(禁止抄实际值/assertEquals(x,x)/删除失败用例/@Disabled 跳过消红); "
+            "(禁止抄实际值/复写生产公式/assertEquals(x,x)/Mock 漂移/删除失败用例/@Disabled 跳过消红); "
             "禁止 try/catch 异常捕获(异常场景用 assertThrows); "
             "被测类的一切非本类依赖一律用 Mockito mock, 不做真实调用, "
             "禁止 @SpringBootTest 等容器测试(规则 b); "

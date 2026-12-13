@@ -42,3 +42,16 @@ def test_no_banned_prompt_words_anywhere_in_skill():
 def test_all_python_files_parse_cleanly():
     for py in sorted(SKILL_ROOT.rglob("*.py")):
         ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+
+
+def test_hitl_template_is_valid_and_refuses_unattended_runs():
+    """HITL 采集模板：语法合法；没有终端时可读的 /dev/tty 就明确拒绝退出，
+    绝不在无人值守下静默跑完（否则 verify 重跑抓不到报错特征会被误判成转绿）。"""
+    import subprocess
+    tpl = SKILL_ROOT / "references" / "hitl-loop.template.sh"
+    assert subprocess.run(["bash", "-n", str(tpl)], capture_output=True).returncode == 0
+    r = subprocess.run(
+        ["bash", str(tpl), "/tmp/should-not-be-written.log"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+    )
+    assert r.returncode == 2 and "交互式终端" in r.stderr

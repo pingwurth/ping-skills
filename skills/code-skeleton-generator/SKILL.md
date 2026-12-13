@@ -89,7 +89,7 @@ $SK check --repo <repo> -o "$OUT_DIR"          # 默认编译超时 900 秒，�
 | 形态 | 文件在且非空、没有残留的模板占位符与模板头、Java 的 package 与 public 类型名跟文件对得上、`.vue` 有 `<script>` | sk.py 自己 |
 | 规矩 | 编码规矩的源码级部分（体量、命名、骨架形态、import 卫生、TS 的依赖方向） | Checkstyle（Java）、ESLint（TS / Vue） |
 | 编译 | 骨架能不能直接编译 | 宿主自己的构建（Maven / Gradle / vue-tsc / tsc，或 `--compile-cmd`） |
-| 架构 | 编码规矩的字节码级部分：分层方向、面向接口、包间无环（标准输出与字段注入是「实现期」规矩，只在 `sk.py rules --profile impl` 时查） | ArchUnit，跑在编译产物上 |
+| 架构 | 编码规矩的架构级部分：Java 分层方向、面向接口、包间无环（标准输出与字段注入是「实现期」规矩，只在 `sk.py rules --profile impl` 时查）；TS / Vue 计划内文件之间的循环依赖（SRP-8）与深度模块入口边界（DIP-4，项目可选、默认关） | ArchUnit（Java 编译产物）；TS / Vue 由 sk.py 自己解析 import 建图，不需要外部工具 |
 
 便宜的先跑、先挂先停。**FAIL 就按清单修骨架再跑**（最多 8 轮，超过 `check --reset-rounds` 要先让人看）；SKIPPED / ERROR 先看 `gen/` 里的日志补环境，补不了再问用户是否放行。
 

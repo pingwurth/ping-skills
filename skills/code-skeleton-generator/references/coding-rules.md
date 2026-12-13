@@ -20,12 +20,13 @@
 | SRP-5 | 单一职责 | 文件 ≤ 750 行 | SonarSource S104 默认值 | Checkstyle FileLength | max-lines | 骨架期起 |
 | SRP-6 | 单一职责 | 类与接口的方法数 ≤ 35（接口隔离随它一起管） | SonarSource S1448 默认值 | Checkstyle MatchXpath | — | 骨架期起 |
 | SRP-7 | 单一职责 | 类依赖的类型数 ≤ 20 | Checkstyle ClassFanOutComplexity 默认值 | Checkstyle ClassFanOutComplexity | — | 骨架期起 |
-| SRP-8 | 单一职责 | 计划内的类之间没有跨包的循环依赖 | ArchUnit 惯例 | ArchUnit（在计划内的类上找环） | — | 骨架期起 |
+| SRP-8 | 单一职责 | 计划内的 Java 包或 TS / Vue 模块之间没有循环依赖 | ArchUnit / 深度模块惯例 | ArchUnit（在计划内的类上找环） | 内置 TS 导入图（SRP-8，跳过 `import type`） | 骨架期起 |
 | OCP-1 | 开闭原则 | 一个方法里 instanceof 分支 < 3（代理指标：改用多态 / 策略） | 代理指标 | Checkstyle MatchXpath | — | 实现期 |
 | OCP-2 | 开闭原则 | 改既有文件必须逐个登记理由，并经用户批准计划 | 流程关卡（sk.py plan） | 计划登记 + 摘要列删除行数 | 同左 | 骨架期 |
 | DIP-1 | 依赖倒置 | controller 不依赖数据访问层；其他类不依赖 controller。TS：视图 / 组件 / store 不直接 import axios、不反向依赖视图层；api 层不反向依赖视图与 store | Spring 分层惯例；注解名、包名、目录均可配 | **ArchUnit** | no-restricted-imports | 骨架期起 |
 | DIP-2 | 依赖倒置 | 不依赖以 Impl 结尾的具体实现类（自身代理除外）；@Service 类必须实现接口 | 面向接口编程；后缀与注解可配 | **ArchUnit** | — | 骨架期起 |
 | DIP-3 | 依赖倒置 | 不用字段注入 | 项目可选，默认关 | ArchUnit NO_CLASSES_SHOULD_USE_FIELD_INJECTION | — | 实现期 |
+| DIP-4 | 依赖倒置 | TS / Vue 深度模块根目录（默认 `src/packages`、`packages`）下：包外代码与包内测试只能导入模块根目录入口文件，不得穿透导入子目录内部实现 | 项目可选，默认关：只适用于「模块根目录文件即入口」的深度模块布局 | — | 内置 TS 导入图（DIP-4） | 骨架期起 |
 | BASE-1 | 阿里强制项 | 类 / 方法 / 常量 / 包 / 成员 / 参数按阿里规约命名 | 阿里规约【强制】 | Checkstyle TypeName 等 7 项 | @typescript-eslint/naming-convention | 骨架期起 |
 | BASE-2 | 阿里强制项 | 不出现魔法值（注解里的数字、字段初值豁免；-1 / 0 / 1 / 2 豁免） | 阿里规约【强制】 | Checkstyle MagicNumber | — | 实现期 |
 | BASE-3 | 阿里强制项 | 无未使用的 import、无 `*` 通配 import | 通用 | Checkstyle UnusedImports、AvoidStarImport | @typescript-eslint/no-unused-vars | 骨架期起 |
@@ -44,6 +45,8 @@
 - **SKEL-1 两个栈都只认行注释**：`/* TODO */` 不算。嵌套函数、lambda 里的 TODO 归里层自己，外层函数要有自己的那条（两个栈一样）；构造函数与类属性上的箭头函数不算方法，不需要 TODO。
 - **DIP-1 的「视图不得 import 视图」跟芋道的惯例相反**：芋道前端把页面辅助文件也放在 `views/` 下，存量页面 40 个里 17 个互相 import。新骨架照默认写（共用的小模块放 `components/` 或 `composables/`）；要跟存量保持一致的团队，把 `ts.view_banned_imports` 覆盖成只剩 `axios`。目录匹配按送检文件所在的 package 根展开，前端代码在子目录里也查得到。
 - **SRP-8 在计划内的类所在的包之间找环**：节点是包，边是「甲包里有个计划类依赖乙包里的计划类」；只看计划里的类，跨包的环一定至少经过两个计划里的类。不用 ArchUnit 自带的 `slices`：它按包名切，包名是包含关系时（`com.x` 与 `com.x.controller`）基包里的类不进任何切片，环就漏了。计划内的类都在同一个包里时不涉及。在芋道 system 模块 371 个存量类上试过：2.7 秒，报出 28 条存量包环（`service.auth` 与 `service.oauth2` 互相依赖这类）。
+- **TS / Vue 的架构关卡不依赖任何外部工具**：`sk.py` 自己解析计划内文件的 import（`.vue` 只看 `<script>` 块），建依赖图。相对路径与 `tsconfig.json` 里 `paths` 的前缀别名（没有配置时 `@/` 兜底指到 `src/`）能解析出来，npm 包与解析不了的别名不算边。SRP-8 只在**计划内的文件之间**找环，口径与 Java 侧一致：存量文件里的环、计划文件与存量文件构成的环都不查。`import type` / `export type` 与花括号里全是 `type` 成员的导入在编译期被擦除，不算边。
+- **DIP-4 默认关**：它认的是「模块根目录的文件是入口、子目录（如 `lib/`）是私有实现、`tests/` 是测试」这一种布局，命中 `ts.deep_module_roots`（默认 `["src/packages", "packages"]`，可覆盖）下 `<根>/<模块名>/` 的文件才生效。入口在 `src/index.ts` 的常见 monorepo 布局打开后会满屏误报——别开。打开后：包外代码与模块自己的 `tests/`、`__tests__/` 只能导入模块根目录的入口文件；包内非测试文件之间自由互导。只看计划内文件作为导入方的边。
 
 ## Java 两套工具的分工
 
@@ -78,7 +81,7 @@
 
 - `rules.<ID>`：改阈值（`max`）、开关（`enabled`）、生效阶段（`stages`）或工具规则（`java`、`ts`；checkstyle 项要是模块名或带 `name` 键的对象）。`metric` / `source` 运行时没人读，不许覆盖。
 - `java`：ArchUnit 认角色用的注解名（`controller_annotations`、`service_annotations`、`persistence_annotations`）、包名（`persistence_packages`，ArchUnit 的 `..包名..` 写法）与实现类后缀。
-- `ts`：哪些目录算视图层 / 接口层（`view_globs`、`api_globs`），各自禁止 import 什么（`view_banned_imports`、`api_banned_imports`，gitignore 风格）。顶层只认 `rules`、`java`、`ts` 三个节，写错（大小写、多余的节）直接报错。
+- `ts`：哪些目录算视图层 / 接口层（`view_globs`、`api_globs`），各自禁止 import 什么（`view_banned_imports`、`api_banned_imports`，gitignore 风格），以及 DIP-4 深度模块根目录列表（`deep_module_roots`，默认 `["src/packages", "packages"]`）。顶层只认 `rules`、`java`、`ts` 三个节，写错（大小写、多余的节）直接报错。
 
 `init` 还会把宿主自带的 lint 配置（`checkstyle*.xml`、`.eslintrc*`、`eslint.config.*` 等）列出来：本技能不替宿主跑它们，读一下有没有要照办的规矩，再决定覆盖哪些阈值。
 

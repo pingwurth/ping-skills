@@ -1,0 +1,2304 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d5fa7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-size='14' font-weight='700' fill='%23fff'%3EPS%3C/text%3E%3C/svg%3E">
+  <style>body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>ping-skills 团队上手手册</title>
+<meta name="claude:search" content="ping-skills 15 个研发 Agent Skill 的团队推广与上手手册网页：包含全链路架构图、按 AI 工具与场景包切换的一键 install.sh 命令生成器、场景速查与易混淆辨析、15 个分阶段技能使用卡、四条高频实战工作流、环境与 MCP 依赖清单、CI 门禁入口及 FAQ。适用于 Claude Code、Qwen、Qoder 和 OpenCode。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
+<style>
+  /* Layout concept: single-column engineering field manual (1120px max) with sticky nav, inline SVG pipeline map, interactive tool/pack install builder, filterable 15-skill card grid, workflow tabs, and dense dependency/CI reference tables */
+  :root {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --surface-muted: #edf1f6;
+    --surface-code: #0f172a;
+    --fg-code: #e2e8f0;
+    --border: #d5dde8;
+    --border-strong: #b6c4d6;
+    --fg: #0f172a;
+    --fg-muted: #475569;
+    --fg-subtle: #64748b;
+
+    --accent: #1d5fa7;
+    --accent-hover: #174c87;
+    --accent-soft: rgba(29, 95, 167, 0.10);
+    --accent-border: rgba(29, 95, 167, 0.28);
+
+    --stage-0: #0f766e;
+    --stage-0-soft: rgba(15, 118, 110, 0.10);
+    --stage-1: #1d5fa7;
+    --stage-1-soft: rgba(29, 95, 167, 0.10);
+    --stage-2: #4338ca;
+    --stage-2-soft: rgba(67, 56, 202, 0.10);
+    --stage-3: #0369a1;
+    --stage-3-soft: rgba(3, 105, 161, 0.10);
+    --stage-4: #b45309;
+    --stage-4-soft: rgba(180, 83, 9, 0.10);
+    --stage-5: #15803d;
+    --stage-5-soft: rgba(21, 128, 61, 0.10);
+    --stage-6: #9f1239;
+    --stage-6-soft: rgba(159, 18, 57, 0.10);
+
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, 0.12);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.12);
+    --crit: #b91c1c;
+    --crit-soft: rgba(185, 28, 28, 0.12);
+
+    --font-display: "IBM Plex Sans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    --font-body: "IBM Plex Sans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b111d;
+      --surface: #131c2e;
+      --surface-muted: #1b263c;
+      --surface-code: #080d17;
+      --fg-code: #e2e8f0;
+      --border: #26344d;
+      --border-strong: #3b4f73;
+      --fg: #e8eef8;
+      --fg-muted: #a6b4cb;
+      --fg-subtle: #8292ad;
+
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --accent-soft: rgba(96, 165, 250, 0.15);
+      --accent-border: rgba(96, 165, 250, 0.36);
+
+      --stage-0: #2dd4bf;
+      --stage-0-soft: rgba(45, 212, 191, 0.14);
+      --stage-1: #60a5fa;
+      --stage-1-soft: rgba(96, 165, 250, 0.15);
+      --stage-2: #a5b4fc;
+      --stage-2-soft: rgba(165, 180, 252, 0.14);
+      --stage-3: #38bdf8;
+      --stage-3-soft: rgba(56, 189, 248, 0.14);
+      --stage-4: #fbbf24;
+      --stage-4-soft: rgba(251, 191, 36, 0.14);
+      --stage-5: #4ade80;
+      --stage-5-soft: rgba(74, 222, 128, 0.14);
+      --stage-6: #fb7185;
+      --stage-6-soft: rgba(251, 113, 133, 0.14);
+
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.15);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.15);
+      --crit: #f87171;
+      --crit-soft: rgba(248, 113, 113, 0.15);
+
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      color-scheme: dark;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b111d;
+    --surface: #131c2e;
+    --surface-muted: #1b263c;
+    --surface-code: #080d17;
+    --fg-code: #e2e8f0;
+    --border: #26344d;
+    --border-strong: #3b4f73;
+    --fg: #e8eef8;
+    --fg-muted: #a6b4cb;
+    --fg-subtle: #8292ad;
+
+    --accent: #60a5fa;
+    --accent-hover: #93c5fd;
+    --accent-soft: rgba(96, 165, 250, 0.15);
+    --accent-border: rgba(96, 165, 250, 0.36);
+
+    --stage-0: #2dd4bf;
+    --stage-0-soft: rgba(45, 212, 191, 0.14);
+    --stage-1: #60a5fa;
+    --stage-1-soft: rgba(96, 165, 250, 0.15);
+    --stage-2: #a5b4fc;
+    --stage-2-soft: rgba(165, 180, 252, 0.14);
+    --stage-3: #38bdf8;
+    --stage-3-soft: rgba(56, 189, 248, 0.14);
+    --stage-4: #fbbf24;
+    --stage-4-soft: rgba(251, 191, 36, 0.14);
+    --stage-5: #4ade80;
+    --stage-5-soft: rgba(74, 222, 128, 0.14);
+    --stage-6: #fb7185;
+    --stage-6-soft: rgba(251, 113, 133, 0.14);
+
+    --ok: #4ade80;
+    --ok-soft: rgba(74, 222, 128, 0.15);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.15);
+    --crit: #f87171;
+    --crit-soft: rgba(248, 113, 113, 0.15);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    color-scheme: dark;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0 0 auto;
+    height: env(safe-area-inset-top, 0px);
+    z-index: 30;
+    background: var(--surface);
+  }
+
+  .wrap {
+    max-width: 1120px;
+    margin-inline: auto;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+
+  /* Sticky Navigation */
+  .topbar {
+    position: sticky;
+    top: env(safe-area-inset-top, 0px);
+    z-index: 20;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .topbar-inner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-block: 11px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-decoration: none;
+    color: var(--fg);
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm);
+    background: var(--accent);
+    color: #ffffff;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    min-width: 0;
+    scrollbar-width: none;
+  }
+  .nav-links::-webkit-scrollbar { display: none; }
+
+  .nav-links a {
+    color: var(--fg-muted);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s;
+  }
+  .nav-links a:hover, .nav-links a:focus-visible {
+    background: var(--surface-muted);
+    color: var(--fg);
+    outline: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Hero */
+  .hero {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding-block: 44px 40px;
+  }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr);
+    gap: 32px;
+    align-items: start;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 12px;
+  }
+
+  h1 {
+    font-family: var(--font-display);
+    font-size: clamp(28px, 4vw, 40px);
+    line-height: 1.18;
+    letter-spacing: -0.025em;
+    margin: 0 0 16px;
+    text-wrap: balance;
+  }
+
+  .hero-lead {
+    font-size: 16px;
+    color: var(--fg-muted);
+    margin: 0 0 22px;
+    max-width: 60ch;
+  }
+
+  .hero-lead strong { color: var(--fg); font-weight: 600; }
+
+  .hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    font-family: var(--font-body);
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+
+  .btn-secondary {
+    background: var(--surface);
+    color: var(--fg);
+    border-color: var(--border-strong);
+  }
+  .btn-secondary:hover { background: var(--surface-muted); }
+
+  .principles-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .principles-title {
+    font-size: 12px;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--fg-subtle);
+    margin: 0;
+  }
+
+  .principle-row {
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    gap: 12px;
+    align-items: baseline;
+    font-size: 13.5px;
+  }
+
+  .principle-role {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+    text-align: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--fg);
+  }
+
+  .principle-desc { color: var(--fg-muted); }
+
+  .tool-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+  }
+
+  /* Sections */
+  section {
+    padding-block: 48px;
+    scroll-margin-top: 64px;
+  }
+
+  section + section {
+    border-top: 1px solid var(--border);
+  }
+
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px 24px;
+    margin-bottom: 24px;
+  }
+
+  .sec-kicker {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 6px;
+  }
+
+  h2 {
+    font-family: var(--font-display);
+    font-size: clamp(21px, 2.6vw, 26px);
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    margin: 0;
+    text-wrap: balance;
+  }
+
+  .sec-sub {
+    color: var(--fg-muted);
+    font-size: 14.5px;
+    margin: 6px 0 0;
+    max-width: 68ch;
+  }
+
+  /* Pipeline Figure */
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    margin: 0 0 24px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .diagram-scroll {
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+
+  .diagram-card svg {
+    display: block;
+    width: 100%;
+    min-width: 760px;
+    height: auto;
+    color: var(--fg);
+  }
+
+  .diagram-card figcaption {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--fg-muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 20px;
+  }
+
+  /* Ramp-up 3 steps */
+  .ramp-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .ramp-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 18px 20px;
+    min-width: 0;
+  }
+
+  .ramp-tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    margin-bottom: 10px;
+  }
+
+  .ramp-card h3 {
+    font-size: 15.5px;
+    margin: 0 0 8px;
+    line-height: 1.35;
+  }
+
+  .ramp-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+  }
+
+  /* Install Builder */
+  .installer-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 22px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .control-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: 16px;
+  }
+
+  .control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .control-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  .seg-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .seg-btn {
+    appearance: none;
+    background: var(--bg);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 12px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+
+  .seg-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--fg);
+  }
+
+  .seg-btn[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  .pack-btn {
+    font-family: var(--font-body);
+    font-size: 13px;
+  }
+
+  .path-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .path-input {
+    flex: 1 1 260px;
+    min-width: 0;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 13px;
+  }
+
+  .code-panel {
+    background: var(--surface-code);
+    color: var(--fg-code);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 14px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: #94a3b8;
+  }
+
+  .copy-btn {
+    appearance: none;
+    background: rgba(255, 255, 255, 0.10);
+    color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 5px;
+    padding: 4px 11px;
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .copy-btn:hover { background: rgba(255, 255, 255, 0.18); }
+
+  .code-panel pre {
+    margin: 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .install-notes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+    padding-top: 4px;
+  }
+
+  .install-notes strong { color: var(--fg); }
+
+  /* First day tries */
+  .day1-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 20px;
+  }
+
+  .day1-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .day1-card h3 { font-size: 15px; margin: 0; }
+  .day1-prompt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--fg);
+    word-break: break-word;
+  }
+  .mini-copy {
+    appearance: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .mini-copy:hover { border-color: var(--accent); color: var(--accent); }
+  .day1-out { font-size: 13px; color: var(--fg-muted); margin: 0; }
+
+  /* Scenario Picker & Disambiguation */
+  .finder-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+
+  .search-input {
+    flex: 1 1 280px;
+    min-width: 0;
+    padding: 9px 13px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--fg);
+    font-family: var(--font-body);
+    font-size: 14px;
+  }
+
+  .table-wrap {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow-x: auto;
+    box-shadow: var(--shadow-sm);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    text-align: left;
+  }
+
+  th {
+    background: var(--surface-muted);
+    color: var(--fg);
+    font-weight: 600;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    color: var(--fg-muted);
+  }
+
+  tr:last-child td { border-bottom: none; }
+  td strong { color: var(--fg); }
+
+  .slug-link {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--accent);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .slug-link:hover { text-decoration: underline; }
+
+  .diff-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 20px;
+  }
+
+  .diff-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    min-width: 0;
+  }
+
+  .diff-card h3 {
+    font-size: 14.5px;
+    margin: 0 0 8px;
+  }
+
+  .diff-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+  }
+
+  /* 15 Skill Cards */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+    align-items: center;
+  }
+
+  .filter-pill {
+    appearance: none;
+    background: var(--surface);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 6px 13px;
+    font-family: var(--font-body);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .filter-pill:hover { border-color: var(--border-strong); color: var(--fg); }
+  .filter-pill[aria-pressed="true"] {
+    background: var(--fg);
+    border-color: var(--fg);
+    color: var(--surface);
+  }
+
+  .count-note {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--fg-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .skills-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .skill-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    scroll-margin-top: 76px;
+    transition: border-color 0.15s;
+  }
+  .skill-card.is-full-span {
+    grid-column: 1 / -1;
+  }
+
+  .skill-card:target {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .skill-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .skill-slug {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--fg);
+    margin: 0;
+    word-break: break-word;
+  }
+
+  .skill-subtitle {
+    font-size: 13px;
+    color: var(--fg-subtle);
+    margin: 2px 0 0;
+  }
+
+  .stage-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .st-0 { background: var(--stage-0-soft); color: var(--stage-0); }
+  .st-1 { background: var(--stage-1-soft); color: var(--stage-1); }
+  .st-2 { background: var(--stage-2-soft); color: var(--stage-2); }
+  .st-3 { background: var(--stage-3-soft); color: var(--stage-3); }
+  .st-4 { background: var(--stage-4-soft); color: var(--stage-4); }
+  .st-5 { background: var(--stage-5-soft); color: var(--stage-5); }
+  .st-6 { background: var(--stage-6-soft); color: var(--stage-6); }
+
+  .skill-desc {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+  }
+
+  .skill-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+  }
+
+  .meta-line {
+    display: grid;
+    grid-template-columns: 68px minmax(0, 1fr);
+    gap: 8px;
+    align-items: baseline;
+  }
+
+  .meta-k {
+    font-weight: 600;
+    color: var(--fg);
+    font-size: 12.5px;
+  }
+
+  .meta-v {
+    color: var(--fg-muted);
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .trigger-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .trigger-chip {
+    appearance: none;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--fg);
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  .trigger-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .scope-note {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--warn);
+    background: var(--warn-soft);
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+  }
+
+  /* Workflows */
+  .wf-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+
+  .wf-tab {
+    appearance: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+    border-radius: var(--radius-sm);
+    padding: 9px 14px;
+    font-family: var(--font-body);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .wf-tab:hover { border-color: var(--border-strong); color: var(--fg); }
+  .wf-tab[aria-selected="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .wf-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 22px 24px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .wf-panel h3 {
+    margin: 0 0 6px;
+    font-size: 17px;
+  }
+
+  .wf-summary {
+    margin: 0 0 18px;
+    font-size: 14px;
+    color: var(--fg-muted);
+  }
+
+  .step-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .step-item {
+    display: grid;
+    grid-template-columns: 30px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    padding: 12px 14px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  .step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .step-body strong { color: var(--fg); }
+  .step-body { font-size: 13.5px; color: var(--fg-muted); }
+
+  /* Rules & Redlines */
+  .rules-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+
+  .rule-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    min-width: 0;
+  }
+
+  .rule-box h3 {
+    font-size: 15.5px;
+    margin: 0 0 12px;
+  }
+
+  .clean-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+  }
+  .clean-list strong { color: var(--fg); }
+
+  .alert-banner {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--crit-soft);
+    color: var(--crit);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  /* FAQ */
+  .faq-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  details.faq-item {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 14px 18px;
+  }
+
+  details.faq-item summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 14.5px;
+    color: var(--fg);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  details.faq-item summary::-webkit-details-marker { display: none; }
+  details.faq-item summary::after {
+    content: "+";
+    font-family: var(--font-mono);
+    font-size: 16px;
+    color: var(--fg-subtle);
+    flex-shrink: 0;
+  }
+  details.faq-item[open] summary::after { content: "−"; color: var(--accent); }
+
+  details.faq-item p {
+    margin: 10px 0 0;
+    font-size: 13.5px;
+    color: var(--fg-muted);
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--surface-muted);
+    color: var(--fg);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  pre code { background: none; color: inherit; padding: 0; font-size: inherit; }
+
+  .sub-h3 {
+    font-size: 16px;
+    margin: 28px 0 12px;
+  }
+
+  .toast {
+    position: fixed;
+    right: max(16px, env(safe-area-inset-right, 0px));
+    bottom: max(16px, env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+    background: var(--fg);
+    color: var(--surface);
+    padding: 9px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  }
+
+  footer {
+    border-top: 1px solid var(--border);
+    padding-block: 28px;
+    font-size: 13px;
+    color: var(--fg-subtle);
+  }
+
+  .footer-inner {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px 24px;
+  }
+
+  @media (max-width: 900px) {
+    .hero-grid,
+    .control-row,
+    .skills-grid,
+    .diff-grid,
+    .rules-grid,
+    .install-notes { grid-template-columns: 1fr; }
+    .ramp-grid,
+    .day1-grid { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 560px) {
+    .hero { padding-block: 30px 28px; }
+    section { padding-block: 36px; }
+    .topbar-inner { flex-wrap: wrap; gap: 8px; }
+    .principle-row { grid-template-columns: 1fr; gap: 4px; }
+    .principle-role { justify-self: start; }
+    .meta-line { grid-template-columns: 1fr; gap: 2px; }
+  }
+  .theme-btn {
+    appearance: none;
+    background: var(--bg);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 5px 10px;
+    font-family: var(--font-body);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .theme-btn:hover { border-color: var(--border-strong); color: var(--fg); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top">
+      <span class="brand-mark">PS</span>
+      <span>ping-skills 团队手册</span>
+    </a>
+    <nav class="nav-links" aria-label="页面导航">
+      <a href="#pipeline">全链路全景</a>
+      <a href="#install">3 分钟安装</a>
+      <a href="#picker">场景速查</a>
+      <a href="#catalog">15 个技能卡</a>
+      <a href="#workflows">实战组合</a>
+      <a href="#env">依赖与红线</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换浅色或深色主题">切换深色</button>
+  </div>
+</header>
+
+<main id="top">
+  <div class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <p class="eyebrow">TEAM ENGINEERING HANDBOOK · 15 SKILLS</p>
+        <h1>把 AI 研发流变成可复现、有门禁的工程流水线</h1>
+        <p class="hero-lead">
+          一套覆盖<strong>仓库摸底、需求拆解、详细设计、骨架与实现、单元测试、代码与红线审查、自动冒烟、冒烟排障到投产复核</strong>的 15 个 Agent Skills。不必从头跑完，每个技能都能按手头任务独立切入。
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">3 分钟装进项目</a>
+          <a class="btn btn-secondary" href="#picker">按当前场景选技能</a>
+          <a class="btn btn-secondary" href="#catalog">浏览全部 15 张技能卡</a>
+        </div>
+      </div>
+
+      <aside class="principles-box" aria-label="核心协作原则">
+        <p class="principles-title">为什么不是普通提示词</p>
+        <div class="principle-row">
+          <span class="principle-role">脚本管确定</span>
+          <span class="principle-desc">台账状态机、门禁校验、编译、复现转绿、防假绿改判与 CI 退出码，全部由 Python 标准库脚本把关。</span>
+        </div>
+        <div class="principle-row">
+          <span class="principle-role">AI 管分析</span>
+          <span class="principle-desc">基于代码索引与源码做调研、拆细、编码、独立双轮复核与语义仲裁，天然支持中断续跑。</span>
+        </div>
+        <div class="principle-row">
+          <span class="principle-role">人管拍板</span>
+          <span class="principle-desc">方案拷问、文档 Confirmed、文件计划、高风险改码与偏差仲裁由人确认，AI 不越权决策。</span>
+        </div>
+        <div class="tool-badges" aria-label="支持工具">
+          <span class="chip">Claude Code</span>
+          <span class="chip">Qwen</span>
+          <span class="chip">Qoder</span>
+          <span class="chip">OpenCode</span>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 1. Pipeline -->
+  <section id="pipeline">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">01 · OVERVIEW</p>
+          <h2>研发全链路全景与渐进上手路径</h2>
+          <p class="sec-sub">底座知识库向上下游喂事实，主链路按阶段衔接，自动冒烟 FAIL 才进入故障排障闭环（单测场景不用 bug-debugger）。</p>
+        </div>
+      </div>
+
+      <figure class="diagram-card">
+        <div class="diagram-scroll">
+          <svg viewBox="0 0 1040 430" role="img" aria-label="ping-skills 15 个技能全链路协作图：knowledge-wiki 为底座，主链路经过需求设计、骨架实现与单测、代码审查与红线审计、测试案例与自动冒烟及投产复核；smoke-tester 冒烟失败流向 bug-debugger 并可选回流避坑知识与回归用例。">
+            <defs>
+              <marker id="arr-solid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="currentColor" opacity="0.65"/>
+              </marker>
+              <marker id="arr-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#1d5fa7"/>
+              </marker>
+              <marker id="arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#b45309"/>
+              </marker>
+            </defs>
+
+            <!-- Layer 0: Base -->
+            <rect x="20" y="16" width="1000" height="58" rx="8" fill="#0f766e" fill-opacity="0.09" stroke="#0f766e" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="40" y="39" font-size="13" font-weight="700" fill="#0f766e" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">底座：knowledge-wiki</text>
+            <text x="205" y="39" font-size="12" fill="currentColor" opacity="0.78" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">入口索引 (entries) · 代码模板 (template) · 公共设施 (infra) · 依赖台账 (ledger) · 知识卡 (cards)</text>
+            <text x="40" y="60" font-size="11.5" fill="currentColor" opacity="0.58" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">可选底座：不建也能独立用各技能；建好后显著提升影响面、设计调研、模板套用与复用检索准确度</text>
+
+            <!-- Dashed feeds from knowledge-wiki -->
+            <line x1="210" y1="74" x2="210" y2="112" stroke="#0f766e" stroke-opacity="0.65" stroke-width="1.3" stroke-dasharray="4 4" marker-end="url(#arr-solid)"/>
+            <line x1="650" y1="74" x2="650" y2="112" stroke="#0f766e" stroke-opacity="0.65" stroke-width="1.3" stroke-dasharray="4 4" marker-end="url(#arr-solid)"/>
+            <text x="218" y="98" font-size="11" fill="currentColor" opacity="0.6" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">台账 / 知识卡</text>
+            <text x="658" y="98" font-size="11" fill="currentColor" opacity="0.6" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">代码模板 / 公共设施清单</text>
+
+            <!-- Stage 1: Planning & Design -->
+            <rect x="20" y="116" width="356" height="104" rx="8" fill="currentColor" fill-opacity="0.03" stroke="currentColor" stroke-opacity="0.22" stroke-width="1"/>
+            <text x="34" y="136" font-size="11.5" font-weight="600" fill="#1d5fa7" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">阶段 1 · 需求拆解与详细设计</text>
+
+            <rect x="34" y="148" width="148" height="58" rx="6" fill="#1d5fa7" fill-opacity="0.10" stroke="#1d5fa7" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="108" y="172" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">req-planner</text>
+            <text x="108" y="191" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">影响面 · PRD评审 · SF拆解</text>
+
+            <line x1="182" y1="177" x2="206" y2="177" stroke="#1d5fa7" stroke-width="1.5" marker-end="url(#arr-accent)"/>
+
+            <rect x="210" y="148" width="152" height="58" rx="6" fill="#1d5fa7" fill-opacity="0.10" stroke="#1d5fa7" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="286" y="172" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">design-doc-writer</text>
+            <text x="286" y="191" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">拷问澄清 · 需规 &amp; 详设</text>
+
+            <!-- Arrow S1 -> S2 -->
+            <line x1="376" y1="177" x2="444" y2="177" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.6" marker-end="url(#arr-solid)"/>
+            <text x="410" y="166" text-anchor="middle" font-size="10.5" font-weight="600" fill="currentColor" opacity="0.68" font-family="JetBrains Mono, monospace">Confirmed</text>
+
+            <!-- Stage 2: Build & UT -->
+            <rect x="448" y="116" width="572" height="104" rx="8" fill="currentColor" fill-opacity="0.03" stroke="currentColor" stroke-opacity="0.22" stroke-width="1"/>
+            <text x="462" y="136" font-size="11.5" font-weight="600" fill="#4338ca" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">阶段 2 &amp; 3 · 骨架搭建、完整实现与单元测试</text>
+
+            <rect x="462" y="148" width="172" height="58" rx="6" fill="#4338ca" fill-opacity="0.10" stroke="#4338ca" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="548" y="172" text-anchor="middle" font-size="11.8" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">code-skeleton-generator</text>
+            <text x="548" y="191" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">可编译骨架 · 四道关卡</text>
+
+            <line x1="634" y1="177" x2="656" y2="177" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+
+            <rect x="660" y="148" width="152" height="58" rx="6" fill="#4338ca" fill-opacity="0.10" stroke="#4338ca" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="736" y="172" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">code-implementer</text>
+            <text x="736" y="191" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">义务账本 · 双轮复核</text>
+
+            <line x1="812" y1="177" x2="834" y2="177" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+
+            <rect x="838" y="148" width="168" height="58" rx="6" fill="#0369a1" fill-opacity="0.10" stroke="#0369a1" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="922" y="171" text-anchor="middle" font-size="11.5" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">java / batch-unit-test</text>
+            <text x="922" y="191" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">单类 / 分支批量单测</text>
+
+            <!-- Vertical turn S2 -> S3 -->
+            <path d="M 731 220 L 731 240 L 210 240 L 210 256" fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+
+            <!-- Stage 4: Review & Audit -->
+            <rect x="20" y="260" width="440" height="152" rx="8" fill="currentColor" fill-opacity="0.03" stroke="currentColor" stroke-opacity="0.22" stroke-width="1"/>
+            <text x="34" y="280" font-size="11.5" font-weight="600" fill="#b45309" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">阶段 4 · 代码审查与专项红线审计（可任意单点调用）</text>
+
+            <rect x="34" y="292" width="198" height="48" rx="6" fill="#b45309" fill-opacity="0.09" stroke="#b45309" stroke-opacity="0.5" stroke-width="1.1"/>
+            <text x="133" y="313" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">diff-review</text>
+            <text x="133" y="330" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">5档通用审查 · --fix / --comment</text>
+
+            <rect x="246" y="292" width="200" height="48" rx="6" fill="#b45309" fill-opacity="0.09" stroke="#b45309" stroke-opacity="0.5" stroke-width="1.1"/>
+            <text x="346" y="313" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">function-bug-finder</text>
+            <text x="346" y="330" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">单函数三轮深挖 · HTML报告</text>
+
+            <rect x="34" y="352" width="198" height="48" rx="6" fill="#b45309" fill-opacity="0.09" stroke="#b45309" stroke-opacity="0.5" stroke-width="1.1"/>
+            <text x="133" y="373" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">perf-security-review</text>
+            <text x="133" y="390" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">性能/SQL/安全/变更风险 · CI</text>
+
+            <rect x="246" y="352" width="200" height="48" rx="6" fill="#b45309" fill-opacity="0.09" stroke="#b45309" stroke-opacity="0.5" stroke-width="1.1"/>
+            <text x="346" y="373" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">sensitive-log-review</text>
+            <text x="346" y="390" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">金融 Java 敏感日志合规 · CI</text>
+
+            <!-- Arrow S4 -> S5 -->
+            <line x1="460" y1="316" x2="492" y2="316" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.6" marker-end="url(#arr-solid)"/>
+
+            <!-- Stage 5 & 6: QA, Smoke, Debug, Release -->
+            <rect x="496" y="260" width="524" height="152" rx="8" fill="currentColor" fill-opacity="0.03" stroke="currentColor" stroke-opacity="0.22" stroke-width="1"/>
+            <text x="510" y="280" font-size="11.5" font-weight="600" fill="#15803d" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">阶段 5 &amp; 6 · 测试案例、自动冒烟、冒烟排障与投产复核</text>
+
+            <rect x="510" y="292" width="160" height="48" rx="6" fill="#15803d" fill-opacity="0.10" stroke="#15803d" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="590" y="313" text-anchor="middle" font-size="11.8" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">test-case-generator</text>
+            <text x="590" y="330" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">双轮复核 · Confirmed用例</text>
+
+            <line x1="670" y1="316" x2="698" y2="316" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+
+            <rect x="702" y="292" width="142" height="48" rx="6" fill="#15803d" fill-opacity="0.10" stroke="#15803d" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="773" y="313" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">smoke-tester</text>
+            <text x="773" y="330" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">UI + HTTP 自动冒烟</text>
+
+            <line x1="844" y1="316" x2="872" y2="316" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+
+            <rect x="876" y="292" width="130" height="48" rx="6" fill="#9f1239" fill-opacity="0.10" stroke="#9f1239" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="941" y="313" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">release-prep</text>
+            <text x="941" y="330" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.72" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">投产 TODO 复核</text>
+
+            <!-- Smoke FAIL -> bug-debugger -->
+            <line x1="773" y1="340" x2="773" y2="354" stroke="#b45309" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#arr-warn)"/>
+            <text x="804" y="352" font-size="10.5" font-weight="600" fill="#b45309" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">仅冒烟 FAIL</text>
+
+            <rect x="510" y="357" width="334" height="43" rx="6" fill="#15803d" fill-opacity="0.08" stroke="#b45309" stroke-opacity="0.6" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="524" y="375" font-size="12" font-weight="700" fill="currentColor" font-family="JetBrains Mono, monospace">bug-debugger</text>
+            <text x="630" y="375" font-size="11" fill="currentColor" opacity="0.75" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">红灯复现 → 根因证据链 → 最小修复</text>
+            <text x="524" y="392" font-size="10.5" fill="currentColor" opacity="0.62" font-family="IBM Plex Sans, Noto Sans SC, sans-serif">仅承接冒烟失败（单测不用）；可选导出避坑/回归用例</text>
+
+            <!-- Feedback arrow bug-debugger -> fbf / tc -->
+            <path d="M 510 378 L 474 378 L 474 316" fill="none" stroke="#b45309" stroke-opacity="0.55" stroke-width="1.1" stroke-dasharray="3 3"/>
+          </svg>
+        </div>
+        <figcaption>
+          <span>实线为主研发流转；虚线为可选底座供给或 <code>smoke-tester</code> FAIL 后的排障回环。</span>
+          <span>每个技能均支持单独调用，不必走完全链路。</span>
+        </figcaption>
+      </figure>
+
+      <div class="ramp-grid">
+        <div class="ramp-card">
+          <span class="ramp-tag">Day 1 · 5 分钟见效</span>
+          <h3>先试 3 个零前置技能</h3>
+          <p>装完直接用 <code>diff-review</code> 发 PR 前自查、<code>perf-security-review</code> 扫性能安全红线并看 HTML 报告、<code>release-prep</code> 生成投产 TODO 清单。</p>
+        </div>
+        <div class="ramp-card">
+          <span class="ramp-tag">Week 1 · 日常提效</span>
+          <h3>单测、深挖与冒烟闭环</h3>
+          <p>补单测用 <code>java / batch-unit-test-generator</code>，核心复杂函数用 <code>function-bug-finder</code>，提测前跑 <code>test-case-generator</code> + <code>smoke-tester</code>，冒烟失败进 <code>bug-debugger</code>。</p>
+        </div>
+        <div class="ramp-card">
+          <span class="ramp-tag">中大型需求 · 全链路</span>
+          <h3>知识底座 + 规范交付</h3>
+          <p>先用 <code>knowledge-wiki</code> 给仓库建底座，再沿 <code>req-planner → design-doc-writer → code-skeleton-generator → code-implementer</code> 推进。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Quick Install -->
+  <section id="install">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">02 · QUICK START</p>
+          <h2>3 分钟安装到你的项目并跑第一次任务</h2>
+          <p class="sec-sub">选择你使用的 AI 工具与技能组合，在 <code>ping-skills</code> 仓库根目录执行即可完成安装与格式适配。</p>
+        </div>
+      </div>
+
+      <div class="installer-box">
+        <div class="control-row">
+          <div class="control-group">
+            <span class="control-label">1. 选择目标 AI 工具</span>
+            <div class="seg-group" id="tool-picker" role="group" aria-label="选择目标 AI 工具">
+              <button type="button" class="seg-btn" data-tool="claude" aria-pressed="true">claude</button>
+              <button type="button" class="seg-btn" data-tool="qwen" aria-pressed="false">qwen</button>
+              <button type="button" class="seg-btn" data-tool="qoder" aria-pressed="false">qoder</button>
+              <button type="button" class="seg-btn" data-tool="opencode" aria-pressed="false">opencode</button>
+              <button type="button" class="seg-btn" data-tool="all" aria-pressed="false">all (全部)</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <span class="control-label">2. 选择安装范围</span>
+            <div class="seg-group" id="pack-picker" role="group" aria-label="选择安装技能包">
+              <button type="button" class="seg-btn pack-btn" data-pack="all15" aria-pressed="true">全部 15 个推广技能</button>
+              <button type="button" class="seg-btn pack-btn" data-pack="review" aria-pressed="false">审查与发版包 (5)</button>
+              <button type="button" class="seg-btn pack-btn" data-pack="qa" aria-pressed="false">单测、冒烟与排障包 (5)</button>
+              <button type="button" class="seg-btn pack-btn" data-pack="build" aria-pressed="false">知识库到编码包 (5)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label class="control-label" for="project-path-input">3. 目标项目路径（可改写为你本机目录）</label>
+          <div class="path-row">
+            <input id="project-path-input" class="path-input" type="text" value="/path/to/your-project" spellcheck="false" autocomplete="off">
+            <button type="button" class="btn btn-secondary" id="interactive-toggle">或直接运行交互式 ./install.sh</button>
+          </div>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-bar">
+            <span id="cmd-caption">在 ping-skills 仓库根目录执行</span>
+            <button type="button" class="copy-btn" id="copy-install-btn">复制命令</button>
+          </div>
+          <pre><code id="install-cmd-output"></code></pre>
+        </div>
+
+        <div class="install-notes">
+          <div>
+            <strong>自动目录适配</strong>：技能复制到 <code>&lt;project&gt;/.&lt;tool&gt;/skills/</code>，配套子代理平铺至 <code>.&lt;tool&gt;/agents/</code>（同名覆盖前会先询问），自动剔除 <code>tests/</code>、<code>docs/</code> 与缓存。
+          </div>
+          <div>
+            <strong>两种唤起方式</strong>：打开项目后直接说自然语言（如“帮我 review 当前 diff”）自动匹配，或直接点名技能（如 <code>/diff-review high</code>、“用 <code>perf-security-review</code> 扫当前分支”）。
+          </div>
+        </div>
+      </div>
+
+      <h3 class="sub-h3">Day 1 零门槛首试示例（点击即可复制话术）</h3>
+      <div class="day1-grid">
+        <div class="day1-card">
+          <h3>发 PR 前快速自查</h3>
+          <div class="day1-prompt">
+            <span>/diff-review medium</span>
+            <button type="button" class="mini-copy" data-copy="/diff-review medium">复制</button>
+          </div>
+          <p class="day1-out">产出按严重度排序的真实缺陷清单；追加 <code>--fix</code> 可直接回修工作区，<code>--comment</code> 可发 PR 评论。</p>
+        </div>
+        <div class="day1-card">
+          <h3>性能 / SQL / 安全红线扫描</h3>
+          <div class="day1-prompt">
+            <span>用 perf-security-review 扫描当前分支变更</span>
+            <button type="button" class="mini-copy" data-copy="用 perf-security-review 扫描当前分支变更">复制</button>
+          </div>
+          <p class="day1-out">零 Token 确定性扫完 15 条红线，产出单文件交互式 <code>report.html</code> 与明确阻断结论。</p>
+        </div>
+        <div class="day1-card">
+          <h3>提测前投产清单复核</h3>
+          <div class="day1-prompt">
+            <span>帮我做一次投产准备复核，生成投产 TODO 清单</span>
+            <button type="button" class="mini-copy" data-copy="帮我做一次投产准备复核，生成投产 TODO 清单">复制</button>
+          </div>
+          <p class="day1-out">基于分支 diff 自动生成分区 <code>RELEASE_TODO.md</code>，保留手工勾选，代码二次修改自动标需复核。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Scenario Picker -->
+  <section id="picker">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">03 · DECISION GUIDE</p>
+          <h2>我现在要做什么 → 该用哪个 Skill</h2>
+          <p class="sec-sub">输入手头关键词快速定位；点技能名可直接跳到下方详细使用卡。</p>
+        </div>
+      </div>
+
+      <div class="finder-bar">
+        <label class="sr-only" for="scenario-search" hidden>搜索场景</label>
+        <input id="scenario-search" class="search-input" type="search" placeholder="输入关键词筛选，例如：PRD、单测、N+1、日志、冒烟、锁表、投产…">
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>你现在手头的事</th>
+              <th>推荐 Skill</th>
+              <th>一句话理由</th>
+            </tr>
+          </thead>
+          <tbody id="scenario-tbody"></tbody>
+        </table>
+      </div>
+
+      <h3 class="sub-h3">四组最容易选混的技能边界</h3>
+      <div class="diff-grid">
+        <div class="diff-card">
+          <h3>四款审查技能怎么分？</h3>
+          <p>日常 PR/分支看逻辑用 <code>diff-review</code>；盯死<strong>某一个</strong>核心复杂函数三轮深挖用 <code>function-bug-finder</code>；查性能/SQL/通用安全/DDL 与 API 破坏性变更用 <code>perf-security-review</code>；查金融 Java 敏感日志泄露用 <code>sensitive-log-review</code>。</p>
+        </div>
+        <div class="diff-card">
+          <h3>四款测试技能怎么分？</h3>
+          <p>写 JUnit 单测代码：单类用 <code>java-unit-test-generator</code>，分支多类用 <code>batch-unit-test-generator</code>；写人审+冒烟用功能测试案例文档用 <code>test-case-generator</code>；拿已确认用例去打真实测试环境跑 UI+HTTP 冒烟用 <code>smoke-tester</code>。</p>
+        </div>
+        <div class="diff-card">
+          <h3>需求规划 vs 详细设计</h3>
+          <p>需求还粗、需要评估跨模块/跨仓影响面并拆成多个子特性（WBS）先用 <code>req-planner</code>；聚焦单个特性深挖页面交互/接口/库表/异常逻辑并产出详设用 <code>design-doc-writer</code>。</p>
+        </div>
+        <div class="diff-card">
+          <h3>代码骨架 vs 完整实现</h3>
+          <p>先搭声明/桩/<code>// TODO</code> 并把分层方向与编码规矩卡住用 <code>code-skeleton-generator</code>；往骨架里填业务实现、对拍详设与需规并用 5 道门禁精修用 <code>code-implementer</code>（小改动也可跳过骨架直入）。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. 15 Skill Cards -->
+  <section id="catalog">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">04 · SKILL CATALOG</p>
+          <h2>15 个技能分阶段使用卡</h2>
+          <p class="sec-sub">按阶段筛选浏览；点击任一“怎么唤起”短语即可直接复制发给 AI。</p>
+        </div>
+      </div>
+
+      <div class="filter-bar" id="stage-filters" role="group" aria-label="按阶段筛选技能">
+        <button type="button" class="filter-pill" data-stage="all" aria-pressed="true">全部 (15)</button>
+        <button type="button" class="filter-pill" data-stage="0" aria-pressed="false">阶段 0 · 知识底座</button>
+        <button type="button" class="filter-pill" data-stage="1" aria-pressed="false">阶段 1 · 需求与设计</button>
+        <button type="button" class="filter-pill" data-stage="2" aria-pressed="false">阶段 2 · 骨架与实现</button>
+        <button type="button" class="filter-pill" data-stage="3" aria-pressed="false">阶段 3 · 单元测试</button>
+        <button type="button" class="filter-pill" data-stage="4" aria-pressed="false">阶段 4 · 审查与红线</button>
+        <button type="button" class="filter-pill" data-stage="5" aria-pressed="false">阶段 5 · 用例/冒烟/排障</button>
+        <button type="button" class="filter-pill" data-stage="6" aria-pressed="false">阶段 6 · 投产复核</button>
+        <span class="count-note" id="skill-count">显示 15 / 15</span>
+      </div>
+
+      <div class="skills-grid" id="skills-grid"></div>
+    </div>
+  </section>
+
+  <!-- 5. Workflows -->
+  <section id="workflows">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">05 · PLAYBOOKS</p>
+          <h2>四条高频实战工作流</h2>
+          <p class="sec-sub">对照最贴近你本周任务的组合照着跑即可。</p>
+        </div>
+      </div>
+
+      <div class="wf-tabs" role="tablist" aria-label="实战工作流切换">
+        <button type="button" class="wf-tab" role="tab" id="tab-a" aria-selected="true" aria-controls="panel-a" data-wf="a">场景 A · 老仓库摸底</button>
+        <button type="button" class="wf-tab" role="tab" id="tab-b" aria-selected="false" aria-controls="panel-b" data-wf="b">场景 B · 新需求端到端</button>
+        <button type="button" class="wf-tab" role="tab" id="tab-c" aria-selected="false" aria-controls="panel-c" data-wf="c">场景 C · 提测与发版闸门</button>
+        <button type="button" class="wf-tab" role="tab" id="tab-d" aria-selected="false" aria-controls="panel-d" data-wf="d">场景 D · 冒烟失败闭环</button>
+      </div>
+
+      <div class="wf-panel" role="tabpanel" id="panel-a" aria-labelledby="tab-a">
+        <h3>新接手老仓库快速摸底</h3>
+        <p class="wf-summary">不跑构建、不跑测试，先建可长期保鲜的代码地图，再按需给核心模块写知识卡。</p>
+        <ol class="step-list">
+          <li class="step-item"><span class="step-num">1</span><div class="step-body"><strong>初始化代码知识库</strong>：对 AI 说“用 <code>knowledge-wiki</code> 初始化这个仓库的知识库”，按 8 个确认点逐一拍板，生成入口索引、依赖台账、代码模板与公共设施清单。</div></li>
+          <li class="step-item"><span class="step-num">2</span><div class="step-body"><strong>按需沉淀核心知识卡</strong>：针对重点模块说“给 <code>&lt;核心功能&gt;</code> 写一张知识卡片”，快速拿到带源码证据行的接口、库表、中间件与主干流程图。</div></li>
+          <li class="step-item"><span class="step-num">3</span><div class="step-body"><strong>日常增量保鲜</strong>：代码演进后执行“更新 wiki 保鲜”，脚本先预览受影响的入口、卡片与台账再写入，无需从头重跑。</div></li>
+        </ol>
+      </div>
+
+      <div class="wf-panel" role="tabpanel" id="panel-b" aria-labelledby="tab-b" hidden>
+        <h3>中大型新需求端到端交付</h3>
+        <p class="wf-summary">从原始 PRD 一路落到经双轮复核、过编码与架构门禁、带达标单测的完整实现。</p>
+        <ol class="step-list">
+          <li class="step-item"><span class="step-num">1</span><div class="step-body"><strong>需求拆解</strong>：把 PRD 交给 <code>req-planner</code> → 核对影响面与 PRD 缺口评审问题 → 确认带依赖 DAG 的 <code>SF-01..</code> 子特性清单。</div></li>
+          <li class="step-item"><span class="step-num">2</span><div class="step-body"><strong>方案设计</strong>：挑一个子特性交给 <code>design-doc-writer</code> → 配合 1–2 轮拷问拍板决策 → 确认需求分析与详细设计（<code>Confirmed</code>）。</div></li>
+          <li class="step-item"><span class="step-num">3</span><div class="step-body"><strong>搭建骨架</strong>：交给 <code>code-skeleton-generator</code> → 审批文件计划 → 生成可编译骨架并通过形态 / Checkstyle+ESLint / 编译 / ArchUnit 四道关卡。</div></li>
+          <li class="step-item"><span class="step-num">4</span><div class="step-body"><strong>业务实现</strong>：交给 <code>code-implementer</code> → 审批拆细与复用计划 → 按批编写并过两轮独立子代理业务复核与 5 道门禁自动纠偏。</div></li>
+          <li class="step-item"><span class="step-num">5</span><div class="step-body"><strong>批量单测</strong>：交给 <code>batch-unit-test-generator</code>（标准模式）→ 独立 worktree 一次基线、逐类迭代并完成批量终验。</div></li>
+        </ol>
+      </div>
+
+      <div class="wf-panel" role="tabpanel" id="panel-c" aria-labelledby="tab-c" hidden>
+        <h3>提测与发版前质量闸门</h3>
+        <p class="wf-summary">代码审查、专项红线、冒烟验证与投产清单四重把关，把问题拦在上线前。</p>
+        <ol class="step-list">
+          <li class="step-item"><span class="step-num">1</span><div class="step-body"><strong>代码与红线审查</strong>：跑 <code>diff-review high</code> 查逻辑缺陷；跑 <code>perf-security-review</code> 查性能 / SQL / 安全 / DDL 与 API 破坏性变更；金融 Java 仓再跑 <code>sensitive-log-review</code> 查敏感日志。</div></li>
+          <li class="step-item"><span class="step-num">2</span><div class="step-body"><strong>用例与自动冒烟</strong>：用 <code>test-case-generator</code> 生成并确认冒烟用例（顺带暴露需规与代码偏差）→ 用 <code>smoke-tester</code> 对测试环境跑 UI + HTTP 自动冒烟。</div></li>
+          <li class="step-item"><span class="step-num">3</span><div class="step-body"><strong>投产清单复核</strong>：用 <code>release-prep</code> 扫描分支 diff，按 <code>RELEASE_TODO.md</code> 逐项核对上线变更与物料并勾选完成。</div></li>
+        </ol>
+      </div>
+
+      <div class="wf-panel" role="tabpanel" id="panel-d" aria-labelledby="tab-d" hidden>
+        <h3>自动冒烟失败闭环排障</h3>
+        <p class="wf-summary">专用于 <code>smoke-tester</code> 跑出 FAIL 后的跨链路排障（单测失败直接与编程 Agent 对话修复，不走此流程）。</p>
+        <ol class="step-list">
+          <li class="step-item"><span class="step-num">1</span><div class="step-body"><strong>导入冒烟现场</strong>：把 <code>smoke-tester</code> 的 FAIL 运行目录交给 <code>bug-debugger</code>（<code>--from-smoke</code>），自动带入入口、代码溯源、接口响应、控制台报错与截图并拍下 git 基线。</div></li>
+          <li class="step-item"><span class="step-num">2</span><div class="step-body"><strong>红灯复现与根因排查</strong>：脚本实跑出红灯证据 → 提交至少 2 条可证伪候选根因与真实 <code>path:line</code> 定位（超 3 文件或触高危路径暂停人工 <code>approve</code>）。</div></li>
+          <li class="step-item"><span class="step-num">3</span><div class="step-body"><strong>最小修复与回归锁指纹</strong>：仅改白名单文件 → 实跑原复现转绿 + 回归测试 + 扫调试残留并锁定 diff 指纹结单。</div></li>
+          <li class="step-item"><span class="step-num">4</span><div class="step-body"><strong>知识回流（可选）</strong>：顺手导出避坑提案给 <code>function-bug-finder</code>，导出回归用例草案给 <code>test-case-generator</code>。</div></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Env, Artifacts, Redlines & CI -->
+  <section id="env">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">06 · OPS &amp; GOVERNANCE</p>
+          <h2>环境依赖、目录约定与安全红线</h2>
+          <p class="sec-sub">全部核心脚本均为 Python 3 标准库（推荐 ≥ 3.11 零三方依赖）；以下按技能列出必需工具与 MCP / Agent / Hook 要求。</p>
+        </div>
+      </div>
+
+      <div class="rules-grid">
+        <div class="rule-box">
+          <h3>产物统一落盘，不污染业务代码</h3>
+          <ul class="clean-list">
+            <li><strong>10 个工作空间产物型技能</strong>（规划、设计、骨架、实现、性能安全、敏感日志、用例、冒烟、排障、投产）统一写入 <code>&lt;WORKSPACE&gt;/docs/agentspace/&lt;skill-name&gt;/</code>，建议将 <code>docs/agentspace/</code> 加入 <code>.gitignore</code>。</li>
+            <li><strong><code>knowledge-wiki</code></strong>：直接产出在目标仓 <code>knowledge/</code>、<code>AGENTS.md</code>，随代码提交维护。</li>
+            <li><strong>单测技能（标准模式）</strong>：在独立 git worktree 的 <code>.agent/</code> 存状态，只改 <code>src/test/java/**</code>。</li>
+            <li><strong><code>function-bug-finder</code></strong>：报告与台账落在目标仓外（<code>$FBF_HOME/runs/</code> 或 XDG 目录）。</li>
+            <li><strong><code>diff-review</code></strong>：直接输出在对话 / PR 评论，仅在 <code>~/.claude/diff-review-state.json</code> 记上次档位。</li>
+          </ul>
+          <div class="alert-banner">安全红线：smoke-tester/env.json 与 sessions.json 含测试环境登录凭据，严禁提交进 Git。</div>
+        </div>
+
+        <div class="rule-box">
+          <h3>人机协作四条硬纪律</h3>
+          <ul class="clean-list">
+            <li><strong>绝不手改脚本台账</strong>：<code>state.json</code>、<code>features/*.json</code>、<code>cases/*.json</code> 由脚本原子维护，手改会破坏门禁与指纹校验。</li>
+            <li><strong>关键停点自己拍板</strong>：拷问决策、文档 <code>Confirmed</code>、骨架/实现计划、高风险改码放行、需规-代码偏差仲裁必须人工确认。</li>
+            <li><strong>已确认文档走正规变更</strong>：<code>req-planner</code>、<code>design-doc-writer</code>、<code>test-case-generator</code> 确认后记内容指纹，修改需先执行 <code>reopen</code>，否则触发 <code>confirmed-drift</code>。</li>
+            <li><strong>天然支持中断续跑</strong>：换窗口或隔天继续时直接说“继续上次的 <code>&lt;任务&gt;</code>”，脚本经 <code>status</code> / <code>resume</code> 从断点续跑。</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3 class="sub-h3">15 个推广技能的环境与 MCP / Agent / Hook 依赖清单</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>技能</th>
+              <th>必需环境 / 工具</th>
+              <th>可选增强（无则降级）</th>
+              <th>需配置的 Hook / Plugin / MCP / Agent</th>
+            </tr>
+          </thead>
+          <tbody id="deps-tbody"></tbody>
+        </table>
+      </div>
+
+      <h3 class="sub-h3">可直接接入 CI 流水线的无 Token 确定性命令</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>技能</th>
+              <th>CI 接入命令</th>
+              <th>退出码</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>perf-security-review</code></td>
+              <td><code>python3 &lt;PSR&gt;/scripts/psr.py scan -r . -o &lt;out&gt;</code></td>
+              <td><code>0</code> 通过 · <code>1</code> 命中阻断 · <code>2</code> 异常</td>
+            </tr>
+            <tr>
+              <td><code>sensitive-log-review</code></td>
+              <td><code>python3 &lt;SLR&gt;/scripts/slr.py scan -r . -o &lt;out&gt;</code></td>
+              <td><code>0</code> 通过 · <code>1</code> 命中阻断 · <code>2</code> 异常</td>
+            </tr>
+            <tr>
+              <td><code>code-skeleton-generator</code></td>
+              <td><code>python3 &lt;SK&gt;/scripts/sk.py rules --files &lt;文件...&gt; --profile impl --json --repo .</code></td>
+              <td><code>0</code> 全通过 · <code>1</code> 有违规 · <code>2</code> 异常</td>
+            </tr>
+            <tr>
+              <td><code>knowledge-wiki</code></td>
+              <td><code>python3 &lt;KW&gt;/scripts/kw.py refresh --check --repo .</code> 或 <code>kw.py rules --repo .</code></td>
+              <td><code>0</code> 无漂移无新增违规 · <code>1</code> 告警</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 7. FAQ -->
+  <section id="faq">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <p class="sec-kicker">07 · FAQ</p>
+          <h2>推广期常见问题</h2>
+        </div>
+      </div>
+
+      <div class="faq-list">
+        <details class="faq-item" open>
+          <summary>必须先建 knowledge-wiki 才能用其他技能吗？</summary>
+          <p>不需要。所有技能都能独立运行；但建好 <code>knowledge-wiki</code> 后，<code>req-planner</code> 算影响面、<code>design-doc-writer</code> 关联历史知识卡、<code>code-skeleton-generator</code> 套代码模板、<code>code-implementer</code> 查公共工具复用都会明显更准。</p>
+        </details>
+        <details class="faq-item">
+          <summary>团队分别使用 Claude Code、Qoder、Qwen、OpenCode，都能用吗？</summary>
+          <p>都可以，<code>./install.sh</code> 已按目标工具自动处理目录与 <code>tools:</code> / <code>workflows/</code> 差异。依赖子代理的技能（如 <code>code-implementer</code> 复核、<code>function-bug-finder</code> 排查）在无子代理宿主中可由主会话读同一份提示词内联执行；<code>batch-unit-test-generator</code> 标准模式必须依赖子代理，无子代理宿主请改用它的快速模式。</p>
+        </details>
+        <details class="faq-item">
+          <summary>bug-debugger 什么时候用？单测挂了要不要用它？</summary>
+          <p>团队约定 <code>bug-debugger</code> <strong>只在 <code>smoke-tester</code> 自动冒烟出现 FAIL 后使用</strong>，单测失败或随手小报错直接与编程 Agent 对话修复更快。原因在于 <code>bug-debugger</code> 的 12 道门禁（基线防提前改码、强制红灯复现、多候选根因、白名单防越界、回归指纹锁定）价值集中在跨链路、现场复杂、误改成本高的冒烟排障场景。</p>
+        </details>
+        <details class="faq-item">
+          <summary>某条规则太严或不符合我们项目习惯，怎么调整？</summary>
+          <p>全部遵循“目标项目规范优先”，均支持项目级覆盖而不必改技能源码：<code>perf-security-review</code> 用 <code>.psr.json</code>，<code>sensitive-log-review</code> 用 <code>.slr.json</code>，<code>release-prep</code> 用 <code>.release-prep/rules.toml</code>，<code>code-skeleton-generator</code> / <code>code-implementer</code> 支持 <code>--rules &lt;覆盖.json&gt;</code>。</p>
+        </details>
+        <details class="faq-item">
+          <summary>为什么产物在 &lt;WORKSPACE&gt;/docs/agentspace/，而不在子项目目录里？</summary>
+          <p>统一归档到工作空间根目录下的 <code>docs/agentspace/&lt;skill-name&gt;/</code>，可以避免临时台账、HTML 报告和排障证据混进业务 Git 仓库，也防止多仓库需求散落各处；单仓库打开时 <code>&lt;WORKSPACE&gt;</code> 就是该仓库根目录。</p>
+        </details>
+        <details class="faq-item">
+          <summary>中途对话断了或隔天继续，前面跑的会白费吗？</summary>
+          <p>不会。协议驱动型技能每步都会原子更新台账，新开会话直接说“继续上次的 <code>&lt;任务&gt;</code>”，脚本会从断点接续推进。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap footer-inner">
+    <span>ping-skills 团队推广与上手手册 · 覆盖 15 个主推研发技能</span>
+    <span>完整子命令与协议见各目录 <code>SKILL.md</code> · 维护说明见 <code>CLAUDE.md</code> / <code>AGENTS.md</code></span>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var PACKS = {
+    all15: [
+      "knowledge-wiki", "req-planner", "design-doc-writer",
+      "code-skeleton-generator", "code-implementer",
+      "java-unit-test-generator", "batch-unit-test-generator",
+      "diff-review", "function-bug-finder", "perf-security-review", "sensitive-log-review",
+      "test-case-generator", "smoke-tester", "bug-debugger", "release-prep"
+    ],
+    review: ["diff-review", "perf-security-review", "sensitive-log-review", "function-bug-finder", "release-prep"],
+    qa: ["java-unit-test-generator", "batch-unit-test-generator", "test-case-generator", "smoke-tester", "bug-debugger"],
+    build: ["knowledge-wiki", "req-planner", "design-doc-writer", "code-skeleton-generator", "code-implementer"]
+  };
+
+  var SKILLS = [
+    {
+      slug: "knowledge-wiki", stage: 0, stageLabel: "阶段 0 · 知识底座",
+      title: "仓库代码知识库搭建与保鲜",
+      scenario: "刚接手一个陌生/老仓库，想摸清结构与依赖",
+      reason: "零 LLM 生成入口索引、依赖台账、代码模板与公共设施清单",
+      desc: "建立五层结构化知识（入口索引、模块×角色代码模板、公共设施清单、依赖台账、按需知识卡及可选 OpenWiki 叙事），内置 6 条架构治理规则与一键 refresh 保鲜。",
+      triggers: ["搭建代码知识库", "给 <功能> 写一张知识卡片", "更新 wiki 保鲜", "改这张表影响哪些功能"],
+      prereq: "Python 3、git、codegraph / openwiki / graphify CLI",
+      output: "写入目标仓 knowledge/ 与 AGENTS.md（适合入库）；初始化设 8 个确认点，不执行业务代码。",
+      handoff: "为 req-planner / design-doc-writer / code-skeleton-generator / code-implementer 提供事实底座。"
+    },
+    {
+      slug: "req-planner", stage: 1, stageLabel: "阶段 1 · 需求与设计",
+      title: "需求规划、影响面分析与 WBS 拆解",
+      scenario: "拿到一份原始 PRD，要评审漏洞、算影响面、拆任务",
+      reason: "联动知识库算跨模块/跨仓影响面，强制 PRD 漏洞评审与 SF DAG 拆解",
+      desc: "吃原始 PRD，联动 knowledge-wiki 台账与知识卡确定性算跨模块/跨仓影响面，强制生成 PRD 缺口评审问题，产出带依赖 DAG、风险分级与验收口径的 SF-01.. 拆解计划（禁绝对人天）。",
+      triggers: ["需求拆解", "拆 WBS", "评估这份 PRD 的影响面", "PRD 评审和规划"],
+      prereq: "PRD 文档路径（有无 knowledge-wiki 均可跑）",
+      output: "docs/agentspace/req-planner/（影响面、评审、拆解计划）；过 12 项门禁并 confirm 盖章，目标仓只读。",
+      handoff: "按 SF-01.. 逐个移交 design-doc-writer。"
+    },
+    {
+      slug: "design-doc-writer", stage: 1, stageLabel: "阶段 1 · 需求与设计",
+      title: "拷问式需求分析与详细设计文档",
+      scenario: "要把一个特性写成规范的需求分析与详细设计文档",
+      reason: "逐轮拷问澄清（每题带推荐答案），产出带 mermaid 与门禁校验的文档",
+      desc: "先查代码库/知识库并关联知识卡，再按 frontier 轮次逐题拷问（每题给推荐答案），用户决策后落盘需求分析、详细设计（mermaid 图、接口/DB/缓存/TDD 用例，不堆代码）与 ADR。",
+      triggers: ["写设计文档", "给这个需求做详细设计", "出技术方案"],
+      prereq: "需求说明或 req-planner 子特性条目（小需求可用 --mode single）",
+      output: "docs/agentspace/design-doc-writer/；过网络调用↔时序图双向核对、决策对账等门禁，Confirmed 记指纹。",
+      handoff: "Confirmed 详设喂给 code-skeleton-generator、code-implementer、test-case-generator。"
+    },
+    {
+      slug: "code-skeleton-generator", stage: 2, stageLabel: "阶段 2 · 骨架与实现",
+      title: "从详设生成可编译代码骨架",
+      scenario: "已有确认版详设，想先搭一版规范且可编译的框架代码",
+      reason: "按模板起骨架 + 四道关卡（形态 / Checkstyle+ESLint / 编译 / ArchUnit）",
+      desc: "消费 Confirmed 详设，按 knowledge/template/ 起可直接编译的骨架（声明 + 桩 + 每方法一条主干 // TODO），零侵入过形态、源码规矩、真实编译、字节码架构四道关卡。",
+      triggers: ["根据设计文档生成代码骨架", "搭骨架", "给这几个文件跑一下编码规矩"],
+      prereq: "Confirmed 详设；首次执行 sk.py tools --install（Java Checkstyle 13.7 需 JDK 21+）",
+      output: "先批计划再落骨架；台账与 todos.md 落 docs/agentspace/code-skeleton-generator/，FAIL 不可放行。",
+      handoff: "无缝移交 code-implementer；sk.py rules --profile impl --json 可供 CI 复用。"
+    },
+    {
+      slug: "code-implementer", stage: 2, stageLabel: "阶段 2 · 骨架与实现",
+      title: "完整业务逻辑实现与双轮独立复核",
+      scenario: "要把骨架 TODO 或确认版详设完整落成业务代码",
+      reason: "拆 D/R 义务账本、先双轮独立业务复核再多轮规范架构纠偏",
+      desc: "将详设与需规拆成原子义务账本并查基础设施复用（infra.json），批完拆细与复用计划后按批编码编译；先做两轮独立只读子代理复核（对详设 + 对需规含盘面源码验真），再跑 5 道门禁自动纠偏。",
+      triggers: ["把骨架实现完", "按设计文档实现完整业务逻辑", "填 TODO 实现这个特性"],
+      prereq: "Confirmed 详设（可选需规 + 骨架产出）、impl-reviewer 子代理",
+      output: "仅改白名单文件；台账与复核记录落 docs/agentspace/code-implementer/，仅计划与冲突仲裁停等人工。",
+      handoff: "完成后接入单元测试与审查门禁。"
+    },
+    {
+      slug: "java-unit-test-generator", stage: 3, stageLabel: "阶段 3 · 单元测试",
+      title: "单类 / 单方法 Java 单元测试生成",
+      scenario: "给单个 Java 类或单个方法补 JUnit5+Mockito 单测",
+      reason: "支持快速出稿，也支持 mvn+JaCoCo 覆盖率达标闭环",
+      desc: "启动先选模式：快速模式纯 AI 一次生成；标准模式由脚本隔离 worktree、跑 mvn/JaCoCo 基线并逐方法迭代校验至覆盖率达标，不收敛自动跳过防死循环。",
+      triggers: ["给 OrderService 补单元测试", "用标准模式把 PayHelper.calc 覆盖率提到 80%"],
+      prereq: "快速模式零前置；标准模式需 JDK、Maven、codegraph MCP",
+      output: "严禁修改生产代码，只改 src/test/java/**；标准模式支持断点续跑。",
+      handoff: "分支多类变更改用 batch-unit-test-generator。"
+    },
+    {
+      slug: "batch-unit-test-generator", stage: 3, stageLabel: "阶段 3 · 单元测试",
+      title: "分支 Diff 批量 Java 单元测试生成",
+      scenario: "给当前分支改动涉及的一批 Java 类批量补单测",
+      reason: "独立 worktree 一次基线、逐类子代理迭代、最终批量终验",
+      desc: "自动识别分支 diff 涉及的多个 Java 类，同样提供快速模式与标准模式。标准模式一次 mvn install + 全量基线，逐类委派 batch-class-writer 子代理串行迭代（大类自动拆方法组），最后批量终验。",
+      triggers: ["给当前分支改动的所有 Java 类批量补单测", "按分支 diff 批量提升单测覆盖率"],
+      prereq: "标准模式需 JDK、Maven、codegraph MCP 与 batch-class-writer 子代理",
+      output: "先确认模式、范围与覆盖率门槛；只改 src/test/java/**，支持批次与类双层断点续跑。",
+      handoff: "单类补测改用 java-unit-test-generator。"
+    },
+    {
+      slug: "diff-review", stage: 4, stageLabel: "阶段 4 · 审查与红线",
+      title: "多档位通用代码审查",
+      scenario: "日常提交 / PR / MR 前做通用代码缺陷审查",
+      reason: "5 档投入度按需选，支持 --fix 回修与 --comment 评 PR/MR",
+      desc: "审查工作区 diff、分支、路径或 PR/MR 的逻辑缺陷与 CLAUDE.md 违规。5 档投入度（low / medium / high / xhigh / max，记住上次档位），支持直接应用修复与发表行内评论。",
+      triggers: ["/diff-review medium", "/diff-review high --fix", "帮我 review 当前 diff"],
+      prereq: "git（纯提示词零脚本依赖；--comment 需 gh / glab 登录态）",
+      output: "按严重度输出缺陷列表；仅在 ~/.claude/diff-review-state.json 记住上次档位。",
+      handoff: "配合 perf-security-review / sensitive-log-review 构成提测前审查组合。"
+    },
+    {
+      slug: "function-bug-finder", stage: 4, stageLabel: "阶段 4 · 审查与红线",
+      title: "单函数三轮深度找 Bug",
+      scenario: "某个核心复杂函数心里没底，想彻底深挖潜在 bug",
+      reason: "固定清单 → 技术踩坑 → 7 角度终审与对抗验证，出 HTML 报告",
+      desc: "严格只收单个函数名或 Class.method，串行子代理三轮深挖并要求每条候选给出具体失败场景与源码逐字引用，经对抗验证后渲染分类标签页 HTML 报告，新学避坑经批准沉淀。",
+      triggers: ["帮我找 OrderService.createOrder 这个函数的 bug", "深度审查 calcDiscount 方法"],
+      prereq: "Python ≥ 3.9、inspector/refuter 子代理（无子代理可主会话降级）",
+      output: "被审仓库全程只读；报告落仓外 $FBF_HOME/runs/ 或 XDG 目录。",
+      handoff: "可承接 bug-debugger 导出的避坑提案持续积累团队知识库。"
+    },
+    {
+      slug: "perf-security-review", stage: 4, stageLabel: "阶段 4 · 审查与红线",
+      title: "性能 / SQL / 安全 / 变更风险专项审查",
+      scenario: "检查 N+1、重复查库、无分页、SQL 注入、密钥、锁表 DDL、API 破坏性变更",
+      reason: "15 条确定性规则 + 可选 LLM 仲裁，单文件 HTML 报告 + CI 退出码",
+      desc: "纯 Python 标准库单进程扫描三大红线（性能/SQL、跨语言通用安全、破坏性 DDL 与 API 变更），默认阻断高置信 P0/P1，启发式 P2 可选走 review-export → merge-llm 语义仲裁。",
+      triggers: ["做一次性能安全专项审查", "检查当前分支有没有 N+1 或锁表 DDL", "跑性能安全门禁"],
+      prereq: "Python ≥ 3.9、git（项目可用 .psr.json 覆盖或豁免规则）",
+      output: "docs/agentspace/perf-security-review/（findings.json + report.html）；CI 退出码 0/1/2，目标仓只读。",
+      handoff: "适合本地自查与 CI 流水线卡点。"
+    },
+    {
+      slug: "sensitive-log-review", stage: 4, stageLabel: "阶段 4 · 审查与红线",
+      title: "金融 Java 敏感信息日志合规审查",
+      scenario: "检查金融 / 银行 Java 代码是否把敏感信息打进日志",
+      reason: "JR/T 0171-2020 合规、脱敏豁免、@ToString 与字段注释扫描",
+      desc: "扫描增量 Java 日志语句（智能豁免脱敏函数与安全表达式、多行 diff 匹配、整对象打印关联）、@ToString 检查、敏感字段与中文注释识别，可选 LLM 仲裁合并。",
+      triggers: ["帮我做敏感信息日志审查", "检查这次 Java 改动有没有敏感字段打进日志"],
+      prereq: "Python ≥ 3.10、git；JDK 21+ 可选（缺 JDK 仅跳过 Checkstyle 注释检查）；支持 .slr.json",
+      output: "docs/agentspace/sensitive-log-review/（findings.json + report.html）；CI 退出码 0/1/2，目标仓只读。",
+      handoff: "与 perf-security-review 搭配构成提测前双专项闸门。"
+    },
+    {
+      slug: "test-case-generator", stage: 5, stageLabel: "阶段 5 · 用例/冒烟/排障",
+      title: "需规 + 代码双轮复核测试案例生成",
+      scenario: "根据需规和真实代码整理人审可读、可冒烟的测试案例",
+      reason: "强制需规追溯 + 代码实证两轮复核，需规与代码偏差单列仲裁",
+      desc: "同时读需规/详设与真实代码，产出标注 UI/HTTP、角色、依赖与清理块的 Markdown 用例集；强制顺序跑两轮正交复核，需规与代码偏差单列仲裁表，有待仲裁则禁止确认。",
+      triggers: ["根据需规和代码生成测试案例", "整理这个特性的冒烟测试用例", "核对需规与代码偏差"],
+      prereq: "Python ≥ 3.9、需规/设计文档 + 目标仓库",
+      output: "docs/agentspace/test-case-generator/cases/<slug>.md；过 13 项门禁并 confirm 写指纹，目标仓只读。",
+      handoff: "Confirmed 用例直接喂给 smoke-tester 执行自动冒烟。"
+    },
+    {
+      slug: "smoke-tester", stage: 5, stageLabel: "阶段 5 · 用例/冒烟/排障",
+      title: "UI + HTTP 混合自动冒烟",
+      scenario: "对测试环境自动跑一遍 UI + HTTP 接口冒烟",
+      reason: "自动登录、防打生产白名单、防假绿改判、熔断与 LIFO 清理",
+      desc: "消费 Confirmed 用例，按拓扑调度 HTTP 直发与浏览器 UI 冒烟；硬拒生产环境名与非白名单跳转，拦截 HTTP 200 业务码失败与控制台报错，带 SMOKE_<run_id> 隔离与收尾 LIFO 清理。",
+      triggers: ["用这份测试案例跑一遍冒烟测试", "执行自动冒烟"],
+      prereq: "Confirmed 用例 + 本地 env.json（严禁入库）；UI 用例需 agent-browser 或 playwright-mcp",
+      output: "docs/agentspace/smoke-tester/runs/<run_id>/（证据、截图与 report.md）；目标仓只读。",
+      handoff: "出现 FAIL 用例时移交 bug-debugger 排障。"
+    },
+    {
+      slug: "bug-debugger", stage: 5, stageLabel: "阶段 5 · 用例/冒烟/排障",
+      title: "冒烟失败后的证据驱动排障与最小修复",
+      scenario: "自动冒烟出现 FAIL，要定位根因并做最小修复（仅冒烟后使用，单测不用）",
+      reason: "导入冒烟证据，强制红灯复现、多候选根因证据链、分级放行改码与回归锁指纹",
+      desc: "通过 --from-smoke 一键导入冒烟 FAIL 现场，拍 git 基线防提前改码 → 实跑红灯复现 → ≥2 条可证伪根因与真实 path:line → 分级放行改白名单 → 回归转绿并锁 diff 指纹。",
+      scopeNote: "使用边界：仅在 smoke-tester 自动冒烟出现 FAIL 后使用；单测失败请直接与编程 Agent 对话修复。",
+      triggers: ["导入刚跑失败的冒烟用例排查并修复", "冒烟失败排查并定位根因"],
+      prereq: "Python 3、git、smoke-tester 产出的 FAIL 冒烟报告与证据目录",
+      output: "docs/agentspace/bug-debugger/（RCA、脱敏证据与结单报告）；未进 fix 阶段禁改生产源码。",
+      handoff: "结单后可选导出 function-bug-finder 避坑提案与 test-case-generator 回归用例草案。"
+    },
+    {
+      slug: "release-prep", stage: 6, stageLabel: "阶段 6 · 投产复核",
+      title: "投产准备工作自动复核与清单维护",
+      scenario: "要提测 / 上线了，检查需要准备哪些投产变更物料",
+      reason: "基于 diff 与 TOML 规则维护 RELEASE_TODO.md，代码再改自动标复核",
+      desc: "对比当前分支与 main/master diff，按两层 TOML 规则集维护未完成/已完成分区清单，保留手工勾选；已完成项对应代码再改时自动按指纹退回并标 [代码已变更，需复核]，支持 post-commit 钩子与模板物料生成。",
+      triggers: ["做一次投产准备复核", "生成投产 TODO 清单", "安装投产清单 post-commit 钩子"],
+      prereq: "Python ≥ 3.11 零依赖（3.8–3.10 或导出 .xlsx/.docx 运行 release-prep/install.sh 离线装 vendor/）",
+      output: "docs/agentspace/release-prep/（RELEASE_TODO.md、台账与经同意生成的 release-artifacts/）；不改业务仓。",
+      handoff: "发版上线前最后一道变更物料与操作项核对。"
+    }
+  ];
+
+  var DEPS = [
+    ["1", "knowledge-wiki", "Python 3、git、codegraph CLI、openwiki CLI（Node ≥ 22.22）、graphify CLI", "mmdc / playwright（验 Mermaid）、Subagent（批量写卡）", "MCP：codegraph、openwiki；Skill：openwiki、graphify；Hook（可选）：SessionStart 只读保鲜"],
+    ["2", "req-planner", "Python 3", "knowledge-wiki（ledger/cards/workspace）、codegraph / repowise / openwiki / graphify", "Plugin/MCP（可选）：codegraph / repowise / openwiki / graphify"],
+    ["3", "design-doc-writer", "Python ≥ 3.9", "knowledge-wiki（含 cards/index.md）、codegraph / repowise / openwiki / graphify", "Plugin/MCP（可选）：codegraph / repowise / openwiki / graphify"],
+    ["4", "code-skeleton-generator", "Python ≥ 3.9；Java：JDK 21+、mvn/gradle、Checkstyle 13.7 + ArchUnit 1.5.1 + slf4j-api（sk.py tools --install）；TS/Vue：Node + npm、ESLint 10、vue-tsc/tsc", "git、knowledge-wiki（template/）、sensitive-log-review（复用 Checkstyle jar）", "无（工具链由 sk.py tools --install 自管，不改宿主配置）"],
+    ["5", "code-implementer", "Python 3、git、宿主 Subagent；桥接同级 code-skeleton-generator（继承 Java/TS 工具链）", "knowledge-wiki（infra.json）、design-doc-writer、项目既有单测命令", "Agent（必需）：impl-reviewer（install.sh 自动安装）"],
+    ["6", "java-unit-test-generator", "标准模式：Python 3、git、JDK、Maven、codegraph CLI + .codegraph/（快速模式零硬依赖）", "bash（内置 JaCoCo 0.8.12 快速脚本，失败降级 Maven 插件）", "MCP（标准模式必需）：codegraph（强检 connected）"],
+    ["7", "batch-unit-test-generator", "Python 3、git、JDK、Maven、codegraph CLI + .codegraph/、宿主 Subagent（快速模式不用子代理与 mvn）", "bash（内置 JaCoCo 0.8.12 快速脚本）", "MCP（必需）：codegraph；Agent（必需）：batch-class-writer（install.sh 自动安装）"],
+    ["8", "diff-review", "git（纯 Prompt，无 Python 依赖）", "gh / glab CLI、宿主 Subagent（high/xhigh/max）、ReportFindings、/verify", "MCP（可选）：github_inline_comment（无则回退 gh api）；Skill（可选）：/verify"],
+    ["9", "function-bug-finder", "Python ≥ 3.9、宿主 Subagent（无子代理可主会话降级）", "git、.codegraph/", "Agent（必需）：function-bug-finder-inspector / refuter（install.sh 自动安装）；MCP（可选）：codegraph"],
+    ["10", "perf-security-review", "Python ≥ 3.9、git", "无", "无"],
+    ["11", "sensitive-log-review", "Python ≥ 3.10、git（自带 Checkstyle 13.7.0 jar）", "JDK 21+（无 java 仅跳过 POJO 注释检查）", "无"],
+    ["12", "test-case-generator", "Python ≥ 3.9", "codegraph / repowise / knowledge-wiki / openwiki / graphify", "Plugin/MCP（可选）：codegraph / repowise / openwiki / graphify"],
+    ["13", "smoke-tester", "Python 3；含 UI 用例时：agent-browser CLI 或 playwright-mcp（纯 HTTP 零外依）", "test-case-generator（上游 Confirmed 用例）", "MCP（UI 备选）：playwright-mcp（未装 agent-browser 时配置）"],
+    ["14", "bug-debugger", "Python 3、git（可 --allow-no-git）、目标项目复现与回归运行环境", "smoke-tester（--from-smoke）、codegraph / repowise / knowledge-wiki / openwiki", "Plugin/MCP（可选）：codegraph / repowise / openwiki"],
+    ["15", "release-prep", "Python ≥ 3.11（3.8–3.10 需装 tomli）、git", "openpyxl、python-docx（vendor/ 自带离线 wheel，跑 release-prep/install.sh 安装）", "Git Hook（可选）：post-commit（rp.py hook install 写入）"]
+  ];
+
+  /* Helpers */
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  var toastEl = document.getElementById("toast");
+  var toastTimer = null;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 1900);
+  }
+
+  function copyText(text, fallbackEl) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast("已复制到剪贴板");
+      }, function () {
+        fallbackSelect(text, fallbackEl);
+      });
+    } else {
+      fallbackSelect(text, fallbackEl);
+    }
+  }
+
+  function fallbackSelect(text, el) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast("已复制到剪贴板");
+    } catch (e) {
+      if (el && window.getSelection) {
+        var range = document.createRange();
+        range.selectNodeContents(el);
+        var sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      showToast("已选中文本，请按 Ctrl/Cmd + C 复制");
+    }
+  }
+
+  /* 1. Install builder */
+  var state = { tool: "claude", pack: "all15", interactive: false };
+  try {
+    var savedTool = localStorage.getItem("ps_tool");
+    if (savedTool && ["claude", "qwen", "qoder", "opencode", "all"].indexOf(savedTool) >= 0) {
+      state.tool = savedTool;
+    }
+  } catch (e) {}
+
+  var toolBtns = document.querySelectorAll("#tool-picker .seg-btn");
+  var packBtns = document.querySelectorAll("#pack-picker .seg-btn");
+  var pathInput = document.getElementById("project-path-input");
+  var cmdOut = document.getElementById("install-cmd-output");
+  var cmdCaption = document.getElementById("cmd-caption");
+  var interactiveBtn = document.getElementById("interactive-toggle");
+
+  function renderInstallCmd() {
+    toolBtns.forEach(function (b) {
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-tool") === state.tool));
+    });
+    packBtns.forEach(function (b) {
+      b.setAttribute("aria-pressed", String(!state.interactive && b.getAttribute("data-pack") === state.pack));
+    });
+
+    if (state.interactive) {
+      cmdCaption.textContent = "交互式引导模式（按菜单勾选工具、技能并输入项目路径）";
+      cmdOut.textContent = "./install.sh";
+      interactiveBtn.textContent = "切回非交互式一键命令";
+      return;
+    }
+
+    interactiveBtn.textContent = "或直接运行交互式 ./install.sh";
+    var skills = PACKS[state.pack] || PACKS.all15;
+    var proj = (pathInput.value || "").trim() || "/path/to/your-project";
+    if (/\s/.test(proj) && !/^["'].*["']$/.test(proj)) {
+      proj = '"' + proj + '"';
+    }
+    cmdCaption.textContent = "在 ping-skills 仓库根目录执行 · 安装 " + skills.length + " 个技能到 ." + (state.tool === "all" ? "<tool>" : state.tool) + "/";
+    if (skills.length > 6) {
+      cmdOut.textContent = "./install.sh " + state.tool + " \\\n  " + skills.join(",") + " \\\n  " + proj;
+    } else {
+      cmdOut.textContent = "./install.sh " + state.tool + " " + skills.join(",") + " " + proj;
+    }
+  }
+
+  toolBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state.tool = btn.getAttribute("data-tool");
+      state.interactive = false;
+      try { localStorage.setItem("ps_tool", state.tool); } catch (e) {}
+      renderInstallCmd();
+    });
+  });
+
+  packBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state.pack = btn.getAttribute("data-pack");
+      state.interactive = false;
+      renderInstallCmd();
+    });
+  });
+
+  pathInput.addEventListener("input", function () {
+    state.interactive = false;
+    renderInstallCmd();
+  });
+
+  interactiveBtn.addEventListener("click", function () {
+    state.interactive = !state.interactive;
+    renderInstallCmd();
+  });
+
+  document.getElementById("copy-install-btn").addEventListener("click", function () {
+    copyText(cmdOut.textContent, cmdOut);
+  });
+
+  document.querySelectorAll(".mini-copy").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      copyText(btn.getAttribute("data-copy") || "", btn.previousElementSibling);
+    });
+  });
+
+  renderInstallCmd();
+
+  /* 2. Scenario table */
+  var scenarioTbody = document.getElementById("scenario-tbody");
+  var scenarioSearch = document.getElementById("scenario-search");
+
+  function renderScenarios(q) {
+    var needle = (q || "").trim().toLowerCase();
+    var rows = SKILLS.filter(function (s) {
+      if (!needle) return true;
+      var hay = [s.slug, s.title, s.scenario, s.reason, s.desc, s.triggers.join(" ")].join(" ").toLowerCase();
+      return hay.indexOf(needle) >= 0;
+    });
+
+    if (!rows.length) {
+      scenarioTbody.innerHTML = '<tr><td colspan="3">未找到匹配场景，请换个关键词（如 PRD、单测、日志、冒烟、投产）。</td></tr>';
+      return;
+    }
+
+    scenarioTbody.innerHTML = rows.map(function (s) {
+      return '<tr>' +
+        '<td><strong>' + esc(s.scenario) + '</strong></td>' +
+        '<td><a class="slug-link" href="#skill-' + esc(s.slug) + '">' + esc(s.slug) + '</a></td>' +
+        '<td>' + esc(s.reason) + '</td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  scenarioSearch.addEventListener("input", function () {
+    renderScenarios(scenarioSearch.value);
+  });
+  renderScenarios("");
+
+  /* 3. Skill cards */
+  var skillsGrid = document.getElementById("skills-grid");
+  var skillCount = document.getElementById("skill-count");
+  var stageBtns = document.querySelectorAll("#stage-filters .filter-pill");
+  var activeStage = "all";
+
+  function renderSkillCards() {
+    var list = SKILLS.filter(function (s) {
+      return activeStage === "all" || String(s.stage) === activeStage;
+    });
+    skillCount.textContent = "显示 " + list.length + " / " + SKILLS.length;
+
+    skillsGrid.innerHTML = list.map(function (s, idx) {
+      var triggerHtml = s.triggers.map(function (t) {
+        return '<button type="button" class="trigger-chip" data-copy="' + esc(t) + '" title="点击复制唤起话术">“' + esc(t) + '”</button>';
+      }).join("");
+      var scopeHtml = s.scopeNote ? '<div class="scope-note">' + esc(s.scopeNote) + '</div>' : '';
+      var spanCls = (list.length % 2 === 1 && idx === list.length - 1) ? ' is-full-span' : '';
+
+      return '<article class="skill-card' + spanCls + '" id="skill-' + esc(s.slug) + '">' +
+        '<div class="skill-top">' +
+          '<div>' +
+            '<h3 class="skill-slug">' + esc(s.slug) + '</h3>' +
+            '<p class="skill-subtitle">' + esc(s.title) + '</p>' +
+          '</div>' +
+          '<span class="stage-badge st-' + s.stage + '">' + esc(s.stageLabel) + '</span>' +
+        '</div>' +
+        '<p class="skill-desc">' + esc(s.desc) + '</p>' +
+        scopeHtml +
+        '<div class="skill-meta">' +
+          '<div class="meta-line"><span class="meta-k">怎么唤起</span><div class="meta-v trigger-list">' + triggerHtml + '</div></div>' +
+          '<div class="meta-line"><span class="meta-k">前置准备</span><span class="meta-v">' + esc(s.prereq) + '</span></div>' +
+          '<div class="meta-line"><span class="meta-k">产物与交互</span><span class="meta-v">' + esc(s.output) + '</span></div>' +
+          '<div class="meta-line"><span class="meta-k">上下游衔接</span><span class="meta-v">' + esc(s.handoff) + '</span></div>' +
+        '</div>' +
+      '</article>';
+    }).join("");
+
+    skillsGrid.querySelectorAll(".trigger-chip").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        copyText(btn.getAttribute("data-copy") || "", btn);
+      });
+    });
+  }
+
+  stageBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      activeStage = btn.getAttribute("data-stage");
+      stageBtns.forEach(function (b) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      renderSkillCards();
+    });
+  });
+
+  // When clicking a scenario table anchor while filtered, reset filter so target card is visible
+  scenarioTbody.addEventListener("click", function (ev) {
+    var a = ev.target.closest("a.slug-link");
+    if (!a) return;
+    if (activeStage !== "all") {
+      activeStage = "all";
+      stageBtns.forEach(function (b) {
+        b.setAttribute("aria-pressed", String(b.getAttribute("data-stage") === "all"));
+      });
+      renderSkillCards();
+    }
+  });
+
+  renderSkillCards();
+
+  /* 4. Workflow tabs */
+  var wfTabs = document.querySelectorAll(".wf-tab");
+  var wfPanels = document.querySelectorAll(".wf-panel");
+  wfTabs.forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var id = tab.getAttribute("data-wf");
+      wfTabs.forEach(function (t) {
+        t.setAttribute("aria-selected", String(t === tab));
+      });
+      wfPanels.forEach(function (p) {
+        p.hidden = p.id !== "panel-" + id;
+      });
+    });
+  });
+
+  /* 5. Dependencies table */
+  var depsTbody = document.getElementById("deps-tbody");
+  depsTbody.innerHTML = DEPS.map(function (r) {
+    return '<tr>' +
+      '<td style="font-variant-numeric:tabular-nums">' + esc(r[0]) + '</td>' +
+      '<td><a class="slug-link" href="#skill-' + esc(r[1]) + '">' + esc(r[1]) + '</a></td>' +
+      '<td>' + esc(r[2]) + '</td>' +
+      '<td>' + esc(r[3]) + '</td>' +
+      '<td>' + esc(r[4]) + '</td>' +
+    '</tr>';
+  }).join("");
+  /* 6. Theme toggle (light / dark) */
+  var themeBtn = document.getElementById("theme-toggle");
+  function isDarkNow() {
+    var attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "dark") return true;
+    if (attr === "light") return false;
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+  function syncThemeLabel() {
+    themeBtn.textContent = isDarkNow() ? "切换浅色" : "切换深色";
+  }
+  try {
+    var savedTheme = localStorage.getItem("ps_theme");
+    if (savedTheme === "dark" || savedTheme === "light") {
+      document.documentElement.setAttribute("data-theme", savedTheme);
+    }
+  } catch (e) {}
+  syncThemeLabel();
+  themeBtn.addEventListener("click", function () {
+    var next = isDarkNow() ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("ps_theme", next); } catch (e) {}
+    syncThemeLabel();
+  });
+})();
+</script>
+</body>
+</html>

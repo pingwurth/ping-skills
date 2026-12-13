@@ -35,6 +35,10 @@ INSTALLABLE_SKILLS=(
     "req-planner"
     "perf-security-review"
     "bug-debugger"
+    "ask-ping"
+    "improve-codebase-architecture"
+    "retro"
+    "pr"
 )
 
 # ── 按 allowlist 发现本仓库的可安装 skill ────────────────────────
