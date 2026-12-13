@@ -1,6 +1,6 @@
 ---
 name: bug-debugger
-description: 证据驱动的故障排查与最小修复（路线图 M3）：接住单测失败、smoke-tester 冒烟 FAIL 与异常报错现场，由 scripts/bd.py 状态机与 12 项确定性门禁强制先实跑红灯复现、再写多候选根因证据链、按风险分级放行改码、最后实跑复现转绿与回归测试并锁死变更指纹，可选导出 function-bug-finder 避坑提案或 test-case-generator 回归用例草案。用于："排查故障"、"定位报错"、"修这个 bug"、"单测挂了修一下"、"冒烟失败排查"、"RCA 根因定位"、"堆栈报错修复"。不要触发于：无症状的常规代码审查（用 diff-review / function-bug-finder）、大规模补单测提升覆盖率（用 java-unit-test-generator / batch-unit-test-generator）、整套冒烟执行（用 smoke-tester）。
+description: 自动冒烟失败后的证据驱动故障排查与最小修复（路线图 M3）：专用于承接 smoke-tester 冒烟 FAIL 现场，由 scripts/bd.py 状态机与 12 项确定性门禁强制先实跑红灯复现、再写多候选根因证据链、按风险分级放行改码、最后实跑复现转绿与回归测试并锁死变更指纹，可选导出 function-bug-finder 避坑提案或 test-case-generator 回归用例草案。用于："冒烟失败排查"、"冒烟 FAIL 定位根因"、"导入冒烟报告排查并修复"、"修复冒烟失败的 bug"、"自动冒烟报错修复"。不要触发于：单元测试失败排查或补单测（单测场景不用本技能；补单测用 java-unit-test-generator / batch-unit-test-generator）、无症状的常规代码审查（用 diff-review / function-bug-finder）、整套冒烟执行（用 smoke-tester）。
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
@@ -50,15 +50,15 @@ $BD status --repo <repo> -o "$OUT_DIR" [--case <slug>]
 
 ## 阶段 1 — 登记现场与基线（init）
 
-- **常规报错 / 单测失败**：
-  ```bash
-  $BD init --case <slug> --symptom "<现象一句话>" [--evidence <日志或堆栈文件>] --repo <repo> -o "$OUT_DIR"
-  ```
-- **承接 `smoke-tester` 冒烟 FAIL 现场**：
+- **主路径：承接 `smoke-tester` 冒烟 FAIL 现场**：
   ```bash
   $BD init --case <slug> --from-smoke <WORKSPACE>/docs/agentspace/smoke-tester/runs/<run_id> [--smoke-tc TC-002] --repo <repo> -o "$OUT_DIR"
   ```
   脚本自动提取失败用例的判定原因、入口、代码溯源、接口响应、Console/Page Errors 与截图（`screenshots/<tc_id>.png`），落盘至 `evidence/<slug>/smoke-import.json` 并预填 `rca/<slug>.md`。
+- **手工登记冒烟失败现象（无 `smoke-tester` 运行目录时）**：
+  ```bash
+  $BD init --case <slug> --symptom "<现象一句话>" [--evidence <日志或堆栈文件>] --repo <repo> -o "$OUT_DIR"
+  ```
 
 ## 阶段 2 — 实跑红灯复现（repro）
 
