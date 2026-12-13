@@ -1,6 +1,6 @@
 # ping-skills 团队使用手册
 
-一套面向研发全流程的 **15 个工程化 Agent Skills**，适配 **Claude Code / Qwen / Qoder / OpenCode**，覆盖从**仓库摸底、需求拆解、详细设计、骨架搭建、业务实现、单元测试、代码与专项审查、测试案例与自动冒烟、故障排查到投产复核**的关键环节。
+一套面向研发全流程的 **15 个工程化 Agent Skills**，适配 **Claude Code / Qwen / OpenCode / Codex / Grok / Qoder**，覆盖从**仓库摸底、需求拆解、详细设计、骨架搭建、业务实现、单元测试、代码与专项审查、测试案例与自动冒烟、故障排查到投产复核**的关键环节。
 
 与“靠一段提示词碰运气”不同，这套技能遵循统一协作原则：**确定性脚本管台账、门禁、编译、复现、防假绿与 CI 退出码；AI 负责调研、编写与分析；人只在关键决策点拍板。** 每个技能既可独立单用，也能首尾衔接跑通完整需求交付。
 
@@ -58,15 +58,21 @@ flowchart TB
 
 ## 2. 3 分钟快速安装与上手
 
-### Step 1：把技能装进你的项目
+### Step 1：一键交互式初始化与安装（推荐 `./setup.sh`）
 
-在 `ping-skills` 仓库根目录执行 `./install.sh`（支持 `claude`、`qwen`、`qoder`、`opencode` 或 `all` 表示全部四种工具）：
+在 `ping-skills` 仓库根目录执行 **`./setup.sh`**，向导会按 6 个阶段一步步引导完成：运行环境体检 → CLI 工具安装（公网优先、内网自动降级离线包）→ 技能部署到目标项目 → 6 款编程 Agent（`claude` / `qwen` / `opencode` / `codex` / `grok` / `qoder`）自动配置 MCP / Hook / Plugin → 本地 Git Hooks 与 GitHub Actions / GitLab CI 门禁模板生成：
 
 ```bash
-# 方式 1：交互式选择目标工具、技能与项目目录（最省心）
-./install.sh
+# 方式 1：交互式向导（一步步引导选择，最省心）
+./setup.sh
 
-# 方式 2：一键安装本手册全部 15 个推广技能到指定项目（将 claude 替换为你的工具名）
+# 方式 2：仅演练预览将改动的配置（零落盘）
+./setup.sh --project /path/to/your-project --dry-run
+
+# 方式 3：内网纯离线模式（先在联网机跑 ./scripts/pack-offline.sh 生成 dist/offline-bundle/ 拷贝过去）
+./setup.sh --offline --offline-dir ./dist/offline-bundle --project /path/to/your-project
+
+# 方式 4：只安装技能文件（直接调底层 ./install.sh，支持 claude/qwen/qoder/opencode/codex/grok/all）
 ./install.sh claude \
   knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer,java-unit-test-generator,batch-unit-test-generator,diff-review,function-bug-finder,perf-security-review,sensitive-log-review,test-case-generator,smoke-tester,bug-debugger,release-prep \
   /path/to/your-project
@@ -85,13 +91,14 @@ flowchart TB
 ./install.sh claude knowledge-wiki,req-planner,design-doc-writer,code-skeleton-generator,code-implementer /path/to/your-project
 ```
 
-**安装脚本自动帮你处理好适配**：
-- 技能复制到 `<project>/.<tool>/skills/<skill-name>/`，自带子代理（如有）平铺到 `<project>/.<tool>/agents/`（同名覆盖前会先询问）。
+**安装与配置脚本自动帮你处理好适配**：
+- 技能复制到 `<project>/.<tool>/skills/<skill-name>/`（Codex 为 `.agents/skills/<skill-name>/`），自带子代理（如有）平铺到 `<project>/.<tool>/agents/`（同名覆盖前会先询问）。
 - 自动剔除 `tests/`、`docs/`、缓存及测试用 wheel，不污染目标仓库；按不同工具自动处理 `SKILL.md`/`agents/*.md` 的 `tools:` 与 `workflows/` 差异。
+- `setup.sh` 修改任何用户/项目配置前都会先生成 `.bak.<timestamp>` 备份、幂等合并，遇到损坏的 JSON/TOML 拒绝覆写，且绝不直接覆盖已有 `.gitlab-ci.yml`。
 
 ### Step 2：在 AI 工具中唤起技能
 
-进入目标项目打开你的 AI 编程工具（Claude Code / Qwen / Qoder / OpenCode），两种方式都能触发：
+进入目标项目打开你的 AI 编程工具（Claude Code / Qwen / OpenCode / Codex / Grok / Qoder），两种方式都能触发：
 
 - **直接说人话**（推荐）：如“帮我 review 当前分支 diff”“给 `OrderService` 补单测”“根据这份 PRD 拆一下子特性并评估影响面”，AI 会按技能描述自动匹配。
 - **显式点名**（更稳）：直接提技能名或斜杠命令，如 `/diff-review high`、`/knowledge-wiki`、“使用 `perf-security-review` 扫描当前分支改动”。
@@ -146,7 +153,7 @@ flowchart TB
 - **怎么唤起**：“搭建代码知识库”“初始化 wiki”“给 `<功能名>` 写一张知识卡片”“更新 wiki 保鲜”“改这张表影响哪些功能”。
 - **前置准备**：推荐安装 `codegraph`（无索引也可先跑 `stack`/`infra`）；写叙事层可选 `openwiki`。
 - **交付产物 & 交互**：产物直接写入目标仓库 `knowledge/` 与 `AGENTS.md`（适合入库共享）；初始化设 8 个确认点逐个让你拍板，不执行仓库业务代码。
-- **衔接与详情**：为 `req-planner` / `design-doc-writer` / `code-skeleton-generator` / `code-implementer` 提供底座事实 · 详见 [`knowledge-wiki/SKILL.md`](knowledge-wiki/SKILL.md)。
+- **衔接与详情**：为 `req-planner` / `design-doc-writer` / `code-skeleton-generator` / `code-implementer` 提供底座事实 · 详见 [`skills/knowledge-wiki/SKILL.md`](skills/knowledge-wiki/SKILL.md)。
 
 ---
 
@@ -157,14 +164,14 @@ flowchart TB
 - **怎么唤起**：“需求拆解”“拆 WBS”“评估这份 PRD 的影响面”“给这个需求做 PRD 评审和规划”。
 - **前置准备**：PRD 文档路径（有无 `knowledge-wiki` 均可运行，有则影响面更精准）。
 - **交付产物 & 交互**：产物落 `<WORKSPACE>/docs/agentspace/req-planner/`（影响面 `impact/`、评审 `review/`、拆解计划 `plan/`）；强制答完评审问题、12 项门禁全绿并人工 `confirm` 盖章后生效。目标仓库只读。
-- **衔接与详情**：确认后按 `SF-01..` 逐个移交 `design-doc-writer` · 详见 [`req-planner/SKILL.md`](req-planner/SKILL.md)。
+- **衔接与详情**：确认后按 `SF-01..` 逐个移交 `design-doc-writer` · 详见 [`skills/req-planner/SKILL.md`](skills/req-planner/SKILL.md)。
 
 #### 3. `design-doc-writer` — 拷问式需求分析与详细设计文档
 - **能做什么**：先基于代码库/知识库（优先 `codegraph`/`repowise`/`knowledge-wiki`）做事实调研与知识卡关联，再按问题台账分轮拷问（每题附推荐答案，避免漏边界条件），由你逐轮拍板后落盘需求分析文档、详细设计文档（含 mermaid 时序/状态/ER 图、接口/DB/缓存/TDD 用例，不堆砌代码）与 ADR。
 - **怎么唤起**：“写设计文档”“给这个需求做详细设计”“出技术方案”（小需求可指定单文档模式 `--mode single`）。
 - **前置准备**：需求说明或 `req-planner` 产出的子特性条目。
 - **交付产物 & 交互**：产物落 `<WORKSPACE>/docs/agentspace/design-doc-writer/`；内置多道确定性门禁（章节清单、mermaid 白名单、网络调用↔时序图双向核对、已答问题全对账、ADR 三重门），`Draft → Confirmed` 需人工确认并记录指纹，后续改动须 `reopen`。目标仓库只读。
-- **衔接与详情**：Confirmed 详设直接喂给 `code-skeleton-generator`、`code-implementer`、`test-case-generator` · 详见 [`design-doc-writer/SKILL.md`](design-doc-writer/SKILL.md)。
+- **衔接与详情**：Confirmed 详设直接喂给 `code-skeleton-generator`、`code-implementer`、`test-case-generator` · 详见 [`skills/design-doc-writer/SKILL.md`](skills/design-doc-writer/SKILL.md)。
 
 ---
 
@@ -175,14 +182,14 @@ flowchart TB
 - **怎么唤起**：“根据设计文档生成代码骨架”“搭骨架”“给这几个文件跑一下编码规矩”。
 - **前置准备**：Confirmed 详细设计文档（Draft 需显式说明原因放行）；首次跑规矩/架构关卡执行一次 `sk.py tools --install` 拉取本地缓存工具（Java Checkstyle 需 JDK 21+）。
 - **交付产物 & 交互**：计划表先经你审批再落代码；业务骨架写入目标仓，台账与待实现清单 `todos.md` 落在 `<WORKSPACE>/docs/agentspace/code-skeleton-generator/`。`FAIL` 不可放行，必须修到 PASS。
-- **衔接与详情**：产出无缝移交 `code-implementer`，另提供 `sk.py rules --profile impl --json` 供实现期与 CI 复用 · 详见 [`code-skeleton-generator/SKILL.md`](code-skeleton-generator/SKILL.md)。
+- **衔接与详情**：产出无缝移交 `code-implementer`，另提供 `sk.py rules --profile impl --json` 供实现期与 CI 复用 · 详见 [`skills/code-skeleton-generator/SKILL.md`](skills/code-skeleton-generator/SKILL.md)。
 
 #### 5. `code-implementer` — 完整业务逻辑实现与双轮独立复核
 - **能做什么**：消费详设、需规与骨架 `todos.md`（也支持跳过骨架直入），先把详设和需规拆成原子义务账本（`D001..` / `R001..`）并检查公共设施复用（联动 `knowledge/infra.json`），经你批准拆细与复用计划后按批次编码与最小编译；**先做两轮独立只读子代理业务复核**（Round 1 对拍详设一致性 + Round 2 对拍需规全覆盖，含硬探针、盘面源码 `quote` 验真与文档冲突仲裁），**再跑 5 道门禁自动纠偏**（防偷懒护栏 → Checkstyle/ESLint → 编译 → ArchUnit → 既有回归测试），若精修改码自动补增量复核。
 - **怎么唤起**：“把骨架实现完”“按设计文档实现完整业务逻辑”“填 TODO 实现这个特性”。
 - **前置准备**：Confirmed 详设（可选需规 + `code-skeleton-generator` 产出）。
 - **交付产物 & 交互**：计划拍板与文档冲突仲裁两处停等你决定；台账与复核记录落 `<WORKSPACE>/docs/agentspace/code-implementer/`，目标仓库仅修改批准白名单内文件。
-- **衔接与详情**：完成后接入单元测试与审查门禁 · 详见 [`code-implementer/SKILL.md`](code-implementer/SKILL.md)。
+- **衔接与详情**：完成后接入单元测试与审查门禁 · 详见 [`skills/code-implementer/SKILL.md`](skills/code-implementer/SKILL.md)。
 
 ---
 
@@ -195,14 +202,14 @@ flowchart TB
 - **怎么唤起**：“给 `OrderService` 补单元测试”“用标准模式把 `PayHelper.calc` 的单测覆盖率提到 80%”。
 - **前置准备**：标准模式需目标 Java 项目可正常执行 Maven 与 JaCoCo。
 - **交付产物 & 交互**：**严禁修改生产代码**，只改 `src/test/java/**`；标准模式状态保存在工作树 `.agent/java-unit-test-generator/`，支持断点续跑。
-- **衔接与详情**：多类变更改用 `batch-unit-test-generator` · 详见 [`java-unit-test-generator/SKILL.md`](java-unit-test-generator/SKILL.md)。
+- **衔接与详情**：多类变更改用 `batch-unit-test-generator` · 详见 [`skills/java-unit-test-generator/SKILL.md`](skills/java-unit-test-generator/SKILL.md)。
 
 #### 7. `batch-unit-test-generator` — 分支 Diff 批量 Java 单元测试生成
 - **能做什么**：自动识别分支 diff 涉及的多个 Java 类，同样提供**快速模式**与**标准模式**。标准模式下复用同一个独立 git worktree：一次 `mvn install` + 一次全量基线 → 逐类委派 `batch-class-writer` 子代理串行迭代（大类自动按方法组拆分）→ 最终一次批量终验。
 - **怎么唤起**：“给当前分支改动的所有 Java 类批量补单测”“按分支 diff 批量提升单测覆盖率”。
 - **前置准备**：标准模式需 Maven + JaCoCo，且依赖主工程 `.codegraph` 索引同步。
 - **交付产物 & 交互**：开始前会让你确认模式、目标类清单与覆盖率门槛；只改 `src/test/java/**`，支持批次级与类级双层断点续跑。
-- **衔接与详情**：单类补测改用 `java-unit-test-generator` · 详见 [`batch-unit-test-generator/SKILL.md`](batch-unit-test-generator/SKILL.md)。
+- **衔接与详情**：单类补测改用 `java-unit-test-generator` · 详见 [`skills/batch-unit-test-generator/SKILL.md`](skills/batch-unit-test-generator/SKILL.md)。
 
 ---
 
@@ -213,14 +220,14 @@ flowchart TB
 - **怎么唤起**：`/diff-review`、`/diff-review high --fix`、`/diff-review medium PR#123 --comment`、“帮我 review 当前 diff”。
 - **前置准备**：无额外依赖（`--comment` 评 PR/MR 需对应 CLI 登录态）。
 - **交付产物 & 交互**：按严重度输出缺陷列表；加 `--fix` 直接修改工作区并回填修复结果；加 `--comment` 发布 PR 行内评论 / MR 评审意见；加 `--max-findings <n|all>` 控制条数上限。
-- **衔接与详情**：纯提示词技能，即装即用 · 详见 [`diff-review/SKILL.md`](diff-review/SKILL.md)。
+- **衔接与详情**：纯提示词技能，即装即用 · 详见 [`skills/diff-review/SKILL.md`](skills/diff-review/SKILL.md)。
 
 #### 9. `function-bug-finder` — 单函数三轮深度找 Bug
 - **能做什么**：专攻**单个关键/复杂函数**（严格只接收函数名或 `Class.method`，不收文件/类/路径），由脚本驱动串行子代理做三轮极限排查：第一轮固定审查清单 → 第二轮技术栈踩坑项（提示词高压断言存在问题）→ 第三轮契约简报 + 7 角度扫描 + 对抗验证 + 补漏循环，强制每条缺陷必须给出具体失败场景与代码逐字引用。
 - **怎么唤起**：“帮我找 `OrderService.createOrder` 这个函数的 bug”“深度审查 `calcDiscount` 方法有没有问题”。
 - **前置准备**：无额外依赖（仓库有 `.codegraph/` 时调用链测绘更全）。
 - **交付产物 & 交互**：被审仓库全程只读；报告与台账落在仓外（`$FBF_HOME/runs/` 或 XDG state 目录），产出按类别分标签页的交互式 `report.html`。你只需在三处介入：同名重载选编号、中途改文件定去留、收尾批准新学到的避坑知识入库。
-- **衔接与详情**：可承接 `bug-debugger` 导出的避坑提案持续积累团队知识库 · 详见 [`function-bug-finder/SKILL.md`](function-bug-finder/SKILL.md)。
+- **衔接与详情**：可承接 `bug-debugger` 导出的避坑提案持续积累团队知识库 · 详见 [`skills/function-bug-finder/SKILL.md`](skills/function-bug-finder/SKILL.md)。
 
 #### 10. `perf-security-review` — 性能 / SQL / 安全 / 变更风险专项审查
 - **能做什么**：纯 Python 标准库单进程引擎，内置 15 条可配置红线规则覆盖三大类：
@@ -231,14 +238,14 @@ flowchart TB
 - **怎么唤起**：“做一次性能安全专项审查”“检查当前分支有没有 N+1、SQL 注入或锁表 DDL”“跑性能安全门禁”。
 - **前置准备**：仅 Python 3；项目可通过 `.psr.json` 覆盖或豁免规则。
 - **交付产物 & 交互**：落盘 `<WORKSPACE>/docs/agentspace/perf-security-review/`（`findings.json` + 单文件交互式 `report.html`）。CI 退出码：`0` 通过、`1` 命中阻断级（默认 `P0,P1`）、`2` 执行异常；观察期可加 `--fail-on none` 只出报告不阻断。目标仓库只读。
-- **衔接与详情**：适合本地自查与 CI 流水线卡点 · 详见 [`perf-security-review/SKILL.md`](perf-security-review/SKILL.md)。
+- **衔接与详情**：适合本地自查与 CI 流水线卡点 · 详见 [`skills/perf-security-review/SKILL.md`](skills/perf-security-review/SKILL.md)。
 
 #### 11. `sensitive-log-review` — 金融 Java 敏感信息日志合规审查
 - **能做什么**：面向银行/金融业 Java 项目的敏感日志与 POJO 合规审计（JR/T 0171-2020）：扫描增量 diff 日志语句（智能豁免脱敏函数与安全表达式，支持多行日志匹配与整对象打印关联）、类级 `@ToString`/手写 `toString()` 检查、敏感字段与中文注释识别，以及 Checkstyle 字段注释检查；同样支持可选 LLM 语义复核合并。
 - **怎么唤起**：“帮我做敏感信息日志审查”“检查这次 Java 改动有没有敏感字段打印到日志”。
 - **前置准备**：核心扫描仅需 Python 3 + Git；Checkstyle 13.7.0 字段注释检查需本机有 **JDK 21+**（缺 JDK 时该项检查跳过，可用 `slr.py doctor` 自检环境；项目可通过 `.slr.json` 定制词典/配置）。
 - **交付产物 & 交互**：落盘 `<WORKSPACE>/docs/agentspace/sensitive-log-review/`（`findings.json` + 单文件交互式 `report.html`），CI 退出码同为 `0/1/2`（默认阻断 `P0,P1`）。目标仓库只读。
-- **衔接与详情**：与 `perf-security-review` 搭配构成提测前双专项闸门 · 详见 [`sensitive-log-review/SKILL.md`](sensitive-log-review/SKILL.md)。
+- **衔接与详情**：与 `perf-security-review` 搭配构成提测前双专项闸门 · 详见 [`skills/sensitive-log-review/SKILL.md`](skills/sensitive-log-review/SKILL.md)。
 
 ---
 
@@ -249,21 +256,21 @@ flowchart TB
 - **怎么唤起**：“根据需规和代码生成测试案例”“整理这个特性的冒烟测试用例”“核对需规与代码实现偏差”。
 - **前置准备**：需规或设计文档 + 目标代码仓库。
 - **交付产物 & 交互**：落盘 `<WORKSPACE>/docs/agentspace/test-case-generator/cases/<slug>.md`；过 13 项确定性门禁并由人工拍板仲裁与 `confirm` 盖章（写指纹防篡改）。目标仓库只读。
-- **衔接与详情**：Confirmed 用例直接作为 `smoke-tester` 输入 · 详见 [`test-case-generator/SKILL.md`](test-case-generator/SKILL.md)。
+- **衔接与详情**：Confirmed 用例直接作为 `smoke-tester` 输入 · 详见 [`skills/test-case-generator/SKILL.md`](skills/test-case-generator/SKILL.md)。
 
 #### 13. `smoke-tester` — UI + HTTP 混合自动冒烟
 - **能做什么**：消费 Confirmed 测试案例，对已有测试环境自动执行登录、按依赖拓扑调度 HTTP 用例（脚本确定性直发，免手写 curl）与 UI 用例（驱动 `agent-browser` 或 `playwright-mcp` 浏览操作与截图）。内置四道安全与质量防线：**硬拒生产环境名** + 域名白名单（含 3xx 跳转）、**防假绿改判**（拦截 HTTP 200 但业务码失败或浏览器控制台报错）、上游失败级联 `BLOCKED` + 连续环境异常熔断、`SMOKE_<run_id>` 数据隔离前缀与收尾 LIFO 自动清理。
 - **怎么唤起**：“用这份测试案例跑一遍冒烟测试”“执行自动冒烟”。
 - **前置准备**：Confirmed 测试案例文档 + 本地环境配置文件 `<WORKSPACE>/docs/agentspace/smoke-tester/env.json`（测试地址、白名单、登录模板与角色账号，**严禁提交 Git**，密码优先用环境变量）；跑 UI 用例需安装 `agent-browser`（优先）或 `playwright-mcp`。
 - **交付产物 & 交互**：运行证据、截图与 `report.md` 落盘 `<WORKSPACE>/docs/agentspace/smoke-tester/runs/<run_id>/`。目标仓库只读。
-- **衔接与详情**：出现 FAIL 用例时可直接移交 `bug-debugger` 排障 · 详见 [`smoke-tester/SKILL.md`](smoke-tester/SKILL.md)。
+- **衔接与详情**：出现 FAIL 用例时可直接移交 `bug-debugger` 排障 · 详见 [`skills/smoke-tester/SKILL.md`](skills/smoke-tester/SKILL.md)。
 
 #### 14. `bug-debugger` — 冒烟失败后的证据驱动排障与最小修复
 - **能做什么**：**仅在 `smoke-tester` 自动冒烟出现 FAIL 后使用（单测场景不用）**。通过 `--from-smoke` 一键导入冒烟失败证据，用状态机与 12 项门禁杜绝“没搞清原因就瞎改代码”：先拍 git 基线隔离已有脏改动 → **强制实跑复现拿到红灯日志**（无法本地复现须经用户同意受控降级，并强制补回归测试）→ 提交至少 2 条可证伪候选根因与真实 `path:line` 证据链 → 分级放行改码（局部低风险 ≤3 文件自动放行，否则暂停等你 `approve`）→ 实施最小修复并审越界改动与调试残留 → 实跑复现转绿 + 回归测试并锁定 diff 指纹结单。
 - **怎么唤起**：“导入刚跑失败的冒烟用例排查并修复”“冒烟失败排查并定位根因”。
 - **前置准备**：`smoke-tester` 产出的 FAIL 冒烟报告与证据目录。
 - **交付产物 & 交互**：RCA 文档、脱敏复现日志与结单报告落盘 `<WORKSPACE>/docs/agentspace/bug-debugger/`；未进入 `fix` 阶段禁止改生产代码。
-- **衔接与详情**：承接 `smoke-tester` FAIL，结单后可一键导出 `function-bug-finder` 避坑提案与 `test-case-generator` 回归用例草案 · 详见 [`bug-debugger/SKILL.md`](bug-debugger/SKILL.md)。
+- **衔接与详情**：承接 `smoke-tester` FAIL，结单后可一键导出 `function-bug-finder` 避坑提案与 `test-case-generator` 回归用例草案 · 详见 [`skills/bug-debugger/SKILL.md`](skills/bug-debugger/SKILL.md)。
 
 ---
 
@@ -274,7 +281,7 @@ flowchart TB
 - **怎么唤起**：“做一次投产准备复核”“生成投产 TODO 清单”“检查这次发版需要准备哪些变更物料”“安装投产清单 post-commit 钩子”。
 - **前置准备**：Python ≥ 3.11 零依赖；Python 3.8–3.10 或需要填充 `.xlsx`/`.docx` 模板时，在技能目录跑一次 `./install.sh` 从自带 `vendor/` 离线安装。
 - **交付产物 & 交互**：`RELEASE_TODO.md`、台账与经同意生成的 `release-artifacts/` 统一落盘 `<WORKSPACE>/docs/agentspace/release-prep/`。目标仓库业务代码与 `.gitignore` 均不被改动。
-- **衔接与详情**：发版前最后一道清单核对 · 详见 [`release-prep/SKILL.md`](release-prep/SKILL.md)。
+- **衔接与详情**：发版前最后一道清单核对 · 详见 [`skills/release-prep/SKILL.md`](skills/release-prep/SKILL.md)。
 
 ---
 
@@ -327,7 +334,7 @@ flowchart TB
 | 13 | `test-case-generator` | Python ≥ 3.9 | `.codegraph/`、`.repowise/`、`knowledge-wiki`、`openwiki/`、`.pwiki/`、`graphify-out/` | **Plugin/MCP（可选）**：`codegraph` / `repowise` / `openwiki` / `graphify`<br>**Hook**：无 |
 | 14 | `smoke-tester` | Python 3；含 UI 用例时：`agent-browser` CLI 或 `playwright-mcp`（纯 HTTP 零外依） | `test-case-generator`（上游 Confirmed 用例） | **MCP（UI 用例备选）**：`playwright-mcp`（未装 `agent-browser` 时配 `mcp__playwright__browser_*`）<br>**Hook**：无 |
 | 15 | `bug-debugger` | Python 3、`git`（可 `--allow-no-git`）、目标项目复现/回归运行环境 | `smoke-tester`（`--from-smoke`）、`.codegraph/`、`.repowise/`、`knowledge-wiki`、`openwiki/` | **Plugin/MCP（可选）**：`codegraph` / `repowise` / `openwiki`<br>**Hook**：无 |
-| 16 | `release-prep` | Python ≥ 3.11（3.8–3.10 需装 `tomli`）、`git` | `openpyxl`、`python-docx`（生成 `.xlsx`/`.docx`，`vendor/` 自带离线 wheel，跑 `release-prep/install.sh` 安装） | **Git Hook（可选）**：`post-commit`（`rp.py hook install` 自动写入）<br>**Plugin/MCP**：无 |
+| 16 | `release-prep` | Python ≥ 3.11（3.8–3.10 需装 `tomli`）、`git` | `openpyxl`、`python-docx`（生成 `.xlsx`/`.docx`，`vendor/` 自带离线 wheel，跑 `skills/release-prep/install.sh` 安装） | **Git Hook（可选）**：`post-commit`（`rp.py hook install` 自动写入）<br>**Plugin/MCP**：无 |
 | 17 | `sensors-analyze` | Python 3 | `rg`（ripgrep，无则降级纯 Python 搜索） | 无 |
 
 ### 产物落盘与安全边界
@@ -364,8 +371,8 @@ flowchart TB
 **Q1：必须先建 `knowledge-wiki` 才能用其他技能吗？**
 不需要。所有技能都能独立运行，只是有了 `knowledge-wiki` 后，`req-planner` 算影响面、`design-doc-writer` 关联历史知识卡、`code-skeleton-generator` 套代码模板、`code-implementer` 查公共工具复用都会明显更准。
 
-**Q2：我们团队有人用 Claude Code，有人用 Qoder / Qwen / OpenCode，都能用吗？**
-都可以，`./install.sh` 已针对四款工具做好自动适配。依赖子代理的技能（如 `code-implementer` 的独立复核、`function-bug-finder` 的逐项排查）在不支持子代理的宿主中会由主会话读同一份提示词内联完成，流程与门禁不变；`batch-unit-test-generator` 标准模式必须依赖子代理，没有子代理的宿主请用它的快速模式。
+**Q2：我们团队有人用 Claude Code，有人用 Qwen / OpenCode / Codex / Grok / Qoder，都能用吗？**
+都可以，`./setup.sh` 与 `./install.sh` 已针对六款工具做好自动适配。依赖子代理的技能（如 `code-implementer` 的独立复核、`function-bug-finder` 的逐项排查）在不支持子代理的宿主中会由主会话读同一份提示词内联完成，流程与门禁不变；`batch-unit-test-generator` 标准模式必须依赖子代理，没有子代理的宿主请用它的快速模式。
 
 **Q3：某条规则太严或不符合我们项目约定，怎么放开？**
 技能均遵循“目标项目规范优先”，支持项目级覆盖文件而不必改技能源码：`perf-security-review` 用 `.psr.json`，`sensitive-log-review` 用 `.slr.json`，`release-prep` 用 `.release-prep/rules.toml`，`code-skeleton-generator` / `code-implementer` 支持 `--rules <覆盖文件>`。

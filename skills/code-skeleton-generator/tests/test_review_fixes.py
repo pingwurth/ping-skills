@@ -257,7 +257,7 @@ def test_13_home_relative_sibling_dirs_are_expanded(monkeypatch, tmp_path):
 
 
 def test_14_install_sh_allowlist_lists_the_skill():
-    text = (skm.SKILL_HOME.parent / "install.sh").read_text(encoding="utf-8")
+    text = (skm.SKILL_HOME.parents[1] / "install.sh").read_text(encoding="utf-8")
     block = text[text.index("INSTALLABLE_SKILLS=("):text.index(")", text.index("INSTALLABLE_SKILLS=("))]
     assert '"code-skeleton-generator"' in block
 

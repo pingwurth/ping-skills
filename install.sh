@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # install.sh — 将脚本所在目录的 skill 安装到指定项目
-# 支持入参：qwen, qoder, opencode, claude, all
+# 支持入参：claude, qwen, qoder, opencode, codex, grok, all
 # 无入参时交互式多选，然后询问项目目录
+# 可选环境变量：INSTALL_OVERWRITE=ask|yes|no（默认 ask）
 
 set -euo pipefail
 
-# ── 脚本所在目录（即 skills 目录） ──────────────────────────────
+# ── 脚本所在目录与技能源码根目录 ──────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILLS_DIR="$SCRIPT_DIR/skills"
 
 # ── 可选的工具列表及其对应的目录名 ────────────────────────────────
-TOOLS=("claude" "qwen" "qoder" "opencode")
+TOOLS=("claude" "qwen" "qoder" "opencode" "codex" "grok")
 
 # ── 可安装 skill 显式 allowlist ──────────────────────────────────
 # c007/c058: 旧实现"任何含 SKILL.md 的目录都算 skill"会把仓内非发布脚手架
@@ -40,7 +42,7 @@ discover_skills() {
     local skills=()
     local name
     for name in "${INSTALLABLE_SKILLS[@]}"; do
-        [ -f "$SCRIPT_DIR/$name/SKILL.md" ] || {
+        [ -f "$SKILLS_DIR/$name/SKILL.md" ] || {
             echo "警告: allowlist 中的 $name 缺少 SKILL.md, 跳过" >&2
             continue
         }
@@ -166,6 +168,34 @@ remove_first_tools_line() {
     fi
 }
 
+# ── 按工具解析目标 skills / agents 目录 ─────────────────────────────
+tool_skills_dir() {
+    local tool="$1" project_dir="$2"
+    if [[ "$tool" == "codex" ]]; then
+        echo "$project_dir/.agents/skills"
+    else
+        echo "$project_dir/.$tool/skills"
+    fi
+}
+
+tool_agents_dir() {
+    local tool="$1" project_dir="$2"
+    echo "$project_dir/.$tool/agents"
+}
+
+# ── 覆盖策略判定（INSTALL_OVERWRITE=ask|yes|no） ────────────────────
+should_overwrite() {
+    local prompt="$1"
+    case "${INSTALL_OVERWRITE:-ask}" in
+        yes|y|Y|1|true) return 0 ;;
+        no|n|N|0|false) return 1 ;;
+    esac
+    local ans=""
+    # 无 tty（CI/脚本调用）时 read 失败不致命：默认不覆盖，走跳过路径（F20）
+    read -rp "$prompt" ans </dev/tty || true
+    [[ "$ans" == "y" || "$ans" == "Y" ]]
+}
+
 # ── 安装单个 skill 到指定工具的目录 ──────────────────────────────────
 install_skill() {
     local skill_name="$1"
@@ -173,8 +203,9 @@ install_skill() {
     local project_dir="$3"
     local need_strip_tools="$4" # true/false
 
-    local src="$SCRIPT_DIR/$skill_name"
-    local target_base="$project_dir/.$tool/skills"
+    local src="$SKILLS_DIR/$skill_name"
+    local target_base
+    target_base="$(tool_skills_dir "$tool" "$project_dir")"
     local target="$target_base/$skill_name"
 
     # 检查源目录是否存在
@@ -185,11 +216,7 @@ install_skill() {
 
     # 检查目标是否已存在同名 skill
     if [[ -d "$target" ]]; then
-        # 无 tty（CI/脚本调用）时 read 失败不致命：默认不覆盖，走跳过路径
-        # （对齐下方 agents 覆盖分支的既有加固，F20）
-        overwrite=""
-        read -rp "  目标已存在 '$target'，是否覆盖？(y/N): " overwrite </dev/tty || true
-        if [[ "$overwrite" != "y" && "$overwrite" != "Y" ]]; then
+        if ! should_overwrite "  目标已存在 '$target'，是否覆盖？(y/N): "; then
             echo "  跳过 $skill_name（已存在）"
             return
         fi
@@ -240,17 +267,15 @@ install_skill() {
     # 处理 agents 目录（如果存在）——平铺进共享的 .<tool>/agents/，同名覆盖前先询问
     local agents_src="$src/agents"
     if [[ -d "$agents_src" ]]; then
-        local agents_target="$project_dir/.$tool/agents"
+        local agents_target
+        agents_target="$(tool_agents_dir "$tool" "$project_dir")"
         mkdir -p "$agents_target"
         local md_file agent_file stripped_any=false
         for md_file in "$agents_src"/*.md; do
             [[ -f "$md_file" ]] || continue
             agent_file="$agents_target/$(basename "$md_file")"
             if [[ -f "$agent_file" ]]; then
-                # 无 tty（CI/脚本调用）时 read 失败不致命：默认不覆盖，继续安装
-                overwrite=""
-                read -rp "  agents 已存在 '$(basename "$md_file")'，是否覆盖？(y/N): " overwrite </dev/tty || true
-                if [[ "$overwrite" != "y" && "$overwrite" != "Y" ]]; then
+                if ! should_overwrite "  agents 已存在 '$(basename "$md_file")'，是否覆盖？(y/N): "; then
                     echo "  跳过 $(basename "$md_file")（已存在）"
                     continue
                 fi
@@ -302,7 +327,7 @@ all_skills=()
 read -ra all_skills <<< "$(discover_skills)"
 
 if [[ ${#all_skills[@]} -eq 0 ]]; then
-    echo "错误: 在 '$SCRIPT_DIR' 中未找到任何含 SKILL.md 的 skill 目录" >&2
+    echo "错误: 在 '$SKILLS_DIR' 中未找到任何含 SKILL.md 的 skill 目录" >&2
     exit 1
 fi
 
@@ -324,7 +349,7 @@ else
 fi
 # 入参指定的 skill 必须真实存在——否则只会逐个"目录不存在,跳过"后照样成功
 for skill in "${selected_skills[@]}"; do
-    if [[ ! -f "$SCRIPT_DIR/$skill/SKILL.md" ]]; then
+    if [[ ! -f "$SKILLS_DIR/$skill/SKILL.md" ]]; then
         echo "错误: 未知 skill '$skill'，可选值: ${all_skills[*]}" >&2
         exit 1
     fi
@@ -372,13 +397,17 @@ echo "════════════════════════�
 echo ""
 
 for tool in "${selected_tools[@]}"; do
-    # qoder 和 qwen 保留 tools 行；claude 和 opencode 需要删除
+    # qoder 和 qwen 保留 tools 行；claude / opencode / codex / grok 需要删除
     need_strip=true
     if [[ "$tool" == "qoder" || "$tool" == "qwen" ]]; then
         need_strip=false
     fi
 
-    echo "▶ 安装到 .$tool/ ..."
+    if [[ "$tool" == "codex" ]]; then
+        echo "▶ 安装到 .agents/skills/ & .codex/agents/ (codex) ..."
+    else
+        echo "▶ 安装到 .$tool/ ..."
+    fi
     for skill in "${selected_skills[@]}"; do
         install_skill "$skill" "$tool" "$project_dir" "$need_strip"
     done

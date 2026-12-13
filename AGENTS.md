@@ -1,8 +1,10 @@
 # Repository Guidelines
 
-This repo is a collection of seventeen **agent skills** (for Claude Code, Qwen, Qoder, OpenCode). There is no application — each top-level directory is a self-contained skill installed into *other* projects.
+This repo is a collection of seventeen **agent skills** (for Claude Code, Qwen, OpenCode, Codex, Grok, Qoder). There is no application — all skills live under `skills/<name>/`, each self-contained and installed into *other* projects via `./setup.sh` or `./install.sh`.
 
 ## Project Structure & Module Organization
+
+Each skill lives at `skills/<name>/`:
 
 | Skill | Purpose |
 |---|---|
@@ -32,18 +34,20 @@ Inside a skill: `SKILL.md` (triggers + workflow), `references/` and `protocol/` 
 
 ## Build, Test, and Development Commands
 
-No root-level runner exists; run tests from inside a skill directory:
+Run root setup tests from the repo root, and per-skill tests from inside `skills/<name>/`:
 
 ```bash
-cd sensitive-log-review        # or perf-security-review / bug-debugger / java-unit-test-generator / batch-unit-test-generator / sensors-analyze / design-doc-writer / code-skeleton-generator / code-implementer / function-bug-finder / test-case-generator / smoke-tester / release-prep / req-planner
-python3 -m pytest tests/                     # full suite
-python3 -m pytest tests/test_cli.py          # one file
-python3 -m pytest tests/test_cli.py::test_x  # one test
-cd knowledge-wiki && python3 scripts/kw.py selftest  # built-in selftest (not pytest)
-./install.sh <claude|qwen|qoder|opencode|all> [skill,skill] [project-dir]  # install
+python3 -m pytest tests/test_setup.py          # setup.sh / install.sh / setup-helper.py
+cd skills/sensitive-log-review                 # or any skill under skills/
+python3 -m pytest tests/                       # full suite
+python3 -m pytest tests/test_cli.py            # one file
+python3 -m pytest tests/test_cli.py::test_x    # one test
+cd skills/knowledge-wiki && python3 scripts/kw.py selftest  # built-in selftest (not pytest)
+./setup.sh [--stage <name>] [--project <dir>] [--offline]   # full interactive setup
+./install.sh <claude|qwen|qoder|opencode|codex|grok|all> [skill,skill] [project-dir]  # skills only
 ```
 
-Scripts are Python 3 stdlib-only (pytest only for tests; `release-prep` is also stdlib-only on Python ≥ 3.11 and ships offline `vendor/` wheels + `release-prep/install.sh` only for `tomli` on Python 3.8–3.10 and optional `.xlsx`/`.docx` generation); each `tests/conftest.py` adds that skill's `scripts/` to `sys.path`. Entry points support `--help`.
+Scripts are Python 3 stdlib-only (pytest only for tests; `release-prep` is also stdlib-only on Python ≥ 3.11 and ships offline `vendor/` wheels + `skills/release-prep/install.sh` only for `tomli` on Python 3.8–3.10 and optional `.xlsx`/`.docx` generation); each `tests/conftest.py` adds that skill's `scripts/` to `sys.path`. Entry points support `--help`.
 
 ## Coding Style & Naming Conventions
 

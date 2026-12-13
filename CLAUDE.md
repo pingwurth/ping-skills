@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Repo Is
 
-A collection of seventeen **agent skills** (Claude Code / qwen / qoder / opencode) installed into *other* projects. There is no application here — each top-level directory with a `SKILL.md` is a self-contained skill: prompt/workflow docs (`SKILL.md`, `references/`, `protocol/`), Python driver scripts (`scripts/`), and pytest suites (`tests/`). Docs and comments are largely in Chinese.
+A collection of seventeen **agent skills** (Claude Code / qwen / opencode / codex / grok / qoder) installed into *other* projects. There is no application here — all skills live under `skills/<name>/`, each self-contained with prompt/workflow docs (`SKILL.md`, `references/`, `protocol/`), Python driver scripts (`scripts/`), and pytest suites (`tests/`). Docs and comments are largely in Chinese.
 
 | Skill | Purpose |
 |---|---|
 | `java-unit-test-generator` | Iteratively generate JUnit5+Mockito tests for **one** Java class (optionally one method) until a JaCoCo line-coverage threshold is met |
 | `batch-unit-test-generator` | Same engine, batched over **many** classes from a branch diff; delegates each class to the `batch-class-writer` subagent (`agents/batch-class-writer.md`) |
 | `sensitive-log-review` | Audit Java diffs for sensitive data leaking into logs (banking/finance rules); produces an HTML report and CI gate exit codes |
-| `sensors-analyze` | Inventory/verify analytics tracking calls (埋点) in arbitrary codebases → `sensors.csv`. See `sensors-analyze/CLAUDE.md` for its detailed constraints |
+| `sensors-analyze` | Inventory/verify analytics tracking calls (埋点) in arbitrary codebases → `sensors.csv`. See `skills/sensors-analyze/CLAUDE.md` for its detailed constraints |
 | `claude-review` | Multi-angle, evidence-verified code review of branch diffs / working-tree changes / PRs / paths; outputs a severity-ranked JSON defect list |
 | `diff-review` | Effort-levelled diff review (low / medium / high / xhigh / max) of the working tree, a branch, a path or a PR/MR: `SKILL.md` parses the arguments and dispatches to a self-contained recipe under `recipes/` (phases, finder angles, output contract); findings via ReportFindings (else one fenced JSON block), `--fix` applies them, `--comment` posts PR/MR comments, `--max-findings` caps them. Prompt-only (no scripts, no tests) |
 | `design-doc-writer` | Interview-driven requirement analysis → detailed design docs (功能概述/UI 交互/核心逻辑/接口/DB/缓存/非功能/TDD 用例, mermaid-gated, 不堆代码): per-feature question ledger + two grilling stages (requirements `grilling` → design `design-grilling`, merged in `--mode single`), frontier 轮次提问 (grilling-style, 每题带推荐答案), Draft/Confirmed 状态机 (confirm records a content fingerprint; confirmed docs change only via `reopen`), ADR 三重门, 网络调用清单 ↔ sequenceDiagram 双向覆盖门禁, 决策对账 (每个已答问题都要在对应文档出现、问题编号只能来自台账), KB-aware 事实调研 (codegraph/repowise/pwiki/openwiki, 无则降级读码), 命名/码值规范 (coding-standards 基线 + kb-scan 规范文档探测/`--standards` 登记), intake 收尾的知识卡关联 (脚本按 tag / `--domain` 检索 `knowledge/cards/index.md` 并按 `kw-workspace.json` 词表展开别名 → LLM 复判 → 用户确认, `phase analyzing` 前脚本把关) 与补充参考文档登记 (`kb-scan --ref`), 断点续跑 via `scripts/dd.py` |
@@ -29,28 +29,40 @@ A collection of seventeen **agent skills** (Claude Code / qwen / qoder / opencod
 ## Commands
 
 ```bash
-# Install skills into a target project (interactive without args)
-./install.sh <claude|qwen|qoder|opencode|all> [<skill>[,<skill>...]] [<project-dir>]
+# One-stop interactive setup & configuration wizard (env-check → cli-tools → skills → 6-agent MCP/Hook/Plugin → local Git & GitHub/GitLab CI hooks)
+./setup.sh [--stage <name>] [--project <dir>] [--agents <csv|all>] [--scope user|project] [--offline] [--offline-dir <dir>] [--dry-run] [-y]
+# → Hermes-style stage ladder (`--manifest` emits JSON stages); online-first with automatic fallback to `dist/offline-bundle/`;
+#   delegates structured JSON/JSONC/TOML merges (with .bak backup + atomic writes) to `scripts/setup-helper.py`,
+#   skill installation to `./install.sh`, and `release-prep` post-commit hook to `rp.py hook install`.
+
+# Build Linux x86_64 offline bundle (gitignored under dist/offline-bundle/ with manifest.json + SHA256SUMS)
+./scripts/pack-offline.sh [--out <dir>] [--only <pkg1,pkg2>]
+
+# Install skills directly into a target project (interactive without args)
+./install.sh <claude|qwen|qoder|opencode|codex|grok|all> [<skill>[,<skill>...]] [<project-dir>]
 # → uses the explicit INSTALLABLE_SKILLS allowlist (new skills must be added there);
-#   copies to <project>/.<tool>/skills/<name> (and agents/ → <project>/.<tool>/agents/,
-#   asking before overwriting an existing agent file), strips tests/, __pycache__/,
+#   copies to <project>/.<tool>/skills/<name> (codex: .agents/skills/<name>) and agents/ → <project>/.<tool>/agents/
+#   (asking before overwriting, or honoring INSTALL_OVERWRITE=yes|no), strips tests/, __pycache__/,
 #   .pytest_cache/, test.log, docs/, runtime-state dirs (.pwiki/, .repowise/, .claude/),
 #   dev leftovers (问题.txt, trigger-eval.json), test-only wheels under vendor/,
 #   and workflows/ for non-claude targets;
-#   strips the SKILL.md frontmatter `tools:` line for claude/opencode, and agents/*.md's
+#   strips the SKILL.md frontmatter `tools:` line for claude/opencode/codex/grok, and agents/*.md's
 #   for opencode only (claude/qwen/qoder agents keep their tools line)
 
-# Run tests — from inside a skill directory (there is no root-level runner)
-cd java-unit-test-generator   # or batch-unit-test-generator / sensitive-log-review / perf-security-review / bug-debugger / sensors-analyze / design-doc-writer / code-skeleton-generator / code-implementer / function-bug-finder / test-case-generator / smoke-tester / release-prep / req-planner
+# Run root setup/installer tests (isolated fake HOME, never touches host configs)
+python3 -m pytest tests/test_setup.py
+
+# Run per-skill tests — from inside a skill directory under skills/
+cd skills/java-unit-test-generator   # or skills/<batch-unit-test-generator|sensitive-log-review|perf-security-review|bug-debugger|sensors-analyze|design-doc-writer|code-skeleton-generator|code-implementer|function-bug-finder|test-case-generator|smoke-tester|release-prep|req-planner>
 python3 -m pytest tests/                      # full suite
 python3 -m pytest tests/test_cli.py           # one file
 python3 -m pytest tests/test_cli.py::test_x   # one test
 
 # knowledge-wiki uses a built-in selftest instead of pytest
-cd knowledge-wiki && python3 scripts/kw.py selftest
+cd skills/knowledge-wiki && python3 scripts/kw.py selftest
 ```
 
-Scripts are Python stdlib-only (pytest is needed only for tests; `release-prep` is also stdlib-only on Python ≥ 3.11 and ships offline `vendor/` wheels + `release-prep/install.sh` only for `tomli` on Python 3.8–3.10 and optional `.xlsx`/`.docx` generation). Each `tests/conftest.py` puts that skill's `scripts/` on `sys.path`. `sensors-analyze`'s suite (50 regression tests: `tests/test_p0..p4_regressions.py`, `tests/test_artifact_dir.py`) covers its fix rounds. `claude-review` and `diff-review` are prompt-only and have no tests/ directory. `code-skeleton-generator`'s suite needs real tools for part of it (java + the Checkstyle jar, javac + ArchUnit jars, the node toolchain, mvn) and skips those cases — never silently passes them — when a tool is missing; everything else runs on fake mvn/tsc. `function-bug-finder`'s suite drives the real `fbf.py` end to end with scripted submissions (two full runs shared across assertions), asserts dedup/aggregate parity over the fixtures copied into its `tests/fixtures/`, and locks docs ↔ scripts (SKILL.md command surface, submissions, charters, knowledge seeds, the banned prompt word). `test-case-generator`, `smoke-tester`, `release-prep`, `req-planner`, `perf-security-review`, and `bug-debugger` each carry pytest suites covering their CLI, gates/safety guards, and end-to-end flows.
+Scripts are Python stdlib-only (pytest is needed only for tests; `release-prep` is also stdlib-only on Python ≥ 3.11 and ships offline `vendor/` wheels + `skills/release-prep/install.sh` only for `tomli` on Python 3.8–3.10 and optional `.xlsx`/`.docx` generation). Each `tests/conftest.py` puts that skill's `scripts/` on `sys.path`. `sensors-analyze`'s suite (50 regression tests: `tests/test_p0..p4_regressions.py`, `tests/test_artifact_dir.py`) covers its fix rounds. `claude-review` and `diff-review` are prompt-only and have no tests/ directory. `code-skeleton-generator`'s suite needs real tools for part of it (java + the Checkstyle jar, javac + ArchUnit jars, the node toolchain, mvn) and skips those cases — never silently passes them — when a tool is missing; everything else runs on fake mvn/tsc. `function-bug-finder`'s suite drives the real `fbf.py` end to end with scripted submissions (two full runs shared across assertions), asserts dedup/aggregate parity over the fixtures copied into its `tests/fixtures/`, and locks docs ↔ scripts (SKILL.md command surface, submissions, charters, knowledge seeds, the banned prompt word). `test-case-generator`, `smoke-tester`, `release-prep`, `req-planner`, `perf-security-review`, and `bug-debugger` each carry pytest suites covering their CLI, gates/safety guards, and end-to-end flows.
 
 Per-skill CLI entry points accept `--help` for full flags (e.g. `python scripts/slr.py --help` in sensitive-log-review, `python scripts/select_worktree.py --help` in the unit-test skills).
 
