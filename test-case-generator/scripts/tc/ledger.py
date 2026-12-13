@@ -111,7 +111,6 @@ def scan_kb(repo: Path) -> dict:
         ("repowise", repo / ".repowise"),
         ("knowledge-wiki", repo / "knowledge" / "wiki.json"),
         ("openwiki", repo / "openwiki"),
-        ("pwiki", repo / ".pwiki"),
         ("wiki", repo / ".wiki"),
         ("graphify", repo / "graphify-out"),
     ]

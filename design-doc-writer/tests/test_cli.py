@@ -114,7 +114,7 @@ def test_kb_scan_detects_and_prioritizes(dd, booted):
     (booted / ".codegraph" / "db.sqlite").write_text("x", encoding="utf-8")
     (booted / ".repowise").mkdir()
     (booted / ".repowise" / "idx.bin").write_text("x", encoding="utf-8")
-    (booted / ".pwiki").mkdir()  # 空目录 → 不可用
+    (booted / ".wiki").mkdir()  # 空目录 → 不可用
     code, out = dd("kb-scan", "--openwiki")
     assert code == 0
     assert "codegraph" in out and "repowise" in out
@@ -123,7 +123,7 @@ def test_kb_scan_detects_and_prioritizes(dd, booted):
     assert led["kb"]["primary"] == "codegraph"
     assert led["kb"]["openwiki_mcp"] is True
     kinds = [d["kind"] for d in led["kb"]["detected"]]
-    assert kinds == ["codegraph", "repowise", "pwiki"]
+    assert kinds == ["codegraph", "repowise", "wiki"]
 
 
 def test_kb_scan_falls_back_to_direct_reading(dd, booted):

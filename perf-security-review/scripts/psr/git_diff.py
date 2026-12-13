@@ -49,7 +49,6 @@ _SKIP_DIR_NAMES = frozenset({
     "vendor",
     ".codegraph",
     ".repowise",
-    ".pwiki",
 })
 
 

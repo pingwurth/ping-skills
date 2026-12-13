@@ -70,7 +70,6 @@ KB_SOURCES = [
     ("repowise", ".repowise", "repowise MCP：search_codebase / get_answer / get_context"),
     ("knowledge-wiki", "knowledge", "knowledge-wiki：读 AGENTS.md 路由，查 knowledge/entries/ 入口索引、knowledge/template/ 代码模板、knowledge/cards/ 知识卡"),
     ("openwiki", "openwiki", "openwiki MCP 可用时 openwiki_search / openwiki_read；否则直接读 openwiki/ 下 markdown"),
-    ("pwiki", ".pwiki", "pwiki：用 pwiki 技能检索（wiki.db / published wiki）；无检索入口时直接读发布目录 markdown"),
     ("wiki", ".wiki", "openwiki MCP 可用时 openwiki_search / openwiki_read；否则直接读目录内 markdown"),
     ("graphify", "graphify-out", "graphify：图查询（god nodes / query / path）"),
 ]
