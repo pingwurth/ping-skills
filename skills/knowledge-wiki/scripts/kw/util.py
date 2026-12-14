@@ -544,7 +544,10 @@ def agents_pointer(text):
 
 
 def module_of(path, modules):
-    """文件属于哪个模块：取路径前缀最长的模块；都不是就取一级目录。"""
+    """文件属于哪个模块：取路径前缀最长的模块（根模块 "." 的前缀长度算 0，不压过单字符目录）；都不是就取一级目录。"""
+    def plen(mp):
+        return 0 if mp in (".", "") else len(mp.rstrip("/"))
+
     best = None
     for m in modules:
         mp = m.get("path", ".") if isinstance(m, dict) else str(m)
@@ -552,11 +555,32 @@ def module_of(path, modules):
             if best is None:
                 best = mp
             continue
-        if (path + "/").startswith(mp.rstrip("/") + "/") and (best is None or len(mp) > len(best)):
+        if (path + "/").startswith(mp.rstrip("/") + "/") and (best is None or plen(mp) > plen(best)):
             best = mp
     if best is not None:
         return best
     return path.split("/", 1)[0] if "/" in path else "."
+
+
+def walk_tree(base, on_denied=None):
+    """os.walk 版的 rglob → (文件, 子目录)，都按路径排序。读不了的子目录不静默跳过（rglob 会吞掉 PermissionError，
+    里面的文件从清单里消失、与「没有」分不开），交给 on_denied(相对 base 的路径) 点名；符号链接的子目录不进去，同样点名
+    （与 stale 的 claims 走查同口径）。base 自己是指向目录的符号链接照常走。"""
+    files, dirs = [], []
+
+    def denied(e):
+        if on_denied is not None:
+            on_denied(os.path.relpath(e.filename, str(base)))
+
+    for dp, dns, fns in os.walk(str(base), onerror=denied):
+        for d in list(dns):
+            if (Path(dp) / d).is_symlink():
+                if on_denied is not None:
+                    on_denied(os.path.relpath(os.path.join(dp, d), str(base)))
+                dns.remove(d)
+        dirs += [Path(dp) / d for d in dns]
+        files += [Path(dp) / f for f in fns]
+    return sorted(files), sorted(dirs)
 
 
 LINE_CACHE = {}

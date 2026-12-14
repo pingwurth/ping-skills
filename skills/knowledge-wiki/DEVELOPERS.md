@@ -45,7 +45,7 @@ scripts/
     ├── template   模板组装（模块 × 角色）、README、cmd_template                  ← codegraph、roles、skeleton、stacks、util
     ├── infra      基础设施清单（knowledge/infra.json / infra.md / infra-notes.md），零索引可跑，cmd_infra  ← util
     ├── stale      OpenWiki 证据指纹比对、cmd_stale                              ← evidence、render、stacks、util
-    ├── doctor     链接检查与体检、cmd_doctor                                     ← cards、codegraph、evidence、render、rules、stacks、stale、util、workspace
+    ├── doctor     链接检查与体检、cmd_doctor                                     ← cards、codegraph、evidence、infra、render、rules、stacks、stale、util、workspace
     ├── render     接线文件、cmd_render                                           ← stacks、util
     ├── fixtures   自检用的样例与夹具仓文件（纯数据，没有逻辑）                     ← 无
     ├── selftest   自检、cmd_selftest                                             ← 除 render 外的全部（`cli` 延迟引入它，它又引 `cli.main`）
@@ -58,7 +58,7 @@ scripts/
 
 ### 2.1 子命令的执行顺序与交接物
 
-十三个子命令不是流水线里先后执行的脚本（`refresh` 是唯一的例外，见下一段）：每次 `kw.py → cli.main → 某一个 cmd_*`，跑完进程就退出。子命令之间没有函数调用，全靠盘上的文件交接——上游的产物就是下游的输入。顺序由 SKILL.md 规定，代码里靠「缺上游就退出 3」钉死：没有 `wiki.json`，entries / pages / cards / ledger / template / render 都进不去；没有 `entries.json` 或索引，pages / cards / template 进不去；`ledger` 没有索引时退出 3（要调用边）。阶段号对应 SKILL.md「引导流程」的表；`==>` 是落盘的交接物，`读：` 只列这一步特有的输入（索引与源码各步都读）。
+十五个子命令不是流水线里先后执行的脚本（`refresh` 是唯一的例外，见下一段）：每次 `kw.py → cli.main → 某一个 cmd_*`，跑完进程就退出。子命令之间没有函数调用，全靠盘上的文件交接——上游的产物就是下游的输入。顺序由 SKILL.md 规定，代码里靠「缺上游就退出 3」钉死：没有 `wiki.json`，entries / pages / cards / ledger / template / render 都进不去；没有 `entries.json` 或索引，pages / cards / template 进不去；`ledger` 没有索引时退出 3（要调用边）。阶段号对应 SKILL.md「引导流程」的表；`==>` 是落盘的交接物，`读：` 只列这一步特有的输入（索引与源码各步都读）。
 
 **`refresh` 是唯一按顺序起别的子命令的。** 保鲜的确定性部分收成一条命令：空跑先用 `entries.index_entries`（扫一遍、与上次比、算页迁移与移除的解释）、`cards.registry_impact` 和 `ledger.build` + `ledger.delta` 把这一轮对登记表、卡片与依赖台账的影响算给人看——登记表会写错几处（括号里是按盘上那份索引算的「现在」）、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 `--write` 能自动改指）、哪几张已有卡的功能换了落盘位置；台账会新增、移除多少条边，多少个功能的依赖切片变了（写过卡的功能要回头核第 10、11 节；有索引、有登记表时才算，缺一样这一步跳过）；`--write` 才依次起 `kw.py` 子进程（`entries → pages → template → [infra] → render → ledger → cards`，`infra` 在 `knowledge/infra.json` 存在时顺带重跑，`ledger` 有索引与登记表时才出——排在 `cards` 前面，卡片的状态表与盖戳看的才是这一轮的台账；每个仍是独立进程、靠盘上的文件交接，`PYTHONIOENCODING=utf-8` 保证输出解得开），每步只留汇总行，那一步非零就把它整段印出来。会让登记表多出「认不出 / 有歧义」的写法时 `--write` 停下、一个文件不写（退出码 1）：先照预演改 `cards.json`、空跑核对，确认要带着错误重生成才加 `--force`——体检那句「重跑 entries --write」以前等于把人直接带进体检变红。没有登记表时 `refresh` 不替人建（默认提议只适合入口组个位数的小仓库），也不跑 `cards`。（`cli.py`）
 
@@ -131,7 +131,7 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 `open_context` 是 entries / pages / cards / template 共用的开场：`repo_files（git ls-files）→ load_config（wiki.json）→ stacks.load_registry（按 wiki.json 的 stacks 过滤）→ codegraph.open_graph`（只读打开索引，打不开给 `None`）。
 
-按依赖分层、无环，改代码从下往上读：`util` ← `ontology / codegraph / scan / routes / evidence / findings` ← `roles` ← `stacks / skeleton` ← `entries / template / render` ← `pages / stale` ← `brief` ← `cards` ← `ledger` ← `resolve / doctor` ← `cli` ← `selftest`。
+按依赖分层、无环，改代码从下往上读：`util` ← `ontology / codegraph / scan / routes / evidence / findings / infra` ← `roles` ← `stacks / skeleton` ← `entries / template / render` ← `pages / stale` ← `brief` ← `cards` ← `ledger` ← `resolve / doctor` ← `cli` ← `selftest`。
 
 ## 3. 改代码的规矩
 
@@ -514,6 +514,7 @@ python3 scripts/kw.py selftest
 
 - 2026-12-12 max 审查回修用例（`_t_review_fix`，手写的数据，不依赖夹具仓与索引）：brief 的依赖台账一节行数到上限后不再发空节头；`import static a.b.C.*;` 的裸名恰好一个类定义了才解、两个类都定义就不猜；`_names_rx` 认得带 `$` 的名字；业务域跨域重名读进来就拦、`lookup` 撞上几个域不猜；`match_domain` 严格过半；`.openwikiignore` 也忽略 `rules-baseline.json`。集成的那几条在 `_t_workspace` / `_t_rules` 里。
 - 2026-12-14 max 审查回修用例（`_t_review_fix_20261214`，不依赖夹具仓与索引）：`stack --write --force` 保留 `workspace`/`infra`；`fence_state` CommonMark 关栏检查；`rules` 四条规则跳过非 dict 边；`evidence`/`findings` 超长数字串不裸崩；`indexer_skipped` 逐层收窄到 `src/` 子目录；`ledger_slice` 跳过缺 `rel`/`to` 的边；`pages --write` 删不掉过期页转 `KwError` 且不半写；`infra_drifted` 接住非 UTF-8 解码错与 `_extract_file_entry` 按 `\n` 计行号；`render` 对非 UTF-8 / 不可读生成物不裸栈。
+- 2026-12-14 深度审查回修第二批用例（`_t_review_fix_20261214b`，不依赖夹具仓与索引）：`module_of` 根模块 "." 前缀长度算 0、不遮蔽单字符目录；坏的发行栈登记表 `load_registry` 点名报错不静默丢栈；`util.walk_tree`（os.walk + onerror，与 stale 的 claims 走查同口径）替代 doctor / evidence / pages / template 里的 `rglob`：读不了的子目录不假干净——链接检查点名 `unreadable-dir` 记 warn、卡片索引行尾带 `/` 点名且不出死链、`pages --write` 转 `KwError` 退 3 不半写；体检补「基础设施清单」漂移项（与 `refresh --check` 同一判定，非 UTF-8 记 warn、未启用记 skip）；AGENTS 路由块模板带 infra 行（docs↔模板契约）。
 
 语法门槛（不得新于 3.8）这样查：
 

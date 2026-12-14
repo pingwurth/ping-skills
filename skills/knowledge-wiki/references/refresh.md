@@ -40,10 +40,12 @@
 | `knowledge/wiki.json`、`entries.json` | 对应阶段没跑：`stack --write`、`entries --write`；`entries.json` 坏了（读不了、不是合法 JSON，或被手改得缺键）：重跑 `entries --write`，它会把坏文件当没有、直接重建；`wiki.json` 读不了（没有读权限、该是文件的地方是目录）：先照说明里的原因修好；手改坏了（JSON 坏了、键的形状不对，如 `tiers` 写成字符串、列表清成 `null`）：改回去，或 `stack --write --force` 重建 | — |
 | 仓库根 | `--repo` 指的不是 git 仓库根（体检是上升到 git 顶层之后做的）：在真正的仓库根重跑 | — |
 | CodeGraph 索引 | 没有 `.codegraph/`，或表结构与引擎预期不符：`codegraph init -y` | 状态不是 complete（索引未建完），或「索引与文件对得上」检测到已删除、已修改未同步、新增未索引源文件：`codegraph sync`（或 `kw.py refresh --sync`） |
-| 入口索引 | — | 索引要的页数和盘上不一致：`pages --write` |
+| 入口索引 | — | 索引要的页数和盘上不一致：`pages --write`；`knowledge/entries/` 下有读不了的子目录时同样提醒（里面的页没清点，修好权限再查） |
 | 代码模板 | `manifest.json` 读不了、不是合法 JSON，或 `files` 不是路径列表（被手改坏）：`template --write` | manifest 里有产物不在盘上：`template --write` |
+| 基础设施清单 | — | `infra.json` / `infra.md` 落后于当前代码或补注（也可能是读不了、不是 UTF-8）：`infra --write`；代码全集列不出时照实说这项没查。`skip` = 未启用（可选层）：需要复用清单时 `infra --write` |
 | 知识卡片 | 登记表坏了，或登记表 / `evidence.json` 读不了 | 过期、有入口没归功能、登记表写错（认不出的入口、拼错的档……`kw.py cards` 看是哪几处），或有卡的发现没记进问题清单：`kw.py cards` 看是哪几张；缺卡会点名提醒（按需写，不拦），清单在 `knowledge/cards/缺卡清单.md`；老骨架的卡（加第 10、11 节之前写的，只缺这两节）同样点名提醒、不拦；缺标签的卡（加 `tags` 之前盖的戳，只缺开头一行标签）也一样；`skip` = 没启用 |
 | 卡片索引 | — | `knowledge/cards/index.md` 落后于盘上的卡（卡片手挪、手删、改了开头的标签没跑 `--write`，或索引被手改）：`kw.py cards --write`。手删了卡没重写的话，索引里留着死链，「链接检查」那一项会 FAIL |
+| 卡片目录读不了 | — | `knowledge/cards/` 下有读不了的子目录（权限或符号链接）：里面的卡没进索引与孤儿检查，修好权限再 `kw.py cards --write` |
 | OpenWiki | — | 上次是 `interrupted` / `failed`：用 update 模式续跑 |
 | `openwiki/` 里还没有页面 | — | `-- ` 且写着「只有说明文件」：`render` 写出了说明文件，但叙事层一页都没生成，不算已建（接着走引导流程的阶段 7） |
 | 叙事层证据 | — | 有页的证据指纹变了：`stale` 看是哪几页。整文件与行段两种指纹都比对；页面文件不在了（claims 还在）也提醒；有没比对过的证据（指纹格式不认识、指向不允许的路径）、内容页缺少 claims、或 claims 读不了与形状坏了时同样提醒——那部分没比对过，不能当成没过期。这几种 `stale` 都退出码 1：靠退出码判断的脚本不会把它读成「叙事层不用动」 |
@@ -58,7 +60,7 @@
 | `AGENTS.md` / `CLAUDE.md` / `.gitignore` 读不了 | 照说明里的原因修（「不是 UTF-8」先转码，「没有读权限」先改权限）再 `render --write`——render 遇到它也会停 | — |
 | CLAUDE.md 指针 | — | `CLAUDE.md` 里没有 `@AGENTS.md` 独占一行：`render --write` |
 | 项目 MCP（codegraph） | — | `-- ` 表示 `.mcp.json` 里没配；新会话里看不到 `codegraph_explore` 再加 |
-| 链接检查 | 有根绝对路径或目标不存在的链接（链接文字是一张图时查外层的目标，图片本身不查） | 锚点对不上（跨页的、同页的 `#x` 都查） |
+| 链接检查 | 有根绝对路径或目标不存在的链接（链接文字是一张图时查外层的目标，图片本身不查） | 锚点对不上（跨页的、同页的 `#x` 都查）；有读不了的子目录（权限或符号链接）时同样提醒：里面的链接没查，不能当成没问题 |
 
 只体检、不动手：把表给用户，逐项说原因和修法，等用户说要修再修。
 

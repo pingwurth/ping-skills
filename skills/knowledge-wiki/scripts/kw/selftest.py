@@ -45,7 +45,7 @@ from .util import (AGENTS_END, AGENTS_START, CARDS_NAME, ENTRIES_DIR, CONFIG_NAM
                    FINDINGS_NAME, GROUP_SHAPE, INDEX_NAME, IndexUnavailable, KW_HOME, KW_VERSION, LINE_CACHE, MISSING_NAME, NOTES_NAME, READ_CAP, TEMPLATE_DIR,
                    agents_pointer,
                    call_depth, detect_host, eol_of, entry_groups, gitignored, lang_of, matches, md_path, module_of, repo_files, read_exact, run, stable_json,
-                   write_if_changed, KwError, bare_line, TEST_CASE_GLOBS, TEST_GLOBS,)
+                   write_if_changed, KwError, bare_line, TEST_CASE_GLOBS, TEST_GLOBS, walk_tree,)
 
 
 class _FakeGraph(Graph):
@@ -10025,6 +10025,133 @@ def _t_harness(ok):
     ok(got == [False], "harness: 用例自己崩了只记一条失败，后面的照跑")
 
 
+def _t_review_fix_20261214b(ok):
+    """2026-12-14 深度审查回修（第二批）：module_of 根模块遮蔽、坏栈登记表不静默丢、
+    walk_tree 读不了的目录不假干净（doctor / 卡片索引 / pages）、体检补 infra 漂移、路由块模板带 infra 行。"""
+    from . import stacks as stacks_mod
+    from .util import CARDS_DIR, INFRA_NAME
+
+    # 1. module_of：根模块 "." 的前缀长度算 0，单字符目录不被它压过（与模块列表顺序无关）
+    mods = [{"path": "."}, {"path": "a"}]
+    ok(module_of("a/x.py", mods) == "a" and module_of("a/x.py", mods[::-1]) == "a"
+       and module_of("ab/x.py", mods) == "." and module_of("x.py", mods) == ".",
+       "review-fix-1214b: module_of 根模块不遮蔽单字符目录，最长前缀照旧（%s / %s）"
+       % (module_of("a/x.py", mods), module_of("ab/x.py", mods)))
+
+    # 2. load_registry：随技能发行的栈登记表坏了要报错，不静默丢整个栈
+    with _tmp("kw-selftest-badpack-") as home:
+        (home / "stacks").mkdir()
+        (home / "stacks/broken.json").write_text("{not json", encoding="utf-8")
+        real_home = stacks_mod.KW_HOME
+        stacks_mod.KW_HOME = home
+        try:
+            msg = _err(load_registry)
+            ok("broken.json" in msg, "review-fix-1214b: 坏的发行栈登记表点名报错，不静默跳过（%s）" % msg)
+            (home / "stacks/broken.json").write_text(stable_json(
+                {"id": "mini", "languages": ["python"], "imports": [], "entry_exts": [".py"]}), encoding="utf-8")
+            ok([s["id"] for s in load_registry()] == ["mini"], "review-fix-1214b: 好的登记表照常加载")
+        finally:
+            stacks_mod.KW_HOME = real_home
+
+    # 3. walk_tree / check_links / doctor：读不了的子目录点名，不假干净
+    with _tmp("kw-selftest-denied-") as d:
+        (d / "knowledge/locked").mkdir(parents=True)
+        (d / "knowledge/locked/p.md").write_text("[死链](gone.md)\n", encoding="utf-8")
+        (d / "knowledge/ok.md").write_text("# ok\n", encoding="utf-8")
+        locked = d / "knowledge/locked"
+        locked.chmod(0)
+        try:
+            try:
+                os.listdir(locked)
+                denied = False
+            except OSError:
+                denied = True
+            fs, _ = walk_tree(d / "knowledge", on_denied=lambda rel: None)
+            findings = check_links(d, ["knowledge"])
+            rows, _ = doctor(d)
+        finally:
+            locked.chmod(0o755)
+        link_row = next((r for r in rows if r[1] == "链接检查"), None)
+        ok(not denied or ([p.name for p in fs] == ["ok.md"]
+                          and any(f["kind"] == "unreadable-dir" and f["file"] == "knowledge/locked/" for f in findings)
+                          and not any(f["file"].startswith("knowledge/locked/") and f["kind"] != "unreadable-dir" for f in findings)
+                          and link_row is not None and link_row[0] == "warn"),
+           "review-fix-1214b: 读不了的子目录——walk_tree 不吞、链接检查点名 unreadable-dir、体检记 warn 不假干净")
+
+    # 4. card_index / index_page：读不了的卡片子目录进索引点名（行尾带 /），不出死链
+    with _tmp("kw-selftest-carddenied-") as d:
+        cards = d / CARDS_DIR
+        (cards / "locked").mkdir(parents=True)
+        (cards / "locked/c.md").write_text("---\nkind: feature_card\ncard: f\ntitle: t\ntags: [a, b]\n---\n", encoding="utf-8")
+        (cards / "f.md").write_text("---\nkind: feature_card\ncard: f\ntitle: t\ntags: [a, b]\n---\n正文\n", encoding="utf-8")
+        locked = cards / "locked"
+        locked.chmod(0)
+        try:
+            try:
+                os.listdir(locked)
+                denied = False
+            except OSError:
+                denied = True
+            rows = card_index(d)
+            page = index_page(rows)
+            n, _ = write_index(d)
+        finally:
+            locked.chmod(0o755)
+        ok(not denied or (any(r[3] == CARDS_DIR + "/locked/" for r in rows)
+                          and "](locked" not in page and "目录读不了" in page and n == 1),
+           "review-fix-1214b: 卡片目录读不了——索引点名、不出链到目录的死链、张数不把目录算成卡")
+
+    # 5. pages --write：entries/ 里有读不了的目录时退 3，一个新页都不写
+    with _tmp("kw-selftest-pagesdenied-") as d:
+        run(["git", "-C", str(d), "init", "-q"])
+        (d / "knowledge/entries/locked").mkdir(parents=True)
+        (d / "knowledge/entries/locked/old.md").write_text("# 旧页\n", encoding="utf-8")
+        (d / CONFIG_NAME).write_text(stable_json({"stacks": [], "modules": [], "ignore_globs": []}), encoding="utf-8")
+        (d / ENTRIES_NAME).write_text(stable_json({"groups": []}), encoding="utf-8")
+        (d / ".codegraph").mkdir()      # 空的最小索引：让 pages 过了索引闸走到删除那一步
+        conn = sqlite3.connect(str(d / ".codegraph/codegraph.db"))
+        conn.executescript("""
+            create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                start_line integer, end_line integer, signature text, docstring text, decorators text);
+            create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+            create table files (path text, language text, generated integer);
+            create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+            create table project_metadata (key text, value text);""")
+        conn.commit()
+        conn.close()
+        locked = d / "knowledge/entries/locked"
+        locked.chmod(0)
+        try:
+            try:
+                os.listdir(locked)
+                denied = False
+            except OSError:
+                denied = True
+            rc, buf = _run(["pages", "--write"], d)
+        finally:
+            locked.chmod(0o755)
+        ok(not denied or (rc == 3 and "读不了" in buf and (locked / "old.md").is_file()),
+           "review-fix-1214b: pages --write 遇读不了的目录转 KwError 退 3，不半写不裸栈（rc=%s）" % rc)
+
+    # 6. doctor 补 infra 漂移：非 UTF-8 的 infra.json 记 warn 不裸崩；没启用时 skip
+    with _tmp("kw-selftest-doctorinfra-") as d:
+        run(["git", "-C", str(d), "init", "-q"])
+        (d / "knowledge").mkdir()
+        (d / INFRA_NAME).write_bytes(b"\xff\xfe{}")
+        rows = doctor(d)[0]
+        r = next((r for r in rows if r[1] == "基础设施清单"), None)
+        ok(r is not None and r[0] == "warn" and "infra --write" in r[2],
+           "review-fix-1214b: doctor 查 infra 漂移——非 UTF-8 的 infra.json 记 warn 不裸崩（%s）" % (r,))
+        (d / INFRA_NAME).unlink()
+        r2 = next((r for r in doctor(d)[0] if r[1] == "基础设施清单"), None)
+        ok(r2 is not None and r2[0] == "skip", "review-fix-1214b: 没启用 infra 时体检记 skip（可选层）")
+
+    # 7. 路由块模板带 infra 行：下游 agent 才被指到基础设施清单（文档↔模板契约）
+    block = (KW_HOME / "templates/agents-block.md").read_text(encoding="utf-8")
+    ok("knowledge/infra.md" in block and "infra-notes.md" in block,
+       "review-fix-1214b: AGENTS 路由块模板带基础设施清单行（docs↔模板契约）")
+
+
 def cmd_selftest(args):
     n = [0, 0]
 
@@ -10061,6 +10188,7 @@ def cmd_selftest(args):
     group("2026-12-12 max 审查回修（手写的数据，不依赖夹具仓与索引）", _t_review_fix)
     group("基础设施与公共工具清单（kw.py infra，不依赖夹具仓与索引）", _t_infra)
     group("2026-12-14 max 审查回修（不依赖夹具仓与索引）", _t_review_fix_20261214)
+    group("2026-12-14 深度审查回修第二批（不依赖夹具仓与索引）", _t_review_fix_20261214b)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

@@ -426,9 +426,12 @@ def index_page(rows, domains=None):
          "每张卡开头的标签（功能 id、标题、tags）与卡片的位置，一张一行；文末按标签反查。本页由 `kw.py cards --write` 生成，勿手改；"
          "卡片新增、修改后盖戳时重写，没有卡时本页不存在。", "",
          "| 卡片 | 标题 | 标签 | 位置 |", "|---|---|---|---|"]
-    L += ["| `%s` | %s | %s | %s |" % (_cell(cid), _cell(title), "、".join(_cell(t) for t in tags) or "—",
-                                      link(rel[len(CARDS_DIR) + 1:], rel))
-          for cid, title, tags, rel in rows]
+    for cid, title, tags, rel in rows:
+        if rel.endswith("/"):        # card_index 点名的读不了的子目录：不出链接（链到目录是死链），照实说里面的卡没列
+            L.append("| — | — | — | %s（目录读不了，里面的卡没列：修好再 `kw.py cards --write`） |" % _cell(rel))
+        else:
+            L.append("| `%s` | %s | %s | %s |" % (_cell(cid), _cell(title), "、".join(_cell(t) for t in tags) or "—",
+                                                  link(rel[len(CARDS_DIR) + 1:], rel)))
     by_tag = {}
     for cid, _, tags, rel in rows:
         for t in tags:
@@ -460,7 +463,7 @@ def write_index(root, ws=WS_AUTO):
         if head and not head.startswith("# 知识卡片 · 索引"):
             raise KwError("%s 已存在、且不是引擎生成的卡片索引（手写的同名文件会被整个换掉）：先把它改名挪走，再 --write" % INDEX_NAME)
         write_if_changed(path, index_page(rows, declared_domains(root, ws)))
-    return len(rows), had
+    return sum(1 for r in rows if not r[3].endswith("/")), had
 
 
 def index_stale(root, ws=WS_AUTO):

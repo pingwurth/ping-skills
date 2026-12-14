@@ -14,14 +14,15 @@ from urllib.parse import unquote
 from .codegraph import graph_staleness, open_graph
 from .cards import cards_summary, index_stale, page_moves
 from .evidence import ADDED, LABEL, SCHEME, _external, _outside
+from .infra import infra_drifted
 from .stale import openwiki_stale
 from .render import OWNED, agents_block, plan_render, unfenced_find
 from .rules import evaluate as evaluate_rules
 from .stacks import _width, pad
-from .util import (AGENTS_END, AGENTS_START, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, KW_VERSION, LEDGER_NAME, IndexUnavailable,
+from .util import (AGENTS_END, AGENTS_START, CARDS_DIR, ENTRIES_DIR, CONFIG_NAME, ENTRIES_NAME, INFRA_NAME, KW_VERSION, LEDGER_NAME, IndexUnavailable,
                    TEMPLATE_DIR, KwError, agents_pointer, detect_host, entry_groups, fence_state, gitignored, load_config, open_fence,
                    read_exact, read_text,
-                   repo_files, repo_root, run, stable_json, to_lf, _strs,)
+                   repo_files, repo_root, run, stable_json, to_lf, walk_tree, _strs,)
 from .workspace import find as find_workspace
 
 
@@ -74,13 +75,18 @@ def check_links(root, rel_dirs, moves=None):
     root = Path(root)
     # heads_of：每个目标页的标题，查到时读一次——同一页常被很多链接指向，本页的目录也是
     out, files, heads_of = [], [], {}
+    denied = []
     for d in rel_dirs:
         p = root / d
         if p.is_file():
             files.append(p)
         elif p.is_dir():
-            files += sorted(x for x in p.rglob("*.md")
-                            if "/.claims/" not in x.as_posix())
+            # 不用 rglob：读不了的子目录它静默跳过，里面的死链查不到、与「没问题」分不开
+            fs, _ = walk_tree(p, on_denied=lambda rel: denied.append((d + "/" + rel).rstrip("/") + "/"))
+            files += [x for x in fs if x.suffix == ".md" and "/.claims/" not in x.as_posix()]
+    for rel in sorted(set(denied)):
+        out.append({"file": rel, "line": 0, "url": "", "kind": "unreadable-dir",
+                    "hint": "目录读不了（权限或符号链接），里面的链接没查：修好再体检"})
     for f in sorted(set(files)):
         fence = 0
         for no, raw in enumerate(read_text(f).split("\n"), 1):
@@ -235,13 +241,18 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     if entries.exists() and not groups and not broken:
         add("warn", ENTRIES_NAME,
             "0 条入口：栈没认全，或路由的写法登记表不支持——看 kw.py entries 的提示、kw.py stack 的模块表")
-    pages = sorted(p for p in (Path(root) / ENTRIES_DIR).rglob("*.md")
-                   ) if (Path(root) / ENTRIES_DIR).is_dir() else []
+    pages, page_denied = [], []
+    if (Path(root) / ENTRIES_DIR).is_dir():
+        fs, _ = walk_tree(Path(root) / ENTRIES_DIR,
+                          on_denied=lambda rel: page_denied.append(ENTRIES_DIR + "/" + rel + "/"))
+        pages = [p for p in fs if p.suffix == ".md"]
     want = {g["page"] for g in groups}
     have = {p.relative_to(root).as_posix() for p in pages}
     if (groups or pages) and not broken:      # 读坏了只留「再生成」一张药方：pages --write 对坏索引自己也进不去
-        add("ok" if want == have else "warn", "入口索引",
-            "%d 张" % len(pages) if want == have else "索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want), len(have)))
+        detail = "%d 张" % len(pages) if want == have else "索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want), len(have))
+        if page_denied:
+            detail += "；目录读不了，里面的页没清点：%s" % "、".join(sorted(page_denied)[:3])
+        add("ok" if want == have and not page_denied else "warn", "入口索引", detail)
     if cfg.exists() and not broken:         # 三个生成物（第一行还是 kw 写的抬头）跟着 wiki.json、入口索引、走查页走：改了没重跑 render 就是漂移
         try:                                 # 手改坏的配置由「knowledge/wiki.json」那一行报，这里不替它报
             rcfg = load_config(root)
@@ -291,6 +302,17 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
                 "%d 个产物" % len(listed) if not lost else "有 %d 个产物不在盘上：kw.py template --write" % len(lost))
     else:
         add("skip", "代码模板", "未生成：kw.py template --write")
+    # 基础设施清单（可选层）：与 refresh --check 同一条漂移判定，体检不能只查别的层不查它
+    if (Path(root) / INFRA_NAME).is_file():
+        try:
+            drifted = infra_drifted(root, repo_files(root)[0], loaded_cfg)
+        except (KwError, OSError) as e:      # 代码全集列不出（git 出错、大仓库超时）：这一项没查，照实说，别的项照查
+            add("warn", "基础设施清单", "列不出代码全集，这项没查：%s" % e)
+        else:
+            add("warn" if drifted else "ok", "基础设施清单",
+                "落后于当前代码或补注（也可能是 infra.json / infra.md 读不了、不是 UTF-8）：kw.py infra --write" if drifted else "与当前代码一致")
+    else:
+        add("skip", "基础设施清单", "未生成（可选）：需要公共工具 / 公共库复用清单时 kw.py infra --write")
     # 生成物是旧版引擎写的（版本号对不上）：各层的规则可能变了，重生成一遍才对得上当前引擎
     stale_gen = []
     for label, path, fix in (("入口索引", entries, "kw.py entries --write、pages --write"),
@@ -341,6 +363,12 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
 
             add("warn" if behind else "ok", "卡片索引", "" if not behind else
                 "落后于盘上的卡（卡片手挪、手删、改了开头的标签没跑 --write，或索引被手改）：kw.py cards --write")
+    if (Path(root) / CARDS_DIR).is_dir():      # 读不了的子目录：里面的卡进不了索引与孤儿检查，不能与「没有卡」分不开
+        card_denied = []
+        walk_tree(Path(root) / CARDS_DIR, on_denied=lambda rel: card_denied.append(rel))
+        if card_denied:
+            add("warn", "卡片目录读不了", "%s：里面的卡没进索引与孤儿检查，修好权限再 kw.py cards --write"
+                % "、".join(sorted(card_denied)[:3]))
     if (Path(root) / LEDGER_NAME).is_file():
         try:
             rres = evaluate_rules(root, ws=ws_obj, graph=graph, open_index=False)
@@ -458,9 +486,10 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     findings = check_links(root, ["openwiki", "knowledge"], moves=page_moves(root))
     hard = [f for f in findings if f["kind"]
             in ("root-absolute", "missing-target")]
-    add("ok" if not hard else "fail", "链接检查",
-        "" if not findings else "%d 处问题（根绝对路径 / 目标不存在 %d 处，锚点对不上 %d 处）"
-        % (len(findings), len(hard), len(findings) - len(hard)))
+    unreadable = [f for f in findings if f["kind"] == "unreadable-dir"]
+    add("fail" if hard else ("warn" if unreadable else "ok"), "链接检查",
+        "" if not findings else "%d 处问题（根绝对路径 / 目标不存在 %d 处，锚点对不上 %d 处，读不了的目录 %d 处）"
+        % (len(findings), len(hard), len(findings) - len(hard) - len(unreadable), len(unreadable)))
     return rows, findings
 
 

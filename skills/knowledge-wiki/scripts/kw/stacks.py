@@ -194,8 +194,9 @@ def load_registry(only=None):
     for p in sorted((KW_HOME / "stacks").glob("*.json")):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as e:
+            # 随技能发行的登记表不是可缺可坏的用户输入：悄悄跳过会让整个栈从识别里消失、入口静默少认一门语言
+            raise KwError("stacks/%s 读不了或不是合法 JSON（%s）：从技能仓库恢复这份文件再重跑" % (p.name, e))
         if isinstance(d, dict) and d.get("id"):
             _norm_globs(d, d["id"])
             _norm_rules(d)

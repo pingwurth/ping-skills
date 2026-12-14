@@ -16,7 +16,7 @@ from urllib.parse import unquote
 from .ontology import REL_NAMES, REL_ORDER
 from .workspace import vocab_note
 from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, LEDGER_NAME, READ_CAP, cr_to_lf, fence_state, file_lines,
-    md_path, open_fence, read_exact, read_text, to_lf)
+    md_path, open_fence, read_exact, read_text, to_lf, walk_tree)
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
@@ -283,11 +283,14 @@ def card_index(root):
     """卡片目录里每张卡的开头 → [(功能 id, 标题, 标签, 仓库相对路径)]，按路径排。卡片索引（cards.index_page）与 brief 的
     「已有的标签」都从这取。只认开头写着 kind: feature_card 的文件（与 stray_cards 同一个判法）：问题清单、缺卡清单、
     索引自己、子代理回报都不是卡。孤儿卡、放错位置的卡照列——索引说的是盘上有什么，不看登记表。
-    读不了的卡（不是 UTF-8、没有权限）标签取不出：认得出是卡的只列位置。"""
+    读不了的卡（不是 UTF-8、没有权限）标签取不出：认得出是卡的只列位置。读不了的子目录同样点名（行尾带 /）：
+    rglob 会静默跳过它，里面的卡从索引里消失、与「没有卡」分不开。"""
     base, rows = Path(root) / CARDS_DIR, []
     if not base.is_dir():
         return rows
-    for p in sorted(base.rglob("*.md")):
+    denied = []
+    fs, _ = walk_tree(base, on_denied=lambda rel: denied.append(rel))
+    for p in [x for x in fs if x.suffix == ".md"]:
         try:
             with open(str(p), "rb") as fh:                 # 读不了（权限）与「不是卡」要分得开：悄悄跳过的话索引会少报一张盘上有的卡
                 head = fh.read(READ_CAP).decode("utf-8", "replace")
@@ -305,6 +308,8 @@ def card_index(root):
         cid, title = re.search(r"(?m)^card:[ \t]*(.*?)[ \t]*$", fm), re.search(r"(?m)^title:[ \t]*(.*?)[ \t]*$", fm)
         rows.append((cid.group(1) if cid else "", title.group(1) if title else "",
                      (front_tags(text) or []) if strict else [], p.relative_to(root).as_posix()))
+    for rel in sorted(denied):
+        rows.append(("", "", [], (CARDS_DIR + "/" + rel).rstrip("/") + "/"))
     return rows
 
 
@@ -564,7 +569,9 @@ def stray_cards(root, wanted, ids):
     orphans, others = [], []
     if not base.is_dir():
         return orphans, others
-    for p in sorted(base.rglob("*.md")):
+    # 读不了的子目录不静默跳过：里面的卡查不了孤儿，体检的「卡片目录读不了」那一项会点名
+    fs, _ = walk_tree(base)
+    for p in [x for x in fs if x.suffix == ".md"]:
         rel = p.relative_to(root).as_posix()
         cid = front_id(read_text(p, cap=READ_CAP)) if rel not in wanted else None     # 显式给默认上限：不给的话，卡片目录里超过 4MB 的文件每次打一条与认卡头无关的提醒；给小了，front matter 比它长的卡认不出来、从报表里消失
         if cid is None:

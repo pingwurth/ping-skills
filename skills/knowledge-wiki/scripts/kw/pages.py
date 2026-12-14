@@ -12,7 +12,7 @@ from .entries import usable
 from .scan import node_doc, tag_of
 from .stacks import open_context
 from .util import (ENTRIES_DIR, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, TEST_GLOBS,
-    call_depth, entry_groups, file_lines, matches, md_path, write_if_changed,)
+    call_depth, entry_groups, file_lines, matches, md_path, walk_tree, write_if_changed,)
 
 
 BOUNDARIES = [
@@ -371,10 +371,15 @@ def cmd_pages(args):
     if outside:
         raise KwError("索引页路径越出 %s：%s（%s 里的 page 被手改过，先运行 kw.py entries --write 重生成）" % (
             ENTRIES_DIR, "、".join(outside[:3]), ENTRIES_NAME))
-    if (not groups and args.write and (root / ENTRIES_DIR).exists()
-            and any((root / ENTRIES_DIR).rglob("*.md"))):
-        # 形状合法的空 groups 也会走到删除循环：那会把现有索引页全删掉还退出 0，这里拦下
-        raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
+    if not groups and args.write and (root / ENTRIES_DIR).exists():
+        # 形状合法的空 groups 也会走到删除循环：那会把现有索引页全删掉还退出 0，这里拦下；
+        # 读不了的子目录也拦：里面的页清点不到，不能当「没有」就动手删
+        def _guard(rel):
+            raise KwError("%s 里有读不了的目录（%s）：不删除现有索引页，修好权限再重跑" % (ENTRIES_DIR, rel))
+
+        fs, _ = walk_tree(root / ENTRIES_DIR, on_denied=_guard)
+        if any(p.suffix == ".md" for p in fs):
+            raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
     rendered = []
     for g in groups:
         text = build_page(root, g, graph, cfg, ctx)
@@ -384,10 +389,15 @@ def cmd_pages(args):
     removed = []
     base = root / ENTRIES_DIR
     if args.write:
-        # 先删旧页再写新页（与 template --write 同口径）：删不掉时一个新页都不写，且转成 KwError 不裸栈
+        # 先删旧页再写新页（与 template --write 同口径）：删不掉时一个新页都不写，且转成 KwError 不裸栈；
+        # 读不了的子目录同样拦：rglob 会静默跳过它，里面的过期页永远删不到还退出 0
         if base.exists():
             try:
-                for p in sorted(base.rglob("*.md")):
+                def _denied(rel):
+                    raise KwError("%s 里有读不了的目录（%s）：过期页清点不全，修好权限再重跑 kw.py pages --write" % (ENTRIES_DIR, rel))
+
+                fs, _ = walk_tree(base, on_denied=_denied)
+                for p in [x for x in fs if x.suffix == ".md"]:
                     rel = p.relative_to(root).as_posix()
                     if rel not in want:
                         p.unlink()
@@ -401,7 +411,8 @@ def cmd_pages(args):
                 same += 1
         if base.exists():
             try:
-                for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
+                _, ds = walk_tree(base)
+                for d in sorted(ds, key=lambda x: -len(str(x))):
                     if not any(d.iterdir()):
                         d.rmdir()
             except OSError as e:

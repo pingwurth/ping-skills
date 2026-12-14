@@ -14,7 +14,7 @@ from .roles import (assign_roles, display_width, load_roles, pick_representative
 from .skeleton import CATEGORIES, LEGEND, TOP_N, _c, comment_prefix, file_decls, in_file, parse_notes, role_decls
 from .stacks import open_context
 from .util import (DEFAULT_IGNORE, ENTRIES_NAME, IndexUnavailable, KW_VERSION, KwError, NOTES_NAME, READ_CAP, TEMPLATE_DIR,
-    _size, entry_groups, file_lines, lang_of, matches, md_path, read_exact, stable_json, write_if_changed,)
+    _size, entry_groups, file_lines, lang_of, matches, md_path, read_exact, stable_json, walk_tree, write_if_changed,)
 
 
 SKEL_SUFFIX = ".tmpl"
@@ -404,10 +404,11 @@ def _old_manifest(root):
     except (OSError, ValueError):
         files = []
     old = [r for r in files if isinstance(r, str) and r] if isinstance(files, list) else []   # 手改坏的清单（混进数字、写成字符串）：只认得出路径的条目
-    try:
-        unlisted = [p.relative_to(root).as_posix() for p in sorted(roles.rglob("*" + SKEL_SUFFIX))] if roles.is_dir() else []
-    except OSError:          # 列不了目录（权限）：对不了账的数目未知，就不报个数
-        unlisted = []
+    # 不用 rglob：读不了的子目录它静默跳过，里面的产物对不了账还一声不吭；点名进报告（路径带 /），不拦重生成
+    denied = []
+    fs, _ = walk_tree(roles, on_denied=lambda rel: denied.append(rel)) if roles.is_dir() else ([], [])
+    unlisted = [p.relative_to(root).as_posix() for p in fs if p.name.endswith(SKEL_SUFFIX)]
+    unlisted += [(TEMPLATE_DIR + "/roles/" + rel).rstrip("/") + "/" for rel in sorted(denied)]
     return old, [p for p in unlisted if p not in old]
 
 
@@ -460,7 +461,8 @@ def cmd_template(args):
             if rel not in out and str(victim.resolve()).startswith(str(roles_real) + os.sep) and victim.is_file():
                 victim.unlink()
                 removed.append(rel)
-        for d in sorted((d for d in base.rglob("*") if d.is_dir() and roles in d.parents), key=lambda x: -len(str(x))):
+        _, ds = walk_tree(base)      # 读不了的子目录不进去：空目录清理是尽力而为，对不了账的由 _old_manifest 点名
+        for d in sorted((d for d in ds if roles in d.parents), key=lambda x: -len(str(x))):
             if not any(d.iterdir()):
                 d.rmdir()
         for rel in sorted(out):

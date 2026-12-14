@@ -4,7 +4,7 @@
 
 能从代码推导的事实不写成散文，留在索引和确定性产物里；一个功能的全貌（接口、表、组件、主干流程、关联系统接口、中间件与应用场景）归成一张知识卡片，每条事实带证据；只有代码推不出来的东西（为什么这样设计、端到端怎么走、坑在哪）才写成叙事。后两层都带证据和过期检测。
 
-## 六个部件各管什么
+## 九个部件各管什么
 
 | 部件 | 回答的问题 | 为什么是它 |
 |---|---|---|
@@ -15,6 +15,7 @@
 | **代码模板**（`knowledge/template/`） | 要新增一个 Controller、Service、Mapper、PO……时照着什么写 | 第一层留给人工维护的模板（仅人工）；`roles/` 下每个模块每种角色一份：挑一个代表文件，把每种声明（类型 / 变量 / 函数）最多登记 3 条——只留声明头、名字换成占位符，文件头写同类全部文件的共识与变体。说明来自脚本统计的事实、人审过的补注 |
 | **OpenWiki**（`openwiki/`） | 架构、端到端流程、已知的坑 | agent 写的叙事页，每条论断挂「证据路径 + 内容指纹」；指纹变了才重写该页；Markdown 入库，任何 agent 都读得了 |
 | **依赖台账**（`knowledge/ledger.json`、`ledger.md`） | 一个功能依赖谁：调出哪些契约、读写哪些表、收发哪些主题、用了哪些缓存、属于哪个系统；谁提供契约、哪些功能碰到一张表 | 现有索引与登记表的一次 join，零 token；每条带证据行与来源。调用边是启发式的，它是线索不是结论 |
+| **基础设施清单**（`knowledge/infra.json`、`infra.md`，可选） | 仓库里有哪些可复用的工具类 / 公共辅助函数、已引入哪些公共库；团队的推荐 / 禁用约定 | 零 LLM、无索引可跑的确定性扫描；人工约定写在 `infra-notes.md` 生效区，供 `code-implementer` 优先查复用 |
 | **人工走查**（`knowledge/*.md`） | 某个已交付功能怎么实现的、交付坐标是什么 | 机器写不出来的决策与教训 |
 
 入口是 `AGENTS.md` 里的路由块：什么问题去哪查。多家 agent 混用时，只有某个工具的 MCP 或本地库才读得到的知识等于不存在，所以正本都是入库的 Markdown 或 JSON。
@@ -55,9 +56,9 @@
 
 ## 确定性边界
 
-**确定性产物**（同样输入必得同样输出）：`entries.json`、`knowledge/entries/*.md`、`knowledge/template/**`（除 `NOTES.md`）、`AGENTS.md` 路由块、`knowledge/README.md`、`knowledge/cards/index.md`（卡片索引：盘上的卡决定了它）、`knowledge/ledger.json` 与 `ledger.md`（依赖台账）。
+**确定性产物**（同样输入必得同样输出）：`entries.json`、`knowledge/entries/*.md`、`knowledge/template/**`（除 `NOTES.md`）、`AGENTS.md` 路由块、`knowledge/README.md`、`knowledge/cards/index.md`（卡片索引：盘上的卡决定了它）、`knowledge/ledger.json` 与 `ledger.md`（依赖台账）、`knowledge/infra.json` 与 `infra.md`（基础设施清单，启用后）。
 
-输入只有三样：仓库代码、`knowledge/wiki.json`、`knowledge/template/NOTES.md` 生效区。产物里不含提交号和时间戳，内容没变文件就不变。
+输入只有四样：仓库代码、`knowledge/wiki.json`、`knowledge/template/NOTES.md` 生效区、`knowledge/infra-notes.md` 生效区（启用基础设施清单后）。产物里不含提交号和时间戳，内容没变文件就不变。
 
 **非确定性产物**：`openwiki/*.md`（agent 写）、`knowledge/cards/*.md`（agent 写，开头带标签 `tags`，`evidence.json` 记着它引用的行段的指纹）、`NOTES.md` 的内容（人审过才算数）。
 
@@ -72,6 +73,8 @@ knowledge/
 ├── wiki.json                  配置（首次确认后生成，可手改）
 ├── cards.json                 功能登记表：功能 → 入口（默认提议由脚本出，可手改）
 ├── ledger.json  ledger.md     依赖台账（生成）：正本与人读的视图
+├── infra.json  infra.md       基础设施清单（可选，生成）：正本与人读的视图；infra-notes.md 人工补注（只读生效区）
+├── rules-baseline.json        治理规则基线（可选，`rules --freeze --write` 冻住，入库）
 ├── README.md                  层说明 + 走查索引（生成）
 ├── <主题>-实现走查.md           人工层
 ├── entries/                    entries.json + [tier/]<模块>/<组名>.md（生成；wiki.json 配了 tiers 才有 tier 一层）
@@ -90,6 +93,7 @@ openwiki/                      叙事层（OpenWiki 管理）+ INSTRUCTIONS.md�
 |---|---|---|
 | 索引 | CodeGraph 文件监听自动 | 无 |
 | 入口索引、模板、接线 | `$KW entries/pages/template/render --write` | 秒级，零 token |
+| 基础设施清单（启用后） | `$KW infra --write`（`refresh --write` 见到 `infra.json` 顺带重跑） | 秒级，零 token、无索引可跑 |
 | 依赖台账 | `$KW ledger --write`（`refresh --write` 在 render 之后、cards 之前重生成；有索引与登记表才出） | 大仓库十来秒，零 token；连跑两遍第二遍零改动 |
 | 知识卡片 | `$KW cards` 算出过期的卡（证据变了，或盖戳时记的依赖切片摘要与现在的台账对不上）；有才问用户要不要重写（SKILL.md 的「写卡」）；缺卡按需写 | 行号漂移脚本自动改；只重写证据内容变了的卡；卡片索引每次 `--write` 重写 |
 | 叙事 | `$KW stale` 算出证据变了的页；有才唤起 agent | 只重写过期页 |
