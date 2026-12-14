@@ -375,27 +375,37 @@ def cmd_pages(args):
             and any((root / ENTRIES_DIR).rglob("*.md"))):
         # 形状合法的空 groups 也会走到删除循环：那会把现有索引页全删掉还退出 0，这里拦下
         raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
+    rendered = []
     for g in groups:
         text = build_page(root, g, graph, cfg, ctx)
         sizes.append(text.count("\n"))
-        target = (root / g["page"]).resolve()
         want.add(g["page"])
-        if args.write:
+        rendered.append(((root / g["page"]).resolve(), text))
+    removed = []
+    base = root / ENTRIES_DIR
+    if args.write:
+        # 先删旧页再写新页（与 template --write 同口径）：删不掉时一个新页都不写，且转成 KwError 不裸栈
+        if base.exists():
+            try:
+                for p in sorted(base.rglob("*.md")):
+                    rel = p.relative_to(root).as_posix()
+                    if rel not in want:
+                        p.unlink()
+                        removed.append(rel)
+            except OSError as e:
+                raise KwError("%s 里的过期索引页删不掉（%s）：修好后重跑 kw.py pages --write" % (ENTRIES_DIR, e))
+        for target, text in rendered:
             if write_if_changed(target, text) == "written":
                 written += 1
             else:
                 same += 1
-    removed = []
-    base = root / ENTRIES_DIR
-    if args.write and base.exists():
-        for p in sorted(base.rglob("*.md")):
-            rel = p.relative_to(root).as_posix()
-            if rel not in want:
-                p.unlink()
-                removed.append(rel)
-        for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
-            if not any(d.iterdir()):
-                d.rmdir()
+        if base.exists():
+            try:
+                for d in sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda x: -len(str(x))):
+                    if not any(d.iterdir()):
+                        d.rmdir()
+            except OSError as e:
+                raise KwError("%s 里的空目录清不掉（%s）：修好后重跑 kw.py pages --write" % (ENTRIES_DIR, e))
     sizes.sort()
     med = sizes[len(sizes) // 2] if sizes else 0
     out = ["索引页 %d 页（%d–%d 行，中位 %d 行）；契约索引：OpenAPI %d 条、proto rpc %d 条"

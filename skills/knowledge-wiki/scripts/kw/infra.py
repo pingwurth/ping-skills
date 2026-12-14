@@ -187,7 +187,8 @@ def _extract_file_entry(root: Path, rel: str) -> dict | None:
     text = read_text(root / rel)
     if not text.strip():
         return None
-    lines = text.splitlines()
+    # 按 \n 分行（与 util.file_lines 及证据行号同一口径）：splitlines 会把换页符等字符当行尾导致行号错位
+    lines = text.split("\n")
     ext = Path(rel).suffix.lower()
     lang = lang_of(rel)
     symbol = Path(rel).stem
@@ -421,7 +422,7 @@ def infra_drifted(root: Path, files: list[str], cfg: dict | None = None) -> bool
     try:
         cur_j = jpath.read_text(encoding="utf-8")
         cur_m = (root / INFRA_MD).read_text(encoding="utf-8") if (root / INFRA_MD).is_file() else ""
-    except OSError:
+    except (OSError, ValueError):
         return True
     return cur_j != want_j or cur_m != md
 

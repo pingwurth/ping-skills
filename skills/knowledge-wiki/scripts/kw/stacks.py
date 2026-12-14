@@ -633,7 +633,7 @@ def _write_cfg(root, old_raw, res, bad_roles, force):
     path = root / CONFIG_NAME
     if path.exists() and not force:
         return ["已存在 %s，未覆盖（要重建加 --force：栈、模块、忽略项按现在的仓库重算，"
-                "tiers / roles / extra_entries / scan / suspect_ignore / call_depth / language 原样保留）。" % CONFIG_NAME]
+                "tiers / roles / extra_entries / scan / suspect_ignore / workspace / infra / call_depth / language 原样保留）。" % CONFIG_NAME]
     lang, cdepth = old_raw.get("language"), old_raw.get("call_depth")
     cfg = {
         "kw_version": KW_VERSION,
@@ -644,7 +644,8 @@ def _write_cfg(root, old_raw, res, bad_roles, force):
         "ignore_globs": res["ignore_globs"],
         "call_depth": cdepth if isinstance(cdepth, int) and not isinstance(cdepth, bool) else 3,
     }
-    for key in ("tiers", "roles", "extra_entries", "scan", "suspect_ignore"):    # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉。
+    for key in ("tiers", "roles", "extra_entries", "scan", "suspect_ignore", "workspace", "infra"):
+        # 手改的键原样留着：--force 重建的是「扫出来的那几样」，不该把用户的裁决冲掉。
         # 形状坏了的键也照留：丢裁决比留下一句能点名的报错更糟。tiers 是空列表也留：「定了不分档」也是裁决，按真值判断会把它抹掉
         if old_raw.get(key) or (key == "tiers" and isinstance(old_raw.get(key), list)):
             cfg[key] = old_raw[key]

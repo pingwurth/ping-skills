@@ -20,7 +20,8 @@ from .util import (CARDS_DIR, ENTRIES_DIR, EVIDENCE_NAME, KwError, LEDGER_NAME, 
 
 
 # 证据的两种写法：链接锚点 `[..](相对路径#L起-L止)`，反引号 `路径:L起-L止`（路径里可以有空格，但不能跨行）
-LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d+)(?:-L?(\d+))?\)")
+# 行号限 9 位（十亿行内）：避免超长数字串在 Python ≥3.11 触发 int() 4300 位上限裸崩
+LINK_REF = re.compile(r"\]\(([^)\s#]+)#L(\d{1,9})(?:-L?(\d{1,9}))?\)")
 
 # 不带行号的链接（入口索引页这类）：不是证据，指纹管不到，只查它的页面还在不在
 PAGE_LINK = re.compile(r"\]\(([^)\s#]+)(?:#[^)\s]*)?\)")
@@ -34,7 +35,7 @@ DEAD_NOTE = "入口索引页链接指向的页面已不存在"
 # 同一种链接、但旧页对得到新页：cards --write 自己改指，说明里只是提一句（按这个开头认出来给体检报数）
 RELINK_NOTE = "入口索引页链接 %d 处指向已经挪走的页，--write 自动改指"
 
-CODE_REF = re.compile(r"`([^`\n]+?):L(\d+)(?:-L?(\d+))?`")
+CODE_REF = re.compile(r"`([^`\n]+?):L(\d{1,9})(?:-L?(\d{1,9}))?`")
 
 # 协议开头的样子（https:、mailto:）。带 // 的才是外部地址，见 _external；入口索引页的死链检查也拿它滤外部链接
 SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.I)
@@ -43,7 +44,7 @@ SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.I)
 # 链接的匹配从 ] 开始，所以这里给的文本止于 ] 之前——不带右括号。第 1 组是带冒号的「文件名:」，只有行号时没有。
 # 收尾用向前看：标签后面只剩空白（同一行、折了行的、中间空一行的都算，LF / CRLF / 只有 CR 不挑）就到链接了，空白留给调用方接回去。
 # 以前是裸 $、后来只容一个行尾：CRLF 的卡上折了行的标签配不上，空行隔开的标签永远配不上——锚点改了，卡面一直留着旧行号
-LABEL_NUMS = re.compile(r"\[((?:[^\[\]\n]*?):)?L(\d+)(?:-L?(\d+))?(?=\s*\Z)")
+LABEL_NUMS = re.compile(r"\[((?:[^\[\]\n]*?):)?L(\d{1,9})(?:-L?(\d{1,9}))?(?=\s*\Z)")
 
 # 行数 × 行段超过这个数就不逐窗口找漂移了（见 find_window）
 WINDOW_CAP = 4 * 10 ** 6
@@ -605,17 +606,21 @@ def ledger_slice(doc, fid):
     if not isinstance(feat, dict):
         return None
     nodes = {n.get("id"): n for n in doc["nodes"] if isinstance(n, dict)}
-    edges = [e for e in doc["edges"] if isinstance(e, dict) and e.get("from") == "feature:" + fid]
+    edges = [e for e in doc["edges"]
+             if isinstance(e, dict) and e.get("from") == "feature:" + fid
+             and isinstance(e.get("rel"), str) and e["rel"]
+             and isinstance(e.get("to"), str) and e["to"]]
     deps = []
     for e in edges:
-        if e.get("rel") in ("part_of", "belongs_to"):
+        rel = e["rel"]
+        if rel in ("part_of", "belongs_to"):
             continue
-        n = nodes.get(e.get("to")) or {}
-        name = str(n.get("name") or str(e.get("to")).split(":", 1)[-1])
+        n = nodes.get(e["to"]) or {}
+        name = str(n.get("name") or e["to"].split(":", 1)[-1])
         simple = name.rsplit(".", 1)[-1].split("#")[0]
         also = [simple] if n.get("type") == "contract_method" and len(simple) >= 5 else []
         also += [x for x in (n.get("trigger"), name[len(UNRESOLVED):] if name.startswith(UNRESOLVED) else None) if x]
-        deps.append((e["rel"], n.get("type") or "", name, also))
+        deps.append((rel, n.get("type") or "", name, also))
     return {"digest": feat.get("digest"), "edges": edges, "deps": deps, "nodes": nodes}
 
 

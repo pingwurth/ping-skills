@@ -330,10 +330,14 @@ def cmd_render(args):
             n_user += 1
             continue
         # kw 的生成物按字节比、宽松解码：它们的抬头还在 kw 手里，读不出编码也该被重生成——严格读会让
-        # 「render --write」这张药方自己走不通
-        old = ((p.read_bytes().decode("utf-8", "replace") if p.exists() else "")
-               if rel in OWNED or rel == "knowledge/README.md"
-               else (read_exact(p) if p.exists() else ""))
+        # 「render --write」这张药方自己走不通；但权限错误或同名目录仍要转成 KwError 不裸栈
+        if rel in OWNED or rel == "knowledge/README.md":
+            try:
+                old = p.read_bytes().decode("utf-8", "replace") if p.exists() else ""
+            except OSError as e:
+                raise KwError("%s 读不了（%s）" % (p, e))
+        else:
+            old = read_exact(p) if p.exists() else ""
         if new == old:
             n_same += 1
             continue

@@ -4689,9 +4689,29 @@ def _repo_template(ok, st):
        "template: 自动生成的模板一份都不落第一层——全在 knowledge/template/roles/ 之下（%d 份）"
        % sum(1 for k in out if k.endswith(SKEL_SUFFIX)))
     unparsed, negations = indexer_skipped(st.files, st.cfg, st.graph)
-    ok("admin/src/views/build/index.vue" in unparsed and "!**/src/views/build/" in negations
-       and not [f for f in unparsed if "/build/" not in f and "/vendor/" not in f],
-       "entries: 索引器因为目录名默认忽略而没解析的源文件被点名，并给出 .gitignore 取反行（%s）" % negations)
+    # 夹具仓里 admin/src/views/build/index.vue 在 codegraph 1.6.7 起因在 src/ 下自动放行，旧版则跳过；
+    # 另用两文件微型仓实测任意版本都会跳过的 out/ 与非 src/ 下的 build/src/
+    ok(not [f for f in unparsed if "/build/" not in f and "/vendor/" not in f and "/out/" not in f],
+       "entries: 夹具仓正常源文件不会被误报成索引器默认跳过（%s）" % unparsed)
+    sk_dir = Path(tempfile.mkdtemp(prefix="kw-selftest-skip-"))
+    try:
+        run(["git", "-C", str(sk_dir), "init", "-q"])
+        for rel, body in (("admin/src/views/out/index.vue", "<script setup lang='ts'>\nconst x = 1;\n</script>\n"),
+                          ("pkg/build/src/a.ts", "export const a = 1;\n")):
+            p = sk_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        run(["codegraph", "init", "-y", str(sk_dir)], timeout=120)
+        sk_files, sk_root = repo_files(sk_dir)
+        sk_graph = open_graph(sk_root)
+        sk_unparsed, sk_negs = indexer_skipped(sk_files, {"ignore_globs": []}, sk_graph)
+        ok("admin/src/views/out/index.vue" in sk_unparsed and "pkg/build/src/a.ts" in sk_unparsed
+           and "!**/src/views/out/" in sk_negs
+           and sk_negs[-3:] == ["!pkg/build/", "pkg/build/*", "!pkg/build/src/"],
+           "entries: 索引器因为目录名默认忽略而没解析的源文件被点名，并给出收窄后的 .gitignore 取反行（%s）" % sk_negs)
+    finally:
+        run(["codegraph", "uninit", "-f", str(sk_dir)], timeout=60)
+        shutil.rmtree(str(sk_dir), ignore_errors=True)
     counts = [int(x) for t in got.values()
               for x in re.findall(r"登记 (\d+) 条", t)]
     ok(stats["stale"] == [] and counts and max(counts) <= TOP_N
@@ -9810,6 +9830,192 @@ def _t_infra(ok):
         shutil.rmtree(str(box), ignore_errors=True)
 
 
+def _t_review_fix_20261214(ok):
+    """2026-12-14 max 审查回修：10 条代码项的针对性回归用例（不依赖夹具仓与索引）。"""
+    from .evidence import apply_drift, ledger_slice, parse_refs
+    from .findings import open_section
+    from .infra import _extract_file_entry, infra_drifted
+    from .rules import evaluate as eval_rules
+    from .stacks import _write_cfg
+    from .util import FINDINGS_NAME, INFRA_MD, INFRA_NAME, LEDGER_NAME, fence_state, open_fence
+
+    # 1. stacks._write_cfg: --force 重建保留手写的 workspace 与 infra
+    box = Path(tempfile.mkdtemp(prefix="kw-selftest-fix20261214-"))
+    try:
+        old_raw = {
+            "workspace": "../kw-workspace.json",
+            "infra": {"include_globs": ["common/src/**/*.java"]},
+            "tiers": [],
+        }
+        res_stub = {"host": "github", "stacks": [], "modules": [], "ignore_globs": []}
+        _write_cfg(box, old_raw, res_stub, [], force=True)
+        saved = json.loads((box / CONFIG_NAME).read_text(encoding="utf-8"))
+        hint = _write_cfg(box, old_raw, res_stub, [], force=False)[0]
+        ok(saved.get("workspace") == "../kw-workspace.json"
+           and saved.get("infra") == {"include_globs": ["common/src/**/*.java"]}
+           and "workspace" in hint and "infra" in hint,
+           "review-fix-1214: stack --write --force 保留手写的 workspace 与 infra 键，未加 --force 提示文案也列出它们")
+
+        # 2. util.fence_state: CommonMark 关栏检查——带 info 字符串的行不能关闭已开围栏
+        card_md = "```\n```ts\n[a](src/a.ts#L1-L2)\n```\n"
+        ok(fence_state(3, "```js") == (3, False)
+           and fence_state(3, "```   ") == (0, True)
+           and fence_state(-3, "~~~py") == (-3, False)
+           and open_fence(card_md) == 0
+           and parse_refs(card_md, "knowledge/cards") == [],
+           "review-fix-1214: fence_state 关栏要求围栏串后仅留空白（CommonMark），代码块里的 ```ts 示例不再提前关栏")
+
+        # 3. rules: edges 混入非 dict 条目（null / 字符串）与缺 to 的 consumes 边时不裸崩
+        rbox = box / "rules-repo"
+        rbox.mkdir()
+        led_bad = {
+            "features": {"f1": {"title": "F1", "domain": "d1", "systems": ["S1"]}},
+            "nodes": [{"id": "contract_method:A.m", "type": "contract_method", "name": "A.m"}],
+            "edges": [
+                None,
+                "broken-edge",
+                {"from": "feature:f1", "rel": "consumes"},
+                {"from": "feature:f1", "rel": "publishes", "to": "topic:t1"},
+                {"from": "feature:f1", "rel": "writes", "to": "table:t1"},
+            ],
+            "stats": {"unused": []},
+        }
+        (rbox / "knowledge").mkdir()
+        (rbox / LEDGER_NAME).write_text(json.dumps(led_bad), encoding="utf-8")
+        res_r = eval_rules(rbox, ws={"repos": [], "rules": {"feature_has_domain": {"require_declared": True}}}, open_index=False)
+        ok(isinstance(res_r, dict) and "feature_has_domain" in res_r["ran"],
+           "review-fix-1214: rules 四条规则跳过 ledger.json edges 里的非 dict 条目，不 AttributeError 裸崩")
+
+        # 4. evidence / findings: 超长数字串（>4300 位）不触发 Python 3.11 int() 位数上限裸崩
+        big = "9" * 5000
+        long_text = "[a.py:L%s](a.py#L%s) `a.py:L%s` [a.py:L1](a.py#L1)" % (big, big, big)
+        refs_big = parse_refs(long_text, ".")
+        drifted_big = apply_drift("[a.py:L%s](a.py#L1)" % big, [(("a.py", 1, 1, True), 2)], ".")
+        ok(refs_big == [("a.py", 1, 1, True)] and "(a.py#L2)" in drifted_big,
+           "review-fix-1214: evidence 链接/反引号/标签里的超长行号串不触发 int() 4300 位上限裸崩")
+        fbox = box / "findings-repo"
+        (fbox / "knowledge/cards").mkdir(parents=True)
+        (fbox / FINDINGS_NAME).write_text("# 标题\n\n## 第 %s 批 · old\n" % big, encoding="utf-8")
+        open_section(fbox, ["feat-a"])
+        ftxt = (fbox / FINDINGS_NAME).read_text(encoding="utf-8")
+        ok("## 第 1 批 · feat-a" in ftxt,
+           "review-fix-1214: findings.open_section 遇到超长批号串不触发 int() 4300 位上限裸崩")
+
+        # 5. entries.indexer_skipped: 跳过目录之后还有 src/ 子目录时输出逐层收窄序列，同目录混有直接文件时退回放行整目录
+        g = _FakeGraph([])
+        g.files = {}
+        _, negs1 = indexer_skipped(
+            ["build/src/a.java", "app/build/src/c.java", "app/build/sub/src/d.java",
+             "mysrc/out/x.java", "m1/src/views/out/a.vue", "m2/src/views/out/b.vue"],
+            {"ignore_globs": []}, g,
+        )
+        want1 = [
+            "!app/build/", "app/build/*", "!app/build/src/", "!app/build/sub/",
+            "app/build/sub/*", "!app/build/sub/src/",
+            "!build/", "build/*", "!build/src/",
+            "!**/src/views/out/",
+            "!mysrc/out/",
+        ]
+        _, negs2 = indexer_skipped(["app/build/top.java", "app/build/src/c.java"], {"ignore_globs": []}, g)
+        ok(negs1 == want1 and negs2 == ["!app/build/"],
+           "review-fix-1214: indexer_skipped 对跳过目录下的 src/ 逐层收窄、同目录有顶层源码时退回整目录、重复通配去重（%s）" % negs1)
+
+        # 6. evidence.ledger_slice: 缺 rel 或缺 to 的坏边跳过，不 KeyError 裸崩
+        sl_doc = {
+            "features": {"pay": {"digest": "d"}},
+            "nodes": [{"id": "table:pay_order", "type": "table", "name": "pay_order"}],
+            "edges": [
+                {"from": "feature:pay", "to": "table:pay_order"},
+                {"from": "feature:pay", "rel": "reads"},
+                {"from": "feature:pay", "rel": "reads", "to": "table:pay_order"},
+            ],
+        }
+        cut = ledger_slice(sl_doc, "pay")
+        ok(cut is not None and len(cut["edges"]) == 1 and cut["deps"][0][0] == "reads",
+           "review-fix-1214: ledger_slice 跳过缺 rel 或缺 to 的边，不抛 KeyError")
+
+        # 7. pages --write: 过期索引页删不掉时转成 KwError（退出码 3）且不半写新页
+        if _NON_ROOT:
+            pbox = box / "pages-repo"
+            pbox.mkdir()
+            run(["git", "-C", str(pbox), "init", "-q"])
+            (pbox / ".codegraph").mkdir()
+            pdb = sqlite3.connect(str(pbox / ".codegraph/codegraph.db"))
+            pdb.executescript(
+                "create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,"
+                " start_line integer, end_line integer, signature text, docstring text, decorators text);"
+                "create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);"
+                "create table files (path text, language text, generated integer);"
+                "create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);"
+                "create table project_metadata (key text, value text);"
+            )
+            pdb.close()
+            (pbox / "knowledge/entries/locked").mkdir(parents=True)
+            (pbox / CONFIG_NAME).write_text(stable_json({"stacks": [], "modules": []}), encoding="utf-8")
+            (pbox / ENTRIES_NAME).write_text(stable_json({
+                "kw_version": KW_VERSION,
+                "groups": [{
+                    "id": "g1", "stack": "s", "module": ".", "group": "A", "group_name": "A",
+                    "title": "A", "file": "A.java", "files": ["A.java"],
+                    "page": "knowledge/entries/root/A.md",
+                    "entries": [{"id": "e1", "kind": "http_route", "trigger": "GET /a", "title": "",
+                                 "file": "A.java", "line": 1, "end_line": 1, "handler": "a", "handler_id": "",
+                                 "signature": "", "has_doc": False, "container": False, "source": "regex"}],
+                }],
+            }), encoding="utf-8")
+            (pbox / "A.java").write_text("class A { void a() {} }\n", encoding="utf-8")
+            locked_dir = pbox / "knowledge/entries/locked"
+            (locked_dir / "old.md").write_text("# old\n", encoding="utf-8")
+            locked_dir.chmod(0o555)
+            try:
+                rc_p, out_p = _run(["pages", "--write"], pbox)
+                no_half = not (pbox / "knowledge/entries/root/A.md").exists()
+            finally:
+                locked_dir.chmod(0o755)
+            ok(rc_p == 3 and "删不掉" in out_p and no_half,
+               "review-fix-1214: pages --write 删不掉过期页时返回退出码 3 且先删后写不留半写状态（rc=%s %s）" % (rc_p, out_p.strip()[:60]))
+
+        # 8. infra: infra_drifted 接住非 UTF-8 解码错；_extract_file_entry 按 \n 计行号不受换页符干扰
+        ibox = box / "infra-fix"
+        (ibox / "src/util").mkdir(parents=True)
+        (ibox / "knowledge").mkdir()
+        (ibox / "src/util/PageUtil.java").write_text(
+            "package demo.util;\n// 页前\x0c注释\npublic class PageUtil {\n"
+            "    public static int pageNo() { return 1; }\n}\n",
+            encoding="utf-8",
+        )
+        entry_ff = _extract_file_entry(ibox, "src/util/PageUtil.java")
+        (ibox / INFRA_NAME).write_text("{}", encoding="utf-8")
+        (ibox / INFRA_MD).write_bytes("中文GBK".encode("gbk"))
+        ok(entry_ff is not None and entry_ff["methods"][0]["line"] == 4
+           and infra_drifted(ibox, ["src/util/PageUtil.java"], {}) is True,
+           "review-fix-1214: infra 按 \\n 计行号（换页符不错位）且 infra_drifted 遇到 GBK infra.md 返回 True 不裸崩")
+
+        # 9. render: 生成物含非 UTF-8 字节时宽松解码照常预览；读失败 OSError 转成 KwError（退出码 3）不裸栈
+        from . import render as _render
+        rdbox = box / "render-fix"
+        rdbox.mkdir()
+        run(["git", "-C", str(rdbox), "init", "-q"])
+        (rdbox / "knowledge").mkdir()
+        (rdbox / CONFIG_NAME).write_text(stable_json({"stacks": [], "modules": []}), encoding="utf-8")
+        (rdbox / ".openwikiignore").write_bytes((_render.IGNORE_HEAD + "\n").encode("utf-8") + b"\x80\xff\n")
+        rc_rd, out_rd = _run(["render"], rdbox)
+        ok(rc_rd == 0 and "修改 .openwikiignore" in out_rd,
+           "review-fix-1214: render 空跑遇到带 kw 抬头但含非 UTF-8 字节的生成物照常宽松解码预览（rc=%s）" % rc_rd)
+        (rdbox / "knowledge/README.md").mkdir()
+        real_owned = _render.kw_owned
+        _render.kw_owned = lambda p, heads: True
+        try:
+            rc_rd2, out_rd2 = _run(["render"], rdbox)
+        finally:
+            _render.kw_owned = real_owned
+        ok(rc_rd2 == 3 and "读不了" in out_rd2,
+           "review-fix-1214: render 空跑读生成物遇到 OSError 转成 KwError 退出码 3，不裸栈（rc=%s）" % rc_rd2)
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+        LINE_CACHE.clear()
+
+
 def _t_harness(ok):
     """自检自己的兜底：半路抛异常的用例只记一条失败，不带崩调用它的人。"""
     def boom(_):
@@ -9854,6 +10060,7 @@ def cmd_selftest(args):
     group("架构治理规则与基线冻结（不依赖夹具仓与 codegraph）", _t_rules)
     group("2026-12-12 max 审查回修（手写的数据，不依赖夹具仓与索引）", _t_review_fix)
     group("基础设施与公共工具清单（kw.py infra，不依赖夹具仓与索引）", _t_infra)
+    group("2026-12-14 max 审查回修（不依赖夹具仓与索引）", _t_review_fix_20261214)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

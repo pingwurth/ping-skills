@@ -127,14 +127,15 @@ $KW ledger [--workspace <文件>] [--write]  依赖台账：契约、表、主�
 $KW rules [--workspace <文件>] [--freeze [--write]]  架构治理规则：6 种内置规则 + 基线冻结（前 5 种只读已提交 JSON，CI 无需索引；有新增违规退出码 1）
 $KW refresh [--workspace <文件>] [--sync] [--check] [--json] [--write] [--force]   保鲜：先出这一轮入口对登记表、卡片与依赖台账的影响（移除的入口逐条说去哪了）；
                                  --sync 先同步 CodeGraph 索引；--check 只检不写（有漂移退 1，供 hook / CI）；--json 出结构化摘要（含 OpenWiki 过期页）；
-                                 --write 依次重生成 entries → pages → template → render → ledger → cards（有索引与登记表才有 ledger），
-                                 会让登记表多出「认不出」时停下
+                                 --write 依次重生成 entries → pages → template → [infra] → render → ledger → cards
+                                 （已有 knowledge/infra.json 时顺带重跑 infra；有索引与登记表才有 ledger），会让登记表多出「认不出」时停下
 $KW entries [--write]      扫描功能入口，写 knowledge/entries/entries.json，与上次做差（移除的入口逐条说去哪了）
 $KW pages [--write]        生成入口索引页（内容没变的文件不重写）
 $KW cards [--workspace <文件>] [--by package|route] [--write]  知识卡片：功能登记表、业务域与词表提醒、状态与指纹、卡片索引（--legacy 只给 evidence.json 丢了之后用）
 $KW cards --brief <id>     一个功能的 brief（给 agent 写卡用的起点材料）
 $KW resolve [--workspace <文件>] <词>…  把用户点的功能或业务域对到登记表上（写卡第 1 步）
 $KW template [--write]     生成代码模板（模块 × 角色各一份）+ README
+$KW infra [--json] [--write]  基础设施清单：零索引扫描仓库工具类/公共库并合并 knowledge/infra-notes.md 生效区，写 knowledge/infra.json 与 infra.md
 $KW stale                  OpenWiki 证据指纹比对，列出过期页（有过期或没比对过的退出码 1）
 $KW doctor [--preflight]   体检
 $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitignore、OpenWiki 说明、knowledge/README

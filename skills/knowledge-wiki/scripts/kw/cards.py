@@ -772,7 +772,8 @@ def cmd_cards(args):
 
     evidence = load_evidence(root)
     moves = page_moves(root)          # 索引页改名、合并的记录（entries --write 维护）：说明里说 --write 会不会自动改指
-    cuts = {f["id"]: ledger_slice(ledger_of(root), f["id"]) for f in features}     # 依赖台账里各功能的切片（没有台账全是 None）
+    led = ledger_of(root)
+    cuts = {f["id"]: ledger_slice(led, f["id"]) for f in features}     # 依赖台账里各功能的切片（没有台账全是 None）
     # 业务域：登记表声明了的算数；没声明的按工作区的规则认一个（只是起草，台账里按 inferred 记）
     guess = {f["id"]: (match_domain(ws, [e["file"] for _, e in f["picked"]], f["title"]) if ws and not f["domain"] else (None, ""))
              for f in features}

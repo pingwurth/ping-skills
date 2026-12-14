@@ -1005,8 +1005,9 @@ def scan_entries(root, files, cfg, registry, graph):
     return out, _suspects(root, files, registry, cfg, graph, out) + orphan, sorted(set(skipped))
 
 
-# CodeGraph 默认不进叫这些名字的目录（任何语言、任何层级），里面的源码它不解析，没有符号也没有调用边。
-# 只有在仓库根的 .gitignore 里写取反才能让它进去；它其余的默认忽略名（dist、target、node_modules…）本来就不在代码全集里。
+# CodeGraph 默认不进叫这些名字的目录（vendor、out 任意层级都跳过；build 在 1.6.7 起 src/ 之下自动放行，其余位置仍跳过），
+# 里面的源码它不解析，没有符号也没有调用边。只有在仓库根的 .gitignore 里写取反才能让它进去；
+# 它其余的默认忽略名（dist、target、node_modules…）本来就不在代码全集里。
 INDEXER_SKIP_DIRS = ("build", "vendor", "out")
 
 
@@ -1015,20 +1016,45 @@ def indexer_skipped(files, cfg, graph):
     if graph is None:
         return [], []
 
-    def skip_dir(f):
+    hit, by_root = [], {}
+    for f in files:
+        if lang_of(f) is None or f in graph.files or not usable(f, cfg, graph):
+            continue
         parts = f.split("/")[:-1]
         k = next((i for i, seg in enumerate(parts) if seg in INDEXER_SKIP_DIRS), None)
-        return "/".join(parts[:k + 1]) + "/" if k is not None else None
+        if k is None:
+            continue
+        hit.append(f)
+        root_segs = tuple(parts[:k + 1])
+        tail = parts[k + 1:]
+        s = tail.index("src") if "src" in tail else None
+        # 跳过目录之后还有名为 src 的子目录：只记到该 src 段用于收窄；否则记空元组表示整个跳过目录都要放行
+        by_root.setdefault(root_segs, set()).add(tuple(tail[:s + 1]) if s is not None else ())
 
-    hit = [f for f in files if lang_of(f) is not None and f not in graph.files and usable(f, cfg, graph) and skip_dir(f)]
-    dirs = sorted({skip_dir(f) for f in hit})
-
-    def negate(d):          # 从名为 src 的那一段起放行；mysrc/ 这种只是名字里含 src 的目录整段放行
-        segs = d.split("/")
-        at = segs.index("src") if "src" in segs else 0
-        return ("!**/" if "src" in segs else "!") + "/".join(segs[at:])
-
-    return hit, sorted(negate(d) for d in dirs)
+    negations, seen_single = [], set()
+    for root_segs in sorted(by_root):
+        tails = by_root[root_segs]
+        if () in tails:
+            at = root_segs.index("src") if "src" in root_segs else 0
+            line = ("!**/" if "src" in root_segs else "!") + "/".join(root_segs[at:]) + "/"
+            if line not in seen_single:
+                seen_single.add(line)
+                negations.append(line)
+            continue
+        # 跳过目录被忽略时，单行 !a/build/src/ 在 gitignore/CodeGraph 中不会生效：必须逐层先放行父目录、再忽略父/*、再放行子目录
+        children = {}
+        for tail in tails:
+            cur = root_segs
+            for seg in tail:
+                children.setdefault(cur, set()).add(seg)
+                cur = cur + (seg,)
+        negations.append("!" + "/".join(root_segs) + "/")
+        for parent in sorted(children, key=lambda t: (len(t), t)):
+            p = "/".join(parent)
+            negations.append(p + "/*")
+            for seg in sorted(children[parent]):
+                negations.append("!" + p + "/" + seg + "/")
+    return hit, negations
 
 
 def module_slug(module):

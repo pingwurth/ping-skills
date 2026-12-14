@@ -10,7 +10,7 @@
 | 谁调了这个契约、改这张表影响哪些功能、前端页面调了哪些后端接口 | 依赖台账 `knowledge/ledger.md`（正本 `knowledge/ledger.json`）；查单个功能用 `kw.py ledger --feature <功能 id>` |
 | 架构治理规则（未归业务域、无人调用契约、无提供方契约、单侧主题、多系统写表、跨角色禁调） | `kw.py rules --repo .`（对照 `knowledge/rules-baseline.json`，只报新增违规；前 5 条只读已提交 JSON，CI 无需索引） |
 | 写卡时发现的问题（哪些仍在、哪些已修） | `knowledge/cards/问题清单.md`：每批写卡后追加，一行一个问题，带位置 |
-| 要新增一个 Controller、Service、页面……（模块里已有的同类文件） | `knowledge/template/`：每个模块每种角色一份模板，`roles/<模块>/<角色>.tmpl`；文件头是同类的共识与变体，正文是代表文件里登记的声明（占位符写法，表见同目录 README），说明看文件头、登记的声明上方的补注与 `NOTES.md` |
+| 要新增一个 Controller、Service、页面……（模块里已有的同类文件） | `knowledge/template/`：每个模块每种角色一份模板，`roles/<模块>/<角色>.<扩展名>.tmpl`；文件头是同类的共识与变体，正文是代表文件里登记的声明（占位符写法，表见同目录 README），说明看文件头、登记的声明上方的补注与 `NOTES.md` |
 | 符号、调用关系、改动影响面 | `codegraph_explore`（或 `codegraph callers` / `codegraph impact <符号>`） |
 | 模块划分、枢纽、跨文档连接 | `graphify query` / `graphify god-nodes` / `graphify path`，图在 `graphify-out/` |
 | 进度、需求 | 仓库自己的文档目录 |

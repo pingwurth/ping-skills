@@ -33,7 +33,7 @@ HEAD = "\n".join([
 ROW_HEAD = ["卡片", "问题", "类别", "位置", "状态"]
 
 _LINK = re.compile(r"\[([^]]*)\]\([^)]*\)")        # 卡片格写成了表格导航的链接：[id](cards/<id>.md)
-_BATCH = re.compile(r"(?m)^## 第 (\d+) 批")
+_BATCH = re.compile(r"(?m)^## 第 (\d{1,9}) 批")
 
 
 def _cells(line):

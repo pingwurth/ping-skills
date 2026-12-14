@@ -11,7 +11,8 @@
 "$KW" refresh --repo .                # 2. 保鲜预演（不写）：这一轮入口的增减——移除的每条去哪了、哪几页挪了家——和对登记表、卡片、依赖台账的影响
                                       #    加 --sync 会先同步 CodeGraph 索引（已有索引跑 codegraph sync，否则 init -y）；
                                       #    加 --check 只检不写、有漂移退出码 1；加 --json 输出结构化摘要（供 hook / CI 使用）
-"$KW" refresh --repo . --sync --write #    确认后：先同步索引，再依次重生成 entries → pages → template → render → ledger（有索引与登记表才出），
+"$KW" refresh --repo . --sync --write #    确认后：先同步索引，再依次重生成 entries → pages → template → [infra] → render → ledger
+                                      #    （已有 knowledge/infra.json 时顺带重跑 infra；有索引与登记表才出 ledger），
                                       #    再跑一遍 cards --write（盖戳、自动改行号漂移、把指向已挪走索引页的链接改指过去）；
                                       #    卡有问题、入口没归功能或问题清单没填退出码 1
 "$KW" stale --repo .                  # 3. 叙事层：有过期页、或有没比对过的退出码 1

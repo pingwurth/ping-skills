@@ -7,7 +7,7 @@
 | 约束 | 原因 |
 |---|---|
 | **仅标准库，Python ≥ 3.8** | 零依赖可移植；任何机器上拿来就跑 |
-| **不执行仓库代码** | 外部命令只调 `git`（读文件清单、读远端）与工具版本探测。唯一的例外是 `selftest`：它在临时目录里 `git init` 一个夹具仓，并调 `codegraph init / sync / uninit`，只碰那个临时目录 |
+| **不执行仓库代码** | 外部命令只调 `git`（读文件清单、读远端）与工具版本探测。例外仅两处：`refresh --sync` 会在目标仓库调 `codegraph sync`（无索引时 `init -y`）同步索引；`selftest` 在临时目录里 `git init` 一个夹具仓并调 `codegraph init / sync / uninit`，只碰那个临时目录 |
 | **确定性** | 产物不带提交号与时间戳，全部稳定排序；同样输入两遍输出必须字节相同 |
 | **CodeGraph 索引只读** | 以 `mode=ro` 打开；表结构不符抛 `IndexUnavailable`，路由类入口降级到兜底正则 |
 | **默认只看不写** | 所有子命令要 `--write` 才落盘；产物只写 `knowledge/` 与接线文件 |
@@ -43,6 +43,7 @@ scripts/
     ├── skeleton   声明登记：挑 top 3、换成占位符、补注解析                              ← roles、scan、util
     ├── roles      角色：读角色、顶层类型扫描、圈同类、选代表、统计共识与变体              ← codegraph、ontology、scan、util
     ├── template   模板组装（模块 × 角色）、README、cmd_template                  ← codegraph、roles、skeleton、stacks、util
+    ├── infra      基础设施清单（knowledge/infra.json / infra.md / infra-notes.md），零索引可跑，cmd_infra  ← util
     ├── stale      OpenWiki 证据指纹比对、cmd_stale                              ← evidence、render、stacks、util
     ├── doctor     链接检查与体检、cmd_doctor                                     ← cards、codegraph、evidence、render、rules、stacks、stale、util、workspace
     ├── render     接线文件、cmd_render                                           ← stacks、util
@@ -59,7 +60,7 @@ scripts/
 
 十三个子命令不是流水线里先后执行的脚本（`refresh` 是唯一的例外，见下一段）：每次 `kw.py → cli.main → 某一个 cmd_*`，跑完进程就退出。子命令之间没有函数调用，全靠盘上的文件交接——上游的产物就是下游的输入。顺序由 SKILL.md 规定，代码里靠「缺上游就退出 3」钉死：没有 `wiki.json`，entries / pages / cards / ledger / template / render 都进不去；没有 `entries.json` 或索引，pages / cards / template 进不去；`ledger` 没有索引时退出 3（要调用边）。阶段号对应 SKILL.md「引导流程」的表；`==>` 是落盘的交接物，`读：` 只列这一步特有的输入（索引与源码各步都读）。
 
-**`refresh` 是唯一按顺序起别的子命令的。** 保鲜的确定性部分收成一条命令：空跑先用 `entries.index_entries`（扫一遍、与上次比、算页迁移与移除的解释）、`cards.registry_impact` 和 `ledger.build` + `ledger.delta` 把这一轮对登记表、卡片与依赖台账的影响算给人看——登记表会写错几处（括号里是按盘上那份索引算的「现在」）、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 `--write` 能自动改指）、哪几张已有卡的功能换了落盘位置；台账会新增、移除多少条边，多少个功能的依赖切片变了（写过卡的功能要回头核第 10、11 节；有索引、有登记表时才算，缺一样这一步跳过）；`--write` 才依次起 `kw.py` 子进程（`entries → pages → template → render → ledger → cards`，`ledger` 有索引与登记表时才出——排在 `cards` 前面，卡片的状态表与盖戳看的才是这一轮的台账；每个仍是独立进程、靠盘上的文件交接，`PYTHONIOENCODING=utf-8` 保证输出解得开），每步只留汇总行，那一步非零就把它整段印出来。会让登记表多出「认不出 / 有歧义」的写法时 `--write` 停下、一个文件不写（退出码 1）：先照预演改 `cards.json`、空跑核对，确认要带着错误重生成才加 `--force`——体检那句「重跑 entries --write」以前等于把人直接带进体检变红。没有登记表时 `refresh` 不替人建（默认提议只适合入口组个位数的小仓库），也不跑 `cards`。（`cli.py`）
+**`refresh` 是唯一按顺序起别的子命令的。** 保鲜的确定性部分收成一条命令：空跑先用 `entries.index_entries`（扫一遍、与上次比、算页迁移与移除的解释）、`cards.registry_impact` 和 `ledger.build` + `ledger.delta` 把这一轮对登记表、卡片与依赖台账的影响算给人看——登记表会写错几处（括号里是按盘上那份索引算的「现在」）、多少条入口没归功能、哪几张卡的入口索引页链接会断（其中几张 `--write` 能自动改指）、哪几张已有卡的功能换了落盘位置；台账会新增、移除多少条边，多少个功能的依赖切片变了（写过卡的功能要回头核第 10、11 节；有索引、有登记表时才算，缺一样这一步跳过）；`--write` 才依次起 `kw.py` 子进程（`entries → pages → template → [infra] → render → ledger → cards`，`infra` 在 `knowledge/infra.json` 存在时顺带重跑，`ledger` 有索引与登记表时才出——排在 `cards` 前面，卡片的状态表与盖戳看的才是这一轮的台账；每个仍是独立进程、靠盘上的文件交接，`PYTHONIOENCODING=utf-8` 保证输出解得开），每步只留汇总行，那一步非零就把它整段印出来。会让登记表多出「认不出 / 有歧义」的写法时 `--write` 停下、一个文件不写（退出码 1）：先照预演改 `cards.json`、空跑核对，确认要带着错误重生成才加 `--force`——体检那句「重跑 entries --write」以前等于把人直接带进体检变红。没有登记表时 `refresh` 不替人建（默认提议只适合入口组个位数的小仓库），也不跑 `cards`。（`cli.py`）
 
 ```
  0  doctor --preflight     只查工具与仓库根
@@ -76,6 +77,8 @@ scripts/
  |                         读：entries.json；只在还没有登记表时走这一步（落默认提议）
  5  template --write      ==> knowledge/template/roles/**.tmpl、README.md、manifest.json、NOTES.md
  |                         读：wiki.json、entries.json（按入口种类认角色）、NOTES.md 生效区
+ 5b infra --write         ==> knowledge/infra.json、knowledge/infra.md、knowledge/infra-notes.md（可选，零索引可跑）
+ |                         读：仓库工具类源码、pom.xml/package.json、wiki.json（可选）、infra-notes.md 生效区
  6  render --write        ==> AGENTS.md 路由块、CLAUDE.md 指针、.gitignore、
  |                         openwiki/INSTRUCTIONS.md、.openwikiignore、knowledge/README.md
  |                         读：wiki.json、entries.json、技能的 templates/*.md（不需要索引）
@@ -87,7 +90,7 @@ scripts/
  9  doctor / stale / cards 空跑：演练「以后怎么保鲜」
 ```
 
-保鲜（`--refresh`）是阶段 2–6 的 `--write` 再跑一遍，收成了一条命令 `refresh`（空跑先出影响预演，`--write` 依次 `entries → pages → template → render → ledger → cards`，`ledger` 有索引与登记表时才出，每步一个子进程；前后照旧 `doctor`、`stale`、`doctor`）。原来的逐条写法：`doctor → entries → pages → cards → template → render → stale`（有过期页才唤起 openwiki）`→ doctor`。内容没变的文件不重写。
+保鲜（`--refresh`）是阶段 2–6 的 `--write` 再跑一遍，收成了一条命令 `refresh`（空跑先出影响预演，`--write` 依次 `entries → pages → template → [infra] → render → ledger → cards`，`infra` 在 `knowledge/infra.json` 存在时顺带重跑，`ledger` 有索引与登记表时才出，每步一个子进程；前后照旧 `doctor`、`stale`、`doctor`）。原来的逐条写法：`doctor → entries → pages → cards → template → render → stale`（有过期页才唤起 openwiki）`→ doctor`。内容没变的文件不重写。
 
 ### 2.2 写卡：按需，LLM 在环里
 
@@ -188,7 +191,7 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 
 **栈自带的忽略约定。** 登记表的 `ignore_globs`（uni-app 的 `**/uni_modules/**`）由 `stack` 并入忽略项，这些目录不再算模块。`build/` 不在默认忽略项里：只有带 Gradle 构建文件的模块下的 `build/` 才是产物目录，由 `stack` 按模块加进去——前端的 `build/` 是构建脚本，`src/views/**/build/` 是页面。（`stacks.py`）
 
-**索引器默认不进叫 `build`、`vendor`、`out` 的目录。** 这是 CodeGraph 的内置忽略（任何语言、任何层级，只对 JVM 的 `src/*/java/**/build/` 放行），里面的页面它不解析，没有符号也没有调用边。`entries` 把代码全集里落在这些目录里的源文件点出来，并给出该加进仓库根 `.gitignore` 的取反行（`!**/src/views/**/build/`）——取反是唯一的放行办法，加完跑 `codegraph sync`。（`entries.py`）
+**索引器默认不进叫 `build`、`vendor`、`out` 的目录。** 这是 CodeGraph 的内置忽略：`vendor`、`out` 任何语言、任何层级都跳过，`build` 在 1.6.7 起对 `src/` 之下自动放行（旧版只对 JVM 的 `src/*/java/**/build/` 放行）、其余位置仍跳过；跳过目录里的源码没有符号也没有调用边。`entries` 把代码全集里落在这些目录里且没进索引的源文件点出来，并给出该加进仓库根 `.gitignore` 的取反行（`src/` 之下如 `!**/src/views/out/`；跳过目录下面还有 `src/` 子目录时输出逐层收窄序列 `!app/build/` + `app/build/*` + `!app/build/src/`，只放行源码子目录而不放行构建产物）——取反是唯一的放行办法，加完跑 `codegraph sync`。（`entries.py`）
 
 **页面路由的栈不认领 `.ts` / `.js` 里的路由节点**，除非自己的路由表或兜底正则对得上那一行，或文件是登记表 `route_file_glob` 列的文件路由（Next 的 `app/**/route.*`）。索引把 `app.all("…")` 这类也当成路由节点，不设这道闸，Vue 的栈会把同一个包里别的框架的接口记成页面。（`entries.py`）
 
@@ -510,6 +513,7 @@ python3 scripts/kw.py selftest
 - 治理规则用例（`_t_rules`，不依赖夹具仓与 codegraph）：缺 `ledger.json` 退 3；6 条规则各自命中预期与反例（`unused` 不误报 `unconsumed`、跨仓提供方与带 `url` 外部客户端放行、跨仓主题合并与 `unresolved:` 跳过、按 `identity` 拆分同名表、`adapter_in → persistence` 抓 Controller 直调 Mapper）；`require_declared`、未知规则与写坏的规则参数（`enabled: 0`、拼错的键、越界的 `scope`、坏的 `pairs`）都报错退出 3、`enabled: false` 的规则不跑、`--write` / `--json` 的参数防呆；`--freeze` 预览与 `--freeze --write` 落盘/零改动/退出码 0；删 `.codegraph/` 模拟 CI 跳过 `role_edges_denied` 且保留它已冻住的基线；新增违规文本与 `--json` 同退 1、已消除项进 `resolved`、基线损坏退 3 且体检报 FAIL；`ledger.reach` 停在 `@FeignClient` 契约接口不穿进服务端实现写表。
 
 - 2026-12-12 max 审查回修用例（`_t_review_fix`，手写的数据，不依赖夹具仓与索引）：brief 的依赖台账一节行数到上限后不再发空节头；`import static a.b.C.*;` 的裸名恰好一个类定义了才解、两个类都定义就不猜；`_names_rx` 认得带 `$` 的名字；业务域跨域重名读进来就拦、`lookup` 撞上几个域不猜；`match_domain` 严格过半；`.openwikiignore` 也忽略 `rules-baseline.json`。集成的那几条在 `_t_workspace` / `_t_rules` 里。
+- 2026-12-14 max 审查回修用例（`_t_review_fix_20261214`，不依赖夹具仓与索引）：`stack --write --force` 保留 `workspace`/`infra`；`fence_state` CommonMark 关栏检查；`rules` 四条规则跳过非 dict 边；`evidence`/`findings` 超长数字串不裸崩；`indexer_skipped` 逐层收窄到 `src/` 子目录；`ledger_slice` 跳过缺 `rel`/`to` 的边；`pages --write` 删不掉过期页转 `KwError` 且不半写；`infra_drifted` 接住非 UTF-8 解码错与 `_extract_file_entry` 按 `\n` 计行号；`render` 对非 UTF-8 / 不可读生成物不裸栈。
 
 语法门槛（不得新于 3.8）这样查：
 
@@ -529,5 +533,6 @@ python3 scripts/kw.py ledger --repo <仓库> --feature <功能 id>   # 一个功
 python3 scripts/kw.py ledger --repo <仓库> --json    # 整份台账加 delta，给程序读（与 --write 不能同用）
 python3 scripts/kw.py ledger --merge --workspace <文件> [--write]  # 跨仓库合并视图：纯读各仓已提交的 ledger.json，在工作区旁写出 workspace-ledger.json / .md
 python3 scripts/kw.py rules --repo <仓库> [--workspace <文件>] [--freeze] [--write]  # 架构治理规则：前 5 条纯读已提交 JSON（CI 无需索引），有新增违规退 1
+python3 scripts/kw.py infra --repo <仓库> [--json] [--write]       # 基础设施与公共工具清单（零索引可跑）：写 knowledge/infra.json 与 infra.md
 python3 scripts/kw.py entries --repo <仓库> --json   # 机器可读
 ```

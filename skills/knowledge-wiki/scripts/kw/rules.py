@@ -109,7 +109,7 @@ def _check_feature_has_domain(doc, params):
     declared = set()
     if req_decl:
         for e in doc["edges"]:
-            if e.get("rel") == "belongs_to" and e.get("provenance") == "declared":
+            if isinstance(e, dict) and e.get("rel") == "belongs_to" and e.get("provenance") == "declared":
                 declared.add(str(e.get("from", ""))[len(FEATURE):])
     out = []
     for fid, f in sorted(doc["features"].items()):
@@ -142,8 +142,8 @@ def _check_contract_unresolved(doc, others):
                 remote_triggers.add(n["trigger"])
     consumed = {}
     for e in doc["edges"]:
-        if e.get("rel") == "consumes":
-            consumed.setdefault(e.get("to"), []).append(e)
+        if isinstance(e, dict) and e.get("rel") == "consumes" and isinstance(e.get("to"), str):
+            consumed.setdefault(e["to"], []).append(e)
     out = []
     for mid, es in sorted(consumed.items()):
         n = nodes.get(mid)
@@ -169,6 +169,8 @@ def _check_topic_one_sided(doc, ws, rid, others):
     def ingest(r, d, own_only=False):
         ns = {n["id"]: n for n in d["nodes"] if isinstance(n, dict) and "id" in n}
         for e in d["edges"]:
+            if not isinstance(e, dict):
+                continue
             rel = e.get("rel")
             if rel not in ("publishes", "subscribes"):
                 continue
@@ -208,7 +210,7 @@ def _check_table_multi_writer(doc, ws, rid, others, params):
         ns = {n["id"]: n for n in d["nodes"] if isinstance(n, dict) and "id" in n}
         feats = d.get("features") or {}
         for e in d["edges"]:
-            if e.get("rel") != "writes":
+            if not isinstance(e, dict) or e.get("rel") != "writes":
                 continue
             to = str(e.get("to", ""))
             fid = str(e.get("from", ""))[len(FEATURE):]

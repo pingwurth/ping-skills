@@ -507,7 +507,8 @@ def fence_state(fence, raw):
     fence 是开着的围栏长度：正数是反引号围栏，负数是波浪线围栏。→ (新的围栏长度, 这一行是不是开 / 关围栏)"""
     s = raw.lstrip()
     run = len(s) - len(s.lstrip(s[0])) if s[:1] in ("`", "~") else 0
-    if run >= 3 and (fence == 0 or (run >= abs(fence) and (fence > 0) == (s[0] == "`"))):
+    is_close = fence != 0 and run >= abs(fence) and (fence > 0) == (s[0] == "`") and not s[run:].strip()
+    if run >= 3 and (fence == 0 or is_close):
         return (0 if fence else run if s[0] == "`" else -run), True
     return fence, False
 

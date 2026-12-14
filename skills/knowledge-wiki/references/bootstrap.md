@@ -31,7 +31,7 @@
 "$KW" stack --repo . --write      # 已存在则先 --force，再按确认结果手改 knowledge/wiki.json
 ```
 
-`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）；`scan`（可选：按仓库给某个栈补页面扫描的 glob，见阶段 2）；`suspect_ignore`（可选：核实过不用管的「疑似漏识别」文件，见阶段 2）。
+`wiki.json` 的字段：`stacks`、`modules`、`ignore_globs`、`call_depth`（默认 3）、`language`、`host`、`tiers`（跨前后端的仓库必配，见阶段 1 第 4 步；单栈仓库不配）；`roles`（可选：仓库自己的角色，`id` 相同的覆盖登记表的默认角色，其余追加）；`extra_entries`（可选：用户点名的入口，见阶段 2）；`scan`（可选：按仓库给某个栈补页面扫描的 glob，见阶段 2）；`suspect_ignore`（可选：核实过不用管的「疑似漏识别」文件，见阶段 2）；`workspace`（可选：跨仓库 `kw-workspace.json` 路径）；`infra`（可选：基础设施清单的 `include_globs` / `exclude_globs`）。
 
 ## 阶段 2 · 扫描功能入口（确认点 ②）
 
@@ -46,7 +46,7 @@ codegraph init -y .                        # 已有 .codegraph/ 就跳过；看�
 - **疑似漏识别**：像入口文件却一条都没扫出来的。打开看一眼，是真的漏了就补兜底正则或登记表；核实过、认得下不用管的（抽象基类、接口定义、demo），把路径写进 `wiki.json` 的 `suspect_ignore`（glob 列表），重跑就不再报——不然每次重跑都要人再判一遍。个别文件一时补不了登记表、或用户直接点名的，往 `wiki.json` 的 `extra_entries` 加一条：`{"file": "路径", "kind": "http_route"}`（指目录用 `glob`；要点到某个函数加 `symbol`，索引里找不到该符号就按整文件登记），重跑 `$KW entries` 与 `$KW pages`——它不再出现在「疑似漏识别」里，往下照常归功能、出索引页。
 - **前端页面**：`page_route` 是路由表里的页面，`page_file` 是没被路由引用的页面组件——后端菜单动态下发路由的后台、按目录约定路由的 uni-app 都靠它，数量大是正常的。抽看几个：不是页面的（对话框、子组件）在 `wiki.json` 的 `scan` 里给这个仓库补 `page_file_skip_glob`（如 `{"ts-react": {"page_file_skip_glob": ["**/Modal.tsx"]}}`），漏了的页面补 `page_file_glob`，重跑——全局登记表不为一家仓库改。
 - **一条入口都没有**：栈没认全，或路由的写法登记表不支持，照输出里的提示补 `stacks/*.json`。
-- **索引器没解析的源文件**：目录名正好是索引器的默认忽略名（`build`、`vendor`、`out`）时它不进去，这些文件没有调用链。输出里给了 `.gitignore` 的取反行，问用户要不要加：加完跑 `codegraph sync`，重跑 `entries`。
+- **索引器没解析的源文件**：目录名正好是索引器的默认忽略名（`vendor`、`out` 任意层级均跳过；`build` 在 CodeGraph 1.6.7 起 `src/` 之下自动放行，其余位置仍跳过）时它不进去，这些文件没有调用链。输出里给了 `.gitignore` 的取反行，问用户要不要加：加完跑 `codegraph sync`，重跑 `entries`。
 
 索引不可用时 `kw.py` 会自动走兜底正则并在输出里说明；没有兜底定义的入口种类会被跳过并点名。**停下等确认**，然后：
 
@@ -87,6 +87,8 @@ codegraph init -y .                        # 已有 .codegraph/ 就跳过；看�
 ```
 
 把「模块 × 角色」表和「没归角色的文件」给用户看，按 [template.md](template.md) 过确认点 ④（哪类加角色、哪类不用管，由用户定）和 ⑤（README 的「还没有说明的角色模板」，用户点了才起草补注）。这一关可能要来回几轮：改 `wiki.json` 或 `NOTES.md` → 重跑 → 再看报告。
+
+**基础设施清单（可选，零索引可跑）**：团队需要公共工具与公共库复用清单（供 `code-implementer` 优先查复用）时，在本阶段顺带跑 `"$KW" infra --repo .` 预览、确认后 `--write` 落 `knowledge/infra.json`、`knowledge/infra.md` 与人工补注文件 `knowledge/infra-notes.md`（以后 `refresh --write` 见到 `infra.json` 会自动跟着更新）。
 
 ## 阶段 6 · 接线（确认点 ⑥）
 
