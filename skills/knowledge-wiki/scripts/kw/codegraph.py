@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import posixpath
 import re
 import shutil
@@ -455,7 +456,10 @@ class Graph(object):
         if self.conn is None or dst not in self.calls.get(src, ()):
             return []
         if self._has_line is None:
-            self._has_line = "line" in {c[1] for c in self.conn.execute('pragma table_info("edges")')}
+            try:
+                self._has_line = "line" in {c[1] for c in self.conn.execute('pragma table_info("edges")')}
+            except sqlite3.Error:               # sync 正写库、锁超过 busy timeout：与下面的 SELECT 同一条退路
+                return []
         if not self._has_line:
             return []
         try:
@@ -644,7 +648,17 @@ def graph_staleness(root, graph, files, cfg=None):
     """比对 CodeGraph 索引与盘上源码：返回 {"gone": [...], "modified": [...], "added": [...], "state": str}。
     老/最小夹具库没有 content_hash 列时跳过 modified；没有 files 记录时跳过 added，不误报。"""
     root = Path(root)
-    repo_set = set(files)
+    # git ls-files 仍列着「已删但未 git rm」的文件：磁盘上不存在的要从全集里去掉，不然它们不进 gone，
+    # doctor 假报「索引与文件对得上」。读不了（权限）的不当已删——lstat 分得清 ENOENT 与别的 OSError
+    repo_set = set()
+    for f in files:
+        try:
+            os.lstat(str(root / f))
+            repo_set.add(f)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            repo_set.add(f)
     gone = sorted(({n.path for n in graph.nodes.values()} | set(graph.files)) - repo_set)
     modified = []
     for path, digest in sorted(graph.file_hashes.items()):

@@ -10,7 +10,8 @@ import copy
 import re
 
 from .roles import head_end, marks_of, record_decls
-from .scan import body_start, code_chars, decl_top, generated_member, in_file, indent_of, last_closed_pair, lex, match_brace
+from .scan import (body_start, code_chars, decl_top, generated_member, in_file, indent_of, last_closed_pair, lex, match_brace,
+    split_top_args)
 from .util import CLASS_KINDS, FUNC_KINDS, VAR_KINDS, file_lines
 
 
@@ -387,12 +388,13 @@ def _tail(line):
     return m.group(1) if m else ""
 
 
-def _own_span(raw, name, lang):
+def _own_span(raw, name, lang, cat=None):
     """一行里有好几段声明时，名字所在的这一段 → (起始列 或 None, 结束列, 怎么收的尾)；这一行只属于它自己、或者这一行上
     没有这个名字（节点从注解行开始）返回 None。
 
     分界：{ ( [ 之后直接包着名字的那一层、同层的 ; 与 ,——单行的类型体 `interface X { a: string }`、同一行上的几个字段
-    `private int x, y;`、单行类里的方法、主构造里的属性 `class Foo(val a: Int) : Base(a)`。泛型 <…> 里的逗号不算。
+    `private int x, y;`、单行类里的方法、主构造里的属性 `class Foo(val a: Int) : Base(a)`。泛型 <…> 里的逗号不算；
+    类型声明（cat="type"）的 supertype 列表（extends / implements / Kotlin 的冒号之后）的同层逗号也不是分界。
     名字在行上出现几次时取最外层的那处：Go 的接收者、构造参数里的类型名都不是声明处。
     收尾：; 是自己的，算进来；, ) ] } 是别人的，不算；这一行没收尾给空串（声明续到下一行）。
     shortcut: 比较运算符两侧不留空格（a<b、x=<y）会被当成泛型、后面的逗号不当分界；声明头里不这么写，真遇到再按语言列关键字
@@ -402,6 +404,7 @@ def _own_span(raw, name, lang):
     # 紧跟在标识符、嵌套的 >、显式类型实参的 `.`（MapUtil.<String, DbType>builder()）、TS 箭头函数的 `=`（= <T,>(…)）后面的 < 开的是泛型
     generic = lambda ch: bool(ch) and (word(ch) or ch in ".=>")
     marks, depth, angle, found, deps = [], 0, 0, [], []    # deps：每个字符之前的括号深度
+    supers, skip = False, set()     # 类型的 supertype 列表：extends / implements / 冒号之后的同层逗号不是声明段分界
     i = 0
     while i < len(cs):
         col, c = cs[i]
@@ -411,8 +414,11 @@ def _own_span(raw, name, lang):
             j = i
             while j < len(cs) and word(cs[j][1]):
                 j += 1
-            if "".join(ch for _, ch in cs[i:j]) == name:
+            w = "".join(ch for _, ch in cs[i:j])
+            if w == name:
                 found.append((depth, i, list(marks)))
+            elif cat == "type" and w in ("extends", "implements"):
+                supers = True
             deps += [depth] * (j - i - 1)
             i = j
             continue
@@ -427,7 +433,12 @@ def _own_span(raw, name, lang):
             if c == "}":
                 marks.append((depth, col + 1))     # 闭合到这一层的 } 也是分界：单行类体里下一个成员的段从它之后开始
         elif c in ";," and not (c == "," and angle):
-            marks.append((depth, col + 1))
+            if c == "," and cat == "type" and supers:
+                skip.add(col)
+            else:
+                marks.append((depth, col + 1))
+        elif c == ":" and cat == "type":
+            supers = True                   # Kotlin / TS 的 supertype 冒号
         elif c == "<" and generic(prev):
             angle += 1
         elif c == ">" and angle and prev not in ("=", "-"):
@@ -446,7 +457,8 @@ def _own_span(raw, name, lang):
         elif c == ">" and angle and cs[idx - 1][1] not in ("=", "-"):
             angle -= 1
         elif idx > at + len(name) - 1 and (own_body
-                                           or (deps[idx] == own and (c == ";" or (c in ",)]}" and not (c == "," and angle))))):
+                                           or (deps[idx] == own and (c == ";" or (c in ",)]}"
+                                               and not (c == "," and (angle or col in skip)))))):
             if start is None and idx == last:
                 return None                      # 名字前没有分界、收尾就是这一行最后一个代码字符（后面顶多跟句注释）：没什么可截的
             end, term = col + (c == ";" or own_body), c      # ; 与自己函数体的 } 是自己的，算进来
@@ -465,11 +477,24 @@ def decl_text(lines, n, lang, stem):
         return None                             # 行范围伸到文件外面：索引过期
     cat = category(n)
     first = lines[n.start - 1]
-    seg = _own_span(first, n.name, lang)
+    seg = _own_span(first, n.name, lang, cat)
     if seg:                                               # 这一行上还有别的声明：只取自己这一段，其余照常（行首的声明起始列是 None，从 0 截）
         a, b, term = seg
         body = first[a or 0:b]
         glue = _tail(first) if term == "," else ";" if term == "}" and lang in ("ts", "vue") else ""
+        if cat == "var" and a and "{" not in first[:a]:
+            # 一行多个声明符共享类型：后面的段补上声明前缀（private int x, y; 的 y 不能只登记成 $NAME$;）。
+            # 单行类型体里的成员（前面有 {）不是多声明符语句，不补；前缀剥不净（兄弟带初始化器）也不补，宁缺勿带兄弟的名字
+            # shortcut: 前面的声明符带含逗号的初始化器（int x = f(1,2), y;）时前缀剥不净，遇到再按括号配平剥
+            pre = re.sub(r"[\w$]+(?:\s*,\s*[\w$]+)*\s*,\s*$", "", first[:a])
+            if pre != first[:a]:
+                body = pre + body
+        if cat == "var" and term == "," and not a and "{" not in first:
+            # 类型写在最后一个声明符之后的（Go var a, b int）：首段补上共享的类型后缀；纯收尾标点交给 glue
+            parts = split_top_args(first, lang)
+            m = re.match(r"\s*[\w$]+(.*)$", parts[-1], re.S) if len(parts) > 1 and "=" not in parts[-1] else None
+            if m and re.search(r"\w", m.group(1)):
+                body, glue = body + m.group(1), ""
         if body + glue != first:                          # 截了等于没截（Rust 字段行尾的逗号）就照常走
             head = [l.strip() for l in lines[decl_top(lines, n, lang):n.start - 1]]   # 声明上方的注解/属性行：截段也要带上，不能丢
             own = copy.copy(n)

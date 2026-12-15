@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .codegraph import open_graph
 from .entries import usable
-from .evidence import UNRESOLVED, ledger_of
+from .evidence import UNRESOLVED, contract_service, ledger_of
 from .ontology import load as load_ontology
 from .roles import assign_roles, load_roles, stack_exts
 from .stacks import load_registry
@@ -135,11 +135,12 @@ def _check_contract_unused(doc):
 def _check_contract_unresolved(doc, others):
     """被功能调出（consumes）的契约方法，在本仓库及工作区其它仓库里都找不到提供方（@FeignClient 带直连 url 的外部接口不算）。"""
     nodes = {n["id"]: n for n in doc["nodes"] if isinstance(n, dict) and "id" in n}
-    remote_triggers = set()
+    remote_triggers = []
     for _, od in others:
+        onodes = {n["id"]: n for n in od["nodes"] if isinstance(n, dict) and "id" in n}
         for n in od["nodes"]:
             if isinstance(n, dict) and n.get("type") == "contract_method" and n.get("trigger") and n.get("provider"):
-                remote_triggers.add(n["trigger"])
+                remote_triggers.append((n["trigger"], contract_service(onodes, n)))
     consumed = {}
     for e in doc["edges"]:
         if isinstance(e, dict) and e.get("rel") == "consumes" and isinstance(e.get("to"), str):
@@ -149,9 +150,13 @@ def _check_contract_unresolved(doc, others):
         n = nodes.get(mid)
         if not n or n.get("type") != "contract_method":
             continue
-        if n.get("provider") or n.get("elsewhere") or (n.get("trigger") and n["trigger"] in remote_triggers):
+        if n.get("provider") or n.get("elsewhere"):
             continue
-        parent = nodes.get(n.get("contract") or "") or {}
+        svc = contract_service(nodes, n)     # 对齐带上契约的 service：不同服务的同路径契约不互相认领
+        if n.get("trigger") and any(t == n["trigger"] and (not svc or not s or svc == s) for t, s in remote_triggers):
+            continue
+        parent = nodes.get(n["contract"]) if isinstance(n.get("contract"), str) else {}
+        parent = parent or {}          # 手改坏的 contract（列表、数字）不做字典键：unhashable 会 TypeError 裸崩
         if parent.get("url"):          # 显式指了直连 url 的外部客户端，不要求在工作区里有服务端提供方
             continue
         ev = es[0].get("evidence") or []
@@ -209,6 +214,10 @@ def _check_table_multi_writer(doc, ws, rid, others, params):
     def ingest(r, d, own_only=False):
         ns = {n["id"]: n for n in d["nodes"] if isinstance(n, dict) and "id" in n}
         feats = d.get("features") or {}
+        # 功能的业务域按 belongs_to 边的目标 id 归并（走 ident）：features.domain 旧版存的是显示名，
+        # 同一域在两个仓库里一个按显示名、一个按 id 记时会被算成两个 owner，产生假的多域写表违规
+        dom_of = {str(e.get("from"))[len(FEATURE):]: e.get("to") for e in d["edges"]
+                  if isinstance(e, dict) and e.get("rel") == "belongs_to" and str(e.get("from", "")).startswith(FEATURE)}
         for e in d["edges"]:
             if not isinstance(e, dict) or e.get("rel") != "writes":
                 continue
@@ -219,8 +228,9 @@ def _check_table_multi_writer(doc, ws, rid, others, params):
             n = ns.get(to) or {}
             row = tables.setdefault(cid, {"name": n.get("name") or cid, "owners": set(), "local": False, "ev": []})
             if scope == "domain":
-                if f.get("domain"):
-                    row["owners"].add(f["domain"])
+                dom = dom_of.get(fid)
+                if dom:
+                    row["owners"].add(ident(ws, r, dom))
             else:
                 syss = f.get("systems") or []
                 for s in syss:

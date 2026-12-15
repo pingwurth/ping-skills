@@ -346,11 +346,25 @@ def _window(lines, lo, hi, lang):
     return per, inside
 
 
-def _open_ended(kind, text):
+def _open_ended(kind, text, lang=""):
     """这个字符串 / 注释记号在行尾还没闭合：要么从上面某一行开进来，要么要开到下面去。
     别的记号（标识符、空白、标点）都算闭合——行尾的空格不是串。"""
     if kind == "c":
-        return text.startswith("/*") and "*/" not in text
+        if not text.startswith("/*"):
+            return False
+        if lang != "rust":
+            return "*/" not in text
+        depth, j = 1, 2               # Rust 的块注释可以嵌套：内层的 */ 关不上外层（与 _lex 同一规则）
+        while j < len(text):
+            if text.startswith("/*", j):
+                depth, j = depth + 1, j + 2
+            elif text.startswith("*/", j):
+                depth, j = depth - 1, j + 2
+                if not depth:
+                    return False
+            else:
+                j += 1
+        return True
     q = text[:1]
     m = _RAW.match(text) if q in "rb" else None
     if m:                                     # Rust 的原始串
@@ -442,7 +456,7 @@ def _class(lines, i, lang):
             c += len(t)
         kind, d, col = _line(T, rust)
         S = [t for t in T if t[0] != "w"]           # 不看空白：行首的缩进、行尾的空格都不是串的开头 / 结尾
-        tail = bool(S) and _open_ended(S[-1][0], S[-1][1])
+        tail = bool(S) and _open_ended(S[-1][0], S[-1][1], lang)
         hit = (kind, d, col, tail,
                tail and (len(S) == 1 or S[-1][1].startswith('"""') and len(S[-1][1]) > 3))
                # 行尾是没闭合的串，它前面没有别的记号，或者它是三个双引号开头、后面还跟着东西：多半是上面开下来的文本块的收尾行
@@ -486,17 +500,17 @@ def _span(lines, lo, limit, lang):
         last = hi - 1 - lo
         while last > 0 and inside[last] is None:
             last -= 1
-        if hi >= limit or not _open_at_end(per, inside):
+        if hi >= limit or not _open_at_end(per, inside, lang):
             return per, last
         hi = min(limit, lo + (hi - lo) * 4)
 
 
-def _open_at_end(per, inside):
+def _open_at_end(per, inside, lang=""):
     """窗口的最后一行还在跨行的串 / 注释里面（或者它自己的最后一个记号没闭合）。"""
     last = len(per) - 1
     if inside[last] is not None and not per[last]:
         return True
-    return bool(per[last]) and _open_ended(per[last][-1][0], per[last][-1][1])
+    return bool(per[last]) and _open_ended(per[last][-1][0], per[last][-1][1], lang)
 
 
 def _block(lines, n, lang):
@@ -557,11 +571,12 @@ def _block(lines, n, lang):
         if start < i:
             i = start
         if kind == COMMENT:
-            if need:
+            i -= 1          # 注解与声明之间夹的注释不是边界（与向下同口径）；上方没有注解时 top 不动，说明仍归块上方
+            continue
+        if need:
+            if kind == BLANK:       # 注解参数折行里的空行也是注解的一部分
                 i -= 1
                 continue
-            break
-        if need:
             if kind != ANNOT and kind != CODE:
                 break
             need -= d
@@ -586,7 +601,7 @@ def _block(lines, n, lang):
 
 def decl_top(lines, n, lang):
     """声明块的顶行（0 基）：节点首行，或者它上方连着的注解 / 属性 / 装饰器的第一行（参数折行的也算）。
-    空行、注释行、上一个成员是边界。"""
+    空行、上一个成员是边界；注解与声明之间夹的注释不是（与向下扫描同口径）。"""
     return _block(lines, n, lang)[0]
 
 
@@ -770,7 +785,8 @@ def annot_text(root, n, name):
 
 def split_top_args(text, lang):
     """一段参数串（括号里面的那一段）按顶层逗号切开 → [参数原文…]。在词法记号上切：字符串里的逗号、
-    括号与花括号里的逗号不算。记号之间补空格，`a.b` 的点两侧不补。"""
+    括号与花括号里的逗号不算。记号之间补空格，`a.b` 的点两侧不补——只认标识符之间的点记号，
+    字符串字面量内部的 ` . ` 原样保留（缓存名、主题名带空格时不能被静默改写）。"""
     buf, out, depth = [], [], 0
     for kind, tok in lex(text, lang):
         if kind in ("w", "c"):
@@ -785,10 +801,22 @@ def split_top_args(text, lang):
                     out.append(buf)
                 buf = []
                 continue
-        buf.append(tok)
+        buf.append((kind, tok))
     if buf:
         out.append(buf)
-    return [re.sub(r"\s*\.\s*", ".", " ".join(buf)) for buf in out]
+    return [_glue(b) for b in out]
+
+
+def _glue(buf):
+    out = []
+    for k, (kind, tok) in enumerate(buf):
+        if out:
+            pk, pt = buf[k - 1]
+            dot = (kind == "p" and tok == "." and pk in ("i", "n")) or (pk == "p" and pt == "." and kind in ("i", "n"))
+            if not dot:
+                out.append(" ")
+        out.append(tok)
+    return "".join(out)
 
 
 def annot_args(root, n, name):

@@ -335,8 +335,9 @@ def _t_decl(ok):
           "    static final String A = \"SECRET_A\", B = \"SECRET_B\";", "}"]
     got = [decl_text(jf, one(jf, "field", nm, "d/C.java"), "java", "C")
            for nm in ("x", "y", "A", "B")]
-    ok(got == ["private int $FIELD_NAME$;", "$FIELD_NAME$;", "static final String $FIELD_NAME$ = $VALUE$;", "$FIELD_NAME$ = $VALUE$;"],
-       "java: 同一行上声明几个字段时各记各的，不带上兄弟字段的名字（%s）" % got)
+    ok(got == ["private int $FIELD_NAME$;", "private int $FIELD_NAME$;", "static final String $FIELD_NAME$ = $VALUE$;", "$FIELD_NAME$ = $VALUE$;"],
+       "review-fix-1215b: 同一行几个字段各记各的，不带上兄弟字段的名字；共享的类型前缀补上（y 不再是光杆 $FIELD_NAME$;）；"
+       "兄弟带初始化器时前缀剥不净就不补（%s）" % got)
     je = ["public enum Kind { A, B, C }"]
     got = [decl_text(je, one(je, "constant", nm, "d/Kind.java"),
                      "java", "Kind") for nm in "ABC"]
@@ -354,8 +355,8 @@ def _t_decl(ok):
           "    private int timeout, retries;", "}"]
     got = [decl_text(al, _fn("d/Flags.java", "field", nm, al, r"private int", r"\b%s\b" % nm), "java", "Flags")
            for nm in ("timeout", "retries")]
-    ok(got == ["@Config\nprivate int $FIELD_NAME$;", "@Config\n$FIELD_NAME$;"],
-       "java: 同一行几个字段截段时，声明上方的注解行不丢（%s）" % got)
+    ok(got == ["@Config\nprivate int $FIELD_NAME$;", "@Config\nprivate int $FIELD_NAME$;"],
+       "java: 同一行几个字段截段时，声明上方的注解行不丢，共享类型前缀也在（%s）" % got)
     sl = "const h = () => { let t = prep(); use(t); }; const k = 1;"
     text, kept, _, ds, _, _, _ = _reg(sl + "\n", "d/sl.ts", "ts", [
         ("function", "h", r"const h", r";\s*$"), ("variable", "t", r"let t", r"let t"), ("constant", "k", r"const k", r"const k")])
@@ -1287,9 +1288,9 @@ def _t_evidence(ok):
                                            encoding="utf-8")
         got = [(f["url"], f["kind"])
                for f in check_links(d / "links2", ["pkg/p.md"])]
-        ok(got == [("weird:name.rs#L5-L6", "missing-target"), ("..%2F..%2Fsecret.txt", "missing-target")],
+        ok(got == [("weird:name.rs#L5-L6", "missing-target"), ("..%2F..%2Fsecret.txt", "outside-root")],
            "links: 体检的链接检查与证据解析同一条规矩——像协议开头、带 #L 行号的证据链接（`weird:name.rs#L5-L6`）目标不存在照报，"
-           "以前当外部地址跳过；解码后越出仓库的目标不去探，以前编码的 `../../secret.txt` 能拿一个页面探仓库外有没有某个文件（%s）" % got)
+           "以前当外部地址跳过；解码后越出仓库的目标直接记越界、不去探，以前编码的 `../../secret.txt` 能拿一个页面探仓库外有没有某个文件（%s）" % got)
         (d / "links/s.md").write_text(
             '---\nokf_version: "0.2"\n---\n接口约定\n=====\n\n正文\n\n小节\n-----\n\n```\n围栏里\n===\n```\n\n## 真 ATX\n',
             encoding="utf-8")
@@ -1447,9 +1448,13 @@ def _t_evidence(ok):
             (e / "knowledge/cards").mkdir(parents=True)
             ok(card_index(e) == [] and not index_stale(e) and write_index(e) == (0, False) and not (e / INDEX_NAME).exists(),
                "cards: 一张卡都没有、也没有索引——不落一份空的索引，也不算落后")
-            (e / INDEX_NAME).write_text("# 旧的\n", encoding="utf-8")
+            (e / INDEX_NAME).write_text("# 知识卡片 · 索引\n\n旧内容\n", encoding="utf-8")
             ok(index_stale(e) and write_index(e) == (0, True) and not (e / INDEX_NAME).exists(),
-               "cards: 卡都没了、索引还留着 → 落后；重写就是删掉它——不留一份指向已经不存在的卡的清单")
+               "cards: 卡都没了、引擎生成的索引还留着 → 落后；重写就是删掉它——不留一份指向已经不存在的卡的清单")
+            (e / INDEX_NAME).write_text("# 旧的\n", encoding="utf-8")
+            ok(index_stale(e) and "不是引擎生成的卡片索引" in _err(write_index, e)
+               and (e / INDEX_NAME).read_text(encoding="utf-8") == "# 旧的\n",
+               "review-fix-1215b: 卡都没了、手写的同名索引页不删——先让人改名挪走（空 rows 分支也过抬头检查）")
         if _NON_ROOT:
             (d / INDEX_NAME).chmod(0o000)
             try:
@@ -3891,8 +3896,8 @@ def _repo_files(ok, st):
         from . import util as util_mod
         # 是 git 仓库、git ls-files 却失败了（出错、大仓库超时）：不能悄悄改按目录遍历
         real_run = util_mod.run
-        util_mod.run = lambda cmd, cwd=None, timeout=120: None if "ls-files" in cmd else real_run(
-            cmd, cwd, timeout)
+        util_mod.run = lambda cmd, cwd=None, timeout=120, errors="replace": None if "ls-files" in cmd else real_run(
+            cmd, cwd, timeout, errors)
         try:
             said = _err(repo_files, noisy)
         finally:
@@ -6543,10 +6548,13 @@ def _repo_card_lifecycle(ok, st):
                           i, "entries": ["get_items"]} for i in range(13)]
     (st.d / CARDS_NAME).write_text(stable_json(many), encoding="utf-8")
     rc, out = _run(["cards"], st.d)
-    ok(rc == 0 and not [l for l in out.split("\n") if l.strip().startswith(("bulk-", "items-more"))]
-       and "缺卡 14 张" in out and MISSING_NAME in out and len(out.strip().split("\n")) < 25
+    ok(rc == 0 and "缺卡 14 张" in out and MISSING_NAME in out
+       and any(l.strip().startswith("items-more") for l in out.split("\n"))
+       and any(l.strip().startswith("bulk-00") for l in out.split("\n"))
+       and not [l for l in out.split("\n") if l.strip().startswith(("bulk-11", "bulk-12"))]
+       and "只列前 12 张" in out
        and any(l.strip().startswith("items") and "新鲜" in l for l in out.split("\n")),
-       "cards: 缺卡的行超过 12 张时不再逐个打印——有卡的和有毛病的照旧逐行，缺卡的报数、指到缺卡清单"
+       "review-fix-1215b: 缺卡超过 12 张也逐个点名前 12 张（状态表承诺点名，不能只报数），其余报数、指到缺卡清单"
        "（%d 行）" % len(out.strip().split("\n")))
     (st.d / CARDS_NAME).write_text(keep, encoding="utf-8")
     rc, out = _run(["cards", "--write"], st.d)
@@ -10288,6 +10296,629 @@ def _t_review_fix_20261215(ok):
        "review-fix-1215: 工作区重复仓库 id 点名（%s），不同 id 照常" % (probs and probs[0]))
 
 
+def _t_review_fix_20261215b(ok):
+    """2026-12-15 第六轮深度审查回修第二批（61 条）：越界 / 符号链接闸、畸形输入守护、启发式漏边、
+    BOM / CRLF 跨文件口径、refresh 漂移信号、文档契约。手写的数据；仓库用例要 git。"""
+    import sqlite3 as _sq
+    from . import ledger as L
+    from .brief import ledger_section
+    from .cards import write_index, write_missing, tier_ids, index_stale, _cmd_propose
+    from .cli import LEDGER_LINES
+    from .codegraph import Graph, graph_staleness
+    from .doctor import check_links, md_headings, doctor
+    from .entries import _is_feign, _pick_class, scan_entries
+    from .evidence import evidence_of
+    from .infra import build_infra, _scan_known_libs, infra_drifted
+    from .ontology import bindings, entry_binding
+    from .pages import openapi_index, boundary_tags
+    from .roles import type_decls, assign_roles
+    from .routes import route_table, pages_json
+    from .rules import _check_table_multi_writer, evaluate as rules_evaluate
+    from .scan import annot_block, decl_top, split_top_args, _open_ended
+    from .skeleton import decl_text
+    from .stacks import _norm_rules, _norm_facts, detect_stacks, cmd_stack
+    from .template import manual_templates, _reserved_aliases
+    from .util import host_key, repo_files, md_path, write_if_changed, INFRA_NAME, INFRA_MD
+    from .workspace import shape_problems, load as ws_load
+
+    _SCHEMA = """
+        create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+            start_line integer, end_line integer, signature text, docstring text, decorators text);
+        create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+        create table files (path text, language text, generated integer);
+        create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+        create table project_metadata (key text, value text);
+    """
+
+    def mkindex(d):
+        (d / ".codegraph").mkdir()
+        conn = _sq.connect(str(d / ".codegraph/codegraph.db"))
+        conn.executescript(_SCHEMA)
+        conn.execute("insert into project_metadata values ('index_state','complete')")
+        conn.commit()
+        conn.close()
+
+    # ---- util：坏 remote、非 UTF-8 文件名、读不了的目录
+    ok(host_key("https://[::1/repo.git") == "other",
+       "review-fix-1215b: remote 缺 ] 不 ValueError 裸崩（host_key 退回 other）")
+    if has_tool("git"):
+        with _tmp("kw-1215b-utf8-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            with open(os.fsencode(str(d)) + b"/caf\xe9.java", "wb") as fh:
+                fh.write(b"class C {}\n")
+            run(["git", "-C", str(d), "add", "-A"])
+            files, root = repo_files(d)
+            ok(files == ["caf\udce9.java"] and (root / files[0]).is_file()
+               and md_path("caf\udce9.md") == "caf%E9.md",
+               "review-fix-1215b: 非 UTF-8 文件名保原始字节——扫描不丢文件、md_path 不崩（%s）" % files)
+            p = d / "out.json"
+            write_if_changed(p, '{"f": "caf\udce9.java"}')
+            ok(p.read_bytes() == b'{"f": "caf\xe9.java"}',
+               "review-fix-1215b: 带非 UTF-8 文件名的生成物原样落盘")
+        with _tmp("kw-1215b-walk-") as d:
+            (d / "ok").mkdir()
+            (d / "ok" / "A.java").write_text("class A{}", encoding="utf-8")
+            (d / "locked").mkdir()
+            (d / "locked" / "B.java").write_text("class B{}", encoding="utf-8")
+            (d / "locked").chmod(0)
+            try:
+                try:
+                    os.listdir(d / "locked")
+                    denied = False
+                except OSError:
+                    denied = True
+                msg = _err(repo_files, d)
+            finally:
+                (d / "locked").chmod(0o755)
+            ok(not denied or "读不了" in msg,
+               "review-fix-1215b: 非 git 目录走查遇读不了的子目录点名报错，不静默跳过（%s）" % msg)
+
+    # ---- scan / roles：声明块回扫、字符串字面量、Rust 嵌套注释、嵌套注解、没参与判定
+    lines = ["@GetMapping('/x')", "# 兼容旧客户端", "def f():", "    pass"]
+    n = _node("a.py", "method", "f", 3, 4)
+    ok(decl_top(lines, n, "python") == 0 and annot_block(lines, n, "python") == ["@GetMapping('/x')"],
+       "review-fix-1215b: 注解与声明之间夹注释不是边界（节点从声明行开始也收得到注解）")
+    lines2 = ["@Foo(", "    x = 1,", "", "    y = 2", ")", "public void f() {}"]
+    ok(decl_top(lines2, _node("A.java", "method", "f", 6, 6), "java") == 0,
+       "review-fix-1215b: 注解参数折行里的空行不断向上回扫")
+    ok(split_top_args('"cache a . b", a . b', "java") == ['"cache a . b"', "a.b"],
+       "review-fix-1215b: split_top_args 不改写字符串字面量内部的 ` . `（%s）"
+       % split_top_args('"cache a . b", a . b', "java"))
+    ok(_open_ended("c", "/* note /* nested */ still comment", "rust")
+       and not _open_ended("c", "/* a /* b */ c */", "rust")
+       and not _open_ended("c", "/* note /* nested */ still comment", "java"),
+       "review-fix-1215b: Rust 嵌套块注释按深度判闭合，别的语言口径不变")
+    ok([t["name"] for t in type_decls(["@A(@B(@C(1))) class Z {", "}"])] == ["Z"],
+       "review-fix-1215b: 两层嵌套的同行注解仍认得出类型声明")
+    _, _, sk, _ = assign_roles(".", ["m/a.py"], {"modules": [{"path": "m", "stacks": ["sql-migration"]}]},
+                               {"sql-migration": []}, {"sql-migration": {".sql"}}, {"m/a.py"}, {})
+    ok(sk.get("m", {}).get(".py") == 1,
+       "review-fix-1215b: 只认出无角色栈的模块——外来扩展名文件进「没参与」，不三个桶都进不去")
+
+    # ---- entries / routes：feign 误认、多行导航、children 顺序、常量类精确匹配、无索引页面 handler
+    if has_tool("git"):
+        with _tmp("kw-1215b-feign-") as d:
+            (d / "PingController.java").write_text(
+                "// 对应 @FeignClient 的 PingApi\n@RestController\npublic class PingController {\n"
+                "    @GetMapping(\"/pong\")\n    public String pong() { return \"ok\"; }\n}\n", encoding="utf-8")
+            ok(not _is_feign(d, "PingController.java"),
+               "review-fix-1215b: 注释里提到 @FeignClient 不让整个 Controller 的服务端入口消失")
+    tab, noise = route_table(["router.beforeEach((to, from, next) => {", "  next({", "    path: '/login'", "  })", "})",
+                              "export default [{ path: '/real', component: () => import('./Real.vue') }]"])
+    ok(noise == [2] and [r["full"] for r in tab] == ["/real"],
+       "review-fix-1215b: 多行 next({ path }) 的 path 行进 noise，不当真路由（noise=%s）" % noise)
+    tab2, _ = route_table(["export default [{ component: Layout, children: [{ path: 'list', "
+                           "component: () => import('./List.vue') }], path: '/users' }]"])
+    ok({r["path"]: r["full"] for r in tab2} == {"list": "/users/list", "/users": "/users"},
+       "review-fix-1215b: children 写在 path 之前，子路由仍拼上父前缀（%s）"
+       % {r["path"]: r["full"] for r in tab2})
+    consts = {"ApiConstants": {"com/acme/ApiConstants.java": {"PATH": '"/x"'},
+                               "vendor/com/acme/ApiConstants.java": {"PATH": '"/y"'}}}
+    ok(_pick_class(consts, "ApiConstants", "p.java", ["com.acme.ApiConstants"]) == {"PATH": '"/x"'},
+       "review-fix-1215b: 源码根就是仓库根的常量类精确对上，不撞 vendor 下的同名文件")
+    if has_tool("git"):
+        with _tmp("kw-1215b-vue-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "package.json").write_text('{"name":"app"}', encoding="utf-8")
+            (d / "src/router").mkdir(parents=True)
+            (d / "src/views").mkdir(parents=True)
+            (d / "src/router/index.ts").write_text(
+                "export default [{ path: '/', component: () => import('../views/HomeView.vue') }]\n", encoding="utf-8")
+            (d / "src/views/HomeView.vue").write_text("<template><div/></template>\n", encoding="utf-8")
+            reg = [json.loads((KW_HOME / "stacks/ts-vue.json").read_text(encoding="utf-8"))]
+            groups, _, _ = scan_entries(d, ["package.json", "src/router/index.ts", "src/views/HomeView.vue"],
+                                      {"modules": [{"path": ".", "stacks": ["ts-vue"]}]}, reg, None)
+            es = [e for g in groups for e in g["entries"] if e["kind"] == "page_route"]
+            ok(es and all(e["handler"] == "src/views/HomeView.vue" for e in es),
+               "review-fix-1215b: 无索引时页面路由的 handler 是页面文件，页面不从入口索引消失（%s）"
+               % [(e["trigger"], e["handler"]) for e in es])
+
+    # ---- ledger：类级注解回退、同名 Mapper、契约祖先、常量数组、嵌套实参、跨仓 service 对齐
+    ST = json.loads((KW_HOME / "stacks/java-spring.json").read_text(encoding="utf-8"))
+
+    def led_setup(src, nodes, extends=None, modules=None):
+        LINE_CACHE.clear()
+        for p, text in src.items():
+            LINE_CACHE[(".", p, None)] = text.split("\n")
+        g = _FakeGraph(nodes)
+        g.files, g.extends = {}, extends or {}
+        cfg = {"modules": modules or [{"path": ".", "stacks": ["java-spring"]}]}
+        led = L._Ledger(".", sorted(src), cfg, [ST], g)
+        led.stack(ST)
+        return led
+
+    src = {"mq/Listener.java": '@RocketMQMessageListener(topic = "topic-x")\npublic class Listener {\n'
+                               '    @CacheEvict(cacheNames = "cache-y")\n    public void onMessage(String msg) {\n    }\n}\n'}
+    m = _node("mq/Listener.java", "method", "onMessage", 3, 5)
+    led = led_setup(src, [_node("mq/Listener.java", "class", "Listener", 1, 6), m])
+    ok({(r, t) for r, t, _ in led.pending.get(m.id, [])} == {("subscribes", "topic:topic-x"), ("uses_cache", "cache:cache-y")},
+       "review-fix-1215b: 类级 MQ 注解 + 方法级缓存注解——每条规则单独回退 owner，主题不丢（%s）"
+       % [(r, t) for r, t, _ in led.pending.get(m.id, [])])
+    src = {"a/UserMapper.java": "public interface UserMapper extends BaseMapper<UserDO> {\n}\n",
+           "a/UserDO.java": '@TableName("a_user")\npublic class UserDO {\n}\n',
+           "b/UserMapper.java": "public interface UserMapper extends BaseMapper<UserDO> {\n}\n",
+           "b/UserDO.java": '@TableName("b_user")\npublic class UserDO {\n}\n',
+           "a/Service.java": "public class Service {\n    private UserMapper userMapper;\n"
+                             "    public void save(Object x) {\n        userMapper.insert(x);\n    }\n}\n"}
+    sv = _node("a/Service.java", "method", "save", 3, 5)
+    nodes = [_node("a/UserMapper.java", "interface", "UserMapper", 1, 2),
+             _node("a/UserDO.java", "class", "UserDO", 1, 3),
+             _node("b/UserMapper.java", "interface", "UserMapper", 1, 2),
+             _node("b/UserDO.java", "class", "UserDO", 1, 3),
+             _node("a/Service.java", "class", "Service", 1, 6),
+             _node("a/Service.java", "field", "userMapper", 2, 2, sig="UserMapper userMapper"), sv]
+    led = led_setup(src, nodes, modules=[{"path": "a", "stacks": ["java-spring"]}, {"path": "b", "stacks": ["java-spring"]}])
+    ok([(r, t) for r, t, _ in led.pending.get(sv.id, [])] == [("writes", "table:a_user")],
+       "review-fix-1215b: 两模块同名 UserMapper——调用按所在模块认那份，读写表不记错（%s）"
+       % [(r, t) for r, t, _ in led.pending.get(sv.id, [])])
+    src = {"api/OrderCommonApi.java": 'public interface OrderCommonApi {\n    @GetMapping("/select")\n    String select();\n}\n',
+           "api/OrderApi.java": '@FeignClient(name = "order-service")\npublic interface OrderApi extends OrderCommonApi {\n}\n'}
+    common = _node("api/OrderCommonApi.java", "interface", "OrderCommonApi", 1, 4)
+    api = _node("api/OrderApi.java", "interface", "OrderApi", 1, 3)
+    led = led_setup(src, [common, _node("api/OrderCommonApi.java", "method", "select", 2, 3), api],
+                    extends={api.id: [common.id]})
+    ok("contract_method:OrderApi.select" in led.nodes,
+       "review-fix-1215b: 映射写在契约父接口上——台账沿 extends 收祖先成员，契约方法不缺（%s）"
+       % [k for k in led.nodes if k.startswith("contract_method")])
+    ok(L._value('{Mq.A, Mq.B}', {"Mq": {"Mq.java": {"A": '"topic-a"', "B": '"topic-b"'}}}, ".", "T.java", ()) == "topic-a",
+       "review-fix-1215b: 常量数组取第一个元素再解，不拼出不存在的主题")
+    src = {"a/Api.java": '@FeignClient(name = "a-service")\npublic interface Api {\n    @GetMapping("/x")\n    String x();\n}\n',
+           "b/Api.java": '@FeignClient(name = "b-service")\npublic interface Api {\n    @GetMapping("/y")\n    String y();\n}\n'}
+    na, nb = _node("a/Api.java", "interface", "Api", 1, 5), _node("b/Api.java", "interface", "Api", 1, 5)
+    na.qn, nb.qn = "a.Api", "b.Api"
+    led = led_setup(src, [na, _node("a/Api.java", "method", "x", 3, 4), nb, _node("b/Api.java", "method", "y", 3, 4)],
+                    modules=[{"path": "a", "stacks": ["java-spring"]}, {"path": "b", "stacks": ["java-spring"]}])
+    cids = sorted(k for k in led.nodes if k.startswith("contract:"))
+    ok(cids == ["contract:Api", "contract:b.Api"]
+       and led.nodes["contract:Api"]["service"] == "a-service"
+       and led.nodes["contract:b.Api"]["service"] == "b-service"
+       and "contract_method:Api.x" in led.nodes and "contract_method:b.Api.y" in led.nodes,
+       "review-fix-1215b: 不同包的同名契约不合并成一个节点——方法与提供方不互相串（%s）" % cids)
+    src = {"a/UserMapper.java": "public interface UserMapper extends BaseMapper<UserDO> {\n}\n",
+           "a/UserDO.java": '@TableName("a_user")\npublic class UserDO {\n}\n',
+           "b/UserMapper.java": "public interface UserMapper extends BaseMapper<UserDO> {\n}\n",
+           "b/UserDO.java": '@TableName("b_user")\npublic class UserDO {\n}\n',
+           "c/Caller.java": "import a.UserMapper;\npublic class Caller {\n    private UserMapper userMapper;\n"
+                            "    public void save(Object x) {\n        userMapper.insert(x);\n    }\n}\n"}
+    sv = _node("c/Caller.java", "method", "save", 4, 6)
+    nodes = [_node("a/UserMapper.java", "interface", "UserMapper", 1, 2),
+             _node("a/UserDO.java", "class", "UserDO", 1, 3),
+             _node("b/UserMapper.java", "interface", "UserMapper", 1, 2),
+             _node("b/UserDO.java", "class", "UserDO", 1, 3),
+             _node("c/Caller.java", "class", "Caller", 2, 7),
+             _node("c/Caller.java", "field", "userMapper", 3, 3, sig="UserMapper userMapper"), sv]
+    led = led_setup(src, nodes, modules=[{"path": "a", "stacks": ["java-spring"]}, {"path": "b", "stacks": ["java-spring"]}])
+    ok([(r, t) for r, t, _ in led.pending.get(sv.id, [])] == [("writes", "table:a_user")],
+       "review-fix-1215b: 第三个模块的调用按 import 认同名 Mapper 那份（%s）"
+       % [(r, t) for r, t, _ in led.pending.get(sv.id, [])])
+    ok(L._Ledger._arg_value(['cache.put(TOPIC_A, buildEvent(x)); log.info(y);'], 0, len("cache.put"), 1, "java")
+       == "buildEvent ( x )",
+       "review-fix-1215b: _arg_value 只扣本次调用的右括号——嵌套调用不切坏、后面的调用不吞进来")
+    if has_tool("git"):
+        with _tmp("kw-1215b-xrepo-") as da, _tmp("kw-1215b-xrepo-b-") as db:
+            (db / "knowledge").mkdir()
+            mine = {"nodes": [{"id": "contract:FooApi", "type": "contract", "name": "FooApi", "service": "foo-service",
+                               "evidence": [["FooApi.java", 1, 2]]},
+                              {"id": "contract_method:FooApi.get", "type": "contract_method", "name": "FooApi.get",
+                               "trigger": "POST /get", "contract": "contract:FooApi", "evidence": [["FooApi.java", 3, 3]]}],
+                    "edges": [], "features": {}}
+            other = {"nodes": [{"id": "contract:BarApi", "type": "contract", "name": "BarApi", "service": "bar-service",
+                                "evidence": [["BarApi.java", 1, 2]]},
+                               {"id": "contract_method:BarApi.get", "type": "contract_method", "name": "BarApi.get",
+                                "trigger": "POST /get", "contract": "contract:BarApi", "provider": {"module": "b"},
+                                "evidence": [["BarApi.java", 3, 3]]}],
+                     "edges": [], "features": {}}
+            (db / "knowledge/ledger.json").write_text(stable_json(other), encoding="utf-8")
+            ws = {"repos": [{"id": "a", "path": str(da)}, {"id": "b", "path": str(db)}], "domains": [],
+                  "identity": {}, "__file__": str(da / "kw-workspace.json")}
+            cr = L.elsewhere(ws, da, json.loads(json.dumps(mine)))
+            other["nodes"][0]["service"] = "foo-service"
+            (db / "knowledge/ledger.json").write_text(stable_json(other), encoding="utf-8")
+            cr2 = L.elsewhere(ws, da, json.loads(json.dumps(mine)))
+            ok(cr["resolved"] == [] and cr2["resolved"] == ["contract_method:FooApi.get"],
+               "review-fix-1215b: 跨仓契约对齐带上 service——不同服务的同路径契约不互相认领，同服务照常")
+
+    # ---- evidence / rules / brief：符号链接闸、坏形状台账、业务域按边归并
+    if hasattr(os, "symlink"):
+        with _tmp("kw-1215b-sym-") as d, _tmp("kw-1215b-out-") as o:
+            (d / "knowledge/cards").mkdir(parents=True)
+            secret = o / "secret.md"
+            secret.write_text("# t\n", encoding="utf-8")
+            os.symlink(str(secret), str(d / "knowledge/cards/link.md"))
+            ok(evidence_of(d, "[x](link.md#L1-L1)\n", "knowledge/cards/f.md") == {},
+               "review-fix-1215b: 证据经仓库内符号链接指向仓库外——不读不算哈希（存在性/哈希 oracle 关掉）")
+    with _tmp("kw-1215b-badled-") as d:
+        (d / "knowledge").mkdir()
+        doc = {"nodes": [{"id": "contract_method:A.m", "type": "contract_method", "name": "A.m",
+                          "trigger": ["POST", "/x"], "contract": ["contract:A"]},
+                         {"id": "table:t", "type": "table", "name": "t"}],
+               "edges": ["oops", None,
+                         {"from": "feature:f1", "rel": "consumes", "to": "contract_method:A.m", "evidence": [["A.java", 1, 1]]},
+                         {"from": "feature:f1", "rel": "writes", "to": "table:t", "evidence": [["A.java", 2, 2]]}],
+               "features": {"f1": {"title": "T", "domain": "order", "systems": ["s"]}}}
+        (d / "knowledge/ledger.json").write_text(stable_json(doc), encoding="utf-8")
+        res = rules_evaluate(d, open_index=False)
+        sec = ledger_section(d, {"id": "f1", "title": "T", "picked": []})
+        ok(isinstance(res["findings"], list) and isinstance(sec, list),
+           "review-fix-1215b: edges 混字符串/null、contract/trigger 是列表——rules 与 brief 逐项跳过不裸崩")
+    ws = {"domains": [{"id": "order", "display": "订单中心"}], "repos": [{"id": "a", "path": "."}, {"id": "b", "path": "."}],
+          "identity": {}, "__file__": "kw-workspace.json"}
+
+    def mkfeat(fid, domain_field):
+        return {"nodes": [{"id": "table:t", "type": "table", "name": "t"}],
+                "edges": [{"from": "feature:" + fid, "rel": "writes", "to": "table:t", "evidence": [["X.java", 1, 1]]},
+                          {"from": "feature:" + fid, "rel": "belongs_to", "to": "domain:order", "provenance": "declared"}],
+                "features": {fid: {"title": "T", "domain": domain_field, "systems": []}}}
+
+    ok(_check_table_multi_writer(mkfeat("f1", "订单中心"), ws, "a", [("b", mkfeat("f2", "order"))], {"scope": "domain"}) == [],
+       "review-fix-1215b: 同一域 id、旧台账存显示名——按 belongs_to 边归并，不报假的多域写表")
+
+    # ---- doctor：越界链接不探不读、符号链接环、CRLF/BOM front matter、坏锚点至少 warn
+    if has_tool("git"):
+        with _tmp("kw-1215b-links-") as d, _tmp("kw-1215b-ext-") as o:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            ext = o / "outside.md"
+            ext.write_text("# 外部标题\n", encoding="utf-8")
+            rel = os.path.relpath(str(ext), str(d / "knowledge"))
+            (d / "knowledge/p.md").write_text("[x](%s#nope)\n" % rel, encoding="utf-8")
+            f1 = check_links(d, ["knowledge"])
+            ext.unlink()
+            f2 = check_links(d, ["knowledge"])
+            ok([x["kind"] for x in f1] == ["outside-root"] and [x["kind"] for x in f2] == ["outside-root"],
+               "review-fix-1215b: 越界链接存在与否都只报越界——不探仓库外文件、不读它的标题（%s / %s）"
+               % ([x["kind"] for x in f1], [x["kind"] for x in f2]))
+        with _tmp("kw-1215b-loop-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            os.symlink("loop", str(d / "knowledge/loop"))
+            (d / "knowledge/p.md").write_text("[a](loop/x.md)\n", encoding="utf-8")
+            f3 = check_links(d, ["knowledge"])
+            ok([x["kind"] for x in f3] == ["missing-target"],
+               "review-fix-1215b: 符号链接环转成 finding，整份体检不 traceback 中止")
+        with _tmp("kw-1215b-fm-") as d:
+            p = d / "fm.md"
+            p.write_bytes(b"---\r\ntags: a b\r\n---\r\n\r\n# Real Heading\r\n")
+            ok(md_headings(p) == ["real-heading"],
+               "review-fix-1215b: CRLF 的 front matter 剥得掉，不产 tags-a-b 假锚点（%s）" % md_headings(p))
+        with _tmp("kw-1215b-anchor-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            (d / "knowledge/t.md").write_text("# 存在的标题\n", encoding="utf-8")
+            (d / "knowledge/p.md").write_text("[c](t.md#没有的标题)\n", encoding="utf-8")
+            rows, findings = doctor(d)
+            row = next(r for r in rows if r[1] == "链接检查")
+            ok(findings and row[0] == "warn",
+               "review-fix-1215b: 只有坏锚点时链接检查至少 warn，不再 ok 骗人（%s）" % (row,))
+
+    # ---- cards / template：手写清单保护、空配置、空提议、缺卡点名、大小写别名
+    if has_tool("git"):
+        with _tmp("kw-1215b-own-") as d:
+            (d / "knowledge/cards").mkdir(parents=True)
+            (d / "knowledge/cards/index.md").write_text("# 我自己的笔记\n", encoding="utf-8")
+            (d / "knowledge/cards/缺卡清单.md").write_text("# 我的缺卡笔记\n", encoding="utf-8")
+            ok("不是引擎生成的卡片索引" in _err(write_index, d)
+               and (d / "knowledge/cards/index.md").read_text(encoding="utf-8") == "# 我自己的笔记\n"
+               and "不是引擎生成的缺卡清单" in _err(lambda: write_missing(d, []))
+               and "不是引擎生成的缺卡清单" in _err(lambda: write_missing(d, [("f", "t", 1, "e")]))
+               and (d / "knowledge/cards/缺卡清单.md").read_text(encoding="utf-8") == "# 我的缺卡笔记\n",
+               "review-fix-1215b: 手写的 index.md / 缺卡清单.md 不删不覆盖（空 rows 分支也过抬头检查）")
+        with _tmp("kw-1215b-cfg-") as d:
+            (d / "knowledge").mkdir()
+            (d / "knowledge/wiki.json").write_text("{}", encoding="utf-8")
+            ok(tier_ids(d) == [], "review-fix-1215b: 合法的空配置 {} 不当坏配置（tier_ids 给空列表）")
+        with _tmp("kw-1215b-prop-") as d:
+            (d / "knowledge").mkdir()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = _cmd_propose(SimpleNamespace(by=None, json=False, write=True, workspace=None), d, [], {}, None)
+            ok(rc == 3 and not (d / CARDS_NAME).exists(),
+               "review-fix-1215b: 0 功能的提议不落空登记表——cards 不被锁进状态模式（rc=%s）" % rc)
+        with _tmp("kw-1215b-cap-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            mkindex(d)
+            (d / "knowledge/wiki.json").write_text(stable_json({"stacks": [], "modules": [], "ignore_globs": []}), encoding="utf-8")
+            gs = []
+            for i in range(13):
+                e = {"id": "e%d" % i, "kind": "http_route", "trigger": "GET /x%d" % i, "title": "",
+                     "file": "C%d.java" % i, "line": 1, "end_line": 1, "handler": "", "handler_id": "",
+                     "signature": "", "has_doc": False, "container": False, "source": "regex"}
+                gs.append({"id": "g%d" % i, "stack": "java-spring", "module": ".", "group": "C%d.java" % i,
+                           "group_name": "C%d.java" % i, "title": "C%d" % i, "file": "C%d.java" % i,
+                           "entries": [e], "files": ["C%d.java" % i], "page": "knowledge/entries/root/C%d.md" % i,
+                           "tier": None})
+            (d / "knowledge/entries").mkdir()
+            (d / "knowledge/entries/entries.json").write_text(
+                stable_json({"kw_version": KW_VERSION, "index": "regex-fallback", "groups": gs}), encoding="utf-8")
+            (d / "knowledge/cards.json").write_text(stable_json(
+                {"features": [{"id": "f%02d" % i, "title": "T%d" % i, "entries": ["C%d.java" % i]} for i in range(13)]}),
+                encoding="utf-8")
+            rc, out = _run(["cards"], d)
+            ok(rc == 0 and "缺卡 13 张" in out and "只列前 12 张" in out
+               and any(l.strip().startswith("f00") for l in out.split("\n"))
+               and not [l for l in out.split("\n") if l.strip().startswith("f12")],
+               "review-fix-1215b: 缺卡超过 12 张也点名前 12 张，其余报数指到缺卡清单")
+    with _tmp("kw-1215b-tpl-") as d:
+        base = d / "knowledge/template"
+        base.mkdir(parents=True)
+        (base / "readme.md").write_text("我的模板说明\n", encoding="utf-8")
+        ok([m[0] for m in manual_templates(base)] == ["readme.md"],
+           "review-fix-1215b: Linux 上 readme.md 与 README.md 是两份文件——仍算人工模板")
+        real_exists = Path.exists
+
+        def fake_exists(self):
+            if self.name == "README.md" and (self.parent / "readme.md").is_file():
+                return True
+            return real_exists(self)
+
+        Path.exists = fake_exists
+        try:
+            ok(manual_templates(base) == [] and _reserved_aliases(base) == [("readme.md", "README.md")],
+               "review-fix-1215b: 大小写不敏感 FS 上 readme.md 即 README.md——不列人工模板，--write 前点名拦下")
+        finally:
+            Path.exists = real_exists
+
+    # ---- BOM / CRLF 跨文件口径
+    ok(pages_json('﻿{"pages":[{"path":"pages/index/index"}]}') == ["pages/index/index"],
+       "review-fix-1215b: 带 BOM 的 pages.json 照认（loose_json 剥 BOM）")
+    if has_tool("git"):
+        with _tmp("kw-1215b-bom-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "package.json").write_text('﻿{"dependencies":{"lodash-es":"^4"}}', encoding="utf-8")
+            libs = _scan_known_libs(d, ["package.json"])
+            (d / "package.json").write_text("[]", encoding="utf-8")
+            doc2, _ = build_infra(d, ["package.json"], {})
+            ok([l["name"] for l in libs] == ["lodash-es"] and doc2["libraries"] == [],
+               "review-fix-1215b: 带 BOM 的 package.json 认得出依赖；合法 JSON 但不是对象不 AttributeError 裸崩")
+        with _tmp("kw-1215b-crlf-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge/cards").mkdir(parents=True)
+            (d / "knowledge/cards/a.md").write_text(
+                "---\nkind: feature_card\ncard: a\ntitle: A\ntags: [x]\n---\n正文\n", encoding="utf-8")
+            write_index(d)
+            p = d / "knowledge/cards/index.md"
+            p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+            ok(not index_stale(d), "review-fix-1215b: CRLF 的卡片索引内容没动不算落后（to_lf 再比）")
+        with _tmp("kw-1215b-infracrlf-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "src/util").mkdir(parents=True)
+            (d / "src/util/U.java").write_text("public class U {\n    public static int f(int x) { return x; }\n}\n",
+                                               encoding="utf-8")
+            files = ["src/util/U.java"]
+            doc, md = build_infra(d, files, {})
+            (d / "knowledge").mkdir()
+            write_if_changed(d / INFRA_NAME, stable_json(doc))
+            write_if_changed(d / INFRA_MD, md)
+            ok(not infra_drifted(d, files, {}), "review-fix-1215b: infra 清单与当前代码一致时不报漂移")
+            for rel in (INFRA_NAME, INFRA_MD):
+                p = d / rel
+                p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+            ok(not infra_drifted(d, files, {}), "review-fix-1215b: CRLF 的 infra.json / infra.md 内容没动不算漂移")
+        with _tmp("kw-1215b-testpom-") as d:
+            (d / "src/test/resources/demo").mkdir(parents=True)
+            (d / "src/test/resources/demo/pom.xml").write_text(
+                "<project><dependencies><dependency><groupId>com.google.guava</groupId>"
+                "<artifactId>guava</artifactId></dependency></dependencies></project>", encoding="utf-8")
+            ok(_scan_known_libs(d, ["src/test/resources/demo/pom.xml"]) == [],
+               "review-fix-1215b: 测试夹具里的样例 pom 不算项目真实依赖")
+
+    # ---- skeleton / stacks：supertype 逗号、多声明符、contains 假值、concept 非字符串、证据去重、坏 --repo
+    jl = ["public class UserDTO extends BaseDTO implements Serializable, Comparable<UserDTO> {",
+          "    private Long id;", "}"]
+    t = decl_text(jl, _node("UserDTO.java", "class", "UserDTO", 1, 3), "java", "UserDTO")
+    ok(t and "Comparable" in t and "$END$" in t,
+       "review-fix-1215b: supertype 列表的同层逗号不是声明段边界——模板不丢后面的超类型与类体（%s）" % t)
+    jl2 = ["public class A {", "    private int x, y;", "}"]
+    got = [decl_text(jl2, _node("A.java", "field", nm, 2, 2), "java", "A") for nm in ("x", "y")]
+    ok(got == ["private int $FIELD_NAME$;", "private int $FIELD_NAME$;"],
+       "review-fix-1215b: 一行多声明符共享类型前缀（%s）" % got)
+    gl = ["package main", "", "var a, b int"]
+    got = [decl_text(gl, _node("m.go", "variable", nm, 3, 3), "go", "m") for nm in ("a", "b")]
+    ok(got == ["var $FIELD_NAME$ int", "var $FIELD_NAME$ int"],
+       "review-fix-1215b: Go 类型写在最后的声明符之后——首段补后缀、后段补前缀（%s）" % got)
+    ok("要是" in _err(_norm_rules, {"id": "my-fw", "detect": [{"file": "**/pom.xml", "contains": []}]})
+       and "不认识的键" in _err(_norm_rules, {"id": "my-fw", "detect": [{"file": "**/pom.xml", "contain": "x"}]}),
+       "review-fix-1215b: detect 的 contains 假值与拼错的键点名拦下，不静默当纯文件规则")
+    ok("不对" in _err(_norm_facts, {"id": "x", "facts": {"named": [
+        {"concept": ["topic"], "rel": "subscribes", "annotations": {"A": "v"}}]}}),
+       "review-fix-1215b: facts 的 concept 写成列表给一句话，不 TypeError 裸崩")
+    if has_tool("git"):
+        with _tmp("kw-1215b-ev-") as d:
+            (d / "src").mkdir()
+            for i in range(3):
+                (d / "src" / ("V%d.vue" % i)).write_text("<script>\nimport vue from 'vue'\n</script>\n", encoding="utf-8")
+            reg = [{"id": "ts-vue", "languages": ["vue"], "entry_exts": [".vue"], "code_exts": [".vue"],
+                    "code_detect": ["import vue"], "detect": []}]
+            found = detect_stacks(["src/V%d.vue" % i for i in range(3)], d, reg)
+            ok(found and len(found[0]["evidence"]) == 3,
+               "review-fix-1215b: 扩展名与模式都命中的文件只计一处证据（%s）"
+               % (len(found[0]["evidence"]) if found else None))
+        bad = d / "nonexistent"
+        ok("不存在" in _err(cmd_stack, SimpleNamespace(repo=str(bad), json=False, write=True, force=False))
+           and not bad.exists(),
+           "review-fix-1215b: stack --repo 拼错的路径点名拦下，不在错误位置建配置")
+
+    # ---- codegraph / cli：已删未 rm 进 gone、pragma 锁、refresh 漂移信号、LEDGER_LINES
+    if has_tool("git"):
+        with _tmp("kw-1215b-gone-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "A.java").write_text("class A {}\n", encoding="utf-8")
+            run(["git", "-C", str(d), "add", "-A"])
+            g = _FakeGraph([_node("A.java", "class", "A", 1, 1)])
+            g.files = {"A.java": ("java", False)}
+            g.file_hashes = {"A.java": hashlib.sha256(b"class A {}\n").hexdigest()}
+            g.file_mtimes, g.meta = {}, {"index_state": "complete"}
+            (d / "A.java").unlink()
+            files, _ = repo_files(d)
+            st = graph_staleness(d, g, files, {})
+            ok(st["gone"] == ["A.java"],
+               "review-fix-1215b: 已删但未 git rm 的文件进 gone——doctor 不再假报索引一致（%s）" % st["gone"])
+    conn = _sq.connect(":memory:")
+    conn.executescript(_SCHEMA)
+    conn.execute("insert into nodes values ('m:1','method','a','A::a','a/A.java','java',1,2,'','','[]')")
+    conn.execute("insert into nodes values ('m:2','method','b','B::b','b/B.java','java',1,2,'','','[]')")
+    conn.commit()
+    with _tmp("kw-1215b-lock-") as d:
+        g2 = Graph(conn, d)
+        g2.calls = {"m:1": {"m:2"}}
+
+        class _Locked:
+            def execute(self, *a, **k):
+                raise _sq.OperationalError("database is locked")
+
+        g2.conn, g2._has_line = _Locked(), None
+        ok(g2.call_sites("m:1", "m:2") == [],
+           "review-fix-1215b: pragma table_info 也在锁的退路里——db 被 sync 占住时不裸崩")
+    conn.close()
+    if has_tool("git"):
+        with _tmp("kw-1215b-empty-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            (d / "knowledge/wiki.json").write_text(stable_json({"stacks": [], "modules": [], "ignore_globs": []}),
+                                                   encoding="utf-8")
+            mkindex(d)
+            (d / "knowledge/entries").mkdir()
+            (d / "knowledge/entries/entries.json").write_text(
+                stable_json({"kw_version": KW_VERSION, "index": "regex-fallback", "groups": []}), encoding="utf-8")
+            rc, out = _run(["refresh", "--check", "--json"], d)
+            pay = json.loads(out)
+            ok(pay["entries"]["changed"] is False and pay["entries"]["had_index"] is True,
+               "review-fix-1215b: 合法的 groups:[] 是有索引——entries_changed 不再永远为真（%s）" % pay["entries"])
+        with _tmp("kw-1215b-nocg-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            (d / "knowledge/wiki.json").write_text(stable_json({"stacks": [], "modules": [], "ignore_globs": []}),
+                                                   encoding="utf-8")
+            (d / "knowledge/entries").mkdir()
+            before = stable_json({"kw_version": KW_VERSION, "index": "regex-fallback", "groups": []})
+            (d / "knowledge/entries/entries.json").write_text(before, encoding="utf-8")
+            rc, out = _run(["refresh", "--check", "--json"], d)
+            pay = json.loads(out)
+            rc2, out2 = _run(["refresh", "--write"], d)
+            ok("codegraph_missing" in pay["reasons"] and rc2 == 3
+               and (d / "knowledge/entries/entries.json").read_text(encoding="utf-8") == before,
+               "review-fix-1215b: 无索引无登记表也报 codegraph_missing；--write 先拒绝，entries 不半写")
+        with _tmp("kw-1215b-tier-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "package.json").write_text('{"name":"app"}', encoding="utf-8")
+            (d / "src/router").mkdir(parents=True)
+            (d / "src/views").mkdir(parents=True)
+            (d / "src/router/index.ts").write_text(
+                "export default [{ path: '/', component: () => import('../views/HomeView.vue') }]\n", encoding="utf-8")
+            (d / "src/views/HomeView.vue").write_text("<template><div/></template>\n", encoding="utf-8")
+            (d / "knowledge").mkdir()
+            cfg = {"stacks": ["ts-vue"], "modules": [{"path": ".", "stacks": ["ts-vue"]}],
+                   "tiers": [{"id": "fe", "display": "前端", "match": ["src/**"]}]}
+            (d / "knowledge/wiki.json").write_text(stable_json(cfg), encoding="utf-8")
+            _run(["entries", "--write"], d)
+            cfg["tiers"][0]["id"] = "web"
+            (d / "knowledge/wiki.json").write_text(stable_json(cfg), encoding="utf-8")
+            rc, out = _run(["refresh", "--check", "--json"], d)
+            pay = json.loads(out)
+            rc2, out2 = _run(["refresh", "--check"], d)
+            ok(pay["entries"]["changed"] is True
+               and any("knowledge/entries/fe/" in l and "knowledge/entries/web/" in l
+                       for l in out2.split("\n") if "挪到了别的页" in l),
+               "review-fix-1215b: 换档 id 的页迁移算漂移，提示带全路径（不再是 X.md → X.md）")
+    doc = {"stats": {"types": {"contract_method": 2}, "rels": {"consumes": 1}, "features": 1, "with_edges": 1,
+                     "consumers": 1, "table_users": 0, "depth": {"consumes": {"3": 1}}, "dropped": 3,
+                     "unconsumed": ["contract_method:A.m"], "unused": ["contract_method:B.m"],
+                     "unlinked": ["contract_method:C.m"], "no_provider": ["contract_method:D.m"], "no_domain": []},
+           "call_depth": 3, "features": {"f1": {"title": "T"}}, "unresolved": ["x 没解出来"], "edges": [], "nodes": []}
+    missed = [l for l in L.summary(doc, None, True) if not l.startswith(LEDGER_LINES)]
+    ok(missed == [], "review-fix-1215b: ledger 汇总的盲区/无人调用/未解析提醒都在 LEDGER_LINES 里（%s）" % missed)
+
+    # ---- pages / workspace / render / ontology
+    if has_tool("git"):
+        for label, edoc, want_rc, want_gone in (
+                ("引擎写的空索引", {"kw_version": KW_VERSION, "index": "regex-fallback", "groups": []}, 0, True),
+                ("手改坏的空索引", {"groups": []}, 3, False)):
+            with _tmp("kw-1215b-prune-") as d:
+                run(["git", "-C", str(d), "init", "-q"])
+                (d / "knowledge").mkdir()
+                (d / "knowledge/wiki.json").write_text(stable_json({"stacks": [], "modules": [], "ignore_globs": []}),
+                                                       encoding="utf-8")
+                mkindex(d)
+                (d / "knowledge/entries/root").mkdir(parents=True)
+                (d / "knowledge/entries/entries.json").write_text(stable_json(edoc), encoding="utf-8")
+                (d / "knowledge/entries/root/Old.md").write_text("# 旧页\n", encoding="utf-8")
+                rc, _ = _run(["pages", "--write"], d)
+                gone = not (d / "knowledge/entries/root/Old.md").exists()
+                ok(rc == want_rc and gone == want_gone,
+                   "review-fix-1215b: %s——pages --write rc=%s 旧页清掉=%s（合法清空放行，手改坏仍拦）" % (label, rc, gone))
+    LINE_CACHE.clear()
+    yaml = ("openapi: 3.0.0\npaths:\n  /users:\n    post:\n      requestBody:\n        content:\n"
+            "          application/json:\n            schema:\n              properties:\n"
+            "                operationId: not-a-real-one\n      operationId: createUser\n")
+    with _tmp("kw-1215b-oas-") as d:
+        LINE_CACHE[(str(d), "openapi.yaml", None)] = yaml.split("\n")
+        idx = openapi_index(d, ["openapi.yaml"])
+        ok(idx == {("POST", "/users"): [("openapi.yaml", 11, "createUser")]},
+           "review-fix-1215b: operationId 只认方法块自己那一层——schema 属性里的同名键不算（%s）" % idx)
+    LINE_CACHE.clear()
+    ok(boundary_tags(_node("AuthController.java", "method", "login", 1, 1)) == []
+       and "日志" in boundary_tags(_node("LogHelper.java", "method", "log", 1, 1)),
+       "review-fix-1215b: login/logic 不再被 ^log 标成日志边界，log 照常")
+    ok(any("冒号" in s for s in shape_problems({"repos": [{"id": "a:b", "path": "./r1"}]})),
+       "review-fix-1215b: 仓库 id 带冒号点名拦下（ident 与合并视图按冒号切）")
+    if has_tool("git"):
+        with _tmp("kw-1215b-ws-") as d:
+            (d / "r1").mkdir()
+            (d / "kw-workspace.json").write_text(stable_json(
+                {"repos": [{"id": "a", "path": "./r1"}, {"id": "b", "path": "./r1"}]}), encoding="utf-8")
+            ok("同一目录" in _err(ws_load, d / "kw-workspace.json"),
+               "review-fix-1215b: 两个 id 指向同一目录——读进来就拦，台账不被合并两遍")
+        with _tmp("kw-1215b-walk-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "knowledge").mkdir()
+            cfg = {"stacks": [], "modules": [], "ignore_globs": []}
+            (d / "knowledge/wiki.json").write_text(stable_json(cfg), encoding="utf-8")
+            (d / "knowledge/infra.md").write_text("# 基础设施与公共工具清单（自动生成，勿手改）\n", encoding="utf-8")
+            (d / "knowledge/infra-notes.md").write_text("# 补注\n", encoding="utf-8")
+            (d / "knowledge/订单-实现走查.md").write_text("> **是什么**: 订单\n> **交付坐标**: `x`\n", encoding="utf-8")
+            from .render import plan_render
+            plan = dict(plan_render(d, [], cfg, wiring=False))
+            walk = [l for l in plan.get("knowledge/README.md", "").split("\n") if l.startswith("| [")]
+            ok(len(walk) == 1 and "订单" in walk[0],
+               "review-fix-1215b: 生成的 infra.md 与补注 infra-notes.md 不混进实现走查索引（%s）" % walk)
+    ok("本体里有的" in _err(bindings, [], {"extra_entries": [{"file": "A.java", "kind": "my_kind", "concept": "entri"}]})
+       and "本体里有的" in _err(entry_binding, "my_kind", [],
+                              {"extra_entries": [{"file": "A.java", "kind": "my_kind", "concept": "entri"}]}),
+       "review-fix-1215b: extra_entries 拼错的 concept 报错，不显示成有效绑定、不静默当未绑定")
+    ok(entry_binding("my_kind", [], {"extra_entries": [{"file": "A.java", "kind": "my_kind", "concept": "entry"}]})
+       == {"concept": "entry", "channel": None},
+       "review-fix-1215b: 拼对的 extra_entries 绑定照常")
+    with _tmp("kw-1215b-trunc-") as d:
+        (d / "src/util").mkdir(parents=True)
+        for i in range(205):
+            (d / "src/util" / ("U%03d.java" % i)).write_text(
+                "public class U%03d {\n    public static int f%d(int x) { return x; }\n}\n" % (i, i), encoding="utf-8")
+        doc, md = build_infra(d, ["src/util/U%03d.java" % i for i in range(205)], {})
+        ok(doc["total_items"] == 205 and doc["truncated"] and "共 205 项" in md and "只列前 200 项" in md,
+           "review-fix-1215b: 截断时人读清单报真实总数与上限，不再声称共 200 项")
+
+
 def cmd_selftest(args):
     n = [0, 0]
 
@@ -10326,6 +10957,7 @@ def cmd_selftest(args):
     group("2026-12-14 max 审查回修（不依赖夹具仓与索引）", _t_review_fix_20261214)
     group("2026-12-14 深度审查回修第二批（不依赖夹具仓与索引）", _t_review_fix_20261214b)
     group("2026-12-15 深度审查回修（8 条 P1，手写的数据；子目录用例要 git）", _t_review_fix_20261215)
+    group("2026-12-15 深度审查回修第二批（61 条里的手写数据用例；仓库用例要 git）", _t_review_fix_20261215b)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

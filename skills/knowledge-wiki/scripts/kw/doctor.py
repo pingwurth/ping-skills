@@ -50,9 +50,9 @@ def _loose(text):
 
 def md_headings(path):
     """ATX 标题（## X）与 setext 标题（正文行 + 下一行 === / ---）：GitHub 两种都生成锚点。围栏里的、YAML front matter 里的不算。"""
-    lines = read_text(path).split("\n")
+    lines = to_lf(read_text(path)).split("\n")     # CRLF 的首行带回车、BOM 文件首行带 BOM：不统一就剥不掉 front matter
     # front matter（OpenWiki 的页都带）：GitHub 不渲染它，收尾那道 --- 不是 setext 下划线
-    if lines[:1] == ["---"] and "---" in lines[1:]:
+    if lines and lines[0].lstrip("﻿") == "---" and "---" in lines[1:]:
         lines = lines[lines[1:].index("---") + 2:]
     out, fence = [], 0
     for i, raw in enumerate(lines):
@@ -73,6 +73,10 @@ def md_headings(path):
 def check_links(root, rel_dirs, moves=None):
     """检查 Markdown 链接：只许相对链接；目标要存在；锚点要能对上。→ [finding]"""
     root = Path(root)
+    try:
+        root_real = root.resolve()
+    except (OSError, RuntimeError):
+        root_real = root
     # heads_of：每个目标页的标题，查到时读一次——同一页常被很多链接指向，本页的目录也是
     out, files, heads_of = [], [], {}
     denied = []
@@ -113,10 +117,27 @@ def check_links(root, rel_dirs, moves=None):
                     continue
                 if not path and not anchor:
                     continue
+                if path and _outside(decoded):
+                    # 越界链接直接记 finding，不做任何 resolve/exists/读取——探了就能拿一个页面探仓库外有没有某个文件、读它的标题
+                    out.append({"file": rel, "line": no, "url": url, "kind": "outside-root",
+                                "hint": "链接越出仓库：改成仓库内的相对路径"})
+                    continue
                 # 原样找得到就不解码：文件名里本来就带 %20 的（与 evidence.parse_refs 同一条规矩，卡片说新鲜、这里就不能说目标不存在）
-                target = (f.parent / path).resolve() if path else f
-                if path and not target.exists() and not _outside(decoded):
-                    target = (f.parent / unquote(path)).resolve()
+                try:
+                    target = (f.parent / path).resolve() if path else f
+                    if path and not target.exists() and not _outside(decoded):
+                        target = (f.parent / unquote(path)).resolve()
+                except (OSError, RuntimeError) as e:      # 无权限目录、符号链接环：转成 finding，整份体检不能以 traceback 中止
+                    out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
+                                "hint": "目标解析不了（权限或符号链接环）：%s" % e})
+                    continue
+                if path:
+                    try:
+                        target.relative_to(root_real)     # 词法没越界、符号链接却指到仓库外：同样不探不读
+                    except ValueError:
+                        out.append({"file": rel, "line": no, "url": url, "kind": "outside-root",
+                                    "hint": "链接经符号链接越出仓库：改成仓库内的真实路径"})
+                        continue
                 if path and not target.exists():
                     # 卡片链到已经挪走的入口索引页、旧页又对得到新页的（moves = entries.json 的 page_moves）：功能卡由 cards --write 改指；
                     # 这张卡以外的页面（openwiki 叙事页、README）不会被改写——提示要说清，不然照方抓药永远好不了
@@ -273,7 +294,7 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
             if new is None or not p.is_file():
                 continue
             try:
-                behind = p.read_bytes() != new.encode("utf-8")
+                behind = to_lf(p.read_bytes().decode("utf-8", "replace")) != to_lf(new)   # CRLF 的 checkout 内容没动不算落后
             except OSError as e:                   # 读不了（权限）：比不出就不比，照实说
                 add("warn", rel, "读不了（%s）：先修好它，再 kw.py render --write" % e)
                 continue
@@ -286,7 +307,7 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     if mf.exists():
         why = ""
         try:
-            doc = json.loads(mf.read_text(encoding="utf-8"))
+            doc = json.loads(mf.read_text(encoding="utf-8-sig"))
             listed = doc.get("files") if isinstance(doc, dict) else None
             # 缺 files、写成字符串、混进数字：不是路径列表（数字会让下面的 Path / r 裸崩）
             if not _strs(listed):
@@ -476,7 +497,7 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     wired = False
     if mcp.exists():
         try:
-            doc = json.loads(mcp.read_text(encoding="utf-8"))
+            doc = json.loads(mcp.read_text(encoding="utf-8-sig"))
             wired = isinstance(doc, dict) and isinstance(
                 doc.get("mcpServers"), dict) and "codegraph" in doc["mcpServers"]
         except (OSError, ValueError):             # 读不了或 JSON 坏了：当作没接。这一行是 skip，不值得为它拦下整份体检
@@ -485,9 +506,10 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
         "" if wired else ".mcp.json 里没有 codegraph：新会话里若看不到 codegraph_explore 再加")
     findings = check_links(root, ["openwiki", "knowledge"], moves=page_moves(root))
     hard = [f for f in findings if f["kind"]
-            in ("root-absolute", "missing-target")]
+            in ("root-absolute", "missing-target", "outside-root")]
     unreadable = [f for f in findings if f["kind"] == "unreadable-dir"]
-    add("fail" if hard else ("warn" if unreadable else "ok"), "链接检查",
+    anchors = [f for f in findings if f["kind"] == "missing-anchor"]
+    add("fail" if hard else ("warn" if unreadable or anchors else "ok"), "链接检查",
         "" if not findings else "%d 处问题（根绝对路径 / 目标不存在 %d 处，锚点对不上 %d 处，读不了的目录 %d 处）"
         % (len(findings), len(hard), len(findings) - len(hard) - len(unreadable), len(unreadable)))
     return rows, findings

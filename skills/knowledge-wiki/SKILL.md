@@ -18,7 +18,7 @@ argument-hint: "[path|<功能…>] [help] [--refresh|--doctor|--map] [--card <�
 
 # /knowledge-wiki
 
-把一个仓库的代码知识搭成五个知识层、一份真源、一个入口，并且能确定性地保鲜：
+把一个仓库的代码知识搭成六个知识层（基础设施清单是可选层）、一份真源、一个入口，并且能确定性地保鲜：
 
 | 层 | 在哪 | 谁产出 |
 |---|---|---|
@@ -142,7 +142,7 @@ $KW render [--write]       接线：AGENTS 路由块、CLAUDE.md 指针、.gitig
 $KW selftest               自检
 ```
 
-所有命令默认只看不写，`--write` 才落盘。退出码：0 = 没事；1 = 有要人裁决或要修的；2 = 没给要处理的输入；3 = 脚本自己出问题——都会一句话说明下一步，不裸崩。
+所有命令默认只看不写，`--write` 才落盘。退出码：0 = 没事；1 = 有要人裁决或要修的（含治理规则的新增违规）；2 = 没给要处理的输入；3 = 输入、上游或环境有问题（缺配置、缺 CodeGraph 索引、文件读不了或形状坏了这类）——命令停下，都会一句话说明下一步，不裸崩。
 
 配置字段不在本文件：`wiki.json` 见 [references/bootstrap.md](references/bootstrap.md)（阶段 1–2），`knowledge/cards.json` 见 [references/cards.md](references/cards.md)。
 
@@ -150,7 +150,7 @@ $KW selftest               自检
 
 | 需要 | 读 |
 |---|---|
-| 五个知识层各自职责、为什么选这些工具、保鲜怎么运转；依赖台账从哪来、怎么读 | [references/pipeline.md](references/pipeline.md) |
+| 六个知识层各自职责、为什么选这些工具、保鲜怎么运转；依赖台账从哪来、怎么读 | [references/pipeline.md](references/pipeline.md) |
 | 逐阶段引导脚本、已有半成品的修复路径、排障 | [references/bootstrap.md](references/bootstrap.md) |
 | 功能怎么切、卡片的状态与保鲜、排障 | [references/cards.md](references/cards.md) |
 | 写卡的细节：定目标的每种结果、登记新功能、派子 agent、重写卡、问题清单 | [references/write-card.md](references/write-card.md)；派给写卡子 agent 的说明在 [references/card-agent-brief.md](references/card-agent-brief.md) |

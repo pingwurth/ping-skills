@@ -99,7 +99,10 @@ def _join(parent, p):
 
 
 def _in_redirect(toks, i):
-    """第 i 个记号是 `{`：它是不是 redirect 的目标对象（redirect: (to) => ({ path, query })）。"""
+    """第 i 个记号是 `{`：它是不是 redirect / 导航跳转的目标对象
+    （redirect: (to) => ({ path, query })、next({ path })、router.push({ path })——后者的 `{ 可以换行写）。"""
+    if i >= 2 and toks[i - 1][1] == "(" and toks[i - 2][1] in ("next", "push", "replace", "resolve"):
+        return True
     seen, j = set(), i - 1
     while j >= 0 and i - j <= 10:
         t = toks[j][1]
@@ -137,12 +140,16 @@ def route_table(lines):
     路由 = {line: path 所在行 0 基, path, full: 拼上父路径的完整路径, imp: 组件的懒加载导入串, sym: 组件标识符, name, title}。
     meta: { title } 的 title 归到所在路由上。redirect 的目标对象里的 path 不是路由，行号也报出来，兜底正则别把它们当路由。"""
     toks = list(tokens(lines))
-    out, noise, stack = [], [], []
+    out, noise, stack, routes = [], [], [], []
     for i, (li, t) in enumerate(toks):
         if t == "{":
-            stack.append({"route": bool(i) and toks[i - 1][1] in ("[", ","), "redirected": _in_redirect(toks, i),
-                          "path": None, "full": None, "line": li, "imp": None, "from_base": False, "sym": None,
-                          "name": None, "title": None, "redirect": None})
+            o = {"route": bool(i) and toks[i - 1][1] in ("[", ","), "redirected": _in_redirect(toks, i),
+                 "parent": next((p for p in reversed(stack) if p["route"]), None),
+                 "path": None, "full": None, "line": li, "imp": None, "from_base": False, "sym": None,
+                 "name": None, "title": None, "redirect": None}
+            stack.append(o)
+            if o["route"]:
+                routes.append(o)
             continue
         if t == "}" and stack:
             o = stack.pop()
@@ -165,6 +172,15 @@ def route_table(lines):
             j += 1
         _take(stack[-1], toks[i - 1][1], val, toks[i + 1][0] if i + 1 < len(toks) else li,
               [o for o in stack[:-1] if o["route"] and o["path"] is not None])
+    # 父对象的 path 可以写在 children 之后（对象键顺序没有语义）：全部解析完后按出现顺序统一补 full——父总在子前，
+    # 子的 full 用到的父 full 已经算好；没有 path 的分组对象往上找最近的有 path 的祖先
+    for o in routes:
+        if o["path"] is None:
+            continue
+        p = o["parent"]
+        while p is not None and p["path"] is None:
+            p = p["parent"]
+        o["full"] = _join(p["full"] if p is not None else "", o["path"])
     out.sort(key=lambda o: o["line"])
     return out, sorted(noise)
 
@@ -207,7 +223,7 @@ def _strip_json(text):
 
 def loose_json(text):
     try:
-        v = json.loads(_strip_json(text))
+        v = json.loads(_strip_json(text.lstrip("﻿")))    # Windows 记事本的 BOM 不算 JSON 的一部分
     except ValueError:
         return {}
     return v if isinstance(v, dict) else {}

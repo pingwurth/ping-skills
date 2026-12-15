@@ -77,6 +77,8 @@ def shape_problems(doc):
         else:
             if r["id"] in seen_repos:   # 重复 id 让 merge 的 loaded[rid] 后写覆盖前写，静默丢整仓
                 out.append("仓库清单的 id（%s）重复：合并视图里后一个仓库会盖掉前一个，改成不同的 id" % r["id"])
+            if ":" in r["id"]:          # ident 的「仓库:节点」与 merge_markdown 的「仓库:功能」都按冒号切，带冒号的 id 会被切错
+                out.append("仓库 id（%s）里不能有冒号：跨仓库身份与合并视图按「仓库:节点」解析" % r["id"])
             seen_repos.add(r["id"])
             out += ["仓库 %s 里不认识的键：%s" % (r["id"], k) for k in r if k not in ("id", "path")]
     if "identity" in doc and not (isinstance(doc["identity"], dict)
@@ -103,6 +105,13 @@ def load(path):
     doc = {k: raw.get(k, {} if k in ("vocab", "identity", "rules") else []) for k in TOP_KEYS if k != "name"}
     if isinstance(raw.get("name"), str):
         doc["name"] = raw["name"]
+    base, seen_paths = p.resolve().parent, {}
+    for r in doc["repos"]:      # 解析后指向同一目录的两个 id：同一份台账会被合并两遍，repos 表还两行都报已读
+        rp = str((base / r["path"]).resolve())
+        if rp in seen_paths:
+            raise KwError("工作区 %s 的仓库 %s 与 %s 指向同一目录（%s）：去掉一个，或改成不同的目录"
+                          % (path, seen_paths[rp], r["id"], rp))
+        seen_paths[rp] = r["id"]
     doc[WHERE_FILE] = str(p)
     return doc
 

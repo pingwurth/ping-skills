@@ -295,7 +295,9 @@ def plan_render(root, files, cfg, claude_md=False, wiring=True):
     walk = []
     kdir = Path(root) / "knowledge"
     for p_ in sorted(kdir.glob("*.md")) if kdir.is_dir() else []:
-        if p_.name in ("README.md", "ledger.md") or p_.name.startswith("."):   # 生成的两页不是走查；pathlib 的 glob 不跳点号开头文件，隐藏草稿不进目录
+        if p_.name in ("README.md", "ledger.md", "infra.md", "infra-notes.md") or p_.name.startswith("."):
+            # 生成的页不是走查；infra.md 是生成物、infra-notes.md 是基础设施补注，都不是实现走查。
+            # pathlib 的 glob 不跳点号开头文件，隐藏草稿不进目录
             continue
         try:                              # 只为抬头读前 64KB：读不了的走查页点名跳过，不在目录里静默退化成「— | —」
             with open(str(p_), "rb") as fh:

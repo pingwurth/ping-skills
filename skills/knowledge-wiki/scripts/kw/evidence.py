@@ -10,6 +10,7 @@ import json
 import os
 import posixpath
 import re
+import stat
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -142,6 +143,30 @@ def _outside(path):
     n = posixpath.normpath(path.replace("\\", "/"))
     drive = re.match(r"[A-Za-z]:", n) and (os.name == "nt" or "/" in n)
     return bool(drive) or n.startswith("/") or ".." in Path(n).parts
+
+
+def _symlink_violation(root_real, target, norm):
+    """目标本身或其父目录经过符号链接（与 OpenWiki resolver.js 的 lstat+realpath 闸一致）。文件不存在时返回 False。
+    （从 stale 搬来共用：证据解析也要过这道闸，stale 反过来从这里导入。）"""
+    try:
+        st = os.lstat(str(target))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        phys = os.path.realpath(str(target))
+    except OSError:
+        return True
+    return phys != os.path.normpath(os.path.join(root_real, norm))
+
+
+def _ref_escape(root, rel):
+    """证据目标经过符号链接（本身是、或父目录是）：与 stale 同一道闸。仓库内指向仓库外的符号链接也算坏链——
+    不然一张卡就能探测、读取仓库外的文件并算出它的行段哈希（存在性/哈希 oracle）。文件不存在给 False（缺失另有规矩报）。"""
+    return _symlink_violation(os.path.realpath(str(root)), Path(root) / rel, rel)
 
 
 def _external(raw):
@@ -314,9 +339,9 @@ def card_index(root):
 
 
 def evidence_of(root, text, rel):
-    """一张卡当下的证据表：{路径:L起-L止: 内容指纹}。"""
+    """一张卡当下的证据表：{路径:L起-L止: 内容指纹}。经过符号链接的引用不读（见 _ref_escape）。"""
     return {ref_key(r): range_hash(file_lines(root, r[0]), r[1], r[2])
-            for r in parse_refs(text, posixpath.dirname(rel), root)}
+            for r in parse_refs(text, posixpath.dirname(rel), root) if not _ref_escape(root, r[0])}
 
 
 def wide_refs(refs):
@@ -372,13 +397,15 @@ def relink_pages(text, base, root, moves):
     return "\n".join(out).replace("\n", "\r") if cr_only else "\n".join(out), n
 
 
-def _bad_note(ref):
+def _bad_note(ref, root=None):
     """证据链接解析不了时说明里的那一句。越出仓库的、路径里写了反斜杠的单独说：文件在、行号也对，只是拼法不对——
     报成「行段已不存在」的话，作者照着去核对行段，找不到任何问题"""
     if _outside(ref[0]):
         return "%s 越出了仓库：证据只能指仓库里的文件——链接从卡片所在目录算层数，反引号里写从仓库根算起的相对路径" % ref_key(ref)
     if "\\" in ref[0]:
         return "%s 的路径里写了反斜杠：卡片里一律写 /（Windows 上也一样）——反斜杠在 Markdown 里不是分隔符，链接点不开，换到 Linux 上也对不上文件" % ref_key(ref)
+    if root is not None and _ref_escape(root, ref[0]):
+        return "%s 经过符号链接：证据只能指仓库里的真实文件——把链接改成实际路径，或把文件挪进仓库" % ref_key(ref)
     return "%s 指向的行段已不存在" % ref_key(ref)
 
 
@@ -431,7 +458,8 @@ def inspect(root, rel, fid, record, legacy=False, moves=None, ledger=None, ws=No
         # 新写的卡必须带标签：索引按标签反查，盖了戳才想起来就只剩「缺标签」的提醒了。
         # --legacy 不要求：那是 evidence.json 丢了之后的恢复，加标签之前的老卡才盖得回去
         return "invalid", {}, [], "开头的 front matter 缺 tags：%s" % TAGS_RULE
-    bad = [r for r in refs if "\\" in r[0] or _outside(r[0]) or not (Path(root) / r[0]).is_file()      # 反斜杠路径哪个平台都算坏链（见 _bad_note）
+    bad = [r for r in refs if "\\" in r[0] or _outside(r[0]) or _ref_escape(root, r[0])      # 反斜杠路径哪个平台都算坏链（见 _bad_note）
+           or not (Path(root) / r[0]).is_file()
            or not 1 <= r[1] <= r[2] <= _nlines(file_lines(root, r[0]))]
     dead = dead_page_links(text, posixpath.dirname(rel), root)
     # 入口索引页链接指空、旧页又对得到新页的（moves = entries.json 的 page_moves）：cards --write 自己改指，不算卡有毛病——
@@ -446,7 +474,7 @@ def inspect(root, rel, fid, record, legacy=False, moves=None, ledger=None, ws=No
         wide = wide_refs(refs)
         note = ("证据范围过大 %d 处：%s" % (len(wide), "、".join(wide[:4]))) if wide else ""
         if bad:
-            note = "；".join(x for x in (note, "证据链接先要能解析：%s" % _bad_note(bad[0])) if x)
+            note = "；".join(x for x in (note, "证据链接先要能解析：%s" % _bad_note(bad[0], root)) if x)
         if dead:
             note = "；".join(x for x in (note, RELINK_NOTE % len(dead) if heal else
                                          "入口索引页链接先要能解析：%s 已不存在" % dead[0]) if x)
@@ -454,7 +482,7 @@ def inspect(root, rel, fid, record, legacy=False, moves=None, ledger=None, ws=No
             note = "；".join(x for x in (note, "；".join(vocab_note(ws, tags))) if x)
         return "unstamped", current, [], note
     if bad:
-        return "stale", {}, [], _bad_note(bad[0])
+        return "stale", {}, [], _bad_note(bad[0], root)
     if dead and not heal:         # 内容未必过期：索引页挪走了而已，把链接改指到现在的页面再盖戳，不用整卡重写
         return "stale", {}, [], "%s：%s——索引页改名或合并了，把链接改指到现在的页面，再重新盖戳" % (DEAD_NOTE, dead[0])
     want = record.get("evidence") or {}
@@ -604,7 +632,15 @@ def ledger_of(root):
             or not all(isinstance(f, dict) for f in doc["features"].values())
             or ("stats" in doc and not isinstance(doc["stats"], dict))):
         return None                     # features 值 / stats 形状坏了也当没有：rules、doctor 直接下标取，漏出去就是裸栈
-    return doc
+    return doc                          # edges/nodes 里混进的坏条目由各消费方逐项跳过（12-14 的口径：坏一条不整份作废）
+
+
+def contract_service(nodes, n):
+    """契约方法所属契约的 service（@FeignClient 的 name）：跨仓库对齐的键要带上它——
+    不同服务的两个同路径契约（POST /get）不能互相认领。nodes 是 {节点 id: 节点}。"""
+    c = n.get("contract")
+    parent = nodes.get(c) if isinstance(c, str) else None    # 手改坏的 contract（列表、数字）不做字典键
+    return (parent or {}).get("service") or ""
 
 
 def ledger_slice(doc, fid):
@@ -628,7 +664,8 @@ def ledger_slice(doc, fid):
         name = str(n.get("name") or e["to"].split(":", 1)[-1])
         simple = name.rsplit(".", 1)[-1].split("#")[0]
         also = [simple] if n.get("type") == "contract_method" and len(simple) >= 5 else []
-        also += [x for x in (n.get("trigger"), name[len(UNRESOLVED):] if name.startswith(UNRESOLVED) else None) if x]
+        also += [x for x in (n.get("trigger"), name[len(UNRESOLVED):] if name.startswith(UNRESOLVED) else None)
+                 if isinstance(x, str) and x]      # 手改坏的 trigger（列表、数字）不进「别的叫法」：unmentioned 拿它做子串匹配会 TypeError
         deps.append((rel, n.get("type") or "", name, also))
     return {"digest": feat.get("digest"), "edges": edges, "deps": deps, "nodes": nodes}
 

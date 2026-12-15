@@ -255,15 +255,33 @@ def report(stats):
             "overlap": [overlap_line(m, rid, lst) for (m, rid), lst in sorted(stats["overlap"].items())]}
 
 
+def _reserved_aliases(base):
+    """第一层里与保留名只差大小写、且在大小写不敏感的文件系统上就是保留名本身的文件（macOS 上的 readme.md 即 README.md）：
+    生成器会把它当保留名覆盖掉。判法：精确名不在目录清单里、路径却存在——Linux 上两者是各自独立的文件，不算。"""
+    try:
+        names = {p.name for p in base.iterdir()}
+    except OSError:
+        return []
+    out = []
+    for r in RESERVED:
+        if r in names:
+            continue
+        for n in sorted(names):
+            if n.lower() == r.lower() and (base / r).exists():
+                out.append((n, r))
+    return out
+
+
 def manual_templates(base):
     """第一层的人工模板 → [(相对 template 目录的路径, 语言, 字节数)]，按路径排。保留名（只在第一层）与点开头的文件（每一层，
-    .DS_Store 这类系统的东西）不算，子目录里的也列。
+    .DS_Store 这类系统的东西）不算，子目录里的也列。大小写不敏感文件系统上与保留名同文件的别名也不算（见 _reserved_aliases）。
     目录列不了（权限）回 None：照实说，不裸崩，也不悄悄当没有。"""
     found = []
+    aliases = {n for n, _ in _reserved_aliases(base)}
 
     def gather(folder):
         for p in sorted(folder.iterdir()):              # PermissionError 从这里冒到下面的 except
-            if (folder == base and p.name in RESERVED) or p.name.startswith("."):
+            if (folder == base and (p.name in RESERVED or p.name in aliases)) or p.name.startswith("."):
                 continue
             if p.is_dir() and not p.is_symlink():
                 gather(p)
@@ -300,7 +318,7 @@ def template_readme(stats):
          "| `roles/<模块>/<角色>.<扩展名>.tmpl` | 脚本自动生成，勿手改 | 重跑时重写；不再产出的按 `manifest.json` 清掉 |",
          "| `README.md`、`manifest.json` | 脚本生成 | 每次重跑覆盖 |",
          "| `NOTES.md` | 人写（LLM 只能往草稿区起草） | 只在缺失时建一份默认的，之后不动 |", "",
-         "- 自动生成的模板只落在 `roles/` 之下，**永远不会写到第一层**：生成器在第一层只写 `README.md` 与 `manifest.json`。",
+         "- 自动生成的模板只落在 `roles/` 之下，**永远不会写到第一层**：生成器在第一层只写 `README.md` 与 `manifest.json`（以及缺失时建一份默认的 `NOTES.md`）。",
          "- 人工模板直接放在本目录下，放子目录也行（第一层下的目录同样归人工）。文件名建议以 `%s` 结尾，构建与 lint 不会把它当源码；"
          "别用上表四个保留名。从 `roles/` 复制出来改的，把文件头「自动生成，勿手改」那一行删掉。" % SKEL_SUFFIX,
          "- LLM / agent 不在第一层写、改、删任何东西；要给某类文件出自动模板，在 [wiki.json](../wiki.json) 的 `roles` 里加角色（见下面「角色模板」）。",
@@ -399,7 +417,7 @@ def _old_manifest(root):
     base, roles = root / TEMPLATE_DIR, root / TEMPLATE_DIR / "roles"
     mf = base / "manifest.json"
     try:
-        doc = json.loads(mf.read_text(encoding="utf-8")) if mf.exists() else {}
+        doc = json.loads(mf.read_text(encoding="utf-8-sig")) if mf.exists() else {}
         files = doc.get("files", []) if isinstance(doc, dict) else []
     except (OSError, ValueError):
         files = []
@@ -451,6 +469,10 @@ def cmd_template(args):
         sys.stdout.write("\n".join(lines) + "\n")
         return 0
     base, roles = root / TEMPLATE_DIR, root / TEMPLATE_DIR / "roles"
+    clash = _reserved_aliases(base)
+    if clash:      # 大小写不敏感的文件系统上，生成 README.md 会把用户的 readme.md 整个换掉——第一层承诺不写不改不删
+        raise KwError("第一层有与保留名只差大小写的文件（%s）：在 macOS/Windows 上会被生成文件覆盖——先给它改名，再 --write"
+                      % "、".join("%s（即 %s）" % (n, r) for n, r in clash))
     base_real, roles_real = base.resolve(), roles.resolve()
     removed, written, same, created = [], 0, 0, ""
     try:

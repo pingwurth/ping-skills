@@ -237,11 +237,13 @@ def repo_root(repo):
 def repo_files(repo):
     """代码全集：(相对路径列表, 仓库根)。git 仓库取已跟踪 + 未跟踪未忽略；否则走目录。"""
     repo = Path(repo)
-    top = (run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"]) or "").strip()   # 带着结尾换行去 -C，git 必败
+    # surrogateescape：文件名不是 UTF-8 时保住原始字节（replace 会造出盘上不存在的假路径，文件从所有扫描里静默消失）
+    top = (run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+               errors="surrogateescape") or "").strip()   # 带着结尾换行去 -C，git 必败
     files = None
     if top:
         out = run(["git", "-C", top, "ls-files", "-z", "--cached", "--others",
-                   "--exclude-standard"])
+                   "--exclude-standard"], errors="surrogateescape")
         if out is None:
             # 是 git 仓库却列不出文件（git 出错、大仓库超过 120 秒）：不悄悄改按目录遍历——它的范围与 git 的不同
             # （被忽略的产物算进来），--write 会照另一个范围重写整份索引，下一次又换回来
@@ -251,7 +253,11 @@ def repo_files(repo):
     if files is None:
         root = repo.resolve()
         files = []
-        for dp, dns, fns in os.walk(str(root)):
+
+        def denied(e):
+            raise KwError("目录读不了（%s）：修好权限再重跑——静默跳过会让里面的代码从清单里消失" % e.filename)
+
+        for dp, dns, fns in os.walk(str(root), onerror=denied):
             dns[:] = sorted(d for d in dns if d not in JUNK_DIRS)
             for fn in fns:
                 rel = os.path.relpath(os.path.join(dp, fn), str(root))
@@ -324,7 +330,7 @@ def write_if_changed(path, text):
     同目录临时文件 + os.replace 落盘：磁盘满、中断不会把旧文件截成半写。
     写不了（只读、磁盘满）抛 KwError：下游只认它（cli 只捕它），OSError 漏出去就是裸栈——收在这里，调用点不用各自包。"""
     path = Path(path)
-    new = text.encode("utf-8")
+    new = text.encode("utf-8", "surrogateescape")   # 清单里的非 UTF-8 文件名（surrogateescape）原样落盘，不在这里崩
     tmp = None
     try:
         if path.exists() and path.read_bytes() == new:
@@ -353,7 +359,7 @@ def write_if_changed(path, text):
 def md_path(path):
     """Markdown 链接里的相对路径：空格、括号、方括号要转义，否则链接会在第一个括号处断掉
     （Next 的路由分组目录 app/(app)/(create)/create/page.tsx）。"""
-    return quote(str(path).replace(os.sep, "/"), safe="/")
+    return quote(os.fsencode(str(path)).replace(os.sep.encode(), b"/"), safe=b"/")
 
 
 def safe_name(name, maxlen=80):
@@ -378,7 +384,11 @@ def host_key(url):
     m = re.search(r"://([^/?#]+)", u)
     if m:                                     # 带协议：// 之后、第一个 / ? # 之前是「用户信息@主机:端口」——路径里的 @ 不在其中
         a = m.group(1).rsplit("@", 1)[-1]
-        host = a[1:a.index("]")] if a.startswith("[") else a.split(":", 1)[0]
+        if a.startswith("["):
+            j = a.find("]")                 # 缺 ] 的坏地址不裸崩：退回按冒号取主机，认不出就是 other
+            host = a[1:j] if j != -1 else a.split(":", 1)[0]
+        else:
+            host = a.split(":", 1)[0]
     else:                                     # scp 写法：「用户@主机:路径」；本地路径取不到主机
         m = re.match(r"(?:[^/:@]+@)?(\[[^\]]+\]|[^/:]+):", u)
         host = m.group(1) if m else ""

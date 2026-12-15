@@ -131,7 +131,7 @@ def main(argv=None):
 def _render_drift(root, files, cfg):
     """检查接线文件是否落后于当前配置/入口，返回 (changed_paths, error_msg)。"""
     from .render import OWNED, plan_render
-    from .util import read_exact
+    from .util import read_exact, to_lf
     try:
         plan = plan_render(root, files, cfg, wiring=True)
     except KwError as e:
@@ -147,7 +147,7 @@ def _render_drift(root, files, cfg):
                    else (read_exact(p) if p.exists() else ""))
         except KwError as e:
             return changed, str(e)
-        if new != old:
+        if to_lf(new) != to_lf(old):     # 行尾统一再比：CRLF 的 checkout 内容没动不算漂移
             changed.append(rel)
     return changed, ""
 
@@ -199,7 +199,12 @@ def cmd_refresh(args):
     root, files, cfg, registry, graph = open_context(args)
     ws = find_workspace(args, cfg, root)
     scan = index_entries(root, files, cfg, registry, graph)
-    doc, old, d, had = scan["doc"], scan["old"], scan["diff"], scan["old"].get("groups") or []
+    doc, old, d = scan["doc"], scan["old"], scan["diff"]
+    had = old.get("groups") or []
+    had_index = "groups" in old      # 合法的 groups: [] 也是「有索引」：与「还没有索引」是两回事
+    if args.write and graph is None:
+        # pages / template 两步必须有索引：先拒绝，别让 entries 写了一半才在 pages 步停下
+        raise KwError("缺 CodeGraph 索引：refresh --write 的 pages / template 步需要它——先运行 codegraph init -y，或加 --sync")
     tiers = [t.get("id") for t in cfg.get("tiers", [])]
     out = ["保鲜预演（未写文件；确认后加 --write）：" if not args.write else "保鲜："]
     if synced:
@@ -210,7 +215,7 @@ def cmd_refresh(args):
         st = graph_staleness(root, graph, files, cfg)
         idx_stale = bool(st["gone"] or st["modified"] or st["added"] or (st["state"] and st["state"] != "complete"))
         graph_info = {"available": True, "stale": idx_stale, **st}
-    if had:
+    if had_index:
         out.append("  入口 %d → %d 条；索引页 %d → %d；新增 %d，移除 %d，内容变化 %d，仅行号变化 %d；新页 %d，消失的页 %d" % (
             sum(len(g["entries"]) for g in had), sum(len(g["entries"]) for g in doc["groups"]), len(had), len(doc["groups"]),
             len(d["added"]), len(d["removed"]), len(d["changed"]), len(d["moved"]), len(d["groups_new"]), len(d["groups_gone"])))
@@ -224,16 +229,16 @@ def cmd_refresh(args):
             out.append("    … 另 %d 条，kw.py entries 逐条看" % (len(scan["gone"]) - 15))
     if scan["moved"]:
         out.append("  消失的页里 %d 页的入口挪到了别的页（cards --write 会把卡片的入口索引页链接改指过去）：%s" % (
-            len(scan["moved"]), "、".join("%s → %s" % tuple(p.rsplit("/", 1)[-1] for p in kv) for kv in sorted(scan["moved"].items())[:6])))
+            len(scan["moved"]), "、".join("%s → %s" % kv for kv in sorted(scan["moved"].items())[:6])))   # 全路径：只印 basename 时换档/换模块目录的迁移看着像没挪
     impact = registry_impact(root, doc["groups"], tiers, doc["page_moves"], ws=ws)
     if impact is None:
         out.append("  对登记表与卡片的影响：还没有 %s，算不了，也不替你建（确认点 ③，见 references/cards.md）" % CARDS_NAME)
     else:
         out.append("  对登记表与卡片的影响（按这一轮的入口算）：" + ("" if impact[0] else "无"))
         out += impact[0]
-    if graph is None and impact is not None:
-        out.append("  CodeGraph 索引：缺失，依赖台账这一步会被跳过——先运行 codegraph init -y 或加 --sync")
-    elif graph is not None and graph_info["stale"]:
+    if graph is None:
+        out.append("  CodeGraph 索引：缺失，pages / template 与依赖台账这几步需要它——先运行 codegraph init -y 或加 --sync")
+    elif graph_info["stale"]:
         gparts = []
         if graph_info["gone"]:
             gparts.append("已删未清 %d" % len(graph_info["gone"]))
@@ -253,8 +258,8 @@ def cmd_refresh(args):
                                            "新增 %d 条边，移除 %d 条；依赖切片变了的功能 %d 个（写过的卡要核第 10、11 节）"
                                            % (len(ld["added"]), len(ld["removed"]), len(ld["changed"]))))
     if args.check or args.json:
-        entries_changed = (not had) or any(
-            d[k] for k in ("added", "removed", "changed", "moved", "groups_new", "groups_gone"))
+        entries_changed = (not had_index) or bool(scan["moved"]) or any(
+            d[k] for k in ("added", "removed", "changed", "moved", "groups_new", "groups_gone"))   # 页迁移（换档/换模块目录）也是漂移
         ledger_changed = run_ledger and (
             ld is None or any(ld[k] for k in ("added", "removed", "changed")))
         render_changed, render_err = _render_drift(root, files, cfg)
@@ -268,6 +273,13 @@ def cmd_refresh(args):
                 or cards_state["findings_pending"] or cards_state["stray"] or cards_state["index_stale"]
             ))
         )
+        from .util import ENTRIES_DIR, walk_tree
+        want_pages = {g["page"] for g in doc["groups"]}
+        have_pages = set()
+        if (root / ENTRIES_DIR).is_dir():
+            fs, _ = walk_tree(root / ENTRIES_DIR)
+            have_pages = {p.relative_to(root).as_posix() for p in fs if p.suffix == ".md"}
+        pages_drift = want_pages != have_pages      # 盘上的页与这一轮索引要的页对不上（被手删、手挪、或上一轮没写完）
         ow_pages, ow_info = openwiki_stale(root)
         ow_summary = {
             "exists": ow_info["exists"],
@@ -276,12 +288,14 @@ def cmd_refresh(args):
             "uncompared": bool(_uncompared(ow_info)),
         }
         reasons = []
-        if graph is None and impact is not None:
-            reasons.append("codegraph_missing")
-        elif graph is not None and graph_info["stale"]:
+        if graph is None:
+            reasons.append("codegraph_missing")     # 不看有没有登记表：--write 的 pages/template 步缺索引一定停下
+        elif graph_info["stale"]:
             reasons.append("codegraph_stale")
         if entries_changed:
             reasons.append("entries_changed")
+        if pages_drift:
+            reasons.append("pages_changed")
         if ledger_changed:
             reasons.append("ledger_changed")
         if render_changed or render_err:
@@ -306,9 +320,10 @@ def cmd_refresh(args):
                     "modified": len(graph_info["modified"]),
                     "added": len(graph_info["added"]),
                 },
+                "pages": {"changed": pages_drift, "want": len(want_pages), "have": len(have_pages)},
                 "entries": {
                     "changed": entries_changed,
-                    "had_index": bool(had),
+                    "had_index": had_index,
                     "total": sum(len(g["entries"]) for g in doc["groups"]),
                     "pages": len(doc["groups"]),
                     "added": len(d["added"]),
@@ -333,6 +348,8 @@ def cmd_refresh(args):
             }
             sys.stdout.write(_printable(stable_json(payload)))
             return 1 if (args.check and drifted) else 0
+        if pages_drift:
+            out.append("  入口索引页：索引要 %d 张、盘上 %d 张（有增删或改名）：kw.py pages --write" % (len(want_pages), len(have_pages)))
         if render_changed or render_err:
             out.append("  接线文件：" + (render_err if render_err else "落后（%s）" % "、".join(render_changed)))
         if tpl_missing or tpl_err:
@@ -401,8 +418,10 @@ def cmd_refresh(args):
 CARD_LINES = ("知识卡片：", "合计：", "已写入：", "缺卡清单：", "卡片索引：", "  登记表", "  待盖戳", "  问题清单", "  孤儿卡",
               "  位置不对", "  老骨架", "  缺标签", "  缺卡 ", "  卡片索引落后", "  依赖台账变了", "  没记依赖台账摘要", "  没归业务域", "  业务域：")
 
-# refresh 里 ledger 那一步没事时只留的几行
-LEDGER_LINES = ("依赖台账：", "  节点：", "  边：", "  功能 ", "  与上次比较", "  已写入", "  工作区的别的仓库", "  没归业务域")
+# refresh 里 ledger 那一步没事时只留的几行：索引盲区 / 无人调用 / 未解析的提醒也在内（丢掉它们等于把这些线索静默吞了）
+LEDGER_LINES = ("依赖台账：", "  节点：", "  边：", "  功能 ", "  其中到第 ", "  丢掉 ", "  没有功能调到的契约方法 ",
+                "  全仓库一处调用边都没有的契约方法 ", "  调用边一条都没连上", "  本仓库没有提供方的契约方法 ",
+                "  没解出来的 ", "  还没有功能级的边", "  与上次比较", "  已写入", "  工作区的别的仓库", "  没归业务域")
 
 
 COMMANDS = {

@@ -212,7 +212,7 @@ def ledger_section(root, feat):
             shown += 1
             n = nodes.get(e["to"], {})
             obj = tick(n.get("name") or e["to"])
-            if n.get("trigger"):
+            if isinstance(n.get("trigger"), str) and n["trigger"]:
                 obj += "（%s）" % tick(n["trigger"], 80)
             how = " ｜ ".join(x for x in (e.get("provenance"), "第 %s 层够到" % e["depth"] if "depth" in e else "") if x)
             ev = e.get("evidence") or []
@@ -224,8 +224,9 @@ def ledger_section(root, feat):
     provided = {e["to"] for e in edges if e["rel"] == "provides"}
     who = {}
     for e in doc["edges"]:
-        if e.get("rel") == "consumes" and e.get("to") in provided and e.get("from") != "feature:" + fid:
-            who.setdefault(e["to"], []).append(e["from"][len("feature:"):])
+        if (isinstance(e, dict) and e.get("rel") == "consumes" and e.get("to") in provided
+                and e.get("from") != "feature:" + fid):     # 手改坏的边（字符串、null）逐项跳过，不 AttributeError
+            who.setdefault(e["to"], []).append(str(e.get("from") or "")[len("feature:"):])
     if who:
         feats = doc.get("features", {})
         L += ["", "### 谁调了本功能提供的契约", "", "按契约调进来的（沿调用边推得的；前端经 HTTP 调进来的看上面「上游调用点」）：", ""]

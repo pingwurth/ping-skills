@@ -12,7 +12,7 @@ from pathlib import Path
 from .codegraph import N, annotated_nodes, decorates_of
 from .roles import decl_supers
 from .routes import page_file, pages_json, resolve_import, route_table
-from .scan import annot_block, annot_text, body_start, node_doc
+from .scan import annot_block, annot_text, body_start, lex, node_doc
 from .stacks import open_context, pad
 from .util import (ENTRIES_DIR, CLASS_KINDS, DEFAULT_IGNORE, ENTRIES_NAME, FUNC_KINDS, KW_VERSION,
     TEST_GLOBS, KwError, entry_groups, file_lines, glob_regex, lang_of, matches,
@@ -217,6 +217,9 @@ def _pick_class(consts, cls, path, imports):
         tail = fqn.rsplit(".", 1)
         if len(tail) == 2 and tail[1] == cls:
             want = "/" + tail[0].replace(".", "/") + "/" + cls + ".java"
+            for f in cands:                     # 源码根就是仓库根时路径不带前导斜杠：精确对上的优先（endswith 会撞上 vendor 下的同名文件）
+                if f == want[1:]:
+                    return cands[f]
             for f in cands:
                 if f.endswith(want):
                     return cands[f]
@@ -253,10 +256,15 @@ def _is_feign(root, path):
     names = _feign_cache.get((str(root), path))       # 键带 root：自检/库模式下一个进程先后算多个仓库，不能串
     if names is None:
         try:
-            names = _feign_cache[(str(root), path)] = bool(FEIGN_RX.search(
-                "\n".join(file_lines(root, path)[:80])))
+            text = "\n".join(file_lines(root, path)[:80])
+            # 注释、字符串里提到的 @FeignClient 不算（普通 Controller 的类注释写「对应 @FeignClient 的 XxxApi」
+            # 会让整个文件的服务端入口静默消失）；注解后面还得跟着 interface 声明才是契约
+            masked = "".join(" " * len(t) if k in ("c", "s") else t for k, t in lex(text, lang_of(path) or "java"))
+            m = FEIGN_RX.search(masked)
+            names = bool(m and re.search(r"\binterface\s+\w+", masked[m.end():]))
         except KwError:
             names = False
+        _feign_cache[(str(root), path)] = names
     return names
 
 
@@ -533,6 +541,15 @@ def _page_handler(root, graph, files, path, r=None, route=None, here=False, base
                 break
     if n is None and here:
         n = _page_node(graph, path)
+    if n is None and pf:
+        # 没建索引、或页面文件没有根节点（匿名箭头函数默认导出）：页面文件自己登记为处理函数（display 就是路径）。
+        # 不然 handler 为空，页面文件又被 page_files 压掉兜底条目，从入口索引里整个消失
+        p = Page()
+        p.id, p.kind, p.name, p.qn = pf, "component", pf.rsplit("/", 1)[-1], pf
+        p.path, p.lang = pf, lang_of(pf)
+        p.start, p.end = 1, max(1, len(file_lines(root, pf)))
+        p.sig, p.doc, p.deco = "", "", []
+        return p
     return _as_page(n) if n is not None else None
 
 
@@ -969,7 +986,8 @@ def scan_entries(root, files, cfg, registry, graph):
     # 没被任何路由引用的页面组件（后端菜单动态下发的路由、按目录约定的页面）：按文件登记。
     # 两个栈都认的（Vue 与 uni-app）归 page_file_glob 更少的那个——写得更具体的栈先认
     routed = {e["file"] for g in groups.values() for e in g["entries"]} | page_files
-    routed |= {graph.nodes[e["handler_id"]].path for g in groups.values() for e in g["entries"] if e["handler_id"]}
+    routed |= {graph.nodes[e["handler_id"]].path for g in groups.values() for e in g["entries"]
+               if e["handler_id"] and graph is not None and e["handler_id"] in graph.nodes}   # 无索引/合成页面节点不在索引里
     for st in sorted(registry, key=lambda s: len(s.get("page_file_glob", []))):
         for f in files:
             if (not matches(f, st.get("page_file_glob", []) + _scan_extra(cfg, st["id"], "page_file_glob")) or f in routed

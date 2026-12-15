@@ -48,7 +48,11 @@ def display_width(text):
 
 # ---------------------------------------------------------------- 顶层类型
 
-_LEADING_ANN = r'(?:@[\w.]+(?:\((?:[^()"]|"[^"]*"|\([^()]*\))*\))?\s+)*'
+# 注解参数里还能嵌套注解（@A(@B(@C(1)))）：括号剥到三层，字符串保持原子
+_ANN_P1 = r'\([^()]*\)'
+_ANN_P2 = r'\((?:[^()"]|"[^"]*"|' + _ANN_P1 + r')*\)'
+_ANN_ARGS = r'\((?:[^()"]|"[^"]*"|' + _ANN_P2 + r')*\)'
+_LEADING_ANN = r'(?:@[\w.]+(?:' + _ANN_ARGS + r')?\s+)*'
 _MODIFIERS = ("public|protected|private|abstract|final|static|sealed|non-sealed|strictfp|open|data|value|inner|"
               "annotation|expect|actual|external|companion|override|operator|inline|suspend|internal")
 # 种类：Kotlin 的 enum class / fun interface、Java 的 @interface 写法不同，各归到自己的种类（见 _decl_kind）；名字可以是 Kotlin 的反引号名字
@@ -431,9 +435,9 @@ def assign_roles(root, files, cfg, role_map, exts_of, usable, entry_kinds):
             exts_in[module] = set().union(*(exts_of.get(s, set()) for s in stacks_of.get(module, []))) if stacks_of.get(module) else set()
         ext = "." + f.rsplit(".", 1)[-1].lower()
         if ext not in exts_in[module] and not any(_fits(r, f, None, ()) for r in free):
-            # 「没参与」说的是语言不属于所在模块认出的栈。模块一个栈都没认出来时，角色表里只有
-            # 用户点名的纯 glob 角色——不算它没参与，否则加了任何一个 glob 角色，所有没认栈的模块都报一遍
-            if any(not r.get("user_glob") for r in roles_of[module]):
+            # 「没参与」说的是语言不属于所在模块认出的栈。按认出的栈判，不按角色表判：
+            # 只认出没有角色的栈（sql-migration/proto）时角色表是空的，文件会三个桶都进不去、静默消失
+            if stacks_of.get(module):
                 skipped.setdefault(module, Counter())[ext] += 1
             continue
         decl = main_decl(type_decls(file_lines(root, f))) if lang in TYPE_LANGS else None

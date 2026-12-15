@@ -61,8 +61,13 @@ def _norm_rules(d):
         raise KwError("%sdetect 要是规则列表（每条 {\"file\": glob, \"contains\": 正则}），现在是 %s" % (where, shown(rules)))
     for i, rule in enumerate(rules):
         if (not isinstance(rule, dict) or not isinstance(rule.get("file"), str) or not rule["file"]
-                or not isinstance(rule.get("contains") or "", str)):
-            raise KwError("%sdetect 第 %d 条要是 {\"file\": glob[, \"contains\": 正则]}，现在是 %s" % (where, i + 1, shown(rule)))
+                or ("contains" in rule and (not isinstance(rule["contains"], str) or not rule["contains"]))):
+            # contains 缺省是纯文件存在规则；写成 []、0、false 的假值不算缺省——悄悄当纯文件规则会把任何同名清单都认成这个栈
+            raise KwError("%sdetect 第 %d 条要是 {\"file\": glob[, \"contains\": 非空正则]}，现在是 %s" % (where, i + 1, shown(rule)))
+        stray = sorted(set(rule) - {"file", "contains"})
+        if stray:
+            raise KwError("%sdetect 第 %d 条有不认识的键：%s（只认 file、contains——拼错的键会被静默忽略）"
+                          % (where, i + 1, "、".join(stray)))
         if rule.get("contains"):
             checked("detect 第 %d 条的 contains " % (i + 1), rule["contains"])
     for key in ("detect_any_file", "code_detect", "entry_exts", "code_exts"):
@@ -172,8 +177,9 @@ def _norm_facts(d):
         if not isinstance(lst, list):
             bad(" 的 %s 要是规则列表" % key, lst)
         for i, r in enumerate(lst):
-            ok = (isinstance(r, dict) and r.get("concept") in core["concepts"] and r.get("rel") in rels
-                  and rels[r["rel"]] == ["feature", r["concept"]])
+            ok = (isinstance(r, dict) and isinstance(r.get("concept"), str) and r["concept"] in core["concepts"]
+                  and isinstance(r.get("rel"), str) and r["rel"] in rels
+                  and rels[r["rel"]] == ["feature", r["concept"]])    # 先验是字符串再做成员测试：列表/对象做键会 TypeError 裸崩
             if ok and key == "named":
                 ok = (isinstance(r.get("annotations"), dict) and bool(r["annotations"])
                       and all(isinstance(k, str) and k and (v is None or isinstance(v, str)) for k, v in r["annotations"].items()))
@@ -339,13 +345,16 @@ def detect_stacks(files, root, registry):
                 low = f.lower()
                 if not low.endswith(exts):
                     continue
-                if any(low.endswith(x) for x in by_ext):
-                    ev.append({"file": f, "token": ""})
+                hit = None
                 for p in pats:
                     m = p.search(head(f))
                     if m:
-                        ev.append({"file": f, "token": m.group(0).strip()[:60]})
+                        hit = m.group(0).strip()[:60]
                         break
+                if hit is not None:
+                    ev.append({"file": f, "token": hit})
+                elif any(low.endswith(x) for x in by_ext):
+                    ev.append({"file": f, "token": ""})    # 同一文件只计一处证据：扩展名与模式都命中时不重复 append
         if ev:
             found.append({"id": st["id"], "display": st.get("display", st["id"]), "evidence": ev})
     return found
@@ -429,6 +438,8 @@ def cmd_stack(args):
     if args.json and args.write:             # --json 先于 --write 返回：不拦的话打出 JSON、退出码 0，却一个字不写
         raise KwError("--json 只输出结果、不落盘：要写 %s 就去掉 --json" % CONFIG_NAME)
     root = Path(args.repo).resolve()
+    if not root.is_dir():
+        raise KwError("--repo 目录不存在：%s" % args.repo)    # 拼错的路径不能静默当空仓库：--write 会在错误位置建出配置
     files, root = repo_files(root)      # 文件清单相对 git 顶层：root 也要重绑到顶层，与 open_context 同一口径
     registry = load_registry()
     generated = detect_generated_dirs(files, root)

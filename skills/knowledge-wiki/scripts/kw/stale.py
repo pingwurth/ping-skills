@@ -9,12 +9,11 @@ import json
 import os
 import posixpath
 import re
-import stat
 import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-from .evidence import _outside
+from .evidence import _outside, _symlink_violation
 from .render import WIRED
 from .stacks import existing_config
 from .util import BUILTIN_IGNORE, DEFAULT_IGNORE, KwError, matches, repo_root, run, stable_json
@@ -81,21 +80,6 @@ def _parse_resource(raw):
     return norm, span
 
 
-def _symlink_violation(root_real, target, norm):
-    """目标本身或其父目录经过符号链接（与 OpenWiki resolver.js 的 lstat+realpath 闸一致）。文件不存在时返回 False。"""
-    try:
-        st = os.lstat(str(target))
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    try:
-        phys = os.path.realpath(str(target))
-    except OSError:
-        return True
-    return phys != os.path.normpath(os.path.join(root_real, norm))
 
 
 def _is_block(lines, want):

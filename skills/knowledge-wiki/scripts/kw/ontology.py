@@ -125,7 +125,8 @@ def entry_binding(kind, registry, cfg=None):
         return dict(ENGINE_BINDINGS[kind])
     for spec in (cfg or {}).get("extra_entries") or []:
         if isinstance(spec, dict) and spec.get("kind") == kind and spec.get("concept"):
-            return {"concept": spec["concept"], "channel": spec.get("channel")}
+            c, ch = check_binding(spec["concept"], spec.get("channel"), "wiki.json 的 extra_entries 的种类 %s" % kind)
+            return {"concept": c, "channel": ch}     # 拼错的 concept 在这里报错，不静默当未绑定
     return None
 
 
@@ -150,14 +151,18 @@ def bindings(registry, cfg=None):
                     unbound.append("stacks/%s.json 的角色 %s" % (st["id"], role.get("id")))
         stacks.append(row)
     manual = {"id": "manual", "display": "wiki.json 里点名的", "entries": [], "roles": []}
-    for spec in cfg.get("extra_entries") or []:
+    for i, spec in enumerate(cfg.get("extra_entries") or []):
         if isinstance(spec, dict):
+            if spec.get("concept"):      # 与 stacks 登记表同口径：拼错的 concept / channel 读进来就报错，不显示成有效绑定
+                check_binding(spec["concept"], spec.get("channel"), "wiki.json 的 extra_entries 第 %d 条" % (i + 1))
             manual["entries"].append({"kind": spec.get("kind"), "source": "manual",
                                       "concept": spec.get("concept"), "channel": spec.get("channel")})
             if not spec.get("concept"):
                 unbound.append("wiki.json 的 extra_entries 里手工登记的种类 %s" % spec.get("kind"))
     for role in cfg.get("roles") or []:
         if isinstance(role, dict):
+            if role.get("concept"):      # 角色绑的是 roles 表（adapter_in、service…），不是 concepts 表
+                check(role["concept"], "wiki.json 的 roles 里角色 %s" % role.get("id"), table="roles")
             manual["roles"].append({"id": role.get("id"), "display": role.get("display") or role.get("id"),
                                     "concept": role.get("concept")})
             if not role.get("concept"):

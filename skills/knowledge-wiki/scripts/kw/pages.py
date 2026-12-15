@@ -23,7 +23,7 @@ BOUNDARIES = [
     ("IPC/契约", r"(?i)(grpc|stub|ipc)", r"(?i)/(ipc|grpc|proto)/"),      # contracts 是业务词（CRM 合同），不是 IPC 契约
     ("缓存", r"(?i)(redis|cache)", None),
     ("文件/系统", r"(?i)(^fs$|std::fs|readFile|writeFile|read_to_string)", None),
-    ("日志", r"(?i)(^log|logger|logging|tracing|println|eprintln|console)", None),
+    ("日志", r"(?i)(^logs?\b|logger|logging|tracing|println|eprintln|console)", None),   # ^log 不带词边界会把 login、logic 都标成日志
 ]
 
 
@@ -104,10 +104,12 @@ def openapi_index(root, files):
                 continue
             m = re.match(r"(get|post|put|delete|patch|options|head|trace):\s*$", s)
             if m:
-                cur_method = m.group(1).upper()
+                cur_method, child_indent = m.group(1).upper(), None
                 continue
+            if cur_method and child_indent is None:
+                child_indent = ind      # 方法块第一个子键的缩进：operationId 只认这一层，requestBody/schema 里的同名属性不算
             m = re.match(r"operationId:\s*[\"']?([^\"'\s]+)", s)
-            if m and cur_method:
+            if m and cur_method and ind == child_indent:
                 idx.setdefault((cur_method, cur_path.rstrip("/")), []).append((f, i + 1, m.group(1)))
     return idx
 
@@ -379,7 +381,16 @@ def cmd_pages(args):
 
         fs, _ = walk_tree(root / ENTRIES_DIR, on_denied=_guard)
         if any(p.suffix == ".md" for p in fs):
-            raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
+            # 合法的清空与手改坏的空表要分开：引擎刚写的 entries.json 带 index 扫描标记与当前版本号，
+            # 删掉最后一个入口后 pages --write 要能照它清掉旧页；没有标记的空表仍拦下（先重跑 entries --write）
+            try:
+                raw = json.loads((root / ENTRIES_NAME).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                raw = {}
+            legit = (isinstance(raw, dict) and raw.get("index") in ("codegraph", "regex-fallback")
+                     and raw.get("kw_version") == KW_VERSION)
+            if not legit:
+                raise KwError("%s 里一个入口组都没有，不删除现有索引页；先运行 kw.py entries --write 重生成" % ENTRIES_NAME)
     rendered = []
     for g in groups:
         text = build_page(root, g, graph, cfg, ctx)

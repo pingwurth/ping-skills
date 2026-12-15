@@ -21,7 +21,8 @@ from .evidence import (ADDED, LABEL, LEDGER_NONE_NOTE, LEDGER_STALE, TAG_NOTE, a
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, INDEX_NAME, KW_VERSION, LINE_CACHE,
-    MISSING_NAME, IndexUnavailable, KwError, entry_groups, md_path, read_exact, read_text, short_hash, stable_json, write_if_changed)
+    MISSING_NAME, IndexUnavailable, KwError, entry_groups, load_config, md_path, read_exact, read_text, short_hash, stable_json,
+    to_lf, write_if_changed)
 from .workspace import display as display_name, domain_ids, find as find_workspace, match_domain, vocab_note
 
 
@@ -142,8 +143,9 @@ def tier_ids(root):
     （cards 命令对同一个坏配置报的也是先修配置）。"""
     if not (Path(root) / CONFIG_NAME).exists():
         return []
-    cfg = existing_config(root)
-    if not cfg:
+    try:
+        cfg = load_config(root)      # 合法的空对象 {} 也是好配置（没配 tiers）：existing_config 的真假判断会把它当坏的
+    except KwError:
         raise KwError("%s 坏了，功能声明的档没法核：先修配置（kw.py stack）" % CONFIG_NAME)
     return [t.get("id") for t in cfg.get("tiers", [])]
 
@@ -379,9 +381,18 @@ def head_names(names, cap):
     return "、".join(parts[:cap]) + (" …共 %d 条" % len(parts) if len(parts) > cap else "")
 
 
+def _check_generated(path, rel, title, noun):
+    """已存在的同名文件开头不是引擎生成的抬头就拦下：手写的笔记页不能被删掉或整个换掉。BOM 不影响抬头认定。"""
+    head = read_text(path, cap=64).lstrip("﻿")
+    if head and not head.startswith(title):
+        raise KwError("%s 已存在、且不是引擎生成的%s（手写的同名文件会被删掉或整个换掉）：先把它改名挪走，再 --write" % (rel, noun))
+
+
 def write_missing(root, rows):
-    """把缺卡清单落盘；没有缺卡就删掉它——留着一份过期的清单比没有更糟。"""
+    """把缺卡清单落盘；没有缺卡就删掉它——留着一份过期的清单比没有更糟。手写的同名文件不删不覆盖。"""
     path = Path(root) / MISSING_NAME
+    if path.exists():
+        _check_generated(path, MISSING_NAME, "# 知识卡片 · 缺卡清单", "缺卡清单")
     if not rows:
         try:
             path.unlink(missing_ok=True)      # 全文件唯一没兜 OSError 的文件系统操作：该是文件的地方是目录时裸栈
@@ -453,15 +464,14 @@ def write_index(root, ws=WS_AUTO):
     留着一份指向已删卡片的清单比没有更糟（体检的链接检查还会报死链）。ws 的口径见 declared_domains。"""
     path, rows = Path(root) / INDEX_NAME, card_index(root)
     had = path.exists()
+    if had:                       # 删除与写入前都做同一道抬头检查：没有卡时手写的同名索引页也不能被静默清掉
+        _check_generated(path, INDEX_NAME, "# 知识卡片 · 索引", "卡片索引")
     if not rows:
         try:
             path.unlink(missing_ok=True)
         except OSError as e:
             raise KwError("删不了 %s（%s）" % (INDEX_NAME, e))
     else:
-        head = read_text(path, cap=64) if had else ""
-        if head and not head.startswith("# 知识卡片 · 索引"):
-            raise KwError("%s 已存在、且不是引擎生成的卡片索引（手写的同名文件会被整个换掉）：先把它改名挪走，再 --write" % INDEX_NAME)
         write_if_changed(path, index_page(rows, declared_domains(root, ws)))
     return sum(1 for r in rows if not r[3].endswith("/")), had
 
@@ -474,7 +484,8 @@ def index_stale(root, ws=WS_AUTO):
     if not rows and not path.exists():
         return False
     try:
-        return path.read_bytes() != index_page(rows, declared_domains(root, ws)).encode("utf-8")
+        # 行尾先统一再比：Windows 上 core.autocrlf 的 checkout 把索引变成 CRLF，内容没动也不该判落后
+        return to_lf(path.read_bytes().decode("utf-8", "replace")) != to_lf(index_page(rows, declared_domains(root, ws)))
     except OSError:                           # 读不了（权限、该是文件的地方是目录）：当作落后，--write 会说出原因
         return True
 
@@ -641,6 +652,13 @@ def _cmd_propose(args, root, groups, cfg, graph):
                     "（references/cards.md），确认点 ③ 别漏了它们。" % ("、".join(doc["tiers"]), rest), ""]
     out += propose_rows(doc, picked_of, controllers=True)
     if args.write:
+        if not doc["features"]:
+            # 空登记表一旦落盘，cards 从此只进状态模式，默认提议再也出不来——先修上游，不落这份文件
+            out += ["", "没写 %s：提议是 0 个功能%s——落一份空登记表会把 cards 锁进状态模式。" % (
+                CARDS_NAME, "（入口索引多半是 wiki.json 配档之前扫的：先重跑 kw.py entries --write）" if groups
+                else "（入口索引里没有入口：先跑 kw.py entries --write）")]
+            sys.stdout.write("\n".join(out) + "\n")
+            return 3
         res = write_if_changed(root / CARDS_NAME, stable_json(doc))
         write_missing(root, [(f["id"], f["title"], picked_of(f), "、".join(f["entries"])) for f in doc["features"]])
         write_index(root, ws)                  # 盘上可能还有孤儿卡：索引说的是盘上有什么，与登记表在不在无关
@@ -818,7 +836,7 @@ def cmd_cards(args):
               "、".join(reg.get("tiers") or []) or "全部", "有" if evidence else "还没有"), ""]
     if rows:
         out.append("  %s %s %s %s" % (pad("功能", 30), pad("状态", 10), pad("入口", 4), "说明（空白 = 没事）"))
-        listed = {f["id"] for f in missing} if len(missing) <= LIST_CAP else set()   # 缺卡的行不多就照列；多了只报数、指到缺卡清单——不然三百多个功能是三百多行
+        listed = {f["id"] for f in missing[:LIST_CAP]}   # 超过上限也列前 12 张：状态表承诺逐个点名，不能一个名字都不印（其余指到缺卡清单）
         for r, f in zip(rows, features):
             if r["state"] == "missing" and r["id"] not in listed:
                 continue
@@ -851,15 +869,18 @@ def cmd_cards(args):
                 out.append("  业务域：%d 个功能都归了域（登记表声明 %d 个）" % (
                     len(features), sum(1 for f in features if f["domain"])))
         if missing:
-            have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容逐字相同才是最新的：手改过登记表它就旧了
-            if have == missing_page(missing_rows(missing)):
+            have = read_text(root / MISSING_NAME)       # 与 --write 会写的内容相同才是最新的：手改过登记表它就旧了（行尾统一再比，CRLF 不算漂移）
+            full = len(missing) <= LIST_CAP
+            if to_lf(have) == to_lf(missing_page(missing_rows(missing))):
                 where = "在 %s" % MISSING_NAME
             elif have:
-                where = "%s 还是旧的（--write 时重写）%s" % (MISSING_NAME, "，以状态列为准" if listed else "")
+                where = "%s 还是旧的（--write 时重写）%s" % (MISSING_NAME, "，以状态列为准" if full else "")
             else:
                 where = "要跑一次 --write 才落盘（%s）" % MISSING_NAME
-            out.append("  缺卡 %d 张——不拦，按需写；哪些%s%s" % (
-                len(missing), "看上面状态列，含标题与入口的完整清单" if listed else "看缺卡清单，逐个点名的清单", where))
+            out.append("  缺卡 %d 张——不拦，按需写；哪些：%s%s" % (
+                len(missing),
+                "看上面状态列，含标题与入口的完整清单" if full
+                else "上面状态列只列前 %d 张，逐个点名的完整清单看缺卡清单" % LIST_CAP, where))
     for key, text in WRONG:
         if problems[key]:
             out.append("  登记表写错——%s：%s" % (text, more(problems[key], LIST_CAP)))

@@ -459,7 +459,8 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 ```
 
 - `detect` 或 `detect_any_file`：命中即认为有这个栈。`detect` 的证据同时用来给模块认栈，不限条数。
-- `source` 取值：`route`（索引的 route 节点）、`decorator`（索引的 decorators 字段）、`annot`（索引的 decorates 引用，Java/Kotlin 注解）、`extends`（继承自匹配 `extends_pattern` 的类）、`regex`、`file`、`pages_json`（uni-app、小程序的页面清单：`file_glob` 指定清单文件，`ext` 是页面文件的扩展名）。
+- `source` 取值：`route`（索引的 route 节点）、`decorator`（索引的 decorators 字段）、`annot`（索引的 decorates 引用，Java/Kotlin 注解）、`extends`（继承自匹配 `extends_pattern` 的类）、`feign`（`@FeignClient` 契约接口的服务端入口：记在实现类（`@RestController`）的同名方法上，触发词用接口（含祖先接口，近的声明优先）映射注解里的路径；契约里带映射、实现类没覆写的 default 方法由契约自己应答，入口挂在接口节点上）、`override`（实现接口 / 继承父类进来的回调：方法上没有注解、名字与祖先的**抽象**成员相同，按覆写认；`extends_pattern` 限定祖先名，`external_members` 点名仓库外祖先（框架监听接口）与它的回调成员）、`regex`、`file`、`pages_json`（uni-app、小程序的页面清单：`file_glob` 指定清单文件，`ext` 是页面文件的扩展名）。
+- `side`：写 `"client"` 表示界面端 / 客户端栈（`ts-vue`、`ts-react`、`vue-uniapp`、`rust-tauri` 都写了）。`kw.py stack` 靠它提议 tiers：仓库同时认出了界面端与服务端的栈时，提议按「只有界面端栈的模块」分前端档、其余归后端档；不写按服务端算，新 UI 栈不写它就不会得到分档提议。
 - 页面路由（`ts-react`、`ts-vue` 的 `page_route`）的开关：`"handler_path": true` 按页面文件登记处理函数；`"table": true` 另读一遍路由表（`table_glob` 另指范围，`component_base` 是字符串组件路径的起点目录）；`"file_route": true` 表示有文件约定路由（Nuxt、Next）；`route_file_glob` 列出约定路由的文件（Next 的 `app/**/route.*`）。
 - `code_detect`：代码文件开头 8 KB 里出现就算这个栈的证据（导入语句、注解），只看 `entry_exts` 列的扩展名；`code_exts`：有这些扩展名的文件就算证据。写法是「模块用了什么」，不是「清单里写了什么」。
 - `imports`：这个栈对应的包名（`express`、`hono`、`fastify`）。同一个包里混着几个同语言的框架时，按文件导入的包分；配合入口上的 `"require_import": true`，兜底正则只扫导入了这些包的文件。

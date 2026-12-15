@@ -17,12 +17,12 @@ from pathlib import Path
 
 from .brief import PLACE, prefix_of, searchable, shape
 from .cards import check_registry, load_registry, tier_ids
-from .entries import constants, constant_value, member_triggers, usable
-from .evidence import ledger_of
+from .entries import JAVA_IMPORT_RX, constants, constant_value, member_triggers, usable
+from .evidence import contract_service, ledger_of
 from .ontology import REL_NAMES, REL_ORDER, entry_binding, load as load_ontology
 from .roles import type_decls
 from .routes import resolve_import
-from .scan import annot_args, annot_block, split_top_args
+from .scan import annot_args, annot_block, lex, split_top_args
 from .stacks import existing_config, load_registry as load_stacks, open_context
 from .workspace import WHERE_FILE, display, domain_of, find as find_workspace, ident, load as load_workspace, repo_paths
 from .util import (CONFIG_NAME, ENTRIES_NAME, FUNC_KINDS, KW_VERSION, LEDGER_MD, LEDGER_NAME, VAR_KINDS, KwError, call_depth,
@@ -61,9 +61,14 @@ def _value(expr, consts, root, path, files=()):
     expr = " ".join(expr.split())
     if not expr or expr in ("{}", '""'):
         return None
-    m = re.match(r'^\{\s*"([^"]*)"', expr)
-    if m:
-        return m.group(1)
+    if expr.startswith("{"):
+        m = re.match(r'^\{\s*"([^"]*)"', expr)
+        if m:
+            return m.group(1)
+        # 常量数组 {Mq.A, Mq.B}：先按顶层逗号取第一个元素再递归解——把每个能解的常量拼起来会编出不存在的值
+        body = expr[1:expr.rfind("}")] if expr.endswith("}") else expr[1:]
+        first = split_top_args(body, lang_of(path) or "java") if body.strip() else []
+        return _value(first[0], consts, root, path, files) if first else None
     if len(expr) >= 2 and expr[0] == expr[-1] and expr[0] in "\"'":
         return expr[1:-1].replace('\\"', '"')
     got = constant_value(expr, consts, root, path, files)
@@ -167,7 +172,7 @@ class _Ledger(object):
         self.edges = {}            # (起点, 关系, 终点) → 边
         self.pending = {}          # 方法节点 id → [(关系, 节点 id, 证据)]：挂在方法上的事实，等功能的调用可达把它领走
         self.unresolved = set()
-        self.mappers = {}          # 数据访问接口的简名 → ([表节点 id…], 写表的方法名前缀)
+        self.mappers = {}          # 数据访问接口的简名 → [(模块, 接口路径, [表节点 id…], 写表的方法名前缀)…]（同名各记一份）
         self.cm_of = {}            # 契约接口成员的节点 id → 契约方法节点的 id
         self.by_base = {}          # (契约节点 id, 方法名) → [契约方法节点 id…]：同名重载
         self.member_of = {}        # 契约方法节点的 id → 契约接口成员的节点 id（对重载时看签名用）
@@ -231,17 +236,40 @@ class _Ledger(object):
                 continue
             args = annot_args(self.root, n, hit)
             cid = "contract:" + n.name
+            prev = self.nodes.get(cid)
+            if prev is not None and (prev.get("evidence") or [[None]])[0][0] != n.path:
+                # 不同包里的两个同名契约：不能合并成一个节点（方法、提供方会互相串），后一个用限定名做 id
+                cid = "contract:" + (n.qn or n.path + "::" + n.name)
+            base = cid[len("contract:"):]
             self.node(cid, "contract", n.name, [n.path, n.start, n.end], module=self._module(n.path),
                       service=self._attr(args, rule.get("service"), n), url=self._attr(args, rule.get("url"), n))
-            triggers = member_triggers(self.root, n, self.graph, self.consts)     # 按成员认：重载的方法路由各记各的
+            # 映射常写在契约的父接口上（XxxApi extends XxxCommonApi）：沿 extends 广度收祖先的带映射成员，
+            # 近的声明优先（与入口索引 feign 臂同一口径）；只看直接成员会让这类契约一个方法都没有
+            triggers, members = {}, []
+            queue, seen_if, taken = [n], {n.id}, set()
+            while queue:
+                a = queue.pop(0)
+                ta = member_triggers(self.root, a, self.graph, self.consts)     # 按成员认：重载的方法路由各记各的
+                ms = list(self.graph.members(a))
+                for m in ms:
+                    self.iface_members[m.id] = cid
+                    if m.name not in taken and m.id in ta:
+                        triggers[m.id] = ta[m.id]
+                        members.append(m)
+                taken |= {m.name for m in ms}
+                for qid in self.graph.extends.get(a.id, ()):
+                    if qid not in seen_if:
+                        seen_if.add(qid)
+                        q = self.graph.nodes.get(qid)
+                        if q is not None and q.kind == "interface" and usable(q.path, self.cfg, self.graph):
+                            queue.append(q)
             seen = Counter()
-            for m in self.graph.members(n):
-                self.iface_members[m.id] = cid
+            for m in members:
                 trig = triggers.get(m.id)
                 if trig is None:
                     continue
                 seen[m.name] += 1                       # 重载的方法同名：第二条起编号
-                name = "%s.%s%s" % (n.name, m.name, "" if seen[m.name] == 1 else "#%d" % seen[m.name])
+                name = "%s.%s%s" % (base, m.name, "" if seen[m.name] == 1 else "#%d" % seen[m.name])
                 mid = "contract_method:" + name
                 self.node(mid, "contract_method", name, [m.path, m.start, m.end], contract=cid, trigger=trig)
                 self.cm_of[m.id] = mid
@@ -297,8 +325,29 @@ class _Ledger(object):
             if not tables:
                 self.unresolved.add("数据访问接口 %s 的实体 %s 没对上带表名的类（同名的有好几个、或仓库里没有这个类）" % (n.name, ent))
                 continue
-            self.mappers[n.name] = (tables, prefixes)
+            entry = (self._module(n.path), n.path, tables, prefixes)
+            lst = self.mappers.setdefault(n.name, [])
+            if entry not in lst:        # 同名接口按模块各记一份：后遍历到的不能盖掉前一个（monorepo 里读写表会记错）
+                lst.append(entry)
         self._mapper_calls(paths)
+
+    def _mapper_for(self, name, path, imps):
+        """调用处用的同名数据访问接口是哪一份：先按同模块，再按 import 点到的文件；还分不清就不猜（记进「没解出来的」）。"""
+        cands = self.mappers[name]
+        if len(cands) == 1:
+            return cands[0][2], cands[0][3]
+        hit = [c for c in cands if c[0] == self._module(path)]
+        if len(hit) != 1:
+            if path not in imps:
+                imps[path] = JAVA_IMPORT_RX.findall("\n".join(file_lines(self.root, path)))
+            hit = [c for c in cands
+                   if any(f == c[1].rsplit(".", 1)[0].replace("/", ".")
+                          or (f.endswith(".*") and c[1].rsplit(".", 1)[0].replace("/", ".").startswith(f[:-1]))
+                          for f in imps[path])]
+        if len(hit) == 1:
+            return hit[0][2], hit[0][3]
+        self.unresolved.add("数据访问接口 %s 有多份同名的，%s 里的调用分不清是哪份（用 import 点名或放进同一模块）" % (name, path))
+        return None
 
     def _mapper_calls(self, paths):
         """数据访问调用：变量声明成绑了表的接口（`FooMapper fooMapper`）时，`fooMapper.insert(x)` 这一行就是对那张表的读写，
@@ -307,6 +356,7 @@ class _Ledger(object):
         if not self.mappers:
             return
         rx = _names_rx(self.mappers)
+        imps = {}
         for path in paths:
             if not rx.search("\n".join(file_lines(self.root, path))):
                 continue
@@ -321,7 +371,10 @@ class _Ledger(object):
                     continue
                 for i in range(n.start - 1, min(n.end, len(lines))):
                     for m in call.finditer(lines[i]):
-                        tables, prefixes = self.mappers[typed[m.group(1)]]
+                        got = self._mapper_for(typed[m.group(1)], path, imps)
+                        if got is None:
+                            continue
+                        tables, prefixes = got
                         rel = "writes" if any(m.group(2).startswith(p) for p in prefixes) else "reads"
                         for tid in tables:
                             self.pending.setdefault(n.id, []).append((rel, tid, [path, i + 1, i + 1]))
@@ -389,14 +442,18 @@ class _Ledger(object):
             for n in sorted(self.graph.by_file.get(path, ()), key=lambda x: (x.start, x.end, x.id)):
                 if n.kind not in FUNC_KINDS:
                     continue
-                owner, block = n, annot_block(lines, n, n.lang)
+                block = annot_block(lines, n, n.lang)
                 cls = self.graph.enclosing_class(n)
                 cls_block = annot_block(lines, cls, cls.lang) if cls is not None else []
-                if not _present(block, names) and _present(cls_block, names):
-                    owner, block = cls, cls_block
                 for r in rules:
                     for ann, attr in sorted(r["annotations"].items()):
-                        if not _present(block, [ann]):
+                        # 每条规则单独判 owner：方法块没有这条规则自己的注解就回退类级——
+                        # 类上 @RocketMQMessageListener、方法上带 @CacheEvict 时，主题不能整条丢掉
+                        if _present(block, [ann]):
+                            owner = n
+                        elif _present(cls_block, [ann]):
+                            owner = cls
+                        else:
                             continue
                         args = annot_args(self.root, owner, ann)
                         val = lambda k: self.value(args.get(k), path)     # noqa: E731
@@ -476,7 +533,20 @@ class _Ledger(object):
                 break
             j += 1
         inner = "\n".join(buf)[1:]
-        args = split_top_args(inner.rstrip().rstrip(")").rstrip().rstrip(";"), lang)
+        # 只扣掉本次调用的那一个右括号：在词法记号上找配平位置（字符串里的括号不算）。
+        # rstrip(")") 会把实参自己的调用切坏、把同一行后面的别的调用也吞进来
+        d, pos, cut = 0, 0, len(inner)
+        for kind, tok in lex(inner, lang):
+            if kind == "p":
+                if tok in "([{":
+                    d += 1
+                elif tok in ")]}":
+                    if d == 0:
+                        cut = pos
+                        break
+                    d -= 1
+            pos += len(tok)
+        args = split_top_args(inner[:cut], lang)
         return args[k] if k < len(args) else None
 
     # ---------------------------------------------------------------- 系统与功能
@@ -856,7 +926,7 @@ class _Ledger(object):
             if e["rel"] == "part_of":
                 f["systems"].append(self.nodes[e["to"]]["name"])
             elif e["rel"] == "belongs_to":
-                f["domain"] = self.nodes[e["to"]]["name"]
+                f["domain"] = e["to"][len("domain:"):]     # 存域 id 不存显示名：显示名随工作区变，跨仓库归并会对不上
             if e["rel"] != "belongs_to":    # 摘要不含业务域归属：给仓库配工作区或归域不该让已盖戳的卡片过期
                 f.setdefault("_rows", []).append((e["rel"], e["to"]))
         for f in feats.values():
@@ -969,14 +1039,19 @@ def elsewhere(ws, root, doc):
         if od is None:
             notes.append("%s 里没有可读的 %s（先在那个仓库跑 kw.py ledger --write 并提交）" % (rid, LEDGER_NAME))
             continue
+        onodes = {n["id"]: n for n in od["nodes"] if isinstance(n, dict) and "id" in n}
         for n in od["nodes"]:
             if isinstance(n, dict) and n.get("type") == "contract_method" and n.get("trigger") and n.get("provider"):
-                provided.setdefault(n["trigger"], []).append(rid)
+                provided.setdefault(n["trigger"], []).append((rid, contract_service(onodes, n)))
     resolved = []
+    my_nodes = {n["id"]: n for n in doc["nodes"] if isinstance(n, dict) and "id" in n}
     for n in doc["nodes"]:
         if n["type"] == "contract_method" and "provider" not in n and n.get("trigger") in provided:
-            n["elsewhere"] = sorted(set(provided[n["trigger"]]))
-            resolved.append(n["id"])
+            svc = contract_service(my_nodes, n)      # 对齐带上契约的 service：不同服务的同路径契约不互相认领
+            rids = sorted({rid for rid, osvc in provided[n["trigger"]] if not svc or not osvc or svc == osvc})
+            if rids:
+                n["elsewhere"] = rids
+                resolved.append(n["id"])
     return {"repos": sorted(seen), "resolved": sorted(resolved), "notes": sorted(notes)}
 
 
@@ -1281,11 +1356,12 @@ def merge_workspace(ws):
         for e in od["edges"]:
             if isinstance(e, dict):
                 by_to.setdefault((e.get("rel"), e.get("to")), []).append(e)
+        onodes = {n["id"]: n for n in od["nodes"] if isinstance(n, dict) and "id" in n}
         for n in od["nodes"]:
             if isinstance(n, dict) and n.get("type") == "contract_method" and n.get("trigger") and n.get("provider"):
                 pfs = sorted({e["from"][len(FEATURE):] for e in by_to.get(("provides", n["id"]), ())
                               if str(e.get("from", "")).startswith(FEATURE)})
-                providers.setdefault(n["trigger"], []).append((rid, n["name"], pfs))
+                providers.setdefault(n["trigger"], []).append((rid, n["name"], pfs, contract_service(onodes, n)))
         if (Path(rpath) / ENTRIES_NAME).is_file():
             try:
                 for r in _http_routes(rpath, entry_groups(rpath), load_stacks()):
@@ -1304,8 +1380,9 @@ def merge_workspace(ws):
             n = nodes.get(to, {})
             if rel == "consumes" and n.get("type") == "contract_method" and "provider" not in n:
                 trig = n.get("trigger") or ""
-                for prid, pname, pfs in providers.get(trig, ()):
-                    if prid != rid:
+                svc = contract_service(nodes, n)
+                for prid, pname, pfs, osvc in providers.get(trig, ()):
+                    if prid != rid and (not svc or not osvc or svc == osvc):
                         cross_contracts.append({"from_repo": rid, "from_feature": fid, "contract_method": n.get("name") or to,
                                                 "trigger": trig, "to_repo": prid, "to_features": pfs})
             elif rel == "fetches" and n.get("type") == "entry":

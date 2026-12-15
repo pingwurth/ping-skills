@@ -23,6 +23,7 @@ from .util import (
     repo_files,
     repo_root,
     stable_json,
+    to_lf,
     write_if_changed,
 )
 
@@ -280,6 +281,8 @@ def _extract_file_entry(root: Path, rel: str) -> dict | None:
 def _scan_known_libs(root: Path, files: list[str]) -> list[dict]:
     found: dict[str, dict] = {}
     for rel in files:
+        if _TEST_PATH_RE.search(rel):      # 测试夹具里的样例清单不是项目真实依赖（与 _is_infra_candidate 同口径）
+            continue
         name = Path(rel).name
         if name == "pom.xml" or name.startswith("build.gradle"):
             text = read_text(root / rel)
@@ -288,8 +291,10 @@ def _scan_known_libs(root: Path, files: list[str]) -> list[dict]:
                     found[key] = {"name": key, "stack": "java", "category": cat, "summary": desc, "from": rel}
         elif name == "package.json":
             try:
-                pkg = json.loads(read_text(root / rel))
+                pkg = json.loads(read_text(root / rel).lstrip("﻿"))
             except ValueError:
+                continue
+            if not isinstance(pkg, dict):      # 合法 JSON 但不是对象（[]、字符串、null）：不是清单，跳过，不 AttributeError 裸崩
                 continue
             deps = {}
             for sec in ("dependencies", "devDependencies"):
@@ -386,8 +391,12 @@ def render_infra_md(doc: dict) -> str:
             lines.append(f"| `{lib['name']}` | {lib['stack']} | {lib['category']} | {lib['summary']} | `{lib['from']}` |")
         lines.append("")
 
-    lines.append(f"## 仓库内公共工具与辅助类（共 {len(doc['items'])} 项）")
+    total = doc.get("total_items", len(doc["items"]))
+    lines.append(f"## 仓库内公共工具与辅助类（共 {total} 项）")
     lines.append("")
+    if doc.get("truncated"):
+        lines.append(f"> 超过清单上限 {_MAX_INFRA_FILES} 项，只列前 {len(doc['items'])} 项；其余用 wiki.json 的 infra.include_globs / exclude_globs 缩小范围分批看。")
+        lines.append("")
     if not doc["items"]:
         lines.append("（未自动识别到公共工具类；可在 `knowledge/wiki.json` 的 `infra.include_globs` 中显式补充路径）")
         lines.append("")
@@ -420,11 +429,12 @@ def infra_drifted(root: Path, files: list[str], cfg: dict | None = None) -> bool
     doc, md = build_infra(root, files, cfg)
     want_j = stable_json(doc)
     try:
-        cur_j = jpath.read_text(encoding="utf-8")
-        cur_m = (root / INFRA_MD).read_text(encoding="utf-8") if (root / INFRA_MD).is_file() else ""
+        cur_j = jpath.read_text(encoding="utf-8-sig")
+        cur_m = (root / INFRA_MD).read_text(encoding="utf-8-sig") if (root / INFRA_MD).is_file() else ""
     except (OSError, ValueError):
         return True
-    return cur_j != want_j or cur_m != md
+    # 行尾统一再比：CRLF 的 checkout 内容没动不算漂移（与卡片索引同口径）
+    return to_lf(cur_j) != to_lf(want_j) or to_lf(cur_m) != to_lf(md)
 
 
 def cmd_infra(args) -> int:
@@ -444,8 +454,10 @@ def cmd_infra(args) -> int:
         return 0
 
     lines = [
-        "基础设施清单：仓库内工具类 %d 项，已引入公共库 %d 个，人工补注 %d 条。"
-        % (len(doc["items"]), len(doc["libraries"]), len(doc["notes"]))
+        "基础设施清单：仓库内工具类 %d 项%s，已引入公共库 %d 个，人工补注 %d 条。"
+        % (doc.get("total_items", len(doc["items"])),
+           "（超过上限 %d，只列前 %d 项）" % (_MAX_INFRA_FILES, len(doc["items"])) if doc.get("truncated") else "",
+           len(doc["libraries"]), len(doc["notes"]))
     ]
     by_cat: dict[str, int] = {}
     for it in doc["items"]:
