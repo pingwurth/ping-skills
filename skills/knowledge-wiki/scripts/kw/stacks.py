@@ -203,34 +203,47 @@ def load_registry(only=None):
         except (OSError, ValueError) as e:
             # 随技能发行的登记表不是可缺可坏的用户输入：悄悄跳过会让整个栈从识别里消失、入口静默少认一门语言
             raise KwError("stacks/%s 读不了或不是合法 JSON（%s）：从技能仓库恢复这份文件再重跑" % (p.name, e))
-        if isinstance(d, dict) and d.get("id"):
-            _norm_globs(d, d["id"])
-            _norm_rules(d)
-            _norm_lists(d, "stacks/%s.json" % d["id"], ("imports", "languages"))
-            _norm_facts(d)
-            exts = d.get("entry_exts")
-            if not isinstance(exts, list) or not exts or not all(isinstance(e, str) and e for e in exts):
-                # 少了这个键，认出这个栈的模块里所有文件都成了「没参与」，提示语却指向「还没登记的栈」
-                raise KwError("stacks/%s.json 的 entry_exts 要是扩展名列表（如 [\".java\", \".kt\"]），现在是 %s" % (
-                    d["id"], json.dumps(exts, ensure_ascii=False)[:120]))
-            n_route = 0
-            for ed in d.get("entries", []) if isinstance(d.get("entries"), list) else []:
-                if isinstance(ed, dict):
-                    _norm_globs(ed, "%s 的 %s" % (d["id"], ed.get("kind", "")))
-                    _norm_lists(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")),
-                                ("imports_exclude", "node_kinds", "annotations", "decorators", "ext"))
-                    if ed.get("concept") is not None or ed.get("channel") is not None:   # 绑到本体的哪一类：拼错的话这类入口跨仓库归不了类
-                        check_binding(ed.get("concept"), ed.get("channel"), "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
-                    if ed.get("fallback") is not None:
-                        _check_fallback(d["id"], ed)
-                    if ed.get("external_members") is not None:
-                        _norm_members(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
-                    if ed.get("source") == "route":
-                        n_route += 1
-            if n_route > 1:      # 第二条的路由表与兜底正则会静默盖掉第一条（一个赢在前、一个赢在后），没有任何报错
-                raise KwError("stacks/%s.json 的 entries 里 source:\"route\" 的入口至多一条——要覆盖别的路由写法，"
-                              "把 table_glob / fallback 并进那一条；两条的话第二条的路由表永远不被读" % d["id"])
-            out.append(d)
+        if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not d["id"]:
+            # 合法 JSON 但形状坏了也点名：静默丢整份登记表会让一个栈从识别里消失；非字符串 id 还会在 --write 的 sorted 里混型裸崩
+            raise KwError("stacks/%s 要是带非空字符串 id 的对象，现在是 %s：从技能仓库恢复这份文件再重跑"
+                          % (p.name, json.dumps(d, ensure_ascii=False)[:120]))
+        _norm_globs(d, d["id"])
+        _norm_rules(d)
+        _norm_lists(d, "stacks/%s.json" % d["id"], ("imports", "languages"))
+        _norm_facts(d)
+        exts = d.get("entry_exts")
+        if not isinstance(exts, list) or not exts or not all(isinstance(e, str) and e for e in exts):
+            # 少了这个键，认出这个栈的模块里所有文件都成了「没参与」，提示语却指向「还没登记的栈」
+            raise KwError("stacks/%s.json 的 entry_exts 要是扩展名列表（如 [\".java\", \".kt\"]），现在是 %s" % (
+                d["id"], json.dumps(exts, ensure_ascii=False)[:120]))
+        n_route = 0
+        for ed in d.get("entries", []) if isinstance(d.get("entries"), list) else []:
+            if isinstance(ed, dict):
+                _norm_globs(ed, "%s 的 %s" % (d["id"], ed.get("kind", "")))
+                _norm_lists(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")),
+                            ("imports_exclude", "node_kinds", "annotations", "decorators", "ext"))
+                if ed.get("extends_pattern") is not None:      # entries 拿它 re.compile：坏正则在这里点名，不留到扫描时裸崩
+                    ep = ed["extends_pattern"]
+                    if not isinstance(ep, str):
+                        raise KwError("stacks/%s.json 的 %s 的 extends_pattern 要是正则字符串，现在是 %s"
+                                      % (d["id"], ed.get("kind", ""), json.dumps(ep, ensure_ascii=False)[:120]))
+                    try:
+                        re.compile(ep)
+                    except re.error as e:
+                        raise KwError("stacks/%s.json 的 %s 的 extends_pattern 正则写错了（%s）：%s"
+                                      % (d["id"], ed.get("kind", ""), e, ep))
+                if ed.get("concept") is not None or ed.get("channel") is not None:   # 绑到本体的哪一类：拼错的话这类入口跨仓库归不了类
+                    check_binding(ed.get("concept"), ed.get("channel"), "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
+                if ed.get("fallback") is not None:
+                    _check_fallback(d["id"], ed)
+                if ed.get("external_members") is not None:
+                    _norm_members(ed, "stacks/%s.json 的 %s" % (d["id"], ed.get("kind", "")))
+                if ed.get("source") == "route":
+                    n_route += 1
+        if n_route > 1:      # 第二条的路由表与兜底正则会静默盖掉第一条（一个赢在前、一个赢在后），没有任何报错
+            raise KwError("stacks/%s.json 的 entries 里 source:\"route\" 的入口至多一条——要覆盖别的路由写法，"
+                          "把 table_glob / fallback 并进那一条；两条的话第二条的路由表永远不被读" % d["id"])
+        out.append(d)
     if only:
         want = set(only)
         out = [d for d in out if d["id"] in want]
@@ -449,7 +462,8 @@ def cmd_stack(args):
     old = existing_config(root)                 # 已有 wiki.json：按它确认过的忽略项过滤，这里的数字才和之后各步看到的一致
     old_raw = old or existing_raw(root)         # 形状坏了也要把手维护的裁决带出重建：--force 只重算「扫出来的那几样」
     ig = old_raw.get("ignore_globs")
-    user = [g for g in ig if isinstance(g, str)] if isinstance(ig, list) else []
+    # 写成单个字符串也认（与 tiers.match 同口径）：--force 重建不丢这条用户裁决
+    user = [ig] if isinstance(ig, str) and ig else ([g for g in ig if isinstance(g, str)] if isinstance(ig, list) else [])
     ignore = sorted(set(DEFAULT_IGNORE) | set(generated) | set(gen_out) | set(local) | set(user)
                     | {("build/**" if d == "." else d + "/build/**") for d in gradle})   # 只有 Gradle 模块的 build/ 是产物
     files = [f for f in files if not matches(f, ignore)]

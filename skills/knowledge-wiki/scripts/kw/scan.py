@@ -376,13 +376,16 @@ def _open_ended(kind, text, lang=""):
     return len(text) < 2 or text[-1] != q
 
 
-def _quick(raw, rust):
+def _quick(raw, lang):
     """不用过词法就能定的行 → (身份, 括号数)；要过词法的返回 None。
     空行、注释行（行注释、块注释的抬头、正文与收尾）、既不以注解 / 引号开头又没有括号的行，看一眼就知道。"""
     t = raw.lstrip("\ufeff").strip()      # 第 1 行开头的 BOM 去掉再看：它不是空白，留着的话注释行、光杆注解行都会被当成普通代码
     if not t:
         return BLANK, 0
-    if t[0] == "*" or t.startswith("//") or t.startswith("/*") or not rust and t[0] == "#":
+    rust = lang == "rust"
+    # `#` 只在 Python 是行注释：TS/JS 里行首的 #name 是私有字段（ES2022），当注释的话它不再当声明块的边界，
+    # 相邻成员的装饰器会归错（annot_block、decl_top 都拿这一步的结果）
+    if t[0] == "*" or t.startswith("//") or t.startswith("/*") or lang == "python" and t[0] == "#":
         return COMMENT, 0
     if t[0] in "\"'`":
         return None                     # 引号 / 反引号开头：可能是跨行串的开头或收尾（注解参数里的文本块），得过词法
@@ -473,7 +476,7 @@ def _one(lines, i, lang):
     最后一项只在这一行落在上面开下来的跨行串里、或是它的收尾行时不同（注解参数里文本块的收尾行：三个双引号后面跟着右括号，
     或者收尾的三个双引号前面还有正文）：往上找到它的开头，整段并成一条注解来算，所以那一串记号得连着取。
     """
-    q = _quick(lines[i], lang == "rust")
+    q = _quick(lines[i], lang)
     if q:
         return q[0], q[1], 0, i
     kind, d, col, _, tail = _class(lines, i, lang)
@@ -530,7 +533,7 @@ def _block(lines, n, lang):
     # 见过注解行之后，注解与声明之间的注释行也不算边界——可节点首行本身就是注释的，到它为止
     i, depth, seen = s0, 0, False
     while i < limit:
-        q = _quick(lines[i], rust)
+        q = _quick(lines[i], lang)
         if q is not None and q[0] != COMMENT:       # 续行、空行：注解括号里的照常走过，括号配平了就是声明
             if depth <= 0:
                 break

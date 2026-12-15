@@ -12,7 +12,7 @@ import re
 from .roles import head_end, marks_of, record_decls
 from .scan import (body_start, code_chars, decl_top, generated_member, in_file, indent_of, last_closed_pair, lex, match_brace,
     split_top_args)
-from .util import CLASS_KINDS, FUNC_KINDS, VAR_KINDS, file_lines
+from .util import CLASS_KINDS, FUNC_KINDS, VAR_KINDS, fence_state, file_lines
 
 
 TOP_N = 3                                   # 每种声明最多登记几条
@@ -371,7 +371,10 @@ def placeholderize(text, lang, name, name_ph, mode, params=False, expr_body=Fals
                         out.append(PH_VALUE)    # A.B 接着上一个 $VALUE$：限定名整段只记一个
                 elif k == "q":
                     out.append(PH_TYPE)
-                elif not named and depth == 0 and (s == name or _kt_name(s, name, lang)):
+                elif not named and depth == 0 and (s == name or _kt_name(s, name, lang)) and not (
+                        mode in ("var", "func") and lang != "go" and nxt[x] is not None and toks[nxt[x]][0] in ("i", "q")):
+                    # 名字后紧跟标识符：这一处是类型不是名字（private Foo Foo; / public Foo Foo()），留给类型占位符。
+                    # Go 除外：var a, b Foo 的类型写在声明符之后，名字后面跟的才是类型
                     out.append(name_ph)
                     named = 1
                 elif re.fullmatch(r"[A-Z][A-Z0-9]?", s) or s in builtin or s[0].islower():
@@ -583,7 +586,14 @@ def parse_notes(text):
     active, draft, section, key, bucket = {}, {}, None, None, None
     prev = "start"                  # 上一行是空行、结构还是正文：决定不带 :: 的 ### 与别的二级标题算不算结构
     rows = text.split("\n")
+    fence = 0
     for i, raw in enumerate(rows):
+        fence, tog = fence_state(fence, raw)
+        if tog or fence:            # 围栏里贴的示例：里面的 ### 条目头不是键、也不换节，整段只算当前补注的正文（与问题清单同一个口径）
+            if bucket is not None:
+                bucket.append(raw.rstrip())
+            prev = "text"
+            continue
         head_like = raw.startswith("#") and prev != "text"
         title = raw[3:].strip() if raw.startswith("## ") else ""
         is_section = title.startswith(("生效区", "草稿区"))

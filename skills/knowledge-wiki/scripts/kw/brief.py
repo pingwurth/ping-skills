@@ -169,6 +169,12 @@ def known_tags(root):
     return sorted({t for _, _, tags, _ in card_index(root) if not tags_problem(tags) for t in tags})
 
 
+def _plain(t):
+    """登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让它弄坏 brief 的结构——
+    别的功能的标题也一样（「与别的功能共用的入口」「谁调了本功能提供的契约」都往 brief 里拼）。"""
+    return " ".join(str(t).split()).replace("`", "'")
+
+
 def ledger_section(root, feat):
     """brief 的「依赖台账」一节：脚本从索引与源码 join 出来的这个功能的依赖——调出 / 提供哪些契约、读写哪些表、收发哪些主题、
     用了哪些缓存、属于哪个系统，每条带来源、最浅第几层够到、一处证据；再加谁调了本功能提供的契约。→ 报告行"""
@@ -226,12 +232,13 @@ def ledger_section(root, feat):
     for e in doc["edges"]:
         if (isinstance(e, dict) and e.get("rel") == "consumes" and e.get("to") in provided
                 and e.get("from") != "feature:" + fid):     # 手改坏的边（字符串、null）逐项跳过，不 AttributeError
-            who.setdefault(e["to"], []).append(str(e.get("from") or "")[len("feature:"):])
+            f = str(e.get("from") or "")
+            who.setdefault(e["to"], []).append(f[len("feature:"):] if f.startswith("feature:") else f)   # 手改掉前缀的照原样给，不切成半截
     if who:
         feats = doc.get("features", {})
         L += ["", "### 谁调了本功能提供的契约", "", "按契约调进来的（沿调用边推得的；前端经 HTTP 调进来的看上面「上游调用点」）：", ""]
         for mid in sorted(who):
-            names = sorted({feats.get(f, {}).get("title") or f for f in who[mid]})
+            names = sorted({_plain(feats.get(f, {}).get("title")) or f for f in who[mid]})
             L.append("- `%s`：%s%s" % (nodes.get(mid, {}).get("name") or mid, "、".join(names[:6]),
                                        " 等 %d 个功能" % len(names) if len(names) > 6 else ""))
     L.append("")
@@ -242,7 +249,7 @@ def brief(root, files, cfg, graph, features, feat, problems, ws=None):
     """一个功能的 brief（Markdown，打到标准输出）。graph 必须非 None——cmd_cards 调用前已拦。"""
     ups = len(posixpath.dirname(feat["card"]).split("/"))     # 卡片目录到仓库根要上几层：数出来，不按启动目录解析
     # 登记表标题是自由文本（只验非空）：压掉换行、换走反引号，别让 agent 照抄的围栏块和 H1 被它弄坏
-    title = " ".join(str(feat["title"]).split()).replace("`", "'")
+    title = _plain(feat["title"])
     known = known_tags(root)
     known_line = (("- 本仓库已有的标签（能沿用就沿用，别另造同义词）："
                    + "、".join(known[:KNOWN_CAP]) + (" …共 %d 个" % len(known) if len(known) > KNOWN_CAP else ""))
@@ -347,7 +354,7 @@ def brief(root, files, cfg, graph, features, feat, problems, ws=None):
     for f in features:
         if f["id"] != feat["id"]:
             for _, e in f["picked"]:
-                shared.setdefault(e["id"], []).append(f["title"])
+                shared.setdefault(e["id"], []).append(_plain(f["title"]))
     both = [(e["handler"] or e["trigger"], shared[e["id"]]) for _, e in feat["picked"] if e["id"] in shared]
     if both:
         L += ["", "## 与别的功能共用的入口", "", "本卡只讲这个功能里的用法，别的用法点到为止：", ""]

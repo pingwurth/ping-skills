@@ -127,9 +127,9 @@ def check_links(root, rel_dirs, moves=None):
                     target = (f.parent / path).resolve() if path else f
                     if path and not target.exists() and not _outside(decoded):
                         target = (f.parent / unquote(path)).resolve()
-                except (OSError, RuntimeError) as e:      # 无权限目录、符号链接环：转成 finding，整份体检不能以 traceback 中止
+                except (OSError, RuntimeError, ValueError) as e:   # 无权限目录、符号链接环、%00 等非法字符：转成 finding，整份体检不能以 traceback 中止
                     out.append({"file": rel, "line": no, "url": url, "kind": "missing-target",
-                                "hint": "目标解析不了（权限或符号链接环）：%s" % e})
+                                "hint": "目标解析不了（权限、符号链接环或非法字符）：%s" % e})
                     continue
                 if path:
                     try:
@@ -191,6 +191,13 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     def need(ok, name, missing):
         add("ok" if ok else "fail", name, "" if ok else missing)
 
+    _files = []          # 代码全集只列一次（大仓库的 ls-files 要跑秒级）：索引与基础设施两处共用，失败各报各的
+
+    def code_files():
+        if not _files:
+            _files.append(repo_files(root)[0])
+        return _files[0]
+
     need(has_tool("git"), "git", "未安装 git")
     need(has_tool("codegraph"), "codegraph",
          "未安装：curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh")
@@ -239,7 +246,7 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
         add("ok" if state == "complete" else "warn", "CodeGraph 索引",
             "状态 %s，索引器版本 %s" % (state or "未知", graph.meta.get("indexed_with_version", "?")))
         try:
-            st = graph_staleness(root, graph, repo_files(root)[0], loaded_cfg)
+            st = graph_staleness(root, graph, code_files(), loaded_cfg)
         except KwError as e:                  # 代码全集列不出（git 出错、大仓库超时）：这一项跳过，别的项照查——体检不能自己先崩
             add("warn", "索引与文件对得上", "列不出代码全集，这项没查：%s" % e)
         else:
@@ -326,7 +333,7 @@ def doctor(root, preflight=False, at=None, ws_hint=None):
     # 基础设施清单（可选层）：与 refresh --check 同一条漂移判定，体检不能只查别的层不查它
     if (Path(root) / INFRA_NAME).is_file():
         try:
-            drifted = infra_drifted(root, repo_files(root)[0], loaded_cfg)
+            drifted = infra_drifted(root, code_files(), loaded_cfg)
         except (KwError, OSError) as e:      # 代码全集列不出（git 出错、大仓库超时）：这一项没查，照实说，别的项照查
             add("warn", "基础设施清单", "列不出代码全集，这项没查：%s" % e)
         else:

@@ -253,9 +253,8 @@ def openwiki_stale(root):
             for fn in fns:
                 if fn.endswith(".md"):
                     low_fn = fn.lower()
-                    if low_fn != "instructions.md":
+                    if low_fn not in RESERVED_PAGES:   # 导航/保留页不算内容页：只有 index.md/log.md 时叙事层还没建，不能说「不用动」
                         has_page = True
-                    if low_fn not in RESERVED_PAGES:
                         disk_pages.add(Path(dp, fn).relative_to(base).as_posix())
     seen_pages = {p["page"] for p in pages}
     missing_claims = sorted(p for p in disk_pages if p not in seen_pages)

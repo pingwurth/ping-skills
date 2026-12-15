@@ -923,9 +923,19 @@ def cmd_init(args, repo: Path) -> tuple:
 # ==================== 子命令：plan ====================
 
 
+def _root_template_dir(tdir: Path) -> str:
+    """模块「.」在 roles/ 下的目录名：与 kw template.py build_template 的撞名逃逸同规则——
+    真有个模块叫 _root 时根模块目录另起 __root、___root…（逐个加 _）。消费侧拿不到 kw 的模块清单，
+    按盘上目录推：_root 与 __root 同时在时根在更深的那个（kw 只在 _root 被占时才逃逸）。"""
+    name = "_root"
+    while (tdir / "roles" / name).is_dir() and (tdir / "roles" / ("_" + name)).is_dir():
+        name = "_" + name
+    return name
+
+
 def resolve_template(tdir: Path | None, ref: str, ext: str) -> Path | None:
     """「模块::角色」→ 先找第一层的人工模板 knowledge/template/<角色>.<扩展名>.tmpl（不分模块、只认同扩展名），
-    没有再找自动生成的 knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl。模块「.」的模板目录叫 _root。"""
+    没有再找自动生成的 knowledge/template/roles/<模块>/<角色>.<扩展名>.tmpl。模块「.」的模板目录叫 _root（撞名时跟进 kw 的逃逸别名）。"""
     if tdir is None:
         return None
     module, _, role = ref.partition("::")
@@ -934,7 +944,7 @@ def resolve_template(tdir: Path | None, ref: str, ext: str) -> Path | None:
     manual = tdir / f"{role}{ext}.tmpl"
     if manual.is_file():
         return manual
-    mdir = tdir / "roles" / ("_root" if module == "." else module)
+    mdir = tdir / "roles" / (_root_template_dir(tdir) if module == "." else module)
     exact = mdir / f"{role}{ext}.tmpl"
     if exact.is_file():
         return exact
@@ -1001,7 +1011,7 @@ def cmd_plan(args, repo: Path) -> tuple:
             t_role = str(tmpl).partition("::")[2]
             if tmpl_path is None:
                 module = str(tmpl).partition("::")[0]
-                mdir = tdir / "roles" / ("_root" if module == "." else module) if tdir else None
+                mdir = tdir / "roles" / (_root_template_dir(tdir) if module == "." else module) if tdir else None
                 have = sorted({p.name.removesuffix(".tmpl").rsplit(".", 1)[0] for p in mdir.glob("*.tmpl")}) if mdir else []
                 problems.append(f"{tag}：找不到模板 {tmpl}（{tdir or '仓库里没有 knowledge/template/'}；该模块有的角色："
                                 f"{'、'.join(have) or '无'}）。找不到合适的模板就把 template 写 null（手写）")

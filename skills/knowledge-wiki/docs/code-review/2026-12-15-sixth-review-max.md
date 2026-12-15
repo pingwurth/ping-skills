@@ -102,4 +102,35 @@ P1-3（原子写，毁数据）→ P1-1 / P1-2（常见输入即触发）→ P1-
 回归：selftest 新增 `review-fix-1215` 批 13 条用例（含两条端到端：inf 行号降级 IndexUnavailable、call_sites 过滤 inf 保留好行号）。
 验证：`python3 scripts/kw.py selftest` **1211 通过 / 0 失败**（基线 1198 + 新增 13）；三条主会话复现（stack 子目录、JSX 撇号、infra glob）修后全部转绿。
 波折：P1-6 第一版把 `_load` 改成宽松转 0，破坏了既有用例「start_line 非整数 → IndexUnavailable」的契约（selftest 抓出），改回严格转换 + 扩守护元组——节点行号畸形整库降级、边行号畸形逐条过滤，两层口径分开。
-P2 共 24 条未修，清单见上；下一轮建议优先 codegraph porcelain 假绿（含空格/引号的新增文件漏报）与 stale 导航空层假绿灯。
+
+## P2 回修记录（2026-12-15 当日第二批，24 条全部处置）
+
+其中 4 条（B5 类级注解遮蔽、E5 越界探测、F2 refresh 体检表缺行、F3 DEVELOPERS source 枚举）已在同日另一次 max 审查回修（commit 4be8a44，review-fix-1215b，61 条）中修复，本轮核实不重复修。其余 20 条本轮修复：
+
+| 条 | 文件 | 修法 |
+|---|---|---|
+| D4 porcelain 假绿（优先） | `codegraph.py` | diff/status 改 `-z` 按 NUL 切、路径原样不去引号不 strip；R/C 记录消费后随的原路径；selftest 补 indexed_at_commit 生产路径覆盖（含空格/引号/尾随空格新增、git mv 重命名、提交后新文件） |
+| B6 stale 假绿灯（优先） | `stale.py` | has_page 按 RESERVED_PAGES 排除：仅 index.md/log.md 时「还没建」，不说「不用动」；内容页缺 claims 仍退 1 |
+| B2 barrel/裸 import | `ledger.py` | 新增 EXP_RE（export…from）与 BARE_IMP_RE（副作用 import），imports_of 统一走 add() |
+| B3 拓宽/降深不重展 | `ledger.py` | queued 集合改 expanded 深度表：更浅再到要重展，后继深度跟着变浅（终止性：展开深度严格递减） |
+| B4 同行多路由 | `ledger.py` | 按匹配位置消歧：同一处取最长，一行两处调用各归各的路由 |
+| C1 纯 CR 混 LF | `render.py` | 新增 `_eol()`：纯 CR 保 CR；_replace_block 与 CLAUDE.md/.gitignore 追加分支统一走它 |
+| C2 缺卡清单撑破 | `cards.py` | missing_page 标题先压空白再转义竖线 |
+| C3 干跑假绿 | `cards.py` | blocked 并入 wrong（第六个析取项）：登记表写错时空跑/--json 也退 1。**契约变更**：既有夹具用例锁定的「干跑退 0」同步改为退 1（与退出码契约「1=有要修的」、doctor/refresh --check 口径一致） |
+| D5 read_bytes 无上限 | `codegraph.py` | graph_staleness 改 1MB 分块流式 sha256 |
+| D6 登记表静默丢 | `stacks.py` | 合法 JSON 但非对象/缺 id/非字符串 id 点名 KwError（与坏 JSON 同口径） |
+| D7 extends_pattern | `stacks.py` | load_registry 里校验字符串 + re.compile，坏正则点名不留到扫描时 |
+| D9 ignore_globs 字符串 | `stacks.py` | 单个字符串也认（与 tiers.match 同口径），--force 不丢用户裁决 |
+| D8 同名占位符互换 | `skeleton.py` | var/func 模式下名字后紧跟标识符的首次出现按类型跳过；**Go 除外**（var a, b Foo 类型在后，1215b 用例抓出第一版误伤） |
+| E4 NUL 链接 | `doctor.py` | resolve 守护补 ValueError，按「目标解析不了（…非法字符）」报 finding |
+| E6 生效区解析 | `infra.py` | fence_state 跳围栏；## / ### 后空格数不限 |
+| E7 exclusions/注释 | `infra.py` | pom 先剥 XML 注释与 exclusions 段、gradle 剥注释再认库 |
+| E9 措辞 | `infra.py` | 方法数超 24 时说「前 24 个见 infra.json，其余读源码」 |
+| E8 argparse | `cli.py` | _ArgParser.error 抛 KwError：参数有误退 3 + 中文一句话（对齐用户改写后的 SKILL.md 契约「3=输入/上游/环境问题」）；没给子命令仍退 2 |
+| F1 节号 | `pipeline.md` / `bootstrap.md` | 台账起点节号改「第 3、10、11 节」 |
+| F4 空弹头 | `DEVELOPERS.md` | page_file_glob / page_file_skip_glob 补正文 |
+
+回归：selftest 新增 `review-fix-1215c` 批 22 条用例（fetches 三组手搭夹具、porcelain/stale 要 git）。
+验证：`python3 scripts/kw.py selftest` **1303 通过 / 0 失败**（两次全量跑 hash seed 不同，均绿）。
+波折两条：D8 第一版 lookahead 误伤 Go  trailing-type 声明（1215b 既有用例抓出），加 lang != "go" 门；C3 与既有「干跑退 0」用例冲突，按退出码契约裁给 rc1 并同步该用例。
+至此第六轮 8 P1 + 24 P2 全部处置完毕。

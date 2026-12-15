@@ -16,14 +16,14 @@ from pathlib import Path
 from .brief import brief
 from .entries import module_slug, read_index
 from .scan import tag_of
-from .evidence import (ADDED, LABEL, LEDGER_NONE_NOTE, LEDGER_STALE, TAG_NOTE, apply_drift, card_index, dead_page_links, evidence_of,
+from .evidence import (ADDED, LABEL, LEDGER_NONE_NOTE, LEDGER_STALE, TAG_NOTE, apply_drift, card_index, evidence_of,
     heal_labels, inspect, ledger_of, ledger_slice, load_evidence, page_links, relink_pages, stray_cards, text_hash, unmentioned)
 from .findings import open_section, pending_findings
 from .stacks import existing_config, open_context, pad
 from .util import (CARDS_DIR, CARDS_NAME, CONFIG_NAME, ENTRIES_NAME, EVIDENCE_NAME, FINDINGS_NAME, INDEX_NAME, KW_VERSION, LINE_CACHE,
     MISSING_NAME, IndexUnavailable, KwError, entry_groups, load_config, md_path, read_exact, read_text, short_hash, stable_json,
     to_lf, write_if_changed)
-from .workspace import display as display_name, domain_ids, find as find_workspace, match_domain, vocab_note
+from .workspace import display as display_name, domain_ids, find as find_workspace, match_domain
 
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")     # \Z 而不是 $：$ 还匹配行尾换行之前，「pay\n」会溜进文件名
@@ -100,7 +100,8 @@ def qualified_ref(entry, index):
 
 
 def ref_of(entry, index):
-    """一条入口在登记表里的写法：入口名；重名时带文件名，不同目录下还有同名文件时带全路径；没有处理函数的写文件路径。"""
+    """一条入口在登记表里的写法：入口名；重名时带文件名，不同目录下还有同名文件时带全路径；没有处理函数的写文件路径。
+    自检专用（stable_ref 的不带文件名版）：引擎本体一律走 stable_ref，别处不要新用。"""
     name = entry["handler"].rsplit("::", 1)[-1]
     if not name:
         return entry["file"]
@@ -370,7 +371,7 @@ def missing_page(rows):
          "",
          "本页由 `kw.py cards --write` 生成，勿手改；每次盖戳时重写，没有缺卡时本页不存在。", "",
          "| 功能 | 标题 | 入口数 | 入口 |", "|---|---|---|---|"]
-    L += ["| `%s` | %s | %d | %s |" % (fid, title.replace("|", "\\|"), n, head_names(names, PAGE_NAMES))
+    L += ["| `%s` | %s | %d | %s |" % (fid, " ".join(title.split()).replace("|", "\\|"), n, head_names(names, PAGE_NAMES))   # 标题里的换行压成空格：不然撑破表格
           for fid, title, n, names in rows]
     return "\n".join(L) + "\n"
 
@@ -816,9 +817,10 @@ def cmd_cards(args):
     todo = sum(1 for r in rows if r["state"] in ("stale", "invalid"))
     unstamp = sum(1 for r in rows if r["state"] == "unstamped")
     bad = sum(1 for state, cur, _, _ in states if state == "unstamped" and not cur)      # 其中链接指空（证据、入口索引页）、盖不了戳的
-    # 拦住的是五个析取项：卡没写好（stale/invalid）、入口没归功能（uncovered）、盖了戳但问题清单没填、
-    # 卡写了但还没盖戳（没盖戳就不会在清单里留位）、放错位置或没写 card: 的卡（它们既盖不了戳，也进不了清单）
-    blocked = todo or problems["uncovered"] or unfilled or unstamp or others
+    # 拦住的是六个析取项：卡没写好（stale/invalid）、入口没归功能（uncovered）、盖了戳但问题清单没填、
+    # 卡写了但还没盖戳（没盖戳就不会在清单里留位）、放错位置或没写 card: 的卡（它们既盖不了戳，也进不了清单）、
+    # 登记表写错（wrong：空跑与 --json 也退 1，不然拿干跑当 CI 闸会假绿）
+    blocked = todo or problems["uncovered"] or unfilled or unstamp or others or wrong
     if args.json:
         sys.stdout.write(stable_json({"features": rows, "problems": problems, "orphans": orphans,
                                       "stray": others, "findings_pending": unfilled, "entries_stale": stale,

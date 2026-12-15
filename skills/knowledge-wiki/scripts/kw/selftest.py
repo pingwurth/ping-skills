@@ -447,6 +447,11 @@ def _t_decl(ok):
     ok(na == {"d/P.kt::bar": ["说明第一行", "# 开头的说明行", "## 误粘贴的标题", "bar 的后半段"]}
        and nd == {"d/Q.kt::qux": ["草稿正文"]},
        "parse_notes: 正文里 # / ## 开头的行照常收进条目——只有空行（或紧跟标题）之后的才是节头；条目头不空行也认，见 _t_recheck_fix（%s / %s）" % (na, nd))
+    fence = chr(96) * 3
+    fa, fd = parse_notes("## 生效区\n\n### d/P.ts::foo\n说明\n\n" + fence + "\n### d/Q.ts::bar\n围栏示例里的条目头\n" + fence + "\n\n## 草稿区\n\n### d/R.ts::baz\n草稿\n")
+    ok(list(fa) == ["d/P.ts::foo"] and list(fd) == ["d/R.ts::baz"] and "围栏示例里的条目头" in fa["d/P.ts::foo"]
+       and "d/Q.ts::bar" not in fa and "d/Q.ts::bar" not in fd,
+       "review-fix-1216: parse_notes 围栏里贴的骨架示例不是键——里面的 ### 条目头不登记，整段算当前补注的正文（%s / %s）" % (list(fa), list(fd)))
     kb = "fun `enter-quit`() { BIZ }"
     kbtext, _, _, kbds, _, _, _ = _reg(
         kb + "\n", "d/K.kt", "kotlin", [("function", "`enter-quit`", r"fun `enter", r"BIZ }")])
@@ -6163,9 +6168,9 @@ def _repo_cards(ok, st):
         rc, out = _run(["cards"], st.d)
     except AttributeError as e:                      # 修之前：裸崩
         rc, out = -1, "AttributeError %s" % e
-    ok(rc == 0 and "登记表写错" in out and "（缺 id）" in out
+    ok(rc == 1 and "登记表写错" in out and "（缺 id）" in out
        and any(l.strip().startswith("items") and "缺卡" in l for l in out.split("\n")),
-       "cards: features 里混进一个字符串 → 记「缺 id」、一句话报出来，别的功能照常（rc=%s）" % rc)
+       "cards: features 里混进一个字符串 → 记「缺 id」、一句话报出来，别的功能照常，干跑也退 1（rc=%s）" % rc)
 
 
 def _repo_card_lifecycle(ok, st):
@@ -7278,6 +7283,12 @@ def _t_scan(ok):
         ok(scan.annot_block(K2, node(K2, r"fun b\(\)", lang="kotlin", path="x/Api.kt"), "kotlin") == ['@GetMapping("/rpc-api/b")']
            and scan.annot_block(K2, node(K2, r'@GetMapping\("/rpc-api/b"\)', lang="kotlin", path="x/Api.kt"), "kotlin") == ['@GetMapping("/rpc-api/b")'],
            "kotlin: 上一个成员没有分号（接口方法）也是边界——注解块不会扫进上一个成员的注解")
+        TS = ["class CartStore {", "    @observable", "    #count = 0", "    @action", "    addItem() {}", "}"]
+        ok(scan._quick("#count = 0", "ts") == ("code", 0) and scan._quick("# 注释", "python") == ("comment", 0)
+           and scan.annot_block(TS, node(TS, r"addItem", name="addItem", lang="ts", path="x/CartStore.ts"), "ts") == ["@action"]
+           and scan.decl_top(TS, node(TS, r"addItem", name="addItem", lang="ts", path="x/CartStore.ts"), "ts") == 3,
+           "review-fix-1216: TS/JS 行首的 #name 是私有字段不是注释——当注释的话它不再当声明块边界，相邻成员的装饰器归错（%s）"
+           % (scan.annot_block(TS, node(TS, r"addItem", name="addItem", lang="ts", path="x/CartStore.ts"), "ts"),))
         P = ['@app.route("/a")', "def a(): return 1",
              '@app.route("/b")', "def b(): return 2"]
         ok(scan.decl_top(P, node(P, r"def b", name="b", lang="python", path="x/a.py"), "python") == 2,
@@ -8330,6 +8341,17 @@ def _t_ontology(ok):
     ok(yes and len(doc["concepts"]) == 11 and len(doc["roles"]) == 10 and len(doc["relations"]) == 12
        and set(doc["provenance"]) == {"extracted", "inferred", "declared"} and len(doc["rules"]) == 6,
        "ontology: core.json 读得进来——11 类台账概念、10 类代码角色、12 种关系、3 种来源、6 种规则")
+    from . import rules as rules_mod
+    ok(yes and set(rules_mod.PARAMS) == set(doc["rules"]),
+       "ontology: rules.PARAMS 与 core.json 的规则集合一一对应——加规则忘了登记参数在这里就红，不等到用户配参数时裸 KeyError")
+    saved = rules_mod.PARAMS.pop("contract_unused") if yes else None
+    try:
+        msg = _err(rules_mod._rule_params, {"rules": {"contract_unused": {"nope": True}}}) if yes else "x"
+    finally:
+        if yes:
+            rules_mod.PARAMS["contract_unused"] = saved
+    ok("不认识参数" in msg,
+       "ontology: 规则在 core.json 里但 PARAMS 没登记时，参数报错仍是一句话不裸 KeyError（%s）" % msg)
     ok(yes and all(set(ends) <= set(doc["concepts"]) for ends in doc["relations"].values()),
        "ontology: 每种关系的两端都是已声明的概念")
     ok(yes and set(doc["relations"]) == {"exposes", "provides", "consumes", "publishes", "subscribes", "reads", "writes",
@@ -10480,6 +10502,49 @@ def _t_review_fix_20261215b(ok):
     ok("contract_method:OrderApi.select" in led.nodes,
        "review-fix-1215b: 映射写在契约父接口上——台账沿 extends 收祖先成员，契约方法不缺（%s）"
        % [k for k in led.nodes if k.startswith("contract_method")])
+    # yudao 对拍抓到的：父接口自己也是契约（XxxCommonApi 带 @FeignClient）时不在子契约下重复建方法
+    SIG = "Boolean hasAnyRoles(Long userId, String[] roles)"
+    src = {"common/PermissionCommonApi.java": '@FeignClient(name = "system-server", primary = false)\npublic interface PermissionCommonApi {\n'
+                                             '    @GetMapping("/rpc-api/system/permission/has-any-roles")\n    Boolean hasAnyRoles(Long userId, String[] roles);\n}\n',
+           "mod-api/PermissionApi.java": '@FeignClient(name = "system-server")\npublic interface PermissionApi extends PermissionCommonApi {\n}\n',
+           "mod-server/PermissionApiImpl.java": '@RestController\npublic class PermissionApiImpl implements PermissionApi {\n'
+                                                '    @Override\n    public Boolean hasAnyRoles(Long userId, String[] roles) { return true; }\n}\n'}
+    cm = _node("common/PermissionCommonApi.java", "interface", "PermissionCommonApi", 1, 5)
+    ch = _node("common/PermissionCommonApi.java", "method", "hasAnyRoles", 3, 4, sig=SIG)
+    api = _node("mod-api/PermissionApi.java", "interface", "PermissionApi", 1, 3)
+    ih = _node("mod-server/PermissionApiImpl.java", "method", "hasAnyRoles", 3, 5, sig=SIG)
+    mods = [{"path": x, "stacks": ["java-spring"]} for x in ("common", "mod-api", "mod-server", "mod-a", "mod-b")]
+    led = led_setup(src, [cm, ch, api, _node("mod-server/PermissionApiImpl.java", "class", "PermissionApiImpl", 1, 6), ih],
+                    extends={api.id: [cm.id], ih.id: [api.id]}, modules=mods)
+    ok(sorted(k for k in led.nodes if k.startswith("contract_method:")) == ["contract_method:PermissionCommonApi.hasAnyRoles"]
+       and led.iface_members.get(ch.id) == "contract:PermissionCommonApi",
+       "review-fix-1215b: 父子都是契约（芋道 XxxApi extends XxxCommonApi）——方法归声明它的契约，子契约下不重复建，"
+       "父接口的成员不因处理顺序被抢走")
+    entry = {"kind": "http_route", "source": "codegraph:feign", "trigger": "GET /rpc-api/system/permission/has-any-roles",
+             "handler": "PermissionApiImpl::hasAnyRoles", "handler_id": ih.id, "file": "mod-server/PermissionApiImpl.java",
+             "line": 3, "end_line": 5}
+    ok(led._provided_by(entry) == ["contract_method:PermissionCommonApi.hasAnyRoles"]
+       and not [u for u in led.unresolved if "哪个重载对不上" in u],
+       "review-fix-1215b: 父子皆契约的入口按路由对上父契约的方法，不报「哪个重载对不上」")
+    SIG2 = "String get(Long id)"
+    src = {"common/PlainApi.java": 'public interface PlainApi {\n    @GetMapping("/rpc-api/system/plain/get")\n    String get(Long id);\n}\n',
+           "mod-a/AApi.java": '@FeignClient(name = "a-server")\npublic interface AApi extends PlainApi {\n}\n',
+           "mod-b/BApi.java": '@FeignClient(name = "b-server")\npublic interface BApi extends PlainApi {\n}\n',
+           "mod-server/AApiImpl.java": '@RestController\npublic class AApiImpl implements AApi {\n    @Override\n'
+                                       '    public String get(Long id) { return "ok"; }\n}\n'}
+    pl = _node("common/PlainApi.java", "interface", "PlainApi", 1, 4)
+    pg = _node("common/PlainApi.java", "method", "get", 2, 3, sig=SIG2)
+    aa, ba = _node("mod-a/AApi.java", "interface", "AApi", 1, 3), _node("mod-b/BApi.java", "interface", "BApi", 1, 3)
+    ag = _node("mod-server/AApiImpl.java", "method", "get", 3, 5, sig=SIG2)
+    led = led_setup(src, [pl, pg, aa, ba, _node("mod-server/AApiImpl.java", "class", "AApiImpl", 1, 6), ag],
+                    extends={aa.id: [pl.id], ba.id: [pl.id], ag.id: [aa.id]}, modules=mods)
+    ok(sorted(k for k in led.nodes if k.startswith("contract_method:")) == ["contract_method:AApi.get", "contract_method:BApi.get"],
+       "review-fix-1215b: 不带契约注解的普通父接口——映射被几个契约继承，每个契约各得一份")
+    entry = {"kind": "http_route", "source": "codegraph:feign", "trigger": "GET /rpc-api/system/plain/get",
+             "handler": "AApiImpl::get", "handler_id": ag.id, "file": "mod-server/AApiImpl.java", "line": 3, "end_line": 5}
+    ok(led._provided_by(entry) == ["contract_method:AApi.get", "contract_method:BApi.get"]
+       and not [u for u in led.unresolved if "哪个重载对不上" in u],
+       "review-fix-1215b: 同一个方法经几个契约都能调到——参数类型一样不算重载歧义，不报「哪个重载对不上」")
     ok(L._value('{Mq.A, Mq.B}', {"Mq": {"Mq.java": {"A": '"topic-a"', "B": '"topic-b"'}}}, ".", "T.java", ()) == "topic-a",
        "review-fix-1215b: 常量数组取第一个元素再解，不拼出不存在的主题")
     src = {"a/Api.java": '@FeignClient(name = "a-service")\npublic interface Api {\n    @GetMapping("/x")\n    String x();\n}\n',
@@ -10919,6 +10984,327 @@ def _t_review_fix_20261215b(ok):
            "review-fix-1215b: 截断时人读清单报真实总数与上限，不再声称共 200 项")
 
 
+def _t_review_fix_20261215c(ok):
+    """2026-12-15 第六轮审查 P2 回修（20 条）：porcelain -z、stale 导航空层、fetches 三处漏边、
+    render 纯 CR、缺卡清单压换行、cards 干跑拦 wrong、流式 sha256、登记表形状、extends_pattern、
+    ignore_globs 字符串、skeleton 同名占位符、doctor NUL、infra 生效区/exclusions/措辞、argparse 契约、文档漂移。"""
+    from .codegraph import _added_since_index, graph_staleness
+    from .infra import _scan_known_libs, build_infra, parse_infra_notes
+    from .ledger import _Ledger
+    from .render import _eol, _replace_block
+    from .skeleton import placeholderize
+    from .stacks import cmd_stack
+    from . import stacks as stacks_mod
+
+    schema = """
+        create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                            start_line integer, end_line integer, signature text, docstring text, decorators text);
+        create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+        create table files (path text, language text, generated integer);
+        create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+        create table project_metadata (key text, value text);
+    """
+
+    def mk_db(repo, nodes=(), files=(), meta=(), extra_cols=""):
+        (repo / ".codegraph").mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(repo / ".codegraph/codegraph.db"))
+        db.executescript(schema.replace("generated integer)", "generated integer" + extra_cols + ")") if extra_cols else schema)
+        for r in nodes:
+            db.execute("insert into nodes values (?,?,?,'',?,?,?,?,'','','[]')", r)
+        for row in files:
+            row = tuple(row) + (0,) if len(row) == 2 else tuple(row)   # generated 列缺省 0
+            db.execute("insert into files values (%s)" % ",".join("?" * len(row)), row)
+        for k, v in meta:
+            db.execute("insert into project_metadata values (?,?)", (k, v))
+        db.commit()
+        db.close()
+
+    def mk_e(eid, kind, f, trig):
+        return {"id": eid, "kind": kind, "file": f, "line": 1, "end_line": 1, "handler": f, "handler_id": "",
+                "trigger": trig, "signature": "", "source": "codegraph", "title": "", "has_doc": False, "container": False}
+
+    def mk_g(gid, stack, entries, tier="backend"):
+        return {"id": gid, "stack": stack, "module": "src", "tier": tier, "group": gid, "group_name": gid,
+                "title": gid, "file": entries[0]["file"], "files": sorted({e["file"] for e in entries}),
+                "page": "knowledge/entries/%s/%s.md" % (tier, gid), "entries": entries}
+
+    def run_kw(argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = main(argv)
+        return rc, buf.getvalue()
+
+    # 1. porcelain -z：含空格/引号/尾随空格的新增、重命名、提交后的新文件都报得出（indexed_at_commit 生产路径）
+    if has_tool("git"):
+        with _tmp("kw-selftest-porcelain-") as d:
+            def git(*a):
+                run(["git", "-C", str(d)] + list(a))
+            git("init", "-q")
+            git("config", "user.email", "t@t")
+            git("config", "user.name", "t")
+            (d / "base.java").write_text("class Base {}\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            sha = (run(["git", "-C", str(d), "rev-parse", "HEAD"]) or "").strip()
+            mk_db(d, files=[("base.java", "java")], meta=[("indexed_at_commit", sha)])
+            os.utime(d / ".codegraph/codegraph.db", (1000000, 1000000))
+            (d / "committed new.java").write_text("class C {}\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "c")
+            for rel in ("new file.java", 'quo"te.java', "tail .java"):
+                (d / rel).write_text("class N {}\n", encoding="utf-8")
+            git("mv", "base.java", "renamed file.java")
+            g = open_graph(d)
+            allf = sorted(os.path.relpath(os.path.join(dp, f), d) for dp, _, fns in os.walk(d)
+                          for f in fns if ".git" not in dp and ".codegraph" not in dp)
+            added = _added_since_index(d, g, allf, {})
+            ok(all(x in added for x in ("new file.java", 'quo"te.java', "tail .java", "renamed file.java", "committed new.java")),
+               "review-fix-1215c: porcelain -z 含空格/引号/尾随空格的新增与重命名都报得出（%s）" % added)
+
+    # 1b. git 拿不到部分答案（基准提交不在浅克隆边界里、diff 报错）：退回全量扫，不把 git 的失败当成「没有新增」
+    if has_tool("git"):
+        with _tmp("kw-selftest-gitbroke-") as d:
+            def git(*a):
+                run(["git", "-C", str(d)] + list(a))
+            git("init", "-q")
+            git("config", "user.email", "t@t")
+            git("config", "user.name", "t")
+            (d / "base.java").write_text("class Base {}\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            mk_db(d, files=[("base.java", "java")], meta=[("indexed_at_commit", "0" * 40)])   # 盘上没有这个提交：git diff 必败
+            os.utime(d / ".codegraph/codegraph.db", (1000000, 1000000))
+            (d / "late.java").write_text("class Late {}\n", encoding="utf-8")
+            g = open_graph(d)
+            allf = sorted(os.path.relpath(os.path.join(dp, f), d) for dp, _, fns in os.walk(d)
+                          for f in fns if ".git" not in dp and ".codegraph" not in dp)
+            added = _added_since_index(d, g, allf, {})
+            ok("late.java" in added,
+               "review-fix-1216: git diff 报错（基准提交不在）不当成「没有新增」——退回全量扫照样报得出（%s）" % added)
+
+    # 2. stale：只有导航/保留页时叙事层「还没建」，不说「不用动」；有内容页缺 claims 仍退 1
+    if has_tool("git"):
+        with _tmp("kw-selftest-navstale-") as d:
+            run(["git", "-C", str(d), "init", "-q"])
+            (d / "openwiki").mkdir()
+            (d / "openwiki/index.md").write_text("# 导航\n", encoding="utf-8")
+            (d / "openwiki/log.md").write_text("# 日志\n", encoding="utf-8")
+            rc, out = run_kw(["stale", "--repo", str(d)])
+            ok(rc == 0 and "还没建" in out and "不用动" not in out,
+               "review-fix-1215c: 仅 index.md/log.md 时 stale 说「还没建」，不假绿灯「不用动」")
+            (d / "openwiki/page.md").write_text("# 内容\n", encoding="utf-8")
+            rc2, out2 = run_kw(["stale", "--repo", str(d)])
+            ok(rc2 == 1 and "缺少 claims" in out2,
+               "review-fix-1215c: 有内容页缺 claims 仍退 1（没比对过的不算没过期）")
+
+    # 3-5. fetches：barrel re-export / 副作用 import 跟得下去；同行多路由各归各；拓宽/降深重展后继
+    with _tmp("kw-selftest-fetches-") as d:
+        (d / "src").mkdir()
+        for rel, body in {
+            "src/page.vue": "<script>\nimport {getUser} from './barrel';\nimport './side';\n</script>\n",
+            "src/barrel.js": "export {getUser} from './api';\n",
+            "src/api.js": "export function getUser(){ return fetch('/api/user/7'); }\n",
+            "src/side.js": "fetch('/api/side/route');\n",
+            "src/page2.vue": "<script>\nimport './many';\n</script>\n",
+            "src/many.js": 'fetch("/api/user/7");fetch("/api/user/7/roles")\n',
+        }.items():
+            (d / rel).write_text(body, encoding="utf-8")
+        mk_db(d, nodes=[("f:getUser", "function", "getUser", "src/api.js", "javascript", 1, 1)],
+              files=[(p, "javascript") for p in ("src/api.js", "src/barrel.js", "src/side.js", "src/many.js")]
+              + [("src/page.vue", "vue"), ("src/page2.vue", "vue")])
+        files = ["src/page.vue", "src/barrel.js", "src/api.js", "src/side.js", "src/page2.vue", "src/many.js"]
+        reg = load_registry()
+        gp = mk_g("page", "ts-vue", [mk_e("page_route|src/page.vue|p", "page_route", "src/page.vue", "page src/page.vue")], "frontend")
+        gp2 = mk_g("page2", "ts-vue", [mk_e("page_route|src/page2.vue|p", "page_route", "src/page2.vue", "page src/page2.vue")], "frontend")
+        gh = mk_g("Api", "java-spring", [
+            mk_e("http_route|Api.java|u7", "http_route", "src/Api.java", "GET /api/user/7"),
+            mk_e("http_route|Api.java|side", "http_route", "src/Api.java", "GET /api/side/route"),
+            mk_e("http_route|Api.java|uid", "http_route", "src/Api.java", "GET /api/user/:id"),
+            mk_e("http_route|Api.java|roles", "http_route", "src/Api.java", "GET /api/user/:id/roles")])
+        led = _Ledger(d, files, {}, reg, Graph(sqlite3.connect(str(d / ".codegraph/codegraph.db")), d))
+        led.fetches([{"id": "fe", "picked": [(gp, gp["entries"][0])]},
+                     {"id": "fe2", "picked": [(gp2, gp2["entries"][0])]}], [gp, gp2, gh], 3)
+        fe = {k[2] for k in led.edges if k[1] == "fetches" and k[0] == "feature:fe"}
+        fe2 = {k[2] for k in led.edges if k[1] == "fetches" and k[0] == "feature:fe2"}
+        ok({"entry:/api/user/7", "entry:/api/side/route"} <= fe,
+           "review-fix-1215c: fetches 跟 barrel 的 export…from 与副作用 import（%s）" % sorted(fe))
+        ok({"entry:/api/user/:id", "entry:/api/user/:id/roles"} <= fe2,
+           "review-fix-1215c: 同行两处 fetch 各归各的路由，不再只留最长（%s）" % sorted(fe2))
+    with _tmp("kw-selftest-fetchdepth-") as d:
+        (d / "src").mkdir()
+        for rel, body in {
+            "src/page.vue": "<script>\nimport {fn} from './c';\nimport './b';\nimport './late';\n</script>\n",
+            "src/b.js": "import './x';\n", "src/x.js": "import './d';\n",
+            "src/late.js": "import * as c from './c';\n",
+            "src/c.js": "import './d';\nexport function fn(){ return 1; }\n",
+            "src/d.js": "import './e';\n", "src/e.js": "fetch('/api/deep/route');\n",
+        }.items():
+            (d / rel).write_text(body, encoding="utf-8")
+        mk_db(d, nodes=[("f:fn", "function", "fn", "src/c.js", "javascript", 2, 2)],
+              files=[(p, "javascript") for p in ("src/b.js", "src/x.js", "src/late.js", "src/c.js", "src/d.js", "src/e.js")]
+              + [("src/page.vue", "vue")])
+        f3 = ["src/page.vue", "src/b.js", "src/x.js", "src/late.js", "src/c.js", "src/d.js", "src/e.js"]
+        gp = mk_g("p", "ts-vue", [mk_e("page_route|src/page.vue|p", "page_route", "src/page.vue", "page src/page.vue")], "frontend")
+        gh = mk_g("H", "java-spring", [mk_e("http_route|H.java|deep", "http_route", "src/H.java", "GET /api/deep/route")])
+        led = _Ledger(d, f3, {}, load_registry(), Graph(sqlite3.connect(str(d / ".codegraph/codegraph.db")), d))
+        led.fetches([{"id": "f", "picked": [(gp, gp["entries"][0])]}], [gp, gh], 3)
+        got = {k[2] for k in led.edges if k[1] == "fetches"}
+        ok("entry:/api/deep/route" in got,
+           "review-fix-1215c: 先具名后拓宽、后继已按更深层排过——降深重展后深层路由不漏（%s）" % sorted(got))
+
+    # 6. render：纯 CR 老文件追加/替换保 CR，不混 LF
+    ok(_eol("a\rb") == "\r" and _eol("a\r\nb") == "\r\n" and _eol("a\nb") == "\n",
+       "review-fix-1215c: _eol 纯 CR 给 CR")
+    replaced = _replace_block("old mac\rsecond line\r", AGENTS_START, AGENTS_END, "NEW")
+    ok("\n" not in replaced and "NEW" in replaced,
+       "review-fix-1215c: 纯 CR 文件无标记追加段不混 LF")
+
+    # 7. 缺卡清单：标题里的换行压成空格，不撑破表格
+    page = missing_page([("f1", "第一行\n| 注入行 | x | y | z |", 1, "入口A")])
+    rows = [l for l in page.splitlines() if l.startswith("| `f1`")]
+    ok(len(rows) == 1 and "第一行 \\| 注入行" in rows[0]
+       and rows[0].count("|") - rows[0].count("\\|") == 5,
+       "review-fix-1215c: 缺卡清单标题含换行不撑破表格")
+
+    # 8. cards：登记表写错时空跑/--json 也退 1（干跑当 CI 闸不假绿）
+    with _tmp("kw-selftest-cardswrong-") as d:
+        (d / "knowledge/entries").mkdir(parents=True)
+        (d / CONFIG_NAME).write_text(stable_json({"stacks": [], "modules": []}), encoding="utf-8")
+        (d / ENTRIES_NAME).write_text(stable_json({"kw_version": KW_VERSION, "groups": []}), encoding="utf-8")
+        (d / "knowledge/cards.json").write_text(stable_json(
+            {"features": [{"id": "f1", "title": "t", "tier": "nope", "entries": []}]}), encoding="utf-8")
+        mk_db(d)
+        rc, out = run_kw(["cards", "--repo", str(d), "--json"])
+        ok(rc == 1 and "bad_tier" in out,
+           "review-fix-1215c: 登记表写错（拼错的档）cards 干跑退 1（rc=%s）" % rc)
+
+    # 9. graph_staleness：多块大文件流式 sha256，改没改判得对
+    with _tmp("kw-selftest-bighash-") as d:
+        (d / "big.py").write_text("x = 1\n" + "# pad\n" * 400000, encoding="utf-8")   # > 1MB，跨多个读块
+        old = hashlib.sha256(b"old content\n").hexdigest()
+        mk_db(d, files=[("big.py", "python", 0, old)], extra_cols=", content_hash text")
+        g = open_graph(d)
+        st = graph_staleness(d, g, ["big.py"])
+        ok(st["modified"] == ["big.py"],
+           "review-fix-1215c: 跨块大文件流式 sha256 判得出 modified（%s）" % st["modified"])
+
+    # 10-11. 发行登记表：合法 JSON 但非对象/缺 id/非字符串 id 点名；extends_pattern 坏正则点名
+    with _tmp("kw-selftest-badpack2-") as home:
+        (home / "stacks").mkdir()
+        real_home = stacks_mod.KW_HOME
+        stacks_mod.KW_HOME = home
+        try:
+            msgs = []
+            for name, body in [("bad1.json", "[]"), ("bad2.json", '{"entry_exts":[".py"]}'),
+                               ("bad3.json", '{"id":123,"entry_exts":[".py"]}')]:
+                (home / "stacks" / name).write_text(body, encoding="utf-8")
+                msgs.append(_err(load_registry))
+                (home / "stacks" / name).unlink()
+            ok(all(n in m for n, m in zip(("bad1.json", "bad2.json", "bad3.json"), msgs)),
+               "review-fix-1215c: 非对象/缺 id/非字符串 id 的登记表点名报错，不静默丢")
+            (home / "stacks/bad4.json").write_text(stable_json(
+                {"id": "mini", "entry_exts": [".py"], "entries": [{"kind": "k", "extends_pattern": "["}]}), encoding="utf-8")
+            m4 = _err(load_registry)
+            (home / "stacks/bad4.json").write_text(stable_json(
+                {"id": "mini", "entry_exts": [".py"], "entries": [{"kind": "k", "extends_pattern": 5}]}), encoding="utf-8")
+            m5 = _err(load_registry)
+            ok("extends_pattern" in m4 and "extends_pattern" in m5,
+               "review-fix-1215c: extends_pattern 坏正则/非字符串在 load_registry 点名，不留到扫描时裸崩")
+        finally:
+            stacks_mod.KW_HOME = real_home
+
+    # 12. stack --force：ignore_globs 手写成单个字符串也不丢用户裁决
+    with _tmp("kw-selftest-igstr-") as d:
+        (d / "src").mkdir()
+        (d / "src/a.py").write_text("x = 1\n", encoding="utf-8")
+        (d / "knowledge").mkdir()
+        (d / CONFIG_NAME).write_text(stable_json({"ignore_globs": "mysrc/out/"}), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_stack(SimpleNamespace(repo=str(d), json=False, write=True, force=True))
+        cfg = json.loads((d / CONFIG_NAME).read_text(encoding="utf-8"))
+        ok("mysrc/out/" in cfg["ignore_globs"],
+           "review-fix-1215c: ignore_globs 写成字符串 --force 重建仍保留（%s）" % cfg["ignore_globs"])
+
+    # 13. skeleton：类型与声明同名时占位符不互换
+    v = placeholderize("private Foo Foo;", "java", "Foo", "$FIELD_NAME$", "var")
+    f = placeholderize("public Foo Foo()", "java", "Foo", "$FUNC_NAME$", "func")
+    n = placeholderize("private Foo bar;", "java", "bar", "$FIELD_NAME$", "var")
+    ok(v and f and n and v.index("$TYPE$") < v.index("$FIELD_NAME$")
+       and f.index("$TYPE$") < f.index("$FUNC_NAME$") and "$FIELD_NAME$" in n,
+       "review-fix-1215c: private Foo Foo; → %s；public Foo Foo() → %s" % (v, f))
+
+    # 14. doctor：%00 链接转 finding，不裸栈崩全体检
+    with _tmp("kw-selftest-nullink-") as d:
+        (d / "knowledge").mkdir()
+        (d / "knowledge/a.md").write_text("[z](a%00b.md)\n", encoding="utf-8")
+        findings = check_links(d, ["knowledge"])
+        ok(any(f["kind"] == "missing-target" and "非法字符" in f["hint"] for f in findings),
+           "review-fix-1215c: NUL 链接按目标解析不了报，不 ValueError 裸栈")
+
+    # 15. infra 生效区：围栏里的示例标题不算数，## 后空格数不限
+    notes = parse_infra_notes("##  生效区\n### DateUtils\n- 推荐用\n```\n## 草稿区\n### 假标题\n- 不该收\n```\n### hutool\n- 禁用\n## 草稿区\n### 真草稿\n- 不收\n")
+    ok(notes == {"DateUtils": ["- 推荐用"], "hutool": ["- 禁用"]},
+       "review-fix-1215c: 生效区跳围栏、认双空格（%s）" % notes)
+
+    # 16. infra 认库：exclusions 里/注释里的不算已引入
+    with _tmp("kw-selftest-excl-") as d:
+        (d / "pom.xml").write_text(
+            "<project><dependencies><dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>"
+            "<exclusions><exclusion><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></exclusion></exclusions>"
+            "</dependency></dependencies><!-- hutool 曾经用过 --></project>", encoding="utf-8")
+        names = [l["name"] for l in _scan_known_libs(d, ["pom.xml"])]
+        ok("guava" in names and "hutool" not in names and "slf4j" not in names,
+           "review-fix-1215c: exclusions/注释里的库不算已引入（%s）" % names)
+
+    # 16b. infra 认库：dependencyManagement 里锁版本的、Gradle exclude 掉的不算已引入
+    with _tmp("kw-selftest-depmgmt-") as d:
+        (d / "pom.xml").write_text(
+            "<project><dependencyManagement><dependencies><dependency><groupId>com.google.guava</groupId>"
+            "<artifactId>guava</artifactId></dependency></dependencies></dependencyManagement></project>", encoding="utf-8")
+        (d / "build.gradle").write_text("dependencies { implementation 'cn.hutool:hutool-all:5.8.0' }\n"
+                                        "configurations.all { exclude group: 'com.google.guava' }\n", encoding="utf-8")
+        names = [l["name"] for l in _scan_known_libs(d, ["pom.xml", "build.gradle"])]
+        ok("hutool" in names and "guava" not in names,
+           "review-fix-1216: dependencyManagement 只锁版本、Gradle 的 exclude 是排除——都不算已引入（%s）" % names)
+    # 16c. infra-notes 不是 UTF-8：报一句话停下，不把替换字符渲染进 infra.md
+    with _tmp("kw-selftest-notesutf-") as d:
+        (d / "knowledge").mkdir()
+        (d / "knowledge" / "infra.json").write_text('{"kw_version": "0.4.0"}', encoding="utf-8")
+        (d / "knowledge" / "infra-notes.md").write_bytes(("# 补注\n## 生效区\n### hutool\n- 禁用\n").encode("gbk"))
+        try:
+            build_infra(d, [], None)
+            ok(False, "review-fix-1216: 非 UTF-8 的 infra-notes 报 KwError，不静默渲染替换字符")
+        except KwError as e:
+            ok("infra-notes" in str(e) and "UTF-8" in str(e),
+               "review-fix-1216: 非 UTF-8 的 infra-notes 报 KwError，不静默渲染替换字符（%s）" % e)
+
+    # 17. infra.md 措辞：方法超 24 时不说「完整列表见 infra.json」
+    with _tmp("kw-selftest-methodcap-") as d:
+        (d / "util").mkdir()
+        (d / "util/big.py").write_text("".join("def f%d():\n    pass\n" % i for i in range(25)), encoding="utf-8")
+        (d / "util/small.py").write_text("".join("def g%d():\n    pass\n" % i for i in range(13)), encoding="utf-8")
+        doc, md = build_infra(d, ["util/big.py", "util/small.py"], {"infra": {"include_globs": ["**"]}})
+        ok("前 24 个见 `knowledge/infra.json`" in md and "完整列表见 `knowledge/infra.json`" in md,
+           "review-fix-1215c: 方法超上限说「前 24 个」，没超的仍说「完整列表」")
+
+    # 18. argparse：输入有误退 3 + 中文一句话；没给子命令仍退 2
+    rc, out = run_kw(["--bogus"])
+    rc2, _ = run_kw(["stack", "--nope"])
+    rc3, _ = run_kw([])
+    ok(rc == 3 and "参数有误" in out and rc2 == 3 and rc3 == 2,
+       "review-fix-1215c: 参数有误退 3 中文一句话（%s），没给子命令退 2" % out.strip()[:50])
+
+    # 19-20. 文档契约：节号与空弹头
+    pipe = (KW_HOME / "references/pipeline.md").read_text(encoding="utf-8")
+    boot = (KW_HOME / "references/bootstrap.md").read_text(encoding="utf-8")
+    dev = (KW_HOME / "DEVELOPERS.md").read_text(encoding="utf-8")
+    ok("第 3、10、11 节（表、关联系统接口、中间件与应用场景）" in pipe and "第 3、10、11 节的起点材料" in boot,
+       "review-fix-1215c: pipeline/bootstrap 的台账起点节号是 3、10、11")
+    ok("`page_file_glob` / `page_file_skip_glob`：页面文件约定" in dev,
+       "review-fix-1215c: DEVELOPERS 的 page_file_glob 弹头有正文")
+
+
 def cmd_selftest(args):
     n = [0, 0]
 
@@ -10958,6 +11344,7 @@ def cmd_selftest(args):
     group("2026-12-14 深度审查回修第二批（不依赖夹具仓与索引）", _t_review_fix_20261214b)
     group("2026-12-15 深度审查回修（8 条 P1，手写的数据；子目录用例要 git）", _t_review_fix_20261215)
     group("2026-12-15 深度审查回修第二批（61 条里的手写数据用例；仓库用例要 git）", _t_review_fix_20261215b)
+    group("2026-12-15 第六轮审查 P2 回修（20 条，手写的数据；porcelain/stale 用例要 git）", _t_review_fix_20261215c)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

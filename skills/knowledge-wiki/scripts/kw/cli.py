@@ -20,13 +20,19 @@ from .render import cmd_render
 from .resolve import cmd_resolve
 
 
+class _ArgParser(argparse.ArgumentParser):
+    def error(self, message):
+        # 契约：输入有问题退 3、一句话中文说明下一步；argparse 默认的英文 usage + 退 2 会被当成「没给要处理的输入」
+        raise KwError("参数有误（%s）：kw.py --help 或 kw.py <子命令> --help 看用法" % message)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     reconfigure = getattr(sys.stdout, "reconfigure", None)   # 非 UTF-8 的输出流（Windows 中文系统的 GBK 管道）碰到编不了的字符换成 ?，
     if reconfigure:                                          # 不 UnicodeEncodeError 裸栈；stderr 本来就是 backslashreplace
         reconfigure(errors="replace")
-    ap = argparse.ArgumentParser(prog="kw", description="knowledge-wiki 的确定性引擎")
-    sub = ap.add_subparsers(dest="cmd")
+    ap = _ArgParser(prog="kw", description="knowledge-wiki 的确定性引擎")
+    sub = ap.add_subparsers(dest="cmd", parser_class=_ArgParser)
     p = sub.add_parser("stack", help="识别技术栈与模块，提议扫描器与默认角色")
     p.add_argument("--repo", default=".")
     p.add_argument("--json", action="store_true")
@@ -114,7 +120,11 @@ def main(argv=None):
     p.set_defaults(fn="cmd_refresh")
     p = sub.add_parser("selftest", help="自检：临时目录里搭夹具仓，把全部子命令跑一遍")
     p.set_defaults(fn="cmd_selftest")
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except KwError as e:
+        sys.stderr.write("kw: %s\n" % e)
+        return 3
     if not getattr(args, "fn", None):
         ap.print_help()
         return 2

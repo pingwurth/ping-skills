@@ -17,8 +17,10 @@ from .util import (
     INFRA_NOTES,
     KW_VERSION,
     KwError,
+    fence_state,
     lang_of,
     matches,
+    read_exact,
     read_text,
     repo_files,
     repo_root,
@@ -110,6 +112,7 @@ _TS_EXPORT_FN_RE = re.compile(
 _TS_EXPORT_CONST_FN_RE = re.compile(
     r"^\s*export\s+const\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:async\s+)?(?:<[^>]+>)?\s*\(([^)]*)\)(?:\s*:\s*([^=]+))?\s*=>"
 )
+# 首字符类 [a-zA-Z] 已排除下划线开头的私有函数（_private 进不了捕获组），不用再显式过滤
 _PY_DEF_RE = re.compile(r"^def\s+([a-zA-Z][a-zA-Z0-9_]*)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?:")
 _GO_FUNC_RE = re.compile(r"^func\s+([A-Z]\w*)\s*\(([^)]*)\)\s*([^{]*)")
 
@@ -236,8 +239,6 @@ def _extract_file_entry(root: Path, rel: str) -> dict | None:
             mm = _PY_DEF_RE.match(ln)
             if mm:
                 name = mm.group(1)
-                if name.startswith("_"):
-                    continue
                 params = " ".join(mm.group(2).split())
                 ret = (mm.group(3) or "").strip()
                 sig = f"{name}({params})" + (f" -> {ret}" if ret else "")
@@ -286,6 +287,15 @@ def _scan_known_libs(root: Path, files: list[str]) -> list[dict]:
         name = Path(rel).name
         if name == "pom.xml" or name.startswith("build.gradle"):
             text = read_text(root / rel)
+            if name == "pom.xml":
+                text = re.sub(r"<!--.*?-->", "", text, flags=re.S)          # 注释里提到的库不算已引入
+                text = re.sub(r"<exclusions>.*?</exclusions>", "", text, flags=re.S)   # 被排除的依赖不算已引入
+                # dependencyManagement 只锁版本、不把库放上编译类路径（没在 <dependencies> 里用就没引入）：整段剥掉再认
+                text = re.sub(r"<dependencyManagement>.*?</dependencyManagement>", "", text, flags=re.S)
+            else:
+                text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+                text = re.sub(r"//[^\n]*", "", text)
+                text = re.sub(r"\bexclude\b[^\n]*", "", text)     # Gradle 的 exclude 是排除、不是引入（含嵌在 configurations.all { … } 里的）：从 exclude 起剥到行尾再认
             for key, desc, cat in _KNOWN_JAVA_LIBS:
                 if key in text and key not in found:
                     found[key] = {"name": key, "stack": "java", "category": cat, "summary": desc, "from": rel}
@@ -307,20 +317,27 @@ def _scan_known_libs(root: Path, files: list[str]) -> list[dict]:
 
 
 def parse_infra_notes(text: str) -> dict[str, list[str]]:
-    """只解析 knowledge/infra-notes.md 的「## 生效区」下的 `### <key>` 补注。"""
+    """只解析 knowledge/infra-notes.md 的「## 生效区」下的 `### <key>` 补注。
+    围栏里的示例标题不算数；## / ### 后的空格数不限（「##  生效区」也认）。"""
     notes: dict[str, list[str]] = {}
     in_active = False
     cur_key: str | None = None
+    fence = 0
     for raw in text.splitlines():
+        fence, is_fence_line = fence_state(fence, raw)
+        if fence or is_fence_line:
+            continue
         s = raw.strip()
-        if s.startswith("## "):
-            in_active = s.startswith("## 生效区")
+        m = re.match(r"##\s+(.*)", s)
+        if m:
+            in_active = m.group(1).strip().startswith("生效区")
             cur_key = None
             continue
         if not in_active:
             continue
-        if s.startswith("### "):
-            cur_key = s[4:].strip()
+        m3 = re.match(r"###\s+(.*)", s)
+        if m3:
+            cur_key = m3.group(1).strip()
             if cur_key:
                 notes.setdefault(cur_key, [])
             continue
@@ -352,7 +369,8 @@ def build_infra(root: Path, files: list[str], cfg: dict | None = None) -> tuple[
 
     libs = _scan_known_libs(root, usable)
     notes_path = root / INFRA_NOTES
-    notes = parse_infra_notes(read_text(notes_path)) if notes_path.is_file() else {}
+    # 严格读：宽解码会把 GBK 存的补注变成 U+FFFD 垃圾渲染进 infra.md，漂移比对还是自己比自己——报错停下一次就修了
+    notes = parse_infra_notes(read_exact(notes_path)) if notes_path.is_file() else {}
 
     doc = {
         "kw_version": KW_VERSION,
@@ -416,7 +434,9 @@ def render_infra_md(doc: dict) -> str:
                     doc_s = f" — {m['doc']}" if m["doc"] else ""
                     lines.append(f"  - `L{m['line']}` `{m['signature']}`{doc_s}")
                 if it["method_count"] > 12:
-                    lines.append(f"  - … 共 {it['method_count']} 个导出方法，完整列表见 `knowledge/infra.json`")
+                    more = ("完整列表见 `knowledge/infra.json`" if it["method_count"] <= _MAX_METHODS_PER_FILE
+                            else "前 %d 个见 `knowledge/infra.json`，其余读源码" % _MAX_METHODS_PER_FILE)
+                    lines.append(f"  - … 共 {it['method_count']} 个导出方法，{more}")
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -472,15 +492,13 @@ def cmd_infra(args) -> int:
         sys.stdout.write("\n".join(lines) + "\n")
         return 0
 
-    try:
-        st_j = write_if_changed(root / INFRA_NAME, stable_json(doc))
-        st_m = write_if_changed(root / INFRA_MD, md)
-        created_notes = ""
-        if not (root / INFRA_NOTES).exists():
-            write_if_changed(root / INFRA_NOTES, INFRA_NOTES_DEFAULT)
-            created_notes = "；已创建 %s（团队约定写这里）" % INFRA_NOTES
-    except OSError as e:
-        raise KwError("基础设施清单写不上（%s）" % e)
+    # write_if_changed 已把 OSError 收成 KwError（cli 只认它），这里不再包一层永不命中的 except OSError
+    st_j = write_if_changed(root / INFRA_NAME, stable_json(doc))
+    st_m = write_if_changed(root / INFRA_MD, md)
+    created_notes = ""
+    if not (root / INFRA_NOTES).exists():
+        write_if_changed(root / INFRA_NOTES, INFRA_NOTES_DEFAULT)
+        created_notes = "；已创建 %s（团队约定写这里）" % INFRA_NOTES
     lines.append("落盘：%s（%s）、%s（%s）%s。" % (INFRA_NAME, st_j, INFRA_MD, st_m, created_notes))
     sys.stdout.write("\n".join(lines) + "\n")
     return 0

@@ -67,6 +67,26 @@ def test_template_resolution(sk, repo):
     assert code == 2 and "找不到模板 mod-a::nope" in out and "mapper、service" in out and "template 写 null" in out
 
 
+def test_root_template_dir_follows_kw_collision_escape(sk, repo):
+    """真有个模块叫 _root 时 kw 把根模块模板目录逃逸成 __root：消费侧同规则跟进，不误拿字面 _root 模块的模板。"""
+    _init(sk, repo)
+    write(repo, "knowledge/template/roles/_root/controller.java.tmpl", "// 字面 _root 模块")
+    write(repo, "knowledge/template/roles/__root/service.java.tmpl", "// 根模块")
+    plan_file(repo, [
+        entry("src/main/java/x/AService.java", role="service", template=".::service"),
+        entry("src/main/java/x/BController.java", role="controller", template="_root::controller"),
+    ])
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
+    assert code == 0, out
+    a, b = state(repo)["files"]
+    assert a["tmpl"].endswith("roles/__root/service.java.tmpl")
+    assert b["tmpl"].endswith("roles/_root/controller.java.tmpl")
+    # 报错里列「该模块有的角色」也走同一逃逸：根模块缺的角色报 __root 里的清单，不是字面 _root 的
+    plan_file(repo, [entry("src/main/java/x/C.java", role="mapper", template=".::mapper")])
+    code, out = sk("plan", "--batch", "docs/agentspace/code-skeleton-generator/plan.json", cwd=repo)
+    assert code == 2 and "找不到模板 .::mapper" in out and "该模块有的角色：service" in out
+
+
 def test_manual_template_in_the_first_level_wins(sk, repo):
     """第一层的 <角色>.<扩展名>.tmpl（人工维护）优先于 roles/ 下的自动模板：不分模块、只认同扩展名、不进子目录。"""
     _init(sk, repo)

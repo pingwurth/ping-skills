@@ -599,28 +599,39 @@ def _added_since_index(root, graph, files, cfg):
         head = (run(["git", "-C", str(root), "rev-parse", "HEAD"]) or "").strip()
         if head:
             cands = set()
+            broke = False       # git 出错（浅克隆 diff 不到基准提交、仓库太大超时）拿不到部分答案：空集会被当成「没有新增」，退回全量扫
             if head != base_sha:
-                diff = run(["git", "-C", str(root), "-c", "core.quotepath=false",
-                            "diff", "--name-only", "--diff-filter=AR", "%s..%s" % (base_sha, head)])
-                if diff is not None:
-                    cands.update(ln.strip() for ln in diff.splitlines() if ln.strip())
-            status = run(["git", "-C", str(root), "-c", "core.quotepath=false",
-                          "status", "--porcelain", "-uall"])
+                diff = run(["git", "-C", str(root), "diff", "--name-only", "-z", "--diff-filter=AR",
+                            "%s..%s" % (base_sha, head)])
+                if diff is None:
+                    broke = True
+                else:
+                    cands.update(f for f in diff.split("\0") if f)
+            # -z：路径原样输出、按 NUL 切——含空格/引号/非 ASCII 的文件名不被 C 转义加引号，尾随空格也不丢
+            status = run(["git", "-C", str(root), "status", "--porcelain", "-z", "-uall"])
+            if status is None:
+                broke = True
             if status is not None:
                 db = root / ".codegraph" / "codegraph.db"
                 try:
                     db_mtime = db.stat().st_mtime
                 except OSError:
                     db_mtime = None
-                for ln in status.splitlines():
+                recs = status.split("\0")
+                i = 0
+                while i < len(recs):
+                    ln = recs[i]
+                    i += 1
                     if len(ln) <= 3:
                         continue
-                    code, path = ln[:2], ln[3:].strip()
+                    code, path = ln[:2], ln[3:]
+                    if code[0] in "RC" or code[1] in "RC":
+                        i += 1          # 重命名/复制记录后面还跟一条 NUL 分隔的原路径
                     cand = None
                     if code in ("??", "A ", "AM", " A"):
                         cand = path
-                    elif code[0] == "R" and " -> " in path:
-                        cand = path.split(" -> ", 1)[1]
+                    elif code[0] == "R":
+                        cand = path     # -z 里新路径就在本记录
                     if cand is None:
                         continue
                     # 索引落盘前就存在的未跟踪文件若不在 graph.files，说明是 CodeGraph 按自身规则跳过（如 **/build/**），不误报
@@ -631,7 +642,7 @@ def _added_since_index(root, graph, files, cfg):
                         except OSError:
                             continue
                     cands.add(cand)
-            candidates = cands & set(files)
+            candidates = None if broke else cands & set(files)   # broke 时按「拿不到提交信息」的老路子走全量，不把 git 的失败当成没有新增
     pool = candidates if candidates is not None else files
     added = []
     for f in pool:
@@ -674,10 +685,13 @@ def graph_staleness(root, graph, files, cfg=None):
         if mt is not None and abs(st.st_mtime * 1000.0 - mt) < 1.0:
             continue
         try:
-            raw = p.read_bytes()
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
         except OSError:
             continue
-        if hashlib.sha256(raw).hexdigest() != digest:
+        if h.hexdigest() != digest:
             modified.append(path)
     added = _added_since_index(root, graph, files, cfg)
     return {

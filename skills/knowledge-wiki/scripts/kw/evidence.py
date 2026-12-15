@@ -643,6 +643,20 @@ def contract_service(nodes, n):
     return (parent or {}).get("service") or ""
 
 
+_NODE_MAPS = {}      # {id(doc): (doc, 节点表)}：进程内的备忘，doc 留在值里防 id 被复用；条数封顶，不写进任何落盘的东西
+
+
+def nodes_map(doc):
+    """台账的 {节点 id: 节点}。cards / resolve 一个命令里逐功能切片，节点表别每个功能都重建一遍（大台账上万条边时是纯重复劳动）。"""
+    got = _NODE_MAPS.get(id(doc))
+    if got is None or got[0] is not doc:
+        got = (doc, {n.get("id"): n for n in doc["nodes"] if isinstance(n, dict)})
+        if len(_NODE_MAPS) > 4:
+            _NODE_MAPS.clear()
+        _NODE_MAPS[id(doc)] = got
+    return got[1]
+
+
 def ledger_slice(doc, fid):
     """台账里一个功能的切片 → {"digest": 切片摘要, "edges": [边…], "deps": [(关系, 对象类型, 对象名, [别的叫法…])…], "nodes": {id: 节点}}；
     没有台账、台账里没有这个功能给 None。deps 不含「属于系统」。别的叫法给「卡里提没提到」用：契约方法另认简名
@@ -650,7 +664,7 @@ def ledger_slice(doc, fid):
     feat = doc.get("features", {}).get(fid) if doc is not None else None
     if not isinstance(feat, dict):
         return None
-    nodes = {n.get("id"): n for n in doc["nodes"] if isinstance(n, dict)}
+    nodes = nodes_map(doc)
     edges = [e for e in doc["edges"]
              if isinstance(e, dict) and e.get("from") == "feature:" + fid
              and isinstance(e.get("rel"), str) and e["rel"]

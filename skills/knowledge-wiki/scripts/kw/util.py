@@ -622,6 +622,9 @@ LINE_CACHE = {}
 def file_lines(root, path, cap=None):
     key = (str(Path(root)), path, cap)    # 带上仓库根：自检/库模式下一个进程里先后算多个仓库，不能串；cap 也得进键
     if key not in LINE_CACHE:
+        # 每个值是一整个文件的行表：万级文件的大仓库跑一遍能攒几百 MB。访问按文件成簇，整个清掉重建只是再读一遍盘
+        if len(LINE_CACHE) > 4096:
+            LINE_CACHE.clear()
         LINE_CACHE[key] = read_text(Path(root) / path, cap=cap).split("\n")
     return LINE_CACHE[key]
 

@@ -464,7 +464,7 @@ doctor    工具 → 配置 → 索引 → 入口索引 → cards.cards_summary 
 - 页面路由（`ts-react`、`ts-vue` 的 `page_route`）的开关：`"handler_path": true` 按页面文件登记处理函数；`"table": true` 另读一遍路由表（`table_glob` 另指范围，`component_base` 是字符串组件路径的起点目录）；`"file_route": true` 表示有文件约定路由（Nuxt、Next）；`route_file_glob` 列出约定路由的文件（Next 的 `app/**/route.*`）。
 - `code_detect`：代码文件开头 8 KB 里出现就算这个栈的证据（导入语句、注解），只看 `entry_exts` 列的扩展名；`code_exts`：有这些扩展名的文件就算证据。写法是「模块用了什么」，不是「清单里写了什么」。
 - `imports`：这个栈对应的包名（`express`、`hono`、`fastify`）。同一个包里混着几个同语言的框架时，按文件导入的包分；配合入口上的 `"require_import": true`，兜底正则只扫导入了这些包的文件。
-- `page_file_glob` / `page_file_skip_glob`：
+- `page_file_glob` / `page_file_skip_glob`：页面文件约定（后端菜单动态下发路由、按目录约定路由的后台，路由表里看不到大多数页面）：前者列出页面文件的 glob（`**/src/views/**/index.vue`），后者排除其中的子组件目录；没被任何路由引用的按文件登记成 `page_file` 入口，两个栈都认的归 `page_file_glob` 更少的那个。（`entries.py`）
 - `ignore_globs`：栈自带的忽略约定（第三方插件目录、构建产物），`stack` 并入提议。
 - `group_by`：`class` / `file` / `dir`。
 - `fallback`：索引不可用或漏扫时的正则，`file_glob` 可以写成一个数组；`trigger` 里 `{m1}`…`{m4}` 是捕获组，`{u1}` 是大写，`{line}`、`{file}` 是行内容与文件名。

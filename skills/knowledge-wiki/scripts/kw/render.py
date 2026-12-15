@@ -88,10 +88,15 @@ def unfenced_find(text, want, after=0):
     return -1
 
 
+def _eol(text):
+    """追加/替换用的行尾：纯 CR 的老文件保 CR——eol_of 对纯 CR 给 LF，会把追加段混成 LF。"""
+    return "\r" if ("\r" in text and "\n" not in text) else eol_of(text)
+
+
 def _replace_block(text, start, end, block):
     """把 start..end 标记块换成 block，新块沿用文件原本的行尾；标记只认围栏外、独占一行的（unfenced_find）。
     有 start 却找不到它后面的 end，是标记被手改坏了：不猜，报错。"""
-    eol = eol_of(text)
+    eol = _eol(text)
     i = unfenced_find(text, start)
     if i < 0:
         if open_fence(text):
@@ -234,7 +239,7 @@ def plan_render(root, files, cfg, claude_md=False, wiring=True):
         if cm.exists():
             text = read_exact(cm)
             if not agents_pointer(text):          # 只认 `@AGENTS.md` 独占一行、且不在围栏里（体检查的也是它）
-                eol = eol_of(text)
+                eol = _eol(text)
                 at = bare_line(text, CLAUDE_MARK)
                 if at >= 0:                      # 那一节还在、只是指针行没了：把这一行补回标记后面，不再追加一节
                     sep = "\r" if ("\r" in text and "\n" not in text) else "\n"    # 纯 CR 的老文件保原行尾，不整份重排成 LF
@@ -254,7 +259,7 @@ def plan_render(root, files, cfg, claude_md=False, wiring=True):
         if miss:
             gi = Path(root) / ".gitignore"
             gtext = read_exact(gi) if gi.exists() else ""
-            eol = eol_of(gtext)
+            eol = _eol(gtext)
             head = "# knowledge-wiki：本地索引"
             have = any(l.strip() == head for l in gtext.split("\n"))
             put(".gitignore", gtext.rstrip("\r\n") + (eol if gtext.strip() else "")

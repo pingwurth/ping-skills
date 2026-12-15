@@ -41,6 +41,8 @@ TYPE_NAMES = {"system": "系统", "domain": "业务域", "contract": "契约", "
 WS_LEDGER = "workspace-ledger.json"
 WS_LEDGER_MD = "workspace-ledger.md"
 IMP_RE = re.compile(r"""import\s+([\s\S]{1,500}?)\s+from\s+['"]([^'"]+)['"]""")
+EXP_RE = re.compile(r"""export\s+([\s\S]{1,500}?)\s+from\s+['"]([^'"]+)['"]""")   # barrel 的 re-export 也是可达边
+BARE_IMP_RE = re.compile(r"""(?<![\w$])import\s+['"]([^'"]+)['"]""")              # 副作用 import "./x"：整文件可达
 ROUTE_PATH_RE = re.compile(r"\S+ (/[^ ]+)$")
 
 
@@ -244,7 +246,9 @@ class _Ledger(object):
             self.node(cid, "contract", n.name, [n.path, n.start, n.end], module=self._module(n.path),
                       service=self._attr(args, rule.get("service"), n), url=self._attr(args, rule.get("url"), n))
             # 映射常写在契约的父接口上（XxxApi extends XxxCommonApi）：沿 extends 广度收祖先的带映射成员，
-            # 近的声明优先（与入口索引 feign 臂同一口径）；只看直接成员会让这类契约一个方法都没有
+            # 近的声明优先（与入口索引 feign 臂同一口径）；只看直接成员会让这类契约一个方法都没有。
+            # 契约方法归声明它的那个契约：祖先接口自己就是契约的（芋道的 XxxCommonApi 也带 @FeignClient）不再往下收——
+            # 在子契约下再建一份，同一个方法就有了两个同路由的节点（提供方对不上、消费边归谁看处理顺序）
             triggers, members = {}, []
             queue, seen_if, taken = [n], {n.id}, set()
             while queue:
@@ -261,7 +265,9 @@ class _Ledger(object):
                     if qid not in seen_if:
                         seen_if.add(qid)
                         q = self.graph.nodes.get(qid)
-                        if q is not None and q.kind == "interface" and usable(q.path, self.cfg, self.graph):
+                        if (q is not None and q.kind == "interface" and q.lang in langs
+                                and usable(q.path, self.cfg, self.graph)
+                                and not _present(annot_block(file_lines(self.root, q.path), q, q.lang), rule["annotations"])):
                             queue.append(q)
             seen = Counter()
             for m in members:
@@ -585,6 +591,8 @@ class _Ledger(object):
             hit = [m for m in over if _ptypes(self.graph.nodes[self.member_of[m]].sig or "") == want]
             if len(hit) == 1:
                 return hit
+            if len(hit) > 1:
+                return hit                 # 同一个方法经父子 / 几个契约都能调到（普通父接口的映射被几个契约继承）：参数类型一样，不是重载歧义
             self.unresolved.add("入口 %s 应答的是「%s」的哪个重载对不上（入口的参数类型：%s）" % (
                 e["handler"], cands[0][len("contract_method:"):].split("#")[0], "、".join(want) or "无"))
         return cands
@@ -709,13 +717,13 @@ class _Ledger(object):
                 return imp_cache[src]
             text = "\n".join(file_lines(self.root, src))
             out = []
-            for m in IMP_RE.finditer(text):
-                clause, spec = m.group(1).strip(), m.group(2).strip()
+
+            def add(clause, spec):
                 if clause.startswith("type "):
-                    continue
+                    return
                 tgt = resolve_import(spec, src, file_set, self.root)
                 if not tgt:
-                    continue
+                    return
                 pairs = None
                 if clause.startswith("{") and "}" in clause:
                     pairs = []
@@ -732,6 +740,13 @@ class _Ledger(object):
                     calls = sorted(set(re.findall(r"(?<![\w$])" + re.escape(local) + r"\.([A-Za-z_$][\w$]*)", text)))
                     pairs = [(c, c) for c in calls] if calls else None
                 out.append((tgt, pairs))
+
+            for m in IMP_RE.finditer(text):
+                add(m.group(1).strip(), m.group(2).strip())
+            for m in EXP_RE.finditer(text):       # barrel：export {x} from / export * from 把可达性传下去
+                add(m.group(1).strip(), m.group(2).strip())
+            for m in BARE_IMP_RE.finditer(text):  # 副作用 import：整文件可达
+                add("", m.group(1).strip())
             imp_cache[src] = (text, out)
             return imp_cache[src]
 
@@ -757,17 +772,19 @@ class _Ledger(object):
 
         for feat, ui in ui_feats:
             fid = FEATURE + feat["id"]
-            visited, front, queued = {}, [], set()       # queued：排队要走它自己 import 的文件——整文件可达的才排，排过一次不重复
+            visited, front, expanded = {}, [], {}        # expanded：整文件展开过的深度——更浅再到要重展，后继的深度才跟着变浅
             for e in ui:
                 ep = e["handler"] if e.get("handler") in file_set else e["file"]
                 if ep in file_set and ep not in visited:
                     visited[ep] = (0, None)
                     front.append((ep, 0))
-                    queued.add(ep)
             while front:
                 cur, d = front.pop(0)
                 if d >= depth:
                     continue
+                if expanded.get(cur, depth + 1) <= d:
+                    continue
+                expanded[cur] = d
                 text, imps = imports_of(cur)
                 for tgt, pairs in imps:
                     sp = ranges_for(tgt, pairs, text)
@@ -777,12 +794,12 @@ class _Ledger(object):
                     else:
                         pd, psp = prev
                         # 具名导入只拿到几个函数（spans），整文件导入（sp 为空）把它拓宽成整个文件：拓宽了就要接着走它的 import。
-                        # 以前只在首访时排队——先具名、后整文件的永远不走，走不走取决于两条 import 的文本先后
+                        # 深度变浅也一样要重展——后继若只按更深的旧深度展开过，浅链够得到的文件会被漏掉
                         merged = None if (psp is None or sp is None) else (psp + sp)
                         visited[tgt] = (min(pd, d + 1), merged)
-                    if visited[tgt][1] is None and tgt not in queued:
-                        queued.add(tgt)
-                        front.append((tgt, visited[tgt][0]))
+                    nd, nsp = visited[tgt]
+                    if nsp is None and expanded.get(tgt, depth + 1) > nd:
+                        front.append((tgt, nd))
             hits = {}
             for fp, (d, spans) in sorted(visited.items()):
                 for ln, line in enumerate(file_lines(self.root, fp), 1):
@@ -794,10 +811,14 @@ class _Ledger(object):
                         rs = by_prefix[pre]
                         if len(rs) > 1:
                             norm = re.sub(r"\$\{[^}]*\}", "X", line)
-                            fit = [(len(m.group(0)), r) for r, rx in shapes[pre] for m in [rx.search(norm)] if m]
-                            if fit:
-                                mx = max(n for n, _ in fit)
-                                rs = [r for n, r in fit if n == mx]
+                            best = {}       # 按匹配位置消歧：同一处调用取最长，一行里两处调用各归各的路由
+                            for r, rx in shapes[pre]:
+                                for m in rx.finditer(norm):
+                                    st, mlen = m.start(), len(m.group(0))
+                                    if st not in best or mlen > best[st][0]:
+                                        best[st] = (mlen, r)
+                            if best:
+                                rs = sorted({r for _, r in best.values()})
                         for r in rs:
                             cand = (d, fp, ln)
                             if r not in hits or cand < hits[r]:

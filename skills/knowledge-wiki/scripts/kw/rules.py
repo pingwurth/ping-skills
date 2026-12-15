@@ -92,7 +92,7 @@ def _rule_params(ws):
             val = params[key]
             spec = "bool" if key == "enabled" else PARAMS.get(rule, {}).get(key)
             if spec is None:
-                raise KwError("工作区 rules.%s 里不认识参数 %s（只认 %s）" % (rule, key, "、".join(["enabled"] + sorted(PARAMS[rule]))))
+                raise KwError("工作区 rules.%s 里不认识参数 %s（只认 %s）" % (rule, key, "、".join(["enabled"] + sorted(PARAMS.get(rule, {})))))
             if spec == "bool" and not isinstance(val, bool):
                 raise KwError("工作区 rules.%s.%s 要是布尔（true / false），现在是 %r" % (rule, key, val))
             if isinstance(spec, tuple) and not (isinstance(val, str) and val in spec):
