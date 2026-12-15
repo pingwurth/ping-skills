@@ -15,25 +15,33 @@ from slr.dictionary import load_catalog
 from slr.git_diff import (
     get_added_line_numbers,
     get_changed_java_files,
+    is_path_changed_since,
     resolve_default_branch,
+    resolve_diff_base,
     resolve_repo,
 )
-from slr.java_parser import JavaClassInfo, parse_java_file
+from slr.java_parser import JavaClassInfo, parse_java_file, read_java_text
 from slr.models import (
     SEVERITY_ORDER,
     FailureRecord,
     Finding,
     ReportData,
     ScanMeta,
+    split_lines,
 )
 from slr.pojo_config import is_pojo_file, is_test_java_file, load_pojo_config
 from slr.scanners.comment_scan import scan_pojo_comments
 from slr.scanners.field_scan import scan_pojo_fields
-from slr.scanners.log_scan import load_log_config, scan_logs
+from slr.scanners.log_scan import compile_mask_patterns, load_log_config, scan_logs
 from slr.scanners.tostring_scan import scan_tostring
 
 _SIMPLE_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)\b")
 _PROJECT_CONFIG_NAME = ".slr.json"
+_CONFIG_LIST_KEYS = (
+    "whitelist", "blacklist", "en_us_whitelist", "mask_call_patterns",
+    "logger_names", "pojo_dirs", "pojo_suffixes", "exclude_paths",
+)
+_CONFIG_BOOL_KEYS = ("detect_system_out", "detect_print_stack_trace")
 
 
 def _load_project_config(repo: Path, config_path: Path | None = None) -> dict[str, Any]:
@@ -46,6 +54,15 @@ def _load_project_config(repo: Path, config_path: Path | None = None) -> dict[st
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"项目配置文件格式错误（需为 JSON 对象）: {path}")
+    # 类型不对就拒绝：字符串曾被逐字符迭代、bool("false") 曾被当成 True，都会让规则静默失效
+    for key in _CONFIG_LIST_KEYS:
+        value = data.get(key)
+        if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+            raise ValueError(f"项目配置 {path} 的 {key} 必须是字符串数组，现在是 {type(value).__name__}")
+    for key in _CONFIG_BOOL_KEYS:
+        value = data.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"项目配置 {path} 的 {key} 必须是 JSON 布尔值 true/false，现在是 {value!r}")
     return data
 
 
@@ -130,10 +147,11 @@ def _collect_all_java_files(repo: Path) -> list[str]:
 
 
 def deduplicate_and_sort(findings: list[Finding]) -> list[Finding]:
-    """按 (category, file, line, symbol) 去重：活跃项优先于非活跃项，再按严重度择优。"""
-    best: dict[tuple[str, str, int, str], Finding] = {}
+    """按 (category, file, line, symbol) 去重：活跃项优先于非活跃项，再按严重度择优；已仲裁项不参与去重。"""
+    best: dict[tuple, Finding] = {}
     for f in findings:
-        key = f.dedup_key
+        # 已仲裁的发现是审计痕迹，按 id 各自保留，否则会被同位置的 LLM 补漏项挤掉
+        key = (f.dedup_key, f.id) if f.verdict_reason else f.dedup_key
         prev = best.get(key)
         if prev is None:
             best[key] = f
@@ -165,6 +183,18 @@ def evaluate_gate(findings: list[Finding], fail_on: list[str], *, include_llm: b
     return "PASS"
 
 
+def _project_config_note(repo: Path, config_file: Path, proj_cfg: dict[str, Any], compare_ref: str) -> str:
+    """把生效中的项目配置摆到明面上：.slr.json 能白名单掉发现，不能让它静默生效。"""
+    note = f"项目配置 {config_file}"
+    try:
+        rel = config_file.resolve().relative_to(repo).as_posix()
+    except ValueError:                       # 仓库外的 --config：由调用方给定，不比对 diff
+        rel = None
+    if rel is not None and is_path_changed_since(repo, compare_ref, rel):
+        note += " 本次变更新增/修改（请评审其中的豁免项）"
+    return note + ": " + " | ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in proj_cfg.items())
+
+
 def run_scan(
     repo_path: Path,
     *,
@@ -179,6 +209,7 @@ def run_scan(
     repo = resolve_repo(repo_path)
     fail_levels = fail_on if fail_on is not None else ["P0", "P1"]
     proj_cfg = _load_project_config(repo, config_path)
+    config_file = config_path if config_path is not None else repo / _PROJECT_CONFIG_NAME
     exclude_paths = [str(p) for p in proj_cfg.get("exclude_paths", []) if str(p).strip()]
 
     if full_scan:
@@ -205,6 +236,7 @@ def run_scan(
     )
     log_cfg = load_log_config()
     if proj_cfg.get("mask_call_patterns"):
+        compile_mask_patterns(proj_cfg["mask_call_patterns"], str(config_file))     # 报错指向真正的来源文件
         log_cfg["mask_call_patterns"] = list(log_cfg.get("mask_call_patterns", [])) + list(proj_cfg["mask_call_patterns"])
     if proj_cfg.get("logger_names"):
         log_cfg["logger_names"] = list(dict.fromkeys(list(log_cfg.get("logger_names", [])) + list(proj_cfg["logger_names"])))
@@ -250,7 +282,7 @@ def run_scan(
         except OSError as exc:
             failures.append(FailureRecord("pojo_parse", rel, str(exc)))
             continue
-        lines = source.splitlines()
+        lines = split_lines(source)
         file_added = _file_added_lines(rel)
 
         f_findings, sens_map, summaries = scan_pojo_fields(rel, lines, classes, catalog, file_added)
@@ -280,7 +312,7 @@ def run_scan(
                 source, classes = parse_java_file(abs_path)
             except OSError:
                 continue
-            _, sens_map, _ = scan_pojo_fields(rel, source.splitlines(), classes, catalog, added_lines=set())
+            _, sens_map, _ = scan_pojo_fields(rel, split_lines(source), classes, catalog, added_lines=set())
             for cname, sfields in sens_map.items():
                 pojo_sensitive_index.setdefault(cname, set()).update(sfields)
             _record_class_relations(classes, pojo_interfaces, impl_to_interfaces, class_field_types)
@@ -293,7 +325,7 @@ def run_scan(
         if not abs_path.is_file():
             continue
         try:
-            source = abs_path.read_text(encoding="utf-8-sig", errors="replace")
+            source = read_java_text(abs_path)
         except OSError as exc:
             failures.append(FailureRecord("log_scan", rel, str(exc)))
             continue
@@ -321,5 +353,9 @@ def run_scan(
         fail_on=fail_levels,
         gate_status=gate_status,
         repo_root=str(repo),
+        config_note=(
+            _project_config_note(repo, config_file, proj_cfg, resolve_diff_base(repo, base_ref) if mode == "diff" else "HEAD")
+            if proj_cfg else ""
+        ),
     )
     return ReportData(meta=meta, findings=findings, failures=failures, pojo_summaries=pojo_summaries)

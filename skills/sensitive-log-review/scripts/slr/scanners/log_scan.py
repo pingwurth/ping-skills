@@ -10,7 +10,7 @@ from typing import Any
 
 from slr.dictionary import RULES_DIR, SensitiveCatalog
 from slr.java_parser import mask_comments_and_literals
-from slr.models import Finding, extract_snippet, make_finding_id
+from slr.models import Finding, extract_snippet, make_finding_id, split_lines
 
 LOG_SCANNER_CONFIG = RULES_DIR / "log-scanner.json"
 
@@ -41,7 +41,7 @@ _SYSOUT_RE = re.compile(r"\bSystem\s*\.\s*(?:out|err)\s*\.\s*print")
 _STACK_TRACE_RE = re.compile(r"\.\s*printStackTrace\s*\(")
 _IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\b")
 _STANDALONE_VAR_RE = re.compile(
-    r"(?<![.\w$])([a-z_$][\w$]*)(?!\s*\.(?!\s*toString\s*\(\s*\)))(?!\s*\()"
+    r"(?<![.\w$])([A-Za-z_$][\w$]*)(?!\s*\.(?!\s*toString\s*\(\s*\)))(?!\s*\()"
 )
 _DOT_MEMBER_RE = re.compile(r"^\s*\.\s*([A-Za-z_$][\w$]*)")
 _VALUE_PRESERVING_METHODS = frozenset({
@@ -52,10 +52,19 @@ _VALUE_PRESERVING_METHODS = frozenset({
 })
 _NULL_CHECK_RE = re.compile(r"\b[\w.]+\s*(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)\s*[\w.]+\b")
 _SAFE_METHOD_CALL_RE = re.compile(
-    r"\b[\w.]+\s*\.\s*(?:length|size|isEmpty|isBlank|startsWith|endsWith|contains|matches|equals|equalsIgnoreCase|indexOf|lastIndexOf|compareTo)\s*\("
+    # 接收者可缺省：字符串字面量接收者（"Y".equals(x)）已被掩码成空白
+    r"(?:\b[\w.]+\s*\.\s*)?(?:length|size|isEmpty|isBlank|startsWith|endsWith|contains|matches|equals|equalsIgnoreCase|indexOf|lastIndexOf|compareTo)\s*\("
 )
 _PREDICATE_CALL_RE = re.compile(r"\b(?:[\w.]+\.)?(?:is|has)[A-Z]\w*\s*\(")
-_VAR_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)(?:\s*<[^>;{]*>)?\s+([a-z_$][\w$]*)\s*(?:[=,;)])")
+# 类型原样保留（含泛型实参），整对象联动据此识别容器元素类型
+# shortcut: 泛型实参最多认两层嵌套，三层以上只认到内层声明，遇到再加深
+_VAR_TYPE_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9_$]*(?:\s*<(?:[^<>;{}]|<[^<>;{}]*>)*>)?)\s+([a-z_$][\w$]*)\s*(?:[=,;):])"
+)
+_VAR_NEW_RE = re.compile(
+    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)|\(\s*([A-Z][A-Za-z0-9_$]*)\s*\))"
+)
+_TYPE_TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_$]*\b")
 _LOCAL_ASSIGN_RE = re.compile(
     r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*=\s*([^;]+);"
 )
@@ -84,12 +93,29 @@ def load_log_config(path: Path = LOG_SCANNER_CONFIG) -> dict[str, Any]:
     return cfg
 
 
+def compile_mask_patterns(patterns: list[str], source: str) -> list[re.Pattern]:
+    """编译脱敏函数模式并校验。能匹配空串的模式会让剥离循环死循环；不以 `(` 结尾的模式会把参数一起剥掉。"""
+    compiled: list[re.Pattern] = []
+    for idx, pattern in enumerate(patterns):
+        label = f"{source} 中 mask_call_patterns 第 {idx + 1} 项"
+        try:
+            rx = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"{label}正则无效: {exc}") from exc
+        if rx.search("") is not None:
+            raise ValueError(f"{label}能匹配空串（会让日志扫描死循环）: {pattern!r}")
+        if not pattern.rstrip().endswith("\\("):
+            raise ValueError(f"{label}必须以 \\s*\\( 结尾，否则会剥掉无关参数: {pattern!r}")
+        compiled.append(rx)
+    return compiled
+
+
 def _strip_balanced_calls(expr: str, call_re: re.Pattern) -> str:
     """将匹配 call_re 的函数调用（含嵌套括号内的全部参数）替换为空格。"""
     out = expr
     while True:
         m = call_re.search(out)
-        if not m:
+        if not m or m.end() == m.start():      # 空匹配剥不掉东西，只会无限循环
             break
         start = m.start()
         open_paren = m.end() - 1
@@ -173,7 +199,7 @@ def _extract_scoped_var_types(masked_source: str, scopes: list[tuple[int, int]])
         tail_char = masked_source[m.end() - 1]
         scope_end = _enclosing_scope_end(decl_pos, scopes, n)
         # 方法参数声明：作用域延伸至紧随 `)` 后的 `{ ... }` 方法体末尾
-        if tail_char in (",", ")"):
+        if tail_char in (",", ")", ":"):        # `:` = 增强 for 的元素变量
             # 找到所在参数列表的闭合 `)` 及随后的 `{`
             paren_close = masked_source.find(")", m.end() - 1)
             if paren_close != -1:
@@ -183,6 +209,10 @@ def _extract_scoped_var_types(masked_source: str, scopes: list[tuple[int, int]])
                     if brace_open in open_to_close:
                         scope_end = open_to_close[brace_open]
         decls.setdefault(var_name, []).append((decl_pos, scope_end, type_name))
+    # shortcut: var 只能从 new Xxx(...) / (Xxx) 强转推断类型，方法返回值推断不了
+    for m in _VAR_NEW_RE.finditer(masked_source):
+        inferred = m.group(2) or m.group(3)
+        decls.setdefault(m.group(1), []).append((m.start(), _enclosing_scope_end(m.start(), scopes, n), inferred))
     return decls
 
 
@@ -338,7 +368,7 @@ def scan_logs(
     """扫描单个 Java 文件的日志输出合规性。"""
     findings: list[Finding] = []
     masked = mask_comments_and_literals(source)
-    orig_lines = source.splitlines()
+    orig_lines = split_lines(source)
 
     logger_names = config.get("logger_names") or _DEFAULT_LOGGER_NAMES
     logger_alt = "|".join(re.escape(n) for n in logger_names)
@@ -349,10 +379,7 @@ def scan_logs(
         r"\b(?:" + logger_alt + r")\s*\.\s*at(?:Trace|Debug|Info|Warn|Error)\s*\(\s*\)"
     )
     raw_mask_patterns = config.get("mask_call_patterns") or _DEFAULT_MASK_PATTERNS
-    try:
-        mask_res = [re.compile(p, re.IGNORECASE) for p in raw_mask_patterns]
-    except re.error as exc:
-        raise ValueError(f"log-scanner.json 中 mask_call_patterns 正则无效: {exc}") from exc
+    mask_res = compile_mask_patterns(raw_mask_patterns, "log-scanner.json")
 
     safe_wrappers = config.get("safe_wrapper_methods") or _DEFAULT_SAFE_WRAPPERS
     safe_wrapper_re = re.compile(
@@ -431,8 +458,9 @@ def scan_logs(
         # 仅对独立传递（或 .toString()）的变量做整对象 POJO 联动，排除 var.getId()
         for v in standalone_vars:
             vtype = _resolve_var_type(v, call_pos, scoped_var_types)
-            if vtype and vtype in pojo_sensitive_index:
-                pojo_hits.append((v, vtype, pojo_sensitive_index[vtype]))
+            # List<UserDO> / Map<String, List<UserDO>> 的 toString() 同样会打印元素 POJO
+            for cls_name in sorted({t for t in _TYPE_TOKEN_RE.findall(vtype or "") if t in pojo_sensitive_index}):
+                pojo_hits.append((v, cls_name, pojo_sensitive_index[cls_name]))
 
         if high_hits:
             symbols = ", ".join(h[0] for h in high_hits)
@@ -565,7 +593,7 @@ def scan_logs(
                 )
 
     if config.get("detect_system_out") or config.get("detect_print_stack_trace"):
-        for idx, mline in enumerate(masked.splitlines(), start=1):
+        for idx, mline in enumerate(split_lines(masked), start=1):
             if added_lines is not None and idx not in added_lines:
                 continue
             if config.get("detect_system_out") and _SYSOUT_RE.search(mline):

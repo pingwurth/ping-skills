@@ -8,7 +8,7 @@ from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^{}-]+$")
-_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def validate_ref(ref: str) -> str:
@@ -105,7 +105,11 @@ def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
 
     added: dict[str, set[int]] = {}
     current_file: str | None = None
+    hunk_lines_left = 0
     for line in proc.stdout.splitlines():
+        if hunk_lines_left > 0 and line[:1] in (" ", "+", "-"):
+            hunk_lines_left -= 1               # hunk 内的行：内容形如 "++ b/x.java" 的新增行不是文件头
+            continue
         if line.startswith("+++ b/"):
             current_file = line[6:].replace("\\", "/")
             added.setdefault(current_file, set())
@@ -113,8 +117,18 @@ def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
             m = _HUNK_RE.match(line)
             if not m:
                 continue
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            hunk_lines_left = old_count + new_count
+            start = int(m.group(3))
+            count = new_count
             if count > 0:
                 added[current_file].update(range(start, start + count))
     return added
+
+
+def is_path_changed_since(repo: Path, base_ref: str, rel_path: str) -> bool:
+    """路径相对 base_ref 有差异（含未提交改动），或是未跟踪的新文件 → True。"""
+    if run_git(repo, ["diff", "--quiet", base_ref, "--", rel_path]).returncode == 1:
+        return True
+    return bool(run_git(repo, ["ls-files", "--others", "--exclude-standard", "--", rel_path]).stdout.strip())

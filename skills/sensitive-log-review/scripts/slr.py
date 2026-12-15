@@ -26,7 +26,8 @@ from slr.llm_bridge import export_review_bundle, merge_llm_results  # noqa: E402
 from slr.models import VALID_SEVERITIES, ReportData  # noqa: E402
 from slr.report import write_html_report  # noqa: E402
 
-_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")      # `$` 会被尾随换行骗过
+# 让 scan 以 2 退出的环境问题（java 缺失 / Checkstyle 执行异常）；jar 缺失或校验不过只跳过注释检查，见 scan_pojo_comments
 _ENV_FAILURE_MARKERS = frozenset({"<env>", "<checkstyle>"})
 DEFAULT_OUTPUT_REL = Path("docs") / "agentspace" / "sensitive-log-review"
 
@@ -96,6 +97,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     print(f"OUT_DIR: {out_dir}")
     print(f"JSON: {findings_path}")
     print(f"HTML: {html_path}")
+    if report.meta.config_note:
+        print(f"CONFIG: {report.meta.config_note}")
 
     has_env_failure = any(f.file in _ENV_FAILURE_MARKERS for f in report.failures)
     if has_env_failure or (args.strict and report.failures):

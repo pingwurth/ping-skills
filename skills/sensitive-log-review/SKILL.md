@@ -18,10 +18,13 @@ description: 审查 Java 变更代码是否存在敏感信息泄露到日志的�
 
 ## 快速开始
 
-> 以下 `<SLR>` 表示技能目录内的 `scripts/slr.py`（安装到项目后通常为 `.claude/skills/sensitive-log-review/scripts/slr.py`）。
+> 以下 `<技能目录>` 表示本 SKILL.md 所在的目录（即技能安装目录）；`<SLR>` 表示 `<技能目录>/scripts/slr.py`。
 
 ```bash
 OUT_DIR="<WORKSPACE>/docs/agentspace/sensitive-log-review"
+
+# 0. 确保 Checkstyle jar 就位（已存在且 SHA256 校验通过则跳过；已存在但校验不过只提示、不覆盖；缺失则 wget → curl 下载到技能目录；拿不到只提示，照常继续下一步）
+python3 <技能目录>/scripts/ensure_checkstyle.py
 
 # 1. 增量 Diff 扫描（自动按 origin/HEAD、main、master 的 merge-base 对比，默认排除 src/test）
 python3 <SLR> scan -r <目标仓库路径> -o "$OUT_DIR"
@@ -34,8 +37,12 @@ python3 <SLR> scan -r <目标仓库路径> --full-scan --include-tests --config 
 python3 <SLR> doctor -r <目标仓库路径>
 ```
 
+- 第 0 步输出 `[WARN]`（Checkstyle jar 取不到 / 未配置下载地址 / 已有 jar 校验不过）时：告知用户本次做不了 POJO 注释检查，**继续**后续步骤——`scan` 会自动跳过该环节并在报告 failures 中记录一条；不要重试下载，不要中止流程（已有 jar 校验不过时提示用户删除该 jar 后重跑第 0 步）。
 - 若当前分支相对默认分支无 `.java` 变更（`files=0`），可通过 `-b <commit/branch>` 指定对比基线或使用 `--full-scan` 做基线审计。
-- 项目级覆盖配置：在仓库根目录放 `.slr.json`（或传 `--config`），支持 `whitelist`、`blacklist`、`en_us_whitelist`、`mask_call_patterns`、`logger_names`、`pojo_dirs`、`pojo_suffixes`、`exclude_paths`。
+- `doctor` 发现缺 Java、Checkstyle jar 缺失或 SHA256 基线校验不过时报 `[FAIL]` 并以 2 退出；缺 Java 时 `scan` 同样以 2 退出（只需日志审查可加 `--skip-comments`），jar 问题先回第 0 步。
+- 项目级覆盖配置：在仓库根目录放 `.slr.json`（或传 `--config`），支持 `whitelist`、`blacklist`、`en_us_whitelist`、`mask_call_patterns`、`logger_names`、`pojo_dirs`、`pojo_suffixes`、`exclude_paths`（字符串数组）与 `detect_system_out`、`detect_print_stack_trace`（JSON 布尔值）。类型不对时 `scan` 直接以 2 退出，不会带着失效的规则继续扫。
+- `mask_call_patterns` 的每一项必须以 `\s*\(` 结尾且不能匹配空串，否则日志扫描会死循环或剥掉无关参数，同样以 2 拒绝（报错指向真正的来源文件）。
+- **项目配置能解除门禁**（白名单、`exclude_paths`）：生效中的配置会打印在 `CONFIG:` 行并显示在报告顶部；标注「本次变更新增/修改」时，先评审其中的豁免键，再信任门禁结果。
 
 ## AI 语义复核与误报仲裁（可选增强）
 
@@ -62,23 +69,24 @@ python3 <SLR> merge-llm --input "$OUT_DIR/llm-result.json" -o "$OUT_DIR"
 |-------|------|------|
 | `0` | 通过 | 未触发 `--fail-on` 门禁（状态为 `PASS` 或 `WARN`） |
 | `1` | 门禁拦截 | 命中 `--fail-on` 指定的严重级别（默认 `P0,P1`；`scan` 仅计活跃规则发现，`merge-llm` 后纳入活跃 LLM 发现） |
-| `2` | 执行错误 | 参数/Git/规则/Checkstyle 环境错误，或开启 `--strict` 时存在解析失败文件 |
+| `2` | 执行错误 | 参数/Git/规则/Checkstyle 环境错误（java 缺失、Checkstyle 执行异常），或开启 `--strict` 时存在解析失败文件；Checkstyle jar 缺失或校验不过不算——只跳过 POJO 注释检查并记入 failures |
 
 ## 核心检测维度与准确性机制
 
 1. **日志输出合规性（`LOG_SENSITIVE_VAR` / `LOG_JSON_SERIALIZE` / `LOG_WHOLE_POJO` / `LOG_SENSITIVE_TEMPLATE` / `LOG_HTTP_PAYLOAD`）**：
    - 自动豁免脱敏函数包裹（`MaskUtil.mask*`、`DesensitizedUtil.*`、`desensitize*`、`StringUtils.overlay`、`encrypt*` 等，排除 `decrypt`/`unmask`/`decode` 反向调用，可在 `.slr.json` 扩展）。
-   - 自动豁免安全元数据表达式（`.length()`、`.size()`、`!= null`、`StringUtils.isEmpty(...)`、`Objects.nonNull(...)`、`is*/has*` 谓词）并区分成员访问（豁免 `session.getId()`、`model.getId()` 等安全 receiver）。
-   - 支持多行日志 diff 区间匹配、SLF4J 2.0 Fluent API（`log.atInfo().addArgument(...)`）、方法内 1 跳局部字符串污点传播与作用域隔离变量类型解析。
+   - 自动豁免安全元数据表达式（`.length()`、`.size()`、`!= null`、`StringUtils.isEmpty(...)`、`Objects.nonNull(...)`、`is*/has*` 谓词）并区分成员访问（豁免 `session.getId()`、`model.getId()` 等安全 receiver）；接收者是字符串字面量的比较（如 `"Y".equals(pwd)`、`"lit".startsWith(cardNo)`）同样豁免。
+   - 支持多行日志 diff 区间匹配、SLF4J 2.0 Fluent API（`log.atInfo().addArgument(...)`）、方法内 1 跳局部字符串污点传播与作用域隔离变量类型解析（含增强 for 元素、`var x = new Xxx()` 与 `List<SensitivePO>` 这类容器元素类型；`var` 只能从 `new Xxx(...)` / `(Xxx)` 强转推断类型）。
    - 联动全仓 POJO（含领域接口实现与嵌套字段 3 跳传递）识别整对象打印敏感 POJO，默认排除 `src/test/` 测试代码。
 2. **POJO `@ToString` 检查（`TOSTRING_SENSITIVE_FIELD` / `TOSTRING_MISSING`）**：
    - 按类作用域与 diff 区间隔离检查，仅针对会生成字段输出的类（`@Data`/`@Value`/`@ToString`/`record`）与手写 `toString()` 泄露体告警（不误报无 Lombok 的普通类，也不把 `@JsonIgnore` 误当作 `@ToString.Exclude`）。
+   - 命中标识符规则的敏感字段按规则级别定级（C3 → P0）；仅凭注释初筛识别的敏感字段与字段规则保持一致：置信度 medium、封顶 P1。
    - 自动识别 `@ToString(onlyExplicitlyIncluded = true)`、`@ToString(of = ...)`、`@ToString(exclude = ...)` 与字段级 `@ToString.Exclude`。
 3. **POJO 字段敏感性与中文注释初筛（`FIELD_SENSITIVE` / `FIELD_COMMENT_SENSITIVE` / `FIELD_UNQUALIFIED`）**：
-   - 支持带参注解（含 `{...}` 与多行注解）、多声明符与 Java `record` 解析；自动跳过 Spring 非 POJO Bean 与 `static` 常量。
+   - 支持带参注解（含 `{...}` 与多行注解）、多声明符与 Java `record` 解析；自动跳过 Spring 非 POJO Bean 与 `static` 常量；源码按 UTF-8 读取，非 UTF-8 文件回退 GB18030 解码（GBK 仓库的中文注释不会变成乱码）。
    - 词边界匹配 JR/T 0171 规则并过滤非敏感元数据后缀（`*Id`/`*Count`/`*Status`/`*Length` 等）；同步提取 Javadoc、行注释与 `@Schema(description)`/`@ApiModelProperty` 中文语义初筛。
 4. **POJO 文档注释检查（`POJO_MISSING_COMMENT`）**：
-   - 复用 Checkstyle 13.7.0（SHA256 校验、500 文件分批与异常 stderr 检测），自动豁免 `static final` 常量及已通过 `@Schema(description)`/`@ApiModelProperty` 说明的字段。
+   - 复用 Checkstyle 13.7.0（SHA256 校验、按文件数与命令行长度分批、异常后即停），自动豁免 `static final` 常量及已通过 `@Schema(description)`/`@ApiModelProperty` 说明的字段；jar 缺失时先由 `scripts/ensure_checkstyle.py` 下载，取不到则跳过本项。
 
 ## 产物说明与汇报要求（每次执行必做）
 

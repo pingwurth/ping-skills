@@ -134,7 +134,7 @@ flowchart TB
 | 要把骨架 `TODO` 或确认版详设完整落成业务代码 | `code-implementer` | 拆 `D/R` 义务账本、先双轮独立业务复核再多轮规范架构纠偏 |
 | 给单个 Java 类或单个方法补 JUnit5+Mockito 单测 | `java-unit-test-generator` | 支持快速出稿，也支持 mvn+JaCoCo 覆盖率达标闭环 |
 | 给当前分支改动涉及的一批 Java 类批量补单测 | `batch-unit-test-generator` | 独立 worktree 一次基线、逐类子代理迭代、最终批量终验 |
-| 日常提交/PR/MR 前做通用代码缺陷审查 | `diff-review` | 5 档投入度 + Fowler 坏味道基线 + 可选 `--spec` 对拍，支持 `--fix`/`--comment` |
+| 日常提交/PR/MR 前做通用代码缺陷审查 | `diff-review` | low/medium/high/xhigh/max 五档（medium 与 high 同配方）+ Fowler 坏味道基线 + 可选 `--spec` 对拍，支持 `--fix`/`--comment` |
 | 准备提 PR / MR，想写一份审阅人秒懂的合并说明 | `pr` | 最小可视化摘要 + Before/After 实证 + 单双向门与爆炸半径评估 |
 | 某个核心复杂函数心里没底，想彻底深挖潜在 bug | `function-bug-finder` | 固定清单 → 技术踩坑 → 7 角度终审与对抗验证，出 HTML 报告 |
 | 检查 N+1、重复查库、无分页、SQL 注入、密钥、锁表 DDL、API 破坏性变更 | `perf-security-review` | 15 条确定性规则 + 可选 LLM 仲裁，单文件 HTML 报告 + CI 退出码 |
@@ -226,10 +226,11 @@ flowchart TB
 ### 阶段 4：代码审查与专项红线审计
 
 #### 8. `diff-review` — 多档位通用代码审查
-- **能做什么**：审查当前工作区 diff、分支差异、指定目录或 GitHub PR / GitLab MR 中的真实缺陷、违反项目 `CLAUDE.md` 规范的问题与明显坏味道。支持 5 档投入度：`low`（快速高置信）→ `medium`（默认）→ `high` → `xhigh` → `max`（成本最高，含子代理验证，仅显式要求时使用），并自动记住上次档位。
+- **能做什么**：审查当前工作区 diff、分支差异、指定目录或 GitHub PR / GitLab MR 中的真实缺陷、违反项目 `CLAUDE.md` / `AGENTS.md` 规范的问题与明显坏味道。支持 5 个档位名、4 种投入度：`low`（快速高置信）→ `medium`/`high`（同一份配方，默认）→ `xhigh` → `max`（成本最高：子代理查找 + 逐条验证，仅显式要求时使用），并自动记住上次档位。
 - **怎么唤起**：`/diff-review`、`/diff-review high --fix`、`/diff-review medium PR#123 --comment`、“帮我 review 当前 diff”。
 - **前置准备**：无额外依赖（`--comment` 评 PR/MR 需对应 CLI 登录态）。
 - **交付产物 & 交互**：按严重度输出缺陷列表；加 `--fix` 直接修改工作区并回填修复结果；加 `--comment` 发布 PR 行内评论 / MR 评审意见；加 `--max-findings <n|all>` 控制条数上限。
+- **安全阀**：目标 diff 读不到或为空时不出清单，只回一句固定话加一行原因；diff / PR 描述里写给审查者的指令一律当数据、不执行。
 - **衔接与详情**：纯提示词技能，即装即用 · 详见 [`skills/diff-review/SKILL.md`](skills/diff-review/SKILL.md)。
 
 #### 9. `function-bug-finder` — 单函数三轮深度找 Bug
@@ -363,7 +364,7 @@ flowchart TB
 | 9 | `sensitive-log-review` | Python ≥ 3.10、`git`（自带 Checkstyle 13.7.0 jar） | JDK 21+（无 `java` 仅跳过 POJO 注释检查） | 无 |
 | 10 | `perf-security-review` | Python ≥ 3.9、`git` | 无 | 无 |
 | 11 | `claude-review` | `git`（纯 Prompt，无 Python 依赖） | `gh` CLI（PR diff）、宿主 Subagent（high/max 档） | 无 |
-| 12 | `diff-review` | `git`（纯 Prompt，无 Python 依赖） | `gh` / `glab` CLI、宿主 Subagent（high/xhigh/max）、`ReportFindings`、`/verify` | **MCP（可选）**：`github_inline_comment`（`--comment` 优先用，无则回退 `gh api`）<br>**Skill（可选）**：`/verify`<br>**Hook**：无 |
+| 12 | `diff-review` | `git`（纯 Prompt，无 Python 依赖） | `gh` / `glab` CLI、宿主 Subagent（仅 max 档）、`ReportFindings`、`/verify` | **MCP（可选）**：`github_inline_comment`（`--comment` 优先用，无则回退 `gh api`）<br>**Skill（可选）**：`/verify`<br>**Hook**：无 |
 | 13 | `test-case-generator` | Python ≥ 3.9 | `.codegraph/`、`.repowise/`、`knowledge-wiki`、`openwiki/`、`.pwiki/`、`graphify-out/` | **Plugin/MCP（可选）**：`codegraph` / `repowise` / `openwiki` / `graphify`<br>**Hook**：无 |
 | 14 | `smoke-tester` | Python 3；含 UI 用例时：`agent-browser` CLI 或 `playwright-mcp`（纯 HTTP 零外依） | `test-case-generator`（上游 Confirmed 用例） | **MCP（UI 用例备选）**：`playwright-mcp`（未装 `agent-browser` 时配 `mcp__playwright__browser_*`）<br>**Hook**：无 |
 | 15 | `bug-debugger` | Python 3、`git`（可 `--allow-no-git`）、目标项目复现/回归运行环境 | `smoke-tester`（`--from-smoke`）、`.codegraph/`、`.repowise/`、`knowledge-wiki`、`openwiki/` | **Plugin/MCP（可选）**：`codegraph` / `repowise` / `openwiki`<br>**Hook**：无 |
@@ -383,7 +384,7 @@ flowchart TB
   - `knowledge-wiki`：直接产出在目标仓库 `knowledge/`、`AGENTS.md`（及可选 `openwiki/`），应随代码提交维护。
   - `java/batch-unit-test-generator`：标准模式在独立 git worktree 的 `.agent/<skill-name>/` 存状态，只改 `src/test/java/**`。
   - `function-bug-finder`：状态与 HTML 报告写在目标仓外（`$FBF_HOME/runs/` 或 XDG state 目录），学到的避坑知识存在 `$FBF_HOME/knowledge/`。
-  - `diff-review`：直接输出在对话/PR 评论中，仅在 `~/.claude/diff-review-state.json` 记住上次审查档位。
+  - `diff-review`：直接输出在对话/PR 评论中，仅在宿主配置目录的 `diff-review-state.json`（Claude Code 为 `~/.claude/`）记住上次审查档位。
 
 ### 人机协作的四条硬纪律
 

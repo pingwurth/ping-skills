@@ -337,6 +337,11 @@ function esc(s) {{
   return String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}})[c]);
 }}
 
+function md(s) {{
+  // 进剪贴板的 Markdown 是给人看的：压平换行并转义 Markdown / HTML 记号，防止被审代码借 reason 注入条目或注释
+  return String(s ?? "").replace(/[\\r\\n\\t]+/g, " ").replace(/[\\`*_\\[\\]<>~|]/g, c => "\\\\" + c);
+}}
+
 function isActive(f) {{ return f.verdict !== "false_positive" && f.verdict !== "waived"; }}
 
 function renderHeader() {{
@@ -351,7 +356,8 @@ function renderHeader() {{
     "模式: " + (m.mode === "full" ? "全量扫描" : "增量 Diff"),
     "时间: " + esc(m.timestamp),
     "耗时: " + m.duration_ms + "ms",
-    m.llm_merged ? "已合并 LLM 复核" : "确定性规则扫描"
+    m.llm_merged ? "已合并 LLM 复核" : "确定性规则扫描",
+    ...(m.config_note ? ["项目配置: " + esc(m.config_note)] : [])
   ].map(x => "<span>" + x + "</span>").join("");
 
   const active = REPORT.findings.filter(isActive);
@@ -522,12 +528,12 @@ document.getElementById("copyMdBtn").addEventListener("click", () => {{
   const active = REPORT.findings.filter(isActive);
   const lines = [
     `### 敏感日志审查摘要 (${{REPORT.meta.gate_status}})`,
-    `- 仓库: \\`${{REPORT.meta.repo}}\\` | 基准: \\`${{REPORT.meta.branch}}\\` | 扫描文件: ${{REPORT.meta.scanned_java_files}}`,
+    `- 仓库: \\`${{md(REPORT.meta.repo)}}\\` | 基准: \\`${{md(REPORT.meta.branch)}}\\` | 扫描文件: ${{REPORT.meta.scanned_java_files}}`,
     `- 统计: P0=${{active.filter(f=>f.severity==="P0").length}}, P1=${{active.filter(f=>f.severity==="P1").length}}, P2=${{active.filter(f=>f.severity==="P2").length}}`,
     ""
   ];
   for (const f of active.slice(0, 20)) {{
-    lines.push(`- **[${{f.severity}}]** \\`${{f.file}}:${{f.line}}\\` (${{f.rule_id}}) — ${{f.reason}}`);
+    lines.push(`- **[${{f.severity}}]** \\`${{md(f.file)}}:${{f.line}}\\` (${{f.rule_id}}) — ${{md(f.reason)}}`);
   }}
   if (active.length > 20) {{
     lines.push(`- ... 其余 ${{active.length - 20}} 条见完整 HTML 报告`);
@@ -546,4 +552,7 @@ renderList();
 
 def write_html_report(report: ReportData, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(render_html(report), encoding="utf-8")
+    # 与 findings.json 一样先写临时文件再换名：扫描中途被杀时不留半份新报告
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp.write_text(render_html(report), encoding="utf-8")
+    tmp.replace(out_path)

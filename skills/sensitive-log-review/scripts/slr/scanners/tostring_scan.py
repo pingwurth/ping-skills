@@ -51,11 +51,17 @@ def _check_exposed_fields(
             data_level = rule.level if rule else "C2"
             data_cat = rule.category if rule else "敏感字段"
             hit_desc = f"命中 `{hit}`"
+            conf = "high"
         else:
-            sev = "P0"
-            data_level = "C3"
-            data_cat = "注释识别敏感字段"
+            # 仅凭注释识别的敏感字段：与 field_scan 一致，置信度 medium、严重度封顶 P1（避免误伤阻断）
+            field = next((f for f in cls.fields if f.name == simple), None)
+            match = catalog.match_comment_rule(field.comment) if field is not None else None
+            rule = match[0] if match else None
+            sev = "P1" if rule is None or rule.severity == "P0" else rule.severity
+            data_level = rule.level if rule is not None else "C2"
+            data_cat = rule.category if rule is not None else "注释识别敏感字段"
             hit_desc = "已被注释初筛识别为敏感字段"
+            conf = "medium"
         findings.append(
             Finding(
                 id=make_finding_id("TOSTRING_SENSITIVE_FIELD", rel_file, cls.line, f"{cls.name}.{fname}"),
@@ -64,7 +70,7 @@ def _check_exposed_fields(
                 severity=sev,
                 data_level=data_level,
                 data_category=data_cat,
-                confidence="high",
+                confidence=conf,
                 file=rel_file,
                 line=cls.line,
                 end_line=cls.line,

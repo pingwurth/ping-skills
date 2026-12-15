@@ -5,9 +5,11 @@ from the diff hunks alone, in two turns, no subagents.
 
 ## Turn 1 — read
 
-One tool call: read the unified diff (`git diff origin/HEAD...HEAD; git diff HEAD`
-to cover both committed and uncommitted changes, or `git diff main...HEAD` /
-the target passed as an argument). Skip test/fixture
+One tool call: read the unified diff. With no target,
+`git diff origin/HEAD...HEAD; git diff HEAD` covers both committed and
+uncommitted changes; when `origin/HEAD` does not resolve, run
+`git diff main...HEAD; git diff HEAD` instead, with the default branch's name
+in place of `main`. With a target, run its diff command alone. Skip test/fixture
 hunks (`test/`, `spec/`, `__tests__/`, `*_test.*`, `*.test.*`,
 `fixtures/`, `testdata/`) — test-file changes are not reviewed at this level.
 No subagents, no full-file reads.

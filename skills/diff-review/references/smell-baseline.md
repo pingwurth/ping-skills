@@ -1,6 +1,6 @@
 # Fowler Code Smell Baseline (12 Heuristics)
 
-Applied alongside documented repo standards (`CLAUDE.md`, `CODING_STANDARDS.md`) in `diff-review` (`medium` / `high` / `xhigh` / `max`).
+Applied alongside documented repo standards (`CLAUDE.md`, `AGENTS.md`, `CODING_STANDARDS.md`) in `diff-review` (`medium` / `high` / `xhigh` / `max`).
 
 ## Governing Rules
 

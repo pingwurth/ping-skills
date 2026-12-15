@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from slr.models import split_lines
+
 _CLASS_MODIFIERS = frozenset({
     "public", "protected", "private", "abstract", "final",
     "static", "strictfp", "sealed", "non-sealed",
@@ -118,6 +120,9 @@ def mask_comments_and_literals(source: str) -> str:
                     out.extend((" ", " ", " "))
                     i += 3
                     break
+                if source[i] == "\\":                    # \" 不结束文本块
+                    out.append(" ")
+                    i += 1
                 out.append("\n" if source[i] == "\n" else " ")
                 i += 1
             continue
@@ -178,7 +183,10 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
     start = 0
     for i, ch in enumerate(text):
         if ch == "<":
-            depth_angle += 1
+            # shortcut: 两侧带空格的 ` < ` / ` <= ` 按比较运算处理（泛型紧贴类型名书写），否则初始化式里的比较符会吞掉后续声明符
+            spaced = i > 0 and text[i - 1].isspace() and (text[i + 1:i + 2].isspace() or text[i + 1:i + 2] == "=")
+            if not spaced:
+                depth_angle += 1
         elif ch == ">" and depth_angle > 0:
             depth_angle -= 1
         elif ch == "(":
@@ -225,7 +233,7 @@ def _extract_annotations_before(masked: str, original: str, position: int) -> li
                 continue
             break
         end = pos
-        while pos > 0 and (masked[pos - 1].isalnum() or masked[pos - 1] in "._$"):
+        while pos > 0 and (masked[pos - 1].isalnum() or masked[pos - 1] in "._$-"):    # non-sealed 的连字符属于修饰符单词
             pos -= 1
         if pos > 0 and masked[pos - 1] == "@":
             pos -= 1
@@ -568,8 +576,8 @@ def _extract_record_components(
 def parse_java_source(source: str) -> list[JavaClassInfo]:
     """解析单个 Java 源码字符串，返回所有命名类型及其字段与注解。"""
     masked = mask_comments_and_literals(source)
-    orig_lines = source.splitlines()
-    masked_lines = masked.splitlines()
+    orig_lines = split_lines(source)
+    masked_lines = split_lines(masked)
     line_starts = [0]
     line_starts.extend(idx + 1 for idx, ch in enumerate(masked) if ch == "\n")
 
@@ -617,6 +625,20 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
     return classes
 
 
+def read_java_text(path: Path) -> str:
+    """读 Java 源码：UTF-8 优先，失败按 GB18030 兜底（国内银行仓库常见 GBK），再失败才替换成 U+FFFD。
+
+    shortcut: 只兜底 GB18030，其他非 UTF-8 编码仍是乱码。
+    """
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8-sig", errors="replace")
+
+
 def parse_java_file(path: Path) -> tuple[str, list[JavaClassInfo]]:
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = read_java_text(path)
     return text, parse_java_source(text)

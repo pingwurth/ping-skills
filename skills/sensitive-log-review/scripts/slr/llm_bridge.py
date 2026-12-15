@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from slr.engine import deduplicate_and_sort, evaluate_gate
+from slr.java_parser import read_java_text
 from slr.models import (
     SEVERITY_ORDER,
     VALID_CATEGORIES,
@@ -17,11 +18,15 @@ from slr.models import (
     ReportData,
     extract_snippet,
     make_finding_id,
+    split_lines,
 )
 
 MAX_POJO_SUMMARIES = 50
 MAX_ADJUDICATE = 100
-_HIGH_CONF_ADJUDICABLE_RULES = frozenset({"LOG_SENSITIVE_VAR", "LOG_JSON_SERIALIZE", "FIELD_SENSITIVE"})
+_HIGH_CONF_ADJUDICABLE_RULES = frozenset({
+    "LOG_SENSITIVE_VAR", "LOG_JSON_SERIALIZE", "FIELD_SENSITIVE",
+    "TOSTRING_SENSITIVE_FIELD", "TOSTRING_MISSING",      # 阻断门禁的 @ToString 发现同样要有仲裁路径
+})
 
 
 def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
@@ -104,7 +109,7 @@ def _load_snippet_for_llm(repo_root: Path | None, rel_file: str, line: int, cach
             root_resolved = repo_root.resolve()
             target = (root_resolved / rel_file).resolve()
             target.relative_to(root_resolved)
-            cache[rel_file] = target.read_text(encoding="utf-8-sig", errors="replace").splitlines() if target.is_file() else []
+            cache[rel_file] = split_lines(read_java_text(target)) if target.is_file() else []
         except (OSError, ValueError):
             cache[rel_file] = []
     return extract_snippet(cache[rel_file], line, line)
@@ -121,7 +126,7 @@ def merge_llm_results(
     file_lines_cache: dict[str, list[str]] = {}
     by_id = {f.id: f for f in report.findings}
     verdict_count = 0
-    for item in llm_payload.get("verdicts", []):
+    for item in llm_payload.get("verdicts") or []:       # 显式 null 当空列表
         if not isinstance(item, dict):
             continue
         fid = str(item.get("id", "")).strip()
@@ -138,7 +143,7 @@ def merge_llm_results(
         verdict_count += 1
 
     added_count = 0
-    for item in llm_payload.get("new_findings", []):
+    for item in llm_payload.get("new_findings") or []:
         if not isinstance(item, dict):
             continue
         rel_file = str(item.get("file", "")).replace("\\", "/").strip()

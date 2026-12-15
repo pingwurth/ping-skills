@@ -67,16 +67,19 @@ through a registry/session/global — e.g. a caching provider holding a
 `delegate.get(...)` will re-enter the cache or recurse. Also check that the
 wrapper forwards all the methods the callers actually use.
 
-### Angle F — conventions (CLAUDE.md) & smell baseline
+### Angle F — conventions (CLAUDE.md / AGENTS.md) & smell baseline
 
-Find the CLAUDE.md files (and `CODING_STANDARDS.md` if present) that govern the changed code: the repo-root file,
-plus any CLAUDE.md or CLAUDE.local.md in a directory that is an ancestor of a
-changed file (a directory's CLAUDE.md only applies to files at or below it).
+Find the instruction files (and `CODING_STANDARDS.md` if present) that govern the changed code:
+`CLAUDE.md` and `AGENTS.md` at the repo root, plus any `CLAUDE.md`, `AGENTS.md`
+or `CLAUDE.local.md` in a directory that is an ancestor of a changed file (a
+directory's file only applies to files at or below it), plus this host's own
+instruction file when it goes by another name (it is already in your context).
 Search for them in a command of its own, not on the `git diff` line, with every
-pattern quoted. Read each one that exists. The user-level ~/.claude/CLAUDE.md
-governs too, but take it only from your context, where the session puts it if it
-exists: if it isn't shown there, skip it, and never search for it, list it or
-read it. Then check the diff for clear violations of the rules these files state.
+pattern quoted. Read each one that exists. The user-level instruction file
+(`~/.claude/CLAUDE.md` on Claude Code) governs too, but take it only from your
+context, where the session puts it if it exists: if it isn't shown there, skip
+it, and never search for it, list it or read it. Then check the diff for clear
+violations of the rules these files state.
 
 Only flag a documented violation when you can quote the exact rule and the exact line
 that breaks it — no style preferences, no vague "spirit of the doc"
@@ -100,8 +103,9 @@ Spawn as its own parallel subagent (fresh context window, given the diff and
 the spec file) so spec evaluation never pollutes correctness or standards.
 Report: (a) requested requirements that are missing or partial; (b) unrequested
 behavior in the diff (scope creep); (c) implemented behavior contradicting the
-spec. Quote the spec line per finding and tag `category: "spec"`. Do not drop
-spec findings to make room for `nit` smells.
+spec. Quote the spec line per finding and tag `category: "spec"`. Its
+findings have their own cap (SKILL.md §3) and are never dropped to make room
+for correctness/standards findings, nor do they use up that cap.
 
 Pass every candidate with a nameable failure scenario through — finders that
 silently drop half-believed candidates are the dominant cause of misses.
@@ -110,8 +114,9 @@ silently drop half-believed candidates are the dominant cause of misses.
 
 Dedup near-duplicates (same defect, same location, same reason → keep one). For
 each remaining candidate, run **one verifier** — via the Agent tool (give it
-the diff, the relevant file(s), and the candidate) if available, otherwise
-re-check the candidate yourself against the diff — returning exactly one of
+the diff, the relevant file(s), and one finder angle's candidates at a time,
+not one agent per candidate) if available, otherwise re-check each candidate
+yourself against the diff — returning, per candidate, exactly one of
 **CONFIRMED / PLAUSIBLE / REFUTED**:
 
 - **CONFIRMED** — can name the inputs/state that trigger it and the wrong

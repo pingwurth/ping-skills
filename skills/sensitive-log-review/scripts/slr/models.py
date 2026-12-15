@@ -35,6 +35,11 @@ def extract_snippet(lines: list[str], start_line: int, end_line: int, radius: in
     ]
 
 
+def split_lines(text: str) -> list[str]:
+    """按 Java 行终止符（\n）切行，行号与 Checkstyle / IDE 一致。不能用 str.splitlines()：它还按 \f \v \u2028 等分行。"""
+    return text.split("\n")
+
+
 @dataclass
 class Finding:
     id: str
@@ -97,6 +102,7 @@ class ScanMeta:
     llm_merged: bool = False
     version: str = "2.1.0"
     repo_root: str = ""
+    config_note: str = ""   # 生效中的项目级配置（.slr.json）及其是否属于本次变更
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScanMeta:

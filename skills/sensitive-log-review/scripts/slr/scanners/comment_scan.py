@@ -8,7 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from slr.models import FailureRecord, Finding, extract_snippet, make_finding_id
+from slr.java_parser import read_java_text
+from slr.models import FailureRecord, Finding, extract_snippet, make_finding_id, split_lines
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent
 CHECKSTYLE_JAR = SCRIPTS_DIR / "checkstyle" / "checkstyle-13.7.0-all.jar"
@@ -16,6 +17,7 @@ CHECKSTYLE_SHA256 = SCRIPTS_DIR / "checkstyle" / "checkstyle-13.7.0-all.jar.sha2
 CHECKSTYLE_CONFIG = SCRIPTS_DIR / "checkstyle" / "pojo-field-doc.xml"
 CHECKSTYLE_TIMEOUT = 120
 CHECKSTYLE_BATCH_SIZE = 500
+CHECKSTYLE_BATCH_CHARS = 30000   # Windows 命令行上限 32767，留出 java -jar ... 前缀的余量
 
 _CS_LINE_RE = re.compile(r"^\[(?:WARN|ERROR)\]\s+(?P<path>.+?):(?P<line>\d+)(?::\d+)?:\s+(?P<msg>.+)$")
 _DOC_ANNOT_RE = re.compile(r"@(?:\w+\.)*(?:Schema\s*\([^)]*(?:description|title)\s*=|ApiModelProperty\s*\()")
@@ -46,11 +48,32 @@ def verify_checkstyle_jar() -> tuple[bool, str]:
         return False, f"Checkstyle jar 不存在: {CHECKSTYLE_JAR}"
     if not CHECKSTYLE_SHA256.is_file():
         return False, f"Checkstyle SHA256 基线缺失: {CHECKSTYLE_SHA256}"
-    expected = CHECKSTYLE_SHA256.read_text(encoding="utf-8").strip().split()[0].lower()
-    actual = hashlib.sha256(CHECKSTYLE_JAR.read_bytes()).hexdigest().lower()
+    try:
+        baseline = CHECKSTYLE_SHA256.read_text(encoding="utf-8", errors="replace").split()
+        actual = hashlib.sha256(CHECKSTYLE_JAR.read_bytes()).hexdigest()
+    except OSError as exc:                 # 读不了（权限/被并发删除）也算校验失败，不让 doctor 崩溃
+        return False, f"读取 Checkstyle jar / SHA256 基线失败: {exc}"
+    if not baseline:
+        return False, f"Checkstyle SHA256 基线为空: {CHECKSTYLE_SHA256}"
+    expected = baseline[0].lower()
+    actual = actual.lower()
     if actual != expected:
         return False, f"Checkstyle jar SHA256 校验失败: expected={expected}, actual={actual}"
     return True, "ok"
+
+
+def _checkstyle_batches(paths: list[str]) -> list[list[str]]:
+    """同时按文件数与累计命令行长度切批：500 个深路径在 Windows 上会超过命令行上限。"""
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    chars = 0
+    for path in paths:
+        if batch and (len(batch) >= CHECKSTYLE_BATCH_SIZE or chars + len(path) + 1 > CHECKSTYLE_BATCH_CHARS):
+            batches.append(batch)
+            batch, chars = [], 0
+        batch.append(path)
+        chars += len(path) + 1
+    return batches + [batch]
 
 
 def scan_pojo_comments(
@@ -65,6 +88,10 @@ def scan_pojo_comments(
     if shutil.which("java") is None:
         return [], [FailureRecord("comment_scan", "<env>", "未找到 java 运行时，跳过 POJO 注释检查")]
 
+    # jar 不存在：只跳过本项，其余审查照常。file 必须保持非 <checkstyle> 标记，否则 slr.py 会让 scan 以 2 退出
+    if not CHECKSTYLE_JAR.is_file():
+        return [], [FailureRecord("comment_scan", str(CHECKSTYLE_JAR), f"Checkstyle jar 不存在: {CHECKSTYLE_JAR}")]
+
     ok, msg = verify_checkstyle_jar()
     if not ok:
         return [], [FailureRecord("comment_scan", str(CHECKSTYLE_JAR), msg)]
@@ -78,8 +105,7 @@ def scan_pojo_comments(
     repo_resolved = repo.resolve()
     file_lines_cache: dict[str, list[str]] = {}
 
-    for start in range(0, len(abs_files), CHECKSTYLE_BATCH_SIZE):
-        batch = abs_files[start:start + CHECKSTYLE_BATCH_SIZE]
+    for batch in _checkstyle_batches(abs_files):
         try:
             proc = subprocess.run(
                 ["java", "-jar", str(CHECKSTYLE_JAR), "-c", str(CHECKSTYLE_CONFIG), *batch],
@@ -115,7 +141,7 @@ def scan_pojo_comments(
 
             if rel not in file_lines_cache:
                 try:
-                    file_lines_cache[rel] = hit_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                    file_lines_cache[rel] = split_lines(read_java_text(hit_path))
                 except OSError:
                     file_lines_cache[rel] = []
 
@@ -148,5 +174,6 @@ def scan_pojo_comments(
             err_lines = (stderr_text or proc.stdout).strip().splitlines()[:2]
             detail = " | ".join(err_lines) if err_lines else f"exit code {proc.returncode}"
             failures.append(FailureRecord("comment_scan", "<checkstyle>", f"Checkstyle 执行异常: {detail}"))
+            break                                  # 环境已坏，剩余批次不必再跑（同超时/启动失败）
 
     return findings, failures

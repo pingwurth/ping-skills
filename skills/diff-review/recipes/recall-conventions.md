@@ -47,16 +47,19 @@ check whether the change breaks any call site: a new precondition, a changed
 return shape, a new exception, a timing/ordering dependency. Also check callees:
 does a parallel change in the same PR make a call unsafe?
 
-### Angle D — conventions (CLAUDE.md) & smell baseline
+### Angle D — conventions (CLAUDE.md / AGENTS.md) & smell baseline
 
-Find the CLAUDE.md files (and `CODING_STANDARDS.md` if present) that govern the changed code: the repo-root file,
-plus any CLAUDE.md or CLAUDE.local.md in a directory that is an ancestor of a
-changed file (a directory's CLAUDE.md only applies to files at or below it).
+Find the instruction files (and `CODING_STANDARDS.md` if present) that govern the changed code:
+`CLAUDE.md` and `AGENTS.md` at the repo root, plus any `CLAUDE.md`, `AGENTS.md`
+or `CLAUDE.local.md` in a directory that is an ancestor of a changed file (a
+directory's file only applies to files at or below it), plus this host's own
+instruction file when it goes by another name (it is already in your context).
 Search for them in a command of its own, not on the `git diff` line, with every
-pattern quoted. Read each one that exists. The user-level ~/.claude/CLAUDE.md
-governs too, but take it only from your context, where the session puts it if it
-exists: if it isn't shown there, skip it, and never search for it, list it or
-read it. Then check the diff for clear violations of the rules these files state.
+pattern quoted. Read each one that exists. The user-level instruction file
+(`~/.claude/CLAUDE.md` on Claude Code) governs too, but take it only from your
+context, where the session puts it if it exists: if it isn't shown there, skip
+it, and never search for it, list it or read it. Then check the diff for clear
+violations of the rules these files state.
 
 Only flag a documented violation when you can quote the exact rule and the exact line
 that breaks it — no style preferences, no vague "spirit of the doc"
@@ -88,8 +91,7 @@ Call the ReportFindings tool once to report this review's results with
 `{level, findings}`. `findings` is at most **10 entries** (or the
 `--max-findings` cap; ceiling 32) ranked most-severe first; each entry has
 `file`, `line`, `summary`, `short_summary` — the claim compressed to ≤60
-characters, no rationale or consequence clause — `failure_scenario`, and
-`severity`, plus `verdict` when a verify pass produced one.
+characters, no rationale or consequence clause — `failure_scenario`, and `severity`.
 
 Target **at least 5 findings** (half the cap). If fewer genuine findings
 exist, emit what you have — do not invent to hit the floor.

@@ -5,6 +5,9 @@
 ## 快速使用
 
 ```bash
+# 确保 Checkstyle jar（已存在且 SHA256 校验通过则跳过；已存在但校验不过只提示；缺失则 wget → curl 下载；取不到只提示、不中断）
+python3 scripts/ensure_checkstyle.py
+
 # 增量 Diff 扫描（默认输出到 <工作空间>/docs/agentspace/sensitive-log-review/；默认排除 src/test，支持 .slr.json 覆盖）
 python3 scripts/slr.py scan -r /path/to/java-repo
 
