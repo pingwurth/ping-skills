@@ -70,10 +70,14 @@ def shape_problems(doc):
     if not isinstance(repos, list):
         out.append("repos 要是列表（每个仓库一项：id、path）")
         repos = []
+    seen_repos = set()
     for r in repos:
         if not isinstance(r, dict) or not (isinstance(r.get("id"), str) and r["id"]) or not (isinstance(r.get("path"), str) and r["path"]):
             out.append("仓库清单的每一项要有非空的 id 与 path")
         else:
+            if r["id"] in seen_repos:   # 重复 id 让 merge 的 loaded[rid] 后写覆盖前写，静默丢整仓
+                out.append("仓库清单的 id（%s）重复：合并视图里后一个仓库会盖掉前一个，改成不同的 id" % r["id"])
+            seen_repos.add(r["id"])
             out += ["仓库 %s 里不认识的键：%s" % (r["id"], k) for k in r if k not in ("id", "path")]
     if "identity" in doc and not (isinstance(doc["identity"], dict)
                                   and all(isinstance(k, str) and isinstance(v, str) for k, v in doc["identity"].items())):

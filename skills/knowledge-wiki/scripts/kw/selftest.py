@@ -10152,6 +10152,142 @@ def _t_review_fix_20261214b(ok):
        "review-fix-1214b: AGENTS 路由块模板带基础设施清单行（docs↔模板契约）")
 
 
+def _t_review_fix_20261215(ok):
+    """2026-12-15 深度审查回修（8 条 P1）：原子写、落单引号不吞路由表、stack 重绑 git 顶层、
+    台账值形状、infra glob 校验、畸形行号守护、祖先归栈不断链、工作区重复仓库 id。"""
+    from .codegraph import _line_no
+    from .evidence import ledger_of
+    from .stacks import cmd_stack
+    from .util import load_config, write_if_changed
+    from .workspace import shape_problems
+
+    # 1. write_if_changed：临时文件 + os.replace——失败时旧文件原样、无残留；成功保权限位、内容没变不重写
+    with _tmp("kw-selftest-atomic-") as d:
+        p = d / "ledger.json"
+        p.write_text('{"committed": true}\n', encoding="utf-8")
+        os.chmod(p, 0o644)
+        real = os.replace
+
+        def boom(*a, **k):
+            raise OSError("模拟磁盘满")
+        try:
+            os.replace = boom
+            msg = _err(lambda: write_if_changed(p, '{"new": 1}\n'))
+        finally:
+            os.replace = real
+        ok("写不了" in msg and p.read_text(encoding="utf-8") == '{"committed": true}\n'
+           and not list(d.glob("*.tmp")),
+           "review-fix-1215: write_if_changed 失败旧文件原样、无临时残留（%s）" % msg)
+        ok(write_if_changed(p, '{"new": 1}\n') == "written" and write_if_changed(p, '{"new": 1}\n') == "same"
+           and (os.name != "posix" or (p.stat().st_mode & 0o777) == 0o644),
+           "review-fix-1215: 原子写保原权限位、内容没变不重写")
+
+    # 2. routes.tokens：JSX 里落单的撇号不吞路由表；反引号模板串仍可跨行
+    toks = [t for _, t in tokens(["{ path: '/a', element: <div>Don't panic</div> },",
+                                  "{ path: '/b', element: <div>Hello</div> },"])]
+    toks2 = [t for _, t in tokens(["const s = 'ok';", "const t = `a", "b`;"])]
+    ok("'/a'" in toks and "'/b'" in toks and "'ok'" in toks2 and "`a\nb`" in toks2,
+       "review-fix-1215: 落单撇号不吞路由表（'/b' 还在），跨行模板串照旧")
+
+    # 3. cmd_stack：--repo 指子目录时重绑 git 顶层（与 open_context 同口径），自带清单的子模块认得出栈
+    if has_tool("git"):
+        with _tmp("kw-selftest-subrepo-") as d:
+            pom = ("<project><modelVersion>4.0.0</modelVersion><groupId>d</groupId><artifactId>%s</artifactId>"
+                   "<version>1</version><dependencies><dependency><groupId>org.springframework.boot</groupId>"
+                   "<artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>")
+            (d / "pom.xml").write_text(pom % "root", encoding="utf-8")
+            (d / "svc/src").mkdir(parents=True)
+            (d / "svc/pom.xml").write_text(pom % "svc", encoding="utf-8")
+            (d / "svc/src/Svc.java").write_text("class Svc {}\n", encoding="utf-8")
+            run(["git", "-C", str(d), "init", "-q"])
+            run(["git", "-C", str(d), "add", "-A"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cmd_stack(SimpleNamespace(repo=str(d / "svc"), json=True, write=False, force=False))
+            doc = json.loads(buf.getvalue())
+            svc = next((m for m in doc["modules"] if m["path"] == "svc"), None)
+            ok(rc == 0 and svc is not None and "java-spring" in svc["stacks"]
+               and not (d / "svc/knowledge").exists(),
+               "review-fix-1215: stack --repo 子目录重绑顶层，自带清单的子模块认出栈（svc: %s）" % (svc and svc["stacks"]))
+
+    # 4. ledger_of：features 值 / stats 形状坏了当没有——rules、doctor 不裸崩
+    with _tmp("kw-selftest-ledgershape-") as d:
+        (d / "knowledge").mkdir()
+        p = d / "knowledge/ledger.json"
+        good = {"edges": [], "nodes": [], "features": {"f1": {"title": "t"}}}
+        p.write_text(stable_json(good), encoding="utf-8")
+        ok(ledger_of(d) is not None, "review-fix-1215: 形状好的台账照常读")
+        p.write_text(stable_json(dict(good, features={"f1": "oops"})), encoding="utf-8")
+        ok(ledger_of(d) is None, "review-fix-1215: features 值不是对象给 None，不 AttributeError 裸崩")
+        p.write_text(stable_json(dict(good, stats=[])), encoding="utf-8")
+        ok(ledger_of(d) is None, "review-fix-1215: stats 不是对象给 None")
+
+    # 5. load_config：infra 的 glob 要是字符串列表——int / 字符串点名拦下，不裸崩、不按字符迭代
+    with _tmp("kw-selftest-infracfg-") as d:
+        (d / "knowledge").mkdir()
+        p = d / CONFIG_NAME
+        p.write_text(stable_json({"infra": {"include_globs": 5}}), encoding="utf-8")
+        msg = _err(lambda: load_config(d))
+        p.write_text(stable_json({"infra": {"include_globs": "src/lib/**"}}), encoding="utf-8")
+        msg2 = _err(lambda: load_config(d))
+        p.write_text(stable_json({"infra": {"include_globs": ["src/lib/**"], "exclude_globs": []}}), encoding="utf-8")
+        ok("infra.include_globs" in msg and "字符串列表" in msg2
+           and load_config(d)["infra"]["include_globs"] == ["src/lib/**"],
+           "review-fix-1215: infra glob int/字符串点名拦下（%s），列表写法照常" % msg)
+
+    # 6. _line_no：畸形行号（inf / 5000 位串 / 非数字）给 0，不让 OverflowError 漏成裸栈
+    ok(_line_no("12") == 12 and _line_no(None) == 0 and _line_no(float("inf")) == 0
+       and _line_no("9" * 5000) == 0 and _line_no("abc") == 0,
+       "review-fix-1215: 畸形行号给 0（inf / 5000 位串 / 非数字），call_sites 不再裸崩")
+    schema = """
+        create table nodes (id text, kind text, name text, qualified_name text, file_path text, language text,
+                            start_line integer, end_line integer, signature text, docstring text, decorators text);
+        create table edges (source text, target text, kind text, metadata text, line integer, col integer, provenance text);
+        create table files (path text, language text, generated integer);
+        create table unresolved_refs (from_node_id text, reference_name text, reference_kind text);
+        create table project_metadata (key text, value text);
+    """
+    with _tmp("kw-selftest-badline-") as d:
+        cg = d / ".codegraph"
+        cg.mkdir()
+        db = sqlite3.connect(str(cg / "codegraph.db"))
+        db.executescript(schema)
+        db.execute("insert into nodes values ('n:inf','function','f','f','a.py','python',?,15,'','','[]')",
+                   (float("inf"),))
+        db.commit()
+        db.close()
+        kind = None
+        try:
+            open_graph(d)
+        except Exception as e:
+            kind = type(e)
+        ok(kind is IndexUnavailable,
+           "review-fix-1215: start_line 存 inf 转 IndexUnavailable，OverflowError 不再穿透守护（%s）" % kind)
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(schema)
+        conn.execute("insert into nodes values ('m:1','method','a','A::a','a/A.java','java',1,2,'','','[]')")
+        conn.execute("insert into nodes values ('m:2','method','b','B::b','b/B.java','java',1,2,'','','[]')")
+        conn.execute("insert into edges (source,target,kind,line) values ('m:1','m:2','calls',?)", (float("inf"),))
+        conn.execute("insert into edges (source,target,kind,line) values ('m:1','m:2','calls',7)")
+        g = Graph(conn, d)
+        g.calls = {"m:1": {"m:2"}}
+        ok(g.call_sites("m:1", "m:2") == [7],
+           "review-fix-1215: edges.line 的 inf 被 call_sites 过滤，好行号照给（%s）" % g.call_sites("m:1", "m:2"))
+
+    # 7. detect_modules：中间目录没清单也不断上层归栈
+    files = ["pom.xml", "a/pom.xml", "a/b/c/pom.xml", "a/b/c/src/X.java", "a/src/Y.java"]
+    mods = detect_modules(files, [{"id": "java-spring", "evidence": [{"file": "a/b/c/pom.xml"}]}], None)
+    a = next(m for m in mods if m["path"] == "a")
+    ok("java-spring" in a["stacks"],
+       "review-fix-1215: a/b 没清单不断 a 的归栈（%s）" % a["stacks"])
+
+    # 8. shape_problems：重复仓库 id 点名拦下——merge 不再静默丢整仓
+    probs = shape_problems({"repos": [{"id": "r", "path": "a"}, {"id": "r", "path": "b"}]})
+    ok(any("重复" in s for s in probs)
+       and shape_problems({"repos": [{"id": "r1", "path": "a"}, {"id": "r2", "path": "b"}]}) == [],
+       "review-fix-1215: 工作区重复仓库 id 点名（%s），不同 id 照常" % (probs and probs[0]))
+
+
 def cmd_selftest(args):
     n = [0, 0]
 
@@ -10189,6 +10325,7 @@ def cmd_selftest(args):
     group("基础设施与公共工具清单（kw.py infra，不依赖夹具仓与索引）", _t_infra)
     group("2026-12-14 max 审查回修（不依赖夹具仓与索引）", _t_review_fix_20261214)
     group("2026-12-14 深度审查回修第二批（不依赖夹具仓与索引）", _t_review_fix_20261214b)
+    group("2026-12-15 深度审查回修（8 条 P1，手写的数据；子目录用例要 git）", _t_review_fix_20261215)
     group("自检自己的兜底", _t_harness)
     print("自检：%d 通过，%d 失败。" % (n[0], n[1]))
     return 1 if n[1] else 0

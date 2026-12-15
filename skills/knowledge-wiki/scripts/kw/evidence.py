@@ -600,8 +600,10 @@ def ledger_of(root):
     except (OSError, ValueError):
         return None
     if (not isinstance(doc, dict) or not isinstance(doc.get("edges"), list) or not isinstance(doc.get("nodes"), list)
-            or not isinstance(doc.get("features"), dict)):
-        return None
+            or not isinstance(doc.get("features"), dict)
+            or not all(isinstance(f, dict) for f in doc["features"].values())
+            or ("stats" in doc and not isinstance(doc["stats"], dict))):
+        return None                     # features 值 / stats 形状坏了也当没有：rules、doctor 直接下标取，漏出去就是裸栈
     return doc
 
 

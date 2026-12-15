@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 from functools import lru_cache
@@ -320,16 +321,32 @@ def stable_json(obj):
 
 def write_if_changed(path, text):
     """内容相同就不写（保 mtime、保 git 安静）。返回 written / same。
+    同目录临时文件 + os.replace 落盘：磁盘满、中断不会把旧文件截成半写。
     写不了（只读、磁盘满）抛 KwError：下游只认它（cli 只捕它），OSError 漏出去就是裸栈——收在这里，调用点不用各自包。"""
     path = Path(path)
     new = text.encode("utf-8")
+    tmp = None
     try:
         if path.exists() and path.read_bytes() == new:
             return "same"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(new)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        if path.exists():
+            if not os.access(path, os.W_OK):
+                raise KwError("%s 写不了（只读文件）：修好再重跑 --write" % path)
+            os.chmod(tmp, path.stat().st_mode & 0o777)   # mkstemp 给的是 0600：保住目标文件原来的权限位
+        os.replace(tmp, path)
+        tmp = None
     except OSError as e:
         raise KwError("%s 写不了（%s）：修好再重跑 --write" % (path, e))
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return "written"
 
 
@@ -414,6 +431,12 @@ def load_config(root):
     for key in ("ignore_globs", "stacks", "suspect_ignore"):
         if key in cfg and not _strs(cfg[key]):
             bad(key, "字符串列表（如 [\"**/Modal.tsx\"]）")
+    if "infra" in cfg:
+        if not isinstance(cfg["infra"], dict):
+            bad("infra", "对象（include_globs / exclude_globs 是字符串列表）")
+        for key in ("include_globs", "exclude_globs"):
+            if key in cfg["infra"] and not _strs(cfg["infra"][key]):
+                raise KwError("%s 的 infra.%s 要是字符串列表，现在是 %s" % (CONFIG_NAME, key, shown(cfg["infra"][key])))
     mods = cfg.get("modules", [])
     if not isinstance(mods, list) or not all(
             (isinstance(m, str) and m) or (isinstance(m, dict) and isinstance(m.get("path", "."), str)

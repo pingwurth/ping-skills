@@ -49,8 +49,16 @@ def tokens(lines):
         if c in "\"'`":
             j = i + 1
             while j < n and text[j] != c:
-                j += 2 if text[j] == "\\" else 1
-            tok, i = text[i:j + 1], j + 1
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if c != "`" and text[j] == "\n":
+                    break               # 单双引号到行尾还没闭合的不算串（与 scan._string_end 同一条规矩）：落单的撇号不吞后面几行
+                j += 1
+            if j < n and text[j] == c:
+                tok, i = text[i:j + 1], j + 1
+            else:
+                tok, i = c, i + 1       # 没闭合：当标点
         elif c.isalpha() or c in "_$":
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in "_$"):

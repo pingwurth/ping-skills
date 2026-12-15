@@ -367,8 +367,9 @@ def detect_modules(files, found, root=None):
     for s in found:                 # 证据落在哪个模块里，就归哪个模块；也归它上层带清单的目录
         for e in s["evidence"]:
             mp = module_of(e["file"], mods)
-            while mp in owner:
-                owner[mp].add(s["id"])
+            while True:                 # 走满祖先链：中间目录没清单也不断上层归栈（owner 里只有带清单的目录）
+                if mp in owner:
+                    owner[mp].add(s["id"])
                 if mp == ".":
                     break
                 mp = mp.rsplit("/", 1)[0] if "/" in mp else "."
@@ -428,7 +429,7 @@ def cmd_stack(args):
     if args.json and args.write:             # --json 先于 --write 返回：不拦的话打出 JSON、退出码 0，却一个字不写
         raise KwError("--json 只输出结果、不落盘：要写 %s 就去掉 --json" % CONFIG_NAME)
     root = Path(args.repo).resolve()
-    files, _ = repo_files(root)
+    files, root = repo_files(root)      # 文件清单相对 git 顶层：root 也要重绑到顶层，与 open_context 同一口径
     registry = load_registry()
     generated = detect_generated_dirs(files, root)
     gen_out = detect_generator_output(files, root)

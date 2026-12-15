@@ -129,7 +129,7 @@ class Graph(object):
                     continue
                 n = N()
                 n.id, n.kind, n.name, n.qn, n.path, n.lang = nid, kind, name or "", qn or "", path, lang or ""
-                n.start, n.end = int(s or 0), int(e or 0)
+                n.start, n.end = int(s or 0), int(e or 0)   # 节点行号畸形让 open_graph 的守护接住（整库降级）；边上的行号走 _line_no 逐条过滤
                 n.sig, n.doc = sig or "", doc or ""
                 n.deco = _parse_deco(deco)
                 self.nodes[nid] = n
@@ -463,7 +463,7 @@ class Graph(object):
                                      (src, dst)).fetchall()
         except sqlite3.Error:                   # codegraph sync 正写库：读不到就不给行号，调用方退到节点的行范围
             return []
-        return sorted({int(r[0]) for r in rows if r[0]})
+        return sorted({_line_no(r[0]) for r in rows if r[0]} - {0})
 
 
 def _split_top(s):
@@ -516,6 +516,14 @@ def _parse_deco(raw):
     return [str(x) for x in v] if isinstance(v, list) else []
 
 
+def _line_no(v):
+    """边上的行号可能畸形（超长数字串经 SQLite 亲和成 REAL inf）：转不出给 0 由调用方过滤，不让 OverflowError/ValueError 漏成裸栈。"""
+    try:
+        return int(v or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 def open_graph(root):
     """只读打开 CodeGraph 索引；不可用或结构不符时抛 IndexUnavailable。"""
     db = (Path(root) / ".codegraph" / "codegraph.db").resolve()
@@ -540,7 +548,7 @@ def open_graph(root):
     except IndexUnavailable:
         conn.close()
         raise
-    except (sqlite3.Error, ValueError, TypeError) as e:
+    except (sqlite3.Error, ValueError, TypeError, OverflowError) as e:
         conn.close()
         raise IndexUnavailable("读 CodeGraph 索引失败：%s" % e)
 
