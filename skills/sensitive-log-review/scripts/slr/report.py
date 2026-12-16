@@ -7,7 +7,7 @@ import json
 from html import escape
 from pathlib import Path
 
-from slr.models import ReportData
+from slr.models import ReportData, atomic_write_text
 
 
 def _safe_json_for_script(obj: object) -> str:
@@ -24,7 +24,8 @@ def _safe_json_for_script(obj: object) -> str:
 def render_html(report: ReportData) -> str:
     # HTML 不消费 pojo_summaries，剔除以大幅缩减大仓报告体积
     html_payload = {
-        "meta": asdict(report.meta),
+        # 不带 repo_root：报告是拿去分享的，里面不该有扫描机的绝对路径（页面脚本不读它；merge-llm 读的是 findings.json）
+        "meta": {k: v for k, v in asdict(report.meta).items() if k != "repo_root"},
         "findings": [asdict(f) for f in report.findings],
         "failures": [asdict(e) for e in report.failures],
     }
@@ -337,9 +338,22 @@ function esc(s) {{
   return String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}})[c]);
 }}
 
+function flat(s) {{
+  // 压平换行 / 制表符：进剪贴板的摘要一行一条
+  return String(s ?? "").replace(/[\\r\\n\\t]+/g, " ");
+}}
+
 function md(s) {{
-  // 进剪贴板的 Markdown 是给人看的：压平换行并转义 Markdown / HTML 记号，防止被审代码借 reason 注入条目或注释
-  return String(s ?? "").replace(/[\\r\\n\\t]+/g, " ").replace(/[\\`*_\\[\\]<>~|]/g, c => "\\\\" + c);
+  // 代码块之外的文本转义 Markdown / HTML 记号，防止被审代码借 reason 注入条目或注释
+  return flat(s).replace(/[\\`*_\\[\\]<>~|]/g, c => "\\\\" + c);
+}}
+
+function code(s) {{
+  // 反引号里 Markdown 不处理反斜杠转义（\\_ 会原样显示）：不转义；内容里的反引号串用更长的反引号串包住，断不了代码块
+  const text = flat(s);
+  const tick = "`".repeat((text.match(/`+/g) || []).reduce((m, r) => Math.max(m, r.length), 0) + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return tick + pad + text + pad + tick;
 }}
 
 function isActive(f) {{ return f.verdict !== "false_positive" && f.verdict !== "waived"; }}
@@ -528,12 +542,12 @@ document.getElementById("copyMdBtn").addEventListener("click", () => {{
   const active = REPORT.findings.filter(isActive);
   const lines = [
     `### 敏感日志审查摘要 (${{REPORT.meta.gate_status}})`,
-    `- 仓库: \\`${{md(REPORT.meta.repo)}}\\` | 基准: \\`${{md(REPORT.meta.branch)}}\\` | 扫描文件: ${{REPORT.meta.scanned_java_files}}`,
+    `- 仓库: ${{code(REPORT.meta.repo)}} | 基准: ${{code(REPORT.meta.branch)}} | 扫描文件: ${{REPORT.meta.scanned_java_files}}`,
     `- 统计: P0=${{active.filter(f=>f.severity==="P0").length}}, P1=${{active.filter(f=>f.severity==="P1").length}}, P2=${{active.filter(f=>f.severity==="P2").length}}`,
     ""
   ];
   for (const f of active.slice(0, 20)) {{
-    lines.push(`- **[${{f.severity}}]** \\`${{md(f.file)}}:${{f.line}}\\` (${{f.rule_id}}) — ${{md(f.reason)}}`);
+    lines.push(`- **[${{f.severity}}]** ${{code(f.file + ":" + f.line)}} (${{f.rule_id}}) — ${{md(f.reason)}}`);
   }}
   if (active.length > 20) {{
     lines.push(`- ... 其余 ${{active.length - 20}} 条见完整 HTML 报告`);
@@ -551,8 +565,5 @@ renderList();
 
 
 def write_html_report(report: ReportData, out_path: Path) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    # 与 findings.json 一样先写临时文件再换名：扫描中途被杀时不留半份新报告
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp.write_text(render_html(report), encoding="utf-8")
-    tmp.replace(out_path)
+    # 与 findings.json 共用同一个原子写：扫描中途被杀时不留半份新报告
+    atomic_write_text(out_path, render_html(report))

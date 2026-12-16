@@ -9,7 +9,7 @@ from pathlib import Path
 import slr.scanners.comment_scan as cs
 from slr import doctor as doctor_mod
 from slr.dictionary import load_catalog
-from slr.java_parser import parse_java_file, parse_java_source
+from slr.java_parser import mask_comments_and_literals, parse_java_file, parse_java_source
 from slr.scanners.comment_scan import scan_pojo_comments, verify_checkstyle_jar
 from slr.scanners.field_scan import scan_pojo_fields
 from slr.scanners.log_scan import load_log_config, scan_logs
@@ -122,6 +122,14 @@ def test_parser_text_block_escaped_quote_does_not_end_block():
     assert [f.name for f in parse_java_source(src)[0].fields] == ["s", "payPwd"]      # s 是真实字段，必须保留
 
 
+def test_parser_text_block_ending_in_backslash_at_eof_does_not_crash():
+    """未闭合文本块以反斜杠结尾（文件被截断）：不得 IndexError，否则整个 scan 以 2 退出。"""
+    src = 'class A {\n    String s = """\n        a\\'
+    masked = mask_comments_and_literals(src)
+    assert len(masked) == len(src)                         # 等长掩码契约
+    assert '"""' not in masked and "class A {" in masked
+
+
 # ---- tostring_scan ----------------------------------------------------------
 
 def test_tostring_comment_only_sensitive_field_capped_at_p1():
@@ -169,6 +177,7 @@ def test_checkstyle_batches_by_command_line_length_and_stops_after_error(tmp_pat
         (repo / rel).write_text("x", encoding="utf-8")
         rel_files.append(rel.as_posix())
     cmds: list[list[str]] = []
+    monkeypatch.setattr(cs, "CHECKSTYLE_BATCH_CHARS", 30000)      # 长度上限只在 Windows 上默认启用，这里显式打开
 
     monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/java")
     monkeypatch.setattr(cs, "CHECKSTYLE_JAR", Path(__file__))
@@ -183,7 +192,7 @@ def test_checkstyle_batches_by_command_line_length_and_stops_after_error(tmp_pat
     file_args = [a for cmd in cmds for a in cmd[5:]]
     assert sorted(file_args) == sorted(str((repo / rel).resolve()) for rel in rel_files)
     assert len(cmds) >= 2 and all(len(" ".join(cmd)) <= 32000 for cmd in cmds)   # Windows 命令行上限 32767
-    assert len(run(1)[1]) == 1 and len(cmds) == 1                                # 首批异常后不再空跑剩余批次
+    assert len(run(1)[1]) == 1 and len(cmds) == 4                                # 首批异常 → 抽查 3 个文件都失败 = 环境坏了 → 不再空跑
 
 
 def test_scan_pojo_comments_bad_jar_only_skips_comment_check(tmp_path: Path, monkeypatch):

@@ -152,7 +152,8 @@ def scan_pojo_fields(
                 })
 
         if cls_sensitive:
-            sensitive_by_class[cls.name] = cls_sensitive
+            # 同一个文件里可能有同名的嵌套类：合并，不能让后一个把前一个覆盖掉
+            sensitive_by_class[cls.name] = sensitive_by_class.get(cls.name, set()) | cls_sensitive
         if cls_fields_summary:
             summaries.append({
                 "file": rel_file,

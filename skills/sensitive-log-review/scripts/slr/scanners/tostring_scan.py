@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from slr.dictionary import SensitiveCatalog
 from slr.java_parser import JavaClassInfo
+from slr.scanners.log_scan import strip_safe_expressions_default
 from slr.models import Finding, extract_snippet, make_finding_id
 
 _TOSTRING_RE = re.compile(r"@(?:\w+\.)*ToString\b")
@@ -84,52 +86,18 @@ def _check_exposed_fields(
     return findings
 
 
-_MANUAL_MASK_RE = re.compile(
-    r"\b(?:(?:MaskUtil|MaskUtils|DesensitizeUtil|DesensitizeUtils|DesensitizedUtil|DesensitizedUtils"
-    r"|SensitiveUtil|DataMasker|PrivacyUtil|EncryptUtil|CipherUtil|DigestUtils|SecureUtil|CryptoUtil)\s*\.\s*"
-    r"(?!(?:decrypt|unmask|decode|unescape|reveal)\b)\w+|StringUtils\s*\.\s*overlay"
-    r"|(?:mask|desensitize|desensitise|redact|anonymize|obfuscate|hide|encrypt|digest|hash|md5|sha1|sha256|sha512|hmac)\w*)\s*\(",
-    re.IGNORECASE,
-)
-_MANUAL_SAFE_CALL_RE = re.compile(
-    r"\b[\w.]+\s*\.\s*(?:length|size|isEmpty|isBlank)\s*\(\s*\)"
-    r"|\b[\w.]+\s*(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)\s*[\w.]+\b"
-)
-
-
-def _strip_balanced_mask_calls(body: str) -> str:
-    out = body
-    while True:
-        m = _MANUAL_MASK_RE.search(out)
-        if not m:
-            break
-        start = m.start()
-        open_p = m.end() - 1
-        depth = 0
-        end = len(out)
-        for i in range(open_p, len(out)):
-            if out[i] == "(":
-                depth += 1
-            elif out[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        out = out[:start] + " " + out[end:]
-    return _MANUAL_SAFE_CALL_RE.sub(" ", out)
-
-
 def _check_manual_tostring_body(
     rel_file: str,
     source_lines: list[str],
     cls: JavaClassInfo,
     catalog: SensitiveCatalog,
     cls_sensitive: set[str],
+    log_config: dict[str, Any] | None,
 ) -> list[Finding]:
-    """检查手写 toString() 方法体是否直接拼接了本类未脱敏敏感字段。"""
+    """检查手写 toString() 方法体是否直接拼接了本类未脱敏敏感字段（豁免口径与日志扫描同一份配置）。"""
     if not cls.manual_tostring_body or not cls_sensitive:
         return []
-    cleaned = _strip_balanced_mask_calls(cls.manual_tostring_body)
+    cleaned = strip_safe_expressions_default(cls.manual_tostring_body, log_config)
     leaked: list[str] = []
     for fname in sorted(cls_sensitive):
         # 匹配直接引用字段名（this.pwd / pwd）或对应 getter（getPwd()）
@@ -151,6 +119,7 @@ def scan_tostring(
     catalog: SensitiveCatalog,
     sensitive_by_class: dict[str, set[str]],
     added_lines: set[int] | None = None,
+    log_config: dict[str, Any] | None = None,
 ) -> list[Finding]:
     """检查 POJO 类/record 的 @ToString 合规性，识别手写 toString() 泄露与安全白名单写法。"""
     findings: list[Finding] = []
@@ -160,14 +129,14 @@ def scan_tostring(
             continue
         if added_lines is not None:
             cls_end = cls.end_line if cls.end_line >= cls.line else cls.line
-            cls_start = max(1, cls.line - len(cls.annotations) - 1)
+            cls_start = max(1, (cls.annotation_line or cls.line) - 1)     # 注解块的真实起始行：多行 @ToString(of = {...}) 也算在内
             if not any(cls_start <= ln <= cls_end for ln in added_lines):
                 continue
 
         cls_sensitive = sensitive_by_class.get(cls.name, set())
 
         if cls.has_manual_tostring:
-            findings.extend(_check_manual_tostring_body(rel_file, source_lines, cls, catalog, cls_sensitive))
+            findings.extend(_check_manual_tostring_body(rel_file, source_lines, cls, catalog, cls_sensitive, log_config))
             continue
 
         # record 默认 toString() 会输出全部组件：仅当含敏感字段时告警
@@ -214,8 +183,9 @@ def scan_tostring(
                 continue
 
             # 2. @ToString(of = {...})
+            # 显式写了 of 就以它为准，白名单是空的（of = {}，什么字段都不输出）也一样
             of_fields = _extract_attr_fields(tostring_annot, _OF_RE, _OF_SINGLE_RE)
-            if of_fields:
+            if _OF_RE.search(tostring_annot) or _OF_SINGLE_RE.search(tostring_annot):
                 findings.extend(
                     _check_exposed_fields(
                         rel_file, source_lines, cls, of_fields, catalog, cls_sensitive,

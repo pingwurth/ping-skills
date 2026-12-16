@@ -64,6 +64,9 @@ def ensure_checkstyle() -> str:
         ok, msg = cs.verify_checkstyle_jar()
         if ok:
             return f"[OK] Checkstyle jar 已存在: {jar}"
+        if not cs.CHECKSTYLE_SHA256.is_file():
+            # 这种情况「删 jar 重跑」是个死循环：重跑 → 下载 → 没基线照样校验不过 → 被丢弃
+            return f"[WARN] {msg}，无法校验已有的 {jar}—— 请从技能安装包恢复该基线文件；本次做不了 POJO 注释检查"
         return f"[WARN] Checkstyle jar 已存在但校验没通过（{msg}），不自动覆盖—— 请删除它后重跑本脚本；本次做不了 POJO 注释检查"
     if not CHECKSTYLE_URL:
         return f"[WARN] 未配置下载地址（{Path(__file__).name} 开头的 CHECKSTYLE_URL），跳过 POJO 注释检查"
@@ -73,7 +76,12 @@ def ensure_checkstyle() -> str:
         jar.parent.mkdir(parents=True, exist_ok=True)
         reason = _download(CHECKSTYLE_URL, part)
         if not reason:
-            os.replace(part, jar)
+            try:
+                os.link(part, jar)              # 只在 jar 不存在时成功：别的进程抢先装好的 jar 不能被我这份覆盖
+            except FileExistsError:
+                return ensure_checkstyle()      # 已被别的进程装好：按「已存在」处理，校验它的、不动它
+            except OSError:                     # 文件系统不支持硬链接：退回换名
+                os.replace(part, jar)
             ok, verify_msg = cs.verify_checkstyle_jar()
             if ok:
                 return f"[OK] Checkstyle jar 已下载: {jar}"

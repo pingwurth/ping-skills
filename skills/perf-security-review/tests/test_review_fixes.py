@@ -11,7 +11,7 @@ import pytest
 
 from conftest import SCRIPTS_DIR, git_run
 from psr.config import build_config
-from psr.engine import run_scan
+from psr.engine import deduplicate_and_sort, run_scan
 from psr.git_diff import _parse_added_lines, is_test_file
 from psr.llm_bridge import merge_llm_results
 from psr.models import Finding, ReportData, ScanMeta
@@ -415,3 +415,11 @@ def test_18_19_24_25_bom_json_pr_markdown_storage_key_and_pure_rename_count(make
         script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
         proc = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(0,'utf8'))"], input=script_body, text=True, capture_output=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_dedup_keeps_adjudicated_finding_beside_same_key_active_one():
+    """已仲裁的发现是审计痕迹：同一位置再来一条活跃项（如 LLM 补漏）时不能把它挤掉。"""
+    adjudicated = Finding("SLR-R", "RULE", "perf", "P0", "high", "A.java", 4, 4, "U.x", "r", "f",
+                          verdict="false_positive", verdict_reason="已确认安全")
+    active = Finding("SLR-L", "RULE", "perf", "P1", "medium", "A.java", 4, 4, "U.x", "r", "f", source="llm")
+    assert sorted(f.id for f in deduplicate_and_sort([adjudicated, active])) == ["SLR-L", "SLR-R"]

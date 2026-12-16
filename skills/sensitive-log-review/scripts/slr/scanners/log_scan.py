@@ -10,7 +10,7 @@ from typing import Any
 
 from slr.dictionary import RULES_DIR, SensitiveCatalog
 from slr.java_parser import mask_comments_and_literals
-from slr.models import Finding, extract_snippet, make_finding_id, split_lines
+from slr.models import Finding, extract_snippet, make_finding_id, split_lines, validate_config_types
 
 LOG_SCANNER_CONFIG = RULES_DIR / "log-scanner.json"
 
@@ -41,7 +41,8 @@ _SYSOUT_RE = re.compile(r"\bSystem\s*\.\s*(?:out|err)\s*\.\s*print")
 _STACK_TRACE_RE = re.compile(r"\.\s*printStackTrace\s*\(")
 _IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\b")
 _STANDALONE_VAR_RE = re.compile(
-    r"(?<![.\w$])([A-Za-z_$][\w$]*)(?!\s*\.(?!\s*toString\s*\(\s*\)))(?!\s*\()"
+    # 标识符后面还紧跟字符时禁止回溯：否则 order.getId() 会被截成 orde 当成独立变量
+    r"(?<![.\w$])([A-Za-z_$][\w$]*)(?![\w$])(?!\s*\.(?!\s*toString\s*\(\s*\)))(?!\s*\()"
 )
 _DOT_MEMBER_RE = re.compile(r"^\s*\.\s*([A-Za-z_$][\w$]*)")
 _VALUE_PRESERVING_METHODS = frozenset({
@@ -52,19 +53,26 @@ _VALUE_PRESERVING_METHODS = frozenset({
 })
 _NULL_CHECK_RE = re.compile(r"\b[\w.]+\s*(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)\s*[\w.]+\b")
 _SAFE_METHOD_CALL_RE = re.compile(
-    # 接收者可缺省：字符串字面量接收者（"Y".equals(x)）已被掩码成空白
-    r"(?:\b[\w.]+\s*\.\s*)?(?:length|size|isEmpty|isBlank|startsWith|endsWith|contains|matches|equals|equalsIgnoreCase|indexOf|lastIndexOf|compareTo)\s*\("
+    # 点不能省、接收者可省：字符串字面量接收者（"Y".equals(x)）掩码后只剩那个点；没有点的裸调用（import static 进来的 matches）是真实求值，不能剥
+    r"(?:\b[\w.]+\s*)?\.\s*(?:length|size|isEmpty|isBlank|startsWith|endsWith|contains|matches|equals|equalsIgnoreCase|indexOf|lastIndexOf|compareTo)\s*\("
 )
 _PREDICATE_CALL_RE = re.compile(r"\b(?:[\w.]+\.)?(?:is|has)[A-Z]\w*\s*\(")
-# 类型原样保留（含泛型实参），整对象联动据此识别容器元素类型
-# shortcut: 泛型实参最多认两层嵌套，三层以上只认到内层声明，遇到再加深
-_VAR_TYPE_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_$]*(?:\s*<(?:[^<>;{}]|<[^<>;{}]*>)*>)?)\s+([a-z_$][\w$]*)\s*(?:[=,;):])"
+# 只认类型名；其后的泛型实参由 _skip_generic 按尖括号配平跳过（不限层数），整对象联动据此识别容器元素类型
+_VAR_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)")
+_VAR_DECL_TAIL_RE = re.compile(r"\s+([a-z_$][\w$]*)\s*(?:[=,;):])")
+_GENERIC_OPEN_RE = re.compile(r"\s*<")
+_VAR_GETTER_RE = re.compile(
+    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:[\w$]+\.)*?(?:get|find|load|query|fetch|select|list|build|create|to)([A-Z][A-Za-z0-9_$]*)\s*\("
 )
 _VAR_NEW_RE = re.compile(
     r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)|\(\s*([A-Z][A-Za-z0-9_$]*)\s*\))"
 )
 _TYPE_TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_$]*\b")
+_ANNOTATION_RE = re.compile(r"@(?:[\w$]+\.)*[\w$]+(?:\([^()]*\))?")
+# toString() 不打印泛型实参的类型：函数式接口（lambda / 方法引用）、Class、Stream、Iterator
+_NON_PRINTING_TYPE_RE = re.compile(
+    r"\b(?:Comparator|Class|(?:Bi)?(?:Function|Predicate|Consumer|Supplier)|(?:Unary|Binary)Operator|Stream|Iterator)\s*<"
+)
 _LOCAL_ASSIGN_RE = re.compile(
     r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*=\s*([^;]+);"
 )
@@ -74,6 +82,8 @@ _SENSITIVE_TEMPLATE_RE = re.compile(
 _HTTP_HEADER_VARS = frozenset({"headers", "headermap", "httpheaders", "requestheaders"})
 _HTTP_BODY_VARS = frozenset({"body", "reqbody", "requestbody", "responsebody", "respbody", "rawbody", "params", "reqparam"})
 _HTTP_DIRECT_BODY_VARS = frozenset({"requestbody", "responsebody", "reqbody", "respbody"})
+_CONFIG_LIST_KEYS = ("logger_names", "mask_call_patterns", "safe_wrapper_methods")
+_CONFIG_BOOL_KEYS = ("detect_system_out", "detect_print_stack_trace")
 
 
 def load_log_config(path: Path = LOG_SCANNER_CONFIG) -> dict[str, Any]:
@@ -89,6 +99,7 @@ def load_log_config(path: Path = LOG_SCANNER_CONFIG) -> dict[str, Any]:
         "detect_system_out": False,
         "detect_print_stack_trace": False,
     }
+    validate_config_types(data, _CONFIG_LIST_KEYS, _CONFIG_BOOL_KEYS, str(path))
     cfg.update(data)
     return cfg
 
@@ -104,33 +115,89 @@ def compile_mask_patterns(patterns: list[str], source: str) -> list[re.Pattern]:
             raise ValueError(f"{label}正则无效: {exc}") from exc
         if rx.search("") is not None:
             raise ValueError(f"{label}能匹配空串（会让日志扫描死循环）: {pattern!r}")
-        if not pattern.rstrip().endswith("\\("):
-            raise ValueError(f"{label}必须以 \\s*\\( 结尾，否则会剥掉无关参数: {pattern!r}")
+        for alt in _top_level_alternatives(pattern):      # `maskId|maskName\\s*\\(` 只看整串结尾会放过不带括号的第一支
+            if not alt.rstrip().endswith("\\("):
+                raise ValueError(f"{label}必须以 \\s*\\( 结尾（不合规的分支: {alt!r}），否则会剥掉无关参数")
         compiled.append(rx)
     return compiled
 
 
+def _top_level_alternatives(pattern: str) -> list[str]:
+    """按顶层 `|` 切开正则：跳过转义、字符类和括号组里的 `|`。"""
+    parts: list[str] = []
+    depth = 0
+    in_class = False
+    start = 0
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "|" and depth == 0:
+            parts.append(pattern[start:i])
+            start = i + 1
+        i += 1
+    return [*parts, pattern[start:]]
+
+
+def _matching_paren(text: str, open_paren: int) -> int:
+    """返回与 text[open_paren] 的 `(` 配平的 `)` 的下标；括号不配平时返回 len(text)。"""
+    depth = 0
+    for i in range(open_paren, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+def build_safe_wrapper_re(names: list[str]) -> re.Pattern:
+    if not names or any(not name.strip() for name in names):
+        raise ValueError("safe_wrapper_methods 不能为空、也不能含空白项：空项会编译成匹配任意调用的正则，把日志参数全部剥光")
+    return re.compile(r"\b(?:[\w.]+\.)?(?:" + "|".join(re.escape(m) for m in names) + r")\s*\(")
+
+
+def compile_strip_rules(config: dict[str, Any]) -> tuple[list[re.Pattern], re.Pattern]:
+    """→ (脱敏模式, 安全包装)，缺省用内置默认。日志扫描与手写 toString() 检查共用同一份配置，豁免口径才一致。"""
+    return (
+        compile_mask_patterns(config.get("mask_call_patterns") or _DEFAULT_MASK_PATTERNS, "log-scanner.json"),
+        build_safe_wrapper_re(config.get("safe_wrapper_methods") or _DEFAULT_SAFE_WRAPPERS),
+    )
+
+
+def strip_safe_expressions_default(expr: str, config: dict[str, Any] | None = None) -> str:
+    """按脱敏 / 安全表达式规则剥离（不传配置 = 内置默认）。"""
+    mask_res, safe_wrapper_re = compile_strip_rules(config or {})
+    return _strip_safe_expressions(expr, mask_res, safe_wrapper_re)
+
+
 def _strip_balanced_calls(expr: str, call_re: re.Pattern) -> str:
-    """将匹配 call_re 的函数调用（含嵌套括号内的全部参数）替换为空格。"""
-    out = expr
+    """将匹配 call_re 的函数调用（含嵌套括号内的全部参数）替换为空格。匹配到的位置不是 `(` 就不剥：
+    从那里找下一个右括号会一路吃到无关表达式。
+    """
+    pos = 0
     while True:
-        m = call_re.search(out)
+        m = call_re.search(expr, pos)
         if not m or m.end() == m.start():      # 空匹配剥不掉东西，只会无限循环
             break
-        start = m.start()
-        open_paren = m.end() - 1
-        depth = 0
-        end = len(out)
-        for i in range(open_paren, len(out)):
-            if out[i] == "(":
-                depth += 1
-            elif out[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        out = out[:start] + " " + out[end:]
-    return out
+        if not m.group(0).rstrip().endswith("("):
+            pos = m.end()
+            continue
+        close = _matching_paren(expr, m.end() - 1)
+        expr = expr[:m.start()] + " " + expr[close + 1 if close < len(expr) else close:]
+        pos = m.start()
+    return expr
 
 
 def _strip_safe_expressions(args_masked: str, mask_res: list[re.Pattern], safe_wrapper_re: re.Pattern) -> str:
@@ -145,23 +212,17 @@ def _strip_safe_expressions(args_masked: str, mask_res: list[re.Pattern], safe_w
     return cleaned
 
 
-def _has_unsafe_json_call(cleaned_args: str) -> bool:
-    """检测 JSON 序列化调用；若其参数在剥离脱敏调用后为空，则不视为违规。"""
+def _has_unsafe_json_call(cleaned_args: str, catalog: SensitiveCatalog) -> bool:
+    """检测 JSON 序列化调用：参数为空不算违规，序列化标量取值（order.getId() / e.getMessage()）也不算整对象序列化。"""
     for m in _JSON_CONV_RE.finditer(cleaned_args):
         open_paren = m.end() - 1
-        depth = 0
-        end = len(cleaned_args)
-        for i in range(open_paren, len(cleaned_args)):
-            if cleaned_args[i] == "(":
-                depth += 1
-            elif cleaned_args[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        inner = cleaned_args[open_paren + 1:end].strip(" ,")
-        if inner:
-            return True
+        inner = cleaned_args[open_paren + 1:_matching_paren(cleaned_args, open_paren)].strip(" ,")
+        if not inner:
+            continue
+        # 只剩安全 receiver（没有独立传值）、且表达式里没有任何敏感命名才当作标量；user.getPassword() 这类仍然算
+        if not _extract_standalone_vars(inner) and not any(catalog.classify_identifier(t) for t in _IDENT_RE.findall(inner)):
+            continue
+        return True
     return False
 
 
@@ -187,33 +248,101 @@ def _enclosing_scope_end(pos: int, scopes: list[tuple[int, int]], fallback_end: 
     return best_end
 
 
-def _extract_scoped_var_types(masked_source: str, scopes: list[tuple[int, int]]) -> dict[str, list[tuple[int, int, str]]]:
-    """按作用域提取 `TypeName varName` 声明，避免多方法同名参数互相覆盖。"""
+def _skip_generic(text: str, open_pos: int) -> int:
+    """返回与 text[open_pos] 的 `<` 配平的 `>` 之后的位置；出现类型实参里不该有的字符、或到头没配平，返回 -1。
+    类型用途注解的括号内容整体跳过：@Size(max = 8) 里的括号和 `=` 不算越界。"""
+    depth = 0
+    i = open_pos
+    while i < len(text):
+        ch = text[i]
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif ch == "(":
+            close = _matching_paren(text, i)
+            if close >= len(text):
+                return -1
+            i = close
+        elif ch in ";{})=:&|":          # 逻辑运算 / 三元运算出现在尖括号里：那是比较，不是类型实参
+            return -1
+        i += 1
+    return -1
+
+
+def _strip_non_printing_generics(type_text: str) -> str:
+    """去掉 toString() 不打印实参的类型的泛型实参：Comparator<UserDO>、Map<String, Comparator<UserDO>> 里的 UserDO 不算整对象输出。"""
+    kept: list[str] = []
+    pos = 0
+    for m in _NON_PRINTING_TYPE_RE.finditer(type_text):
+        if m.start() < pos:                    # 嵌套在已剥掉的实参里
+            continue
+        end = _skip_generic(type_text, m.end() - 1)
+        if end != -1:
+            kept.append(type_text[pos:m.start()])
+            pos = end
+    kept.append(type_text[pos:])
+    return "".join(kept)
+
+
+def _extract_scoped_var_types(
+    masked_source: str,
+    scopes: list[tuple[int, int]],
+    pojo_types: set[str] = frozenset(),
+    clean_decls: dict[str, list[tuple[int, int]]] | None = None,
+) -> dict[str, list[tuple[int, int, str]]]:
+    """按作用域提取 `TypeName varName` 声明（类型含泛型实参），避免多方法同名参数互相覆盖。
+
+    传入 clean_decls 时，顺带记下没有初始化式的声明（参数、先声明后赋值、增强 for）及其作用域。
+    """
     decls: dict[str, list[tuple[int, int, str]]] = {}
     n = len(masked_source)
     open_to_close = {s: e for s, e in scopes}
     for m in _VAR_TYPE_RE.finditer(masked_source):
-        type_name = m.group(1)
-        var_name = m.group(2)
+        end = m.end()
+        generic_open = _GENERIC_OPEN_RE.match(masked_source, end)
+        if generic_open:
+            end = _skip_generic(masked_source, generic_open.end() - 1)
+            if end == -1:
+                continue
+        tail = _VAR_DECL_TAIL_RE.match(masked_source, end)
+        if not tail:
+            continue
+        type_name = masked_source[m.start():end]
+        var_name = tail.group(1)
         decl_pos = m.start()
-        tail_char = masked_source[m.end() - 1]
+        tail_char = masked_source[tail.end() - 1]
         scope_end = _enclosing_scope_end(decl_pos, scopes, n)
         # 方法参数声明：作用域延伸至紧随 `)` 后的 `{ ... }` 方法体末尾
         if tail_char in (",", ")", ":"):        # `:` = 增强 for 的元素变量
             # 找到所在参数列表的闭合 `)` 及随后的 `{`
-            paren_close = masked_source.find(")", m.end() - 1)
+            paren_close = masked_source.find(")", tail.end() - 1)
             if paren_close != -1:
                 brace_open = masked_source.find("{", paren_close + 1)
                 semi_pos = masked_source.find(";", paren_close + 1)
                 if brace_open != -1 and (semi_pos == -1 or brace_open < semi_pos):
                     if brace_open in open_to_close:
                         scope_end = open_to_close[brace_open]
+        if clean_decls is not None and tail_char != "=":
+            clean_decls.setdefault(var_name, []).append((decl_pos, scope_end))
         decls.setdefault(var_name, []).append((decl_pos, scope_end, type_name))
-    # shortcut: var 只能从 new Xxx(...) / (Xxx) 强转推断类型，方法返回值推断不了
+    # var 没有声明类型，只能从初始化式推断：new Xxx(...) / (Xxx) 强转，或按类名命名的取值器（getUserVO / getUserVOList）；
+    # 其余方法返回值静态推断不了
     for m in _VAR_NEW_RE.finditer(masked_source):
-        inferred = m.group(2) or m.group(3)
-        decls.setdefault(m.group(1), []).append((m.start(), _enclosing_scope_end(m.start(), scopes, n), inferred))
+        _add_var_decl(decls, m, m.group(2) or m.group(3), scopes, n)
+    for m in _VAR_GETTER_RE.finditer(masked_source):
+        cls_name = m.group(2)                      # 先按原样匹配：BlackList 这类类名本身以 List 结尾
+        if cls_name not in pojo_types:
+            cls_name = cls_name.removesuffix("List")
+        if cls_name in pojo_types:
+            _add_var_decl(decls, m, cls_name, scopes, n)
     return decls
+
+
+def _add_var_decl(decls: dict, m: re.Match, type_name: str, scopes: list[tuple[int, int]], n: int) -> None:
+    decls.setdefault(m.group(1), []).append((m.start(), _enclosing_scope_end(m.start(), scopes, n), type_name))
 
 
 def _resolve_var_type(var_name: str, call_pos: int, scoped_decls: dict[str, list[tuple[int, int, str]]]) -> str | None:
@@ -263,7 +392,7 @@ def _extract_tainted_locals(
         assign_pos = m.start()
         scope_end = _enclosing_scope_end(assign_pos, scopes, n)
         rhs_clean = _strip_safe_expressions(rhs, mask_res, safe_wrapper_re)
-        if _has_unsafe_json_call(rhs_clean):
+        if _has_unsafe_json_call(rhs_clean, catalog):
             tainted.setdefault(var_name, []).append((assign_pos, scope_end, "json", None))
             continue
         high_hits: list[tuple[str, str, Any]] = []
@@ -271,8 +400,8 @@ def _extract_tainted_locals(
             res = catalog.classify_identifier(ident)
             if res is not None and res[0] == "high":
                 high_hits.append((ident, res[1], res[2]))
-        if high_hits:
-            tainted.setdefault(var_name, []).append((assign_pos, scope_end, "high", high_hits))
+        # 没命中的赋值也记一条「干净」：后面的日志引用它时，不能被外层（如类级字段）同名污点带偏
+        tainted.setdefault(var_name, []).append((assign_pos, scope_end, "high" if high_hits else "clean", high_hits or None))
     return tainted
 
 
@@ -299,22 +428,12 @@ def _iter_log_calls(
     seen_spans: set[tuple[int, int]] = set()
 
     for m in log_call_re.finditer(masked):
-        open_paren = m.end() - 1
-        depth = 0
-        end_pos = len(masked)
-        for i in range(open_paren, len(masked)):
-            if masked[i] == "(":
-                depth += 1
-            elif masked[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end_pos = i
-                    break
+        end_pos = _matching_paren(masked, m.end() - 1)
         start_line = bisect.bisect_right(line_starts, m.start())
         end_line = bisect.bisect_right(line_starts, end_pos)
         span = (m.start(), end_pos)
         seen_spans.add(span)
-        calls.append((start_line, end_line, m.start(), masked[open_paren + 1:end_pos], source[m.start():end_pos + 1]))
+        calls.append((start_line, end_line, m.start(), masked[m.end():end_pos], source[m.start():end_pos + 1]))
 
     # SLF4J 2.0 Fluent API: log.atInfo().addArgument(pwd).log("...")
     for m in fluent_call_re.finditer(masked):
@@ -378,16 +497,14 @@ def scan_logs(
     fluent_call_re = re.compile(
         r"\b(?:" + logger_alt + r")\s*\.\s*at(?:Trace|Debug|Info|Warn|Error)\s*\(\s*\)"
     )
-    raw_mask_patterns = config.get("mask_call_patterns") or _DEFAULT_MASK_PATTERNS
-    mask_res = compile_mask_patterns(raw_mask_patterns, "log-scanner.json")
+    mask_res, safe_wrapper_re = compile_strip_rules(config)
 
-    safe_wrappers = config.get("safe_wrapper_methods") or _DEFAULT_SAFE_WRAPPERS
-    safe_wrapper_re = re.compile(
-        r"\b(?:[\w.]+\.)?(?:" + "|".join(re.escape(m) for m in safe_wrappers) + r")\s*\("
-    )
     scopes = _build_brace_scopes(masked)
-    scoped_var_types = _extract_scoped_var_types(masked, scopes)
+    clean_decls: dict[str, list[tuple[int, int]]] = {}
+    scoped_var_types = _extract_scoped_var_types(masked, scopes, set(pojo_sensitive_index), clean_decls)
     tainted_locals = _extract_tainted_locals(masked, scopes, catalog, mask_res, safe_wrapper_re)
+    for name, decls in clean_decls.items():      # 参数 / 先声明后赋值 / 增强 for 的变量：声明处遮蔽外层同名污点
+        tainted_locals.setdefault(name, []).extend((pos, end, "clean", None) for pos, end in decls)
 
     for start_line, end_line, call_pos, args_masked, raw_call in _iter_log_calls(masked, source, log_call_re, fluent_call_re):
         if added_lines is not None and not any(ln in added_lines for ln in range(start_line, end_line + 1)):
@@ -402,9 +519,9 @@ def scan_logs(
             v for v in standalone_vars
             if (t := _resolve_taint(v, call_pos, tainted_locals)) is not None and t[0] == "json"
         ]
-        has_json_hit = _has_unsafe_json_call(cleaned_args) or bool(tainted_json_vars)
+        has_json_hit = _has_unsafe_json_call(cleaned_args, catalog) or bool(tainted_json_vars)
         if has_json_hit:
-            sym = "JSON" if _has_unsafe_json_call(cleaned_args) else ", ".join(tainted_json_vars)
+            sym = "JSON" if _has_unsafe_json_call(cleaned_args, catalog) else ", ".join(tainted_json_vars)
             findings.append(
                 Finding(
                     id=make_finding_id("LOG_JSON_SERIALIZE", rel_file, start_line, sym),
@@ -458,8 +575,9 @@ def scan_logs(
         # 仅对独立传递（或 .toString()）的变量做整对象 POJO 联动，排除 var.getId()
         for v in standalone_vars:
             vtype = _resolve_var_type(v, call_pos, scoped_var_types)
-            # List<UserDO> / Map<String, List<UserDO>> 的 toString() 同样会打印元素 POJO
-            for cls_name in sorted({t for t in _TYPE_TOKEN_RE.findall(vtype or "") if t in pojo_sensitive_index}):
+            # List<UserDO> / Map<String, List<UserDO>> 的 toString() 同样会打印元素 POJO；类型用途注解（@Size(...)）不是类型
+            printable_type = _strip_non_printing_generics(vtype or "")
+            for cls_name in sorted({t for t in _TYPE_TOKEN_RE.findall(_ANNOTATION_RE.sub(" ", printable_type)) if t in pojo_sensitive_index}):
                 pojo_hits.append((v, cls_name, pojo_sensitive_index[cls_name]))
 
         if high_hits:

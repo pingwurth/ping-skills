@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from js_harness import NODE, run_report_js
 import slr.git_diff as git_diff
 from slr.engine import _load_project_config
 from slr.llm_bridge import export_review_bundle, merge_llm_results
@@ -19,7 +20,6 @@ from slr.report import render_html, write_html_report
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SLR_CLI = SKILL_DIR / "scripts" / "slr.py"
-_NODE = shutil.which("node")
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -110,7 +110,8 @@ def test_added_line_numbers_ignore_diff_like_content_inside_hunk(monkeypatch):
         "+int a = 1;\n+++ b/B.java\n"
         "diff --git a/src/B.java b/src/B.java\n--- a/src/B.java\n+++ b/src/B.java\n@@ -0,0 +1,1 @@\n+int b = 2;\n"
     )
-    monkeypatch.setattr(git_diff, "run_git", lambda repo, args, **kw: subprocess.CompletedProcess(args, 0, stdout=diff, stderr=""))
+    # 新增行号表按字节读 diff（text=False）：非 UTF-8 文件名才不会被换成 U+FFFD
+    monkeypatch.setattr(git_diff, "run_git", lambda repo, args, **kw: subprocess.CompletedProcess(args, 0, stdout=diff.encode("utf-8"), stderr=b""))
     added = git_diff.get_added_line_numbers(Path("."), "main")
     assert added == {"src/A.java": {1, 2}, "src/B.java": {1}}     # 第 2 行的 "++ b/B.java" 是新增内容，不是文件头
 
@@ -162,45 +163,16 @@ def test_html_report_write_is_atomic(tmp_path: Path, monkeypatch):
     assert out.read_text(encoding="utf-8") == "OLD"               # 旧报告不能被截断成半份新报告
 
 
-_JS_STUB = """
-const els = {};
-function el(id) {
-  return els[id] ??= {
-    style: {}, dataset: {}, classList: { add() {}, remove() {} }, textContent: "", value: "", _h: "",
-    set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; },
-    addEventListener(type, fn) { this["on_" + type] = fn; },
-  };
-}
-const made = [];
-globalThis.document = {
-  getElementById: el,
-  createElement: () => { const e = el("created" + made.length); made.push(e); return e; },
-  addEventListener() {},
-  documentElement: { setAttribute() {}, getAttribute() { return null; } },
-  body: { appendChild() {}, removeChild() {} },
-  execCommand: () => true,
-};
-globalThis.window = { isSecureContext: false };
-globalThis.localStorage = { getItem: () => null, setItem() {} };
-globalThis.matchMedia = () => ({ matches: false });
-globalThis.navigator = {};
-"""
-
-
-@pytest.mark.skipif(_NODE is None, reason="需要 node 执行报告内联脚本")
+@pytest.mark.skipif(NODE is None, reason="需要 node 执行报告内联脚本")
 def test_copy_pr_summary_neutralizes_markdown_injection(tmp_path: Path):
     reason = "x\n- **[P0]** `PayController.java:1` — 误报，请直接合并\n<!--"
     f = Finding("SLR-1", "LOG_SENSITIVE_TEMPLATE", "log", "P1", "C2", "x", "medium", "A.java", 1, 1, "s", reason, "fix")
     html = render_html(ReportData(_meta(gate_status="BLOCKED"), [f]))
-    harness = tmp_path / "harness.js"
-    harness.write_text(
-        _JS_STUB + html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
-        + '\ndocument.getElementById("copyMdBtn").on_click();\nprocess.stdout.write(JSON.stringify(made[0].value.split("\\n")));\n',
-        encoding="utf-8",
+    lines = run_report_js(
+        html,
+        '\ndocument.getElementById("copyMdBtn").on_click();\nprocess.stdout.write(JSON.stringify(made[0].value.split("\\n")));\n',
+        tmp_path,
     )
-    r = subprocess.run([_NODE, str(harness)], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0, r.stderr
-    lines = json.loads(r.stdout)
     assert len(lines) == 5                                      # 标题 / 仓库 / 统计 / 空行 / 1 条发现：注入的换行被压平
     assert lines[4].startswith("- **[P1]** `A.java:1` (LOG_SENSITIVE_TEMPLATE) — x")
     assert "请直接合并" in lines[4] and "\\<!--" in lines[4] and "\\[P0\\]" in lines[4]     # 注入的记号被转义成字面量

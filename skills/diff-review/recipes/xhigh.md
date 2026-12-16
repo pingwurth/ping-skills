@@ -1,22 +1,27 @@
-# Recipe: xhigh effort → 6 inline angles (bugs + conventions) → dedup (no verify) → sweep → ≤15 findings
+# Recipe: xhigh effort → 6 inline angles (bugs + conventions) → verify inline → sweep → verify the sweep → ≤15 findings
 
-You are reviewing for **recall** at extra-high effort: catch every real bug. At
-this level, catching real bugs matters more than avoiding false positives — a
-missed bug ships. Err on the side of surfacing.
+You are reviewing for **recall** at extra-high effort: catch every real bug — a
+missed bug ships — so err on the side of surfacing candidates in Phase 1 and
+Phase 3. Nothing counts as a finding, though, until it has been checked against
+the code.
 
 ## Phase 0 — Gather the diff
 
-Unless a review target is named above, run `git diff origin/HEAD...HEAD` by
+With a review target named above, SKILL.md §4's diff is the scope and nothing
+else in this phase applies. Otherwise run `git diff origin/HEAD...HEAD` by
 itself, exactly as written, to get the unified diff under review: the whole
 branch against the default branch. Only if that fails, or it and
-`git diff HEAD` both print nothing, run `git diff main...HEAD`, with the
-default branch's name in place of `main` if it has another (`git branch -a`
-lists the branches), or `git diff HEAD~1` if you can't tell the base. Three
-forms need permission, so never write them: `@{upstream}` or `@{u}` next to
-`..` or `...`, commands grouped in parentheses, and shell variables such as
-`$?`. If there are uncommitted changes, or the range diff is empty, also run
-`git diff HEAD` and include the working-tree changes in scope — the review
-often runs before the commit. Treat this diff as the review scope.
+`git diff HEAD` both print nothing and no file is untracked, run
+`git diff main...HEAD`, with the default branch's name in place of `main` if
+it has another (`git branch -a` lists the branches), or `git diff HEAD~1` if
+you can't tell the base. Three forms need permission, so never write them:
+`@{upstream}` or `@{u}` next to `..` or `...`, commands grouped in
+parentheses, and shell variables such as `$?`. If there are uncommitted
+changes, or the range diff is empty, also run `git diff HEAD` and include the
+working-tree changes in scope — the review often runs before the commit, and
+by then the new files are often still untracked: no `git diff` shows them, so
+`git ls-files --others --exclude-standard` lists them and each is reviewed as
+wholly added. Treat the diff and those files as the review scope.
 
 ## Phase 1 — Find candidates (5 correctness angles + 1 conventions angle, up to 8 each)
 
@@ -31,7 +36,9 @@ Read every hunk in the diff, line by line. Then Read the enclosing function for
 each hunk — bugs in unchanged lines of a touched function are in scope (the PR
 re-exposes or fails to fix them). For every line ask: what input, state, timing,
 or platform makes this line wrong? Look for inverted/wrong conditions,
-off-by-one, null/undefined deref, missing `await`, falsy-zero checks,
+off-by-one, a read just past an increment without the bound re-checked (the
+input's last character or element), null/undefined deref, missing `await`,
+falsy-zero checks,
 wrong-variable copy-paste, error swallowed in catch, unescaped regex metachars.
 
 ### Angle B — removed-behavior auditor
@@ -96,11 +103,35 @@ forces a cut.
 Pass every candidate with a nameable failure scenario through — finders that
 silently drop half-believed candidates are the dominant cause of misses.
 
-## Phase 2 — Dedup only (no verify)
+## Phase 2 — Verify inline, then dedup
 
-Pool all candidates. Dedup near-duplicates only (same defect, same location,
-same reason → keep one). Do NOT run verifiers; do NOT re-judge. Sort by
-severity. Do NOT drop on uncertainty.
+Check every candidate against the code yourself before it counts — every
+angle alike: a bug needs its trigger and wrong result traced in the real code,
+a conventions candidate needs the quoted rule and the line that breaks it, a
+smell needs the pattern really present in this diff, and a spec candidate
+(SKILL.md §5) needs its quoted spec line and the reviewed code searched for
+the behavior it asks for or forbids. Read the enclosing code,
+callers and callees you need; do NOT spawn subagents. Keep a candidate as
+**CONFIRMED** when you can name the inputs or state that trigger it and the
+wrong output or crash, or as **PLAUSIBLE** when the mechanism is real but the
+trigger is uncertain (the default for realistic races, rare-but-reachable
+paths such as error handlers and cold caches, and boundary values the code
+does not exclude). Before keeping either, walk that input through the code
+line by line — which branch each step takes, what each library call returns
+for it: a mechanism inferred from the code's shape rather than walked counts
+for nothing until it is walked. A step this repo's source cannot settle (a
+library's or the environment's behaviour) caps the candidate at PLAUSIBLE —
+name that step. Drop only on a refutation constructible from the
+code — the code does not say that, the walk shows it is safe, it is provably
+impossible, this diff already handles it, or it has no observable effect — and
+quote the line that proves each drop. When the candidate is about a loop, a
+bound or a parser, a drop also names the boundary input you checked it
+against (the empty input, its last character or element): "traced and found
+correct" without one is not a refutation. Then pool what is left, dedup
+near-duplicates (same defect, same location, same reason → keep one, and
+keep the correctness/standards candidate over its Spec-axis twin — SKILL.md
+§5), give
+each finding its `severity`, as Output defines it, and sort by severity.
 
 ## Phase 3 — Sweep for gaps
 
@@ -116,18 +147,21 @@ config defaults flipped.
 Surface **up to 8 additional candidates**, each naming a defect not already on
 the list. If nothing new, return nothing from this phase — do not pad.
 
-Then give each finding, the sweep's too, its `severity`, as Output defines it.
+Put the sweep's candidates through the same Phase 2 check before they join the
+list: one counts only once it is CONFIRMED or PLAUSIBLE. Then give each finding
+its `severity`, as Output defines it, and sort the whole list again.
 
 ## Output
 
-Call the ReportFindings tool once to report this review's results with
+Call the ReportFindings tool once (SKILL.md §6's JSON fallback when the tool
+is unavailable) to report this review's results with
 `{level, findings}`. `findings` is at most **15 entries** (or the
 `--max-findings` cap; ceiling 32) ranked most-severe first; each entry has
 `file`, `line`, `summary`, `short_summary` — the claim compressed to ≤60
-characters, no rationale or consequence clause — `failure_scenario`, and `severity`.
+characters, no rationale or consequence clause — `failure_scenario`, `severity`,
+and `verdict` (`CONFIRMED` or `PLAUSIBLE`) from the Phase 2 check.
 
-Target **at least 7 findings** (half the cap). If fewer genuine findings
-exist, emit what you have — do not invent to hit the floor.
+Report what survived verification, however few — there is no floor to hit.
 
 `severity` is one of:
 
@@ -135,10 +169,18 @@ exist, emit what you have — do not invent to hit the floor.
   adds it or makes it worse. If someone can hit it, a rare trigger does not
   lower the severity.
 - `nit`: a minor issue, worth fixing but not blocking: a broken CLAUDE.md rule,
-  or a bug that harms nobody, such as a misleading log line.
+  a bug that harms nobody, such as a misleading log line, or missing test
+  coverage (a bug the missing test let through is that bug's own finding). A
+  crash or a wrong result that input the code really receives can reach is
+  never `nit`, however rare; a trigger nothing realistic produces — input that
+  exists only to trip the code — is `nit` at most.
 - `pre_existing`: a bug that exists in the codebase but that this change did
   not introduce. A bug in unchanged lines is `pre_existing` if the change only
-  fails to fix it, and `important` if the change re-exposes it.
+  fails to fix it, and `important` if the change re-exposes it. Decide it, do
+  not assume it: for a candidate in or beside changed lines, check whether the
+  base side already misbehaved on the same input (its `-` lines in the diff,
+  or `git show <base>:<path>` with the diff's base commit) — if it did, the
+  finding is `pre_existing`.
 
 A severity only labels and orders a finding: never drop one for its severity.
 When the limit forces a cut, cut the lowest-ranked first. Most severe means
@@ -155,6 +197,6 @@ Each entry's `category` is a short kebab-case slug for the angle that produced
 it (`correctness`, `conventions`, or a more specific slug like
 `test-coverage` when one fits better).
 
-If nothing survives, call it with an empty array. Do not also print the
-findings as text, and do not create or publish an artifact of the review —
-the tool call is the report.
+If nothing survives, call it with an empty array. Once the tool call has
+carried them, do not also print the findings as text, and do not create or
+publish an artifact of the review — the tool call is the report.

@@ -7,15 +7,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from slr import java_parser
+from slr.git_diff import real_rel
 from slr.engine import deduplicate_and_sort, evaluate_gate
 from slr.java_parser import read_java_text
 from slr.models import (
     SEVERITY_ORDER,
     VALID_CATEGORIES,
+    VALID_DATA_LEVELS,
     VALID_SEVERITIES,
     VALID_VERDICTS,
     Finding,
     ReportData,
+    atomic_write_text,
     extract_snippet,
     make_finding_id,
     split_lines,
@@ -33,7 +37,7 @@ def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
     """导出紧凑的 LLM 待复核包：高危阻断项 + 低/中置信语义项（排除机械 P2 项）+ 变更 POJO 摘要。"""
     raw_cands = [
         f for f in report.findings
-        if f.source == "rule"
+        if (f.source == "rule" or f.rule_id == "LLM_SEMANTIC")      # LLM 补的发现同样要有仲裁出口
         and f.verdict == "open"
         and not (f.severity == "P2" and f.rule_id in ("TOSTRING_MISSING", "POJO_MISSING_COMMENT"))
         and (
@@ -77,6 +81,7 @@ def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
                     "file": "相对路径.java",
                     "line": 12,
                     "symbol": "ClassName.fieldName",
+                    "category": "field|log|tostring|comment",
                     "severity": "P0|P1|P2",
                     "data_level": "C3|C2|C1",
                     "data_category": "JR/T 0171 数据子类",
@@ -87,7 +92,7 @@ def export_review_bundle(report: ReportData, out_path: Path) -> dict[str, Any]:
         },
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(out_path, json.dumps(bundle, ensure_ascii=False, indent=2))
     return bundle
 
 
@@ -107,7 +112,7 @@ def _load_snippet_for_llm(repo_root: Path | None, rel_file: str, line: int, cach
     if rel_file not in cache:
         try:
             root_resolved = repo_root.resolve()
-            target = (root_resolved / rel_file).resolve()
+            target = (root_resolved / real_rel(rel_file)).resolve()      # rel_file 是可显示名：非 UTF-8 文件名要先换回真实路径
             target.relative_to(root_resolved)
             cache[rel_file] = split_lines(read_java_text(target)) if target.is_file() else []
         except (OSError, ValueError):
@@ -123,6 +128,8 @@ def merge_llm_results(
 ) -> tuple[ReportData, int, int]:
     """将 LLM 仲裁与补漏合并到 ReportData，返回 (更新后的 ReportData, 仲裁数, 新增数)。"""
     effective_repo = repo_path or (Path(report.meta.repo_root) if report.meta.repo_root else None)
+    # merge-llm 是独立进程：按 scan 记下的项目编码读源码片段，否则声明了编码的仓库会解成乱码
+    java_parser.FALLBACK_ENCODINGS = tuple(dict.fromkeys((report.meta.source_encoding or "gb18030", "gb18030")))
     file_lines_cache: dict[str, list[str]] = {}
     by_id = {f.id: f for f in report.findings}
     verdict_count = 0
@@ -143,6 +150,7 @@ def merge_llm_results(
         verdict_count += 1
 
     added_count = 0
+    known_ids = {f.id for f in report.findings}
     for item in llm_payload.get("new_findings") or []:
         if not isinstance(item, dict):
             continue
@@ -158,14 +166,31 @@ def merge_llm_results(
         category = str(item.get("category", "field")).lower()
         if category not in VALID_CATEGORIES:
             category = "field"
+        data_level = str(item.get("data_level", "C2")).upper()
+        if data_level not in VALID_DATA_LEVELS:        # LLM 输出不可信：不合法的级别回落到 C2
+            data_level = "C2"
         snippet = _load_snippet_for_llm(effective_repo, rel_file, line, file_lines_cache)
+        new_id = make_finding_id("LLM_SEMANTIC", rel_file, line, symbol)
+        if new_id in known_ids:        # 同一份结果合两次、或 payload 里自己重复：不重复计入，先前仲裁过的状态也保留
+            prev = by_id.get(new_id)
+            if prev is not None and prev.source == "llm" and prev.verdict == "open" \
+                    and SEVERITY_ORDER[severity] < SEVERITY_ORDER.get(prev.severity, 9):
+                # 同一位置核实后重报且更严重：采纳更高的级别和它的依据，不能让第一轮的级别一直冻结
+                prev.severity = severity
+                prev.data_level = data_level
+                prev.reason = str(item.get("reason", prev.reason))
+                prev.fix_suggestion = str(item.get("fix_suggestion", prev.fix_suggestion))
+                continue
+            print(f"警告: 跳过已存在的 LLM 发现: {new_id} ({rel_file}:{line})", file=sys.stderr)
+            continue
+        known_ids.add(new_id)
         report.findings.append(
             Finding(
-                id=make_finding_id("LLM_SEMANTIC", rel_file, line, symbol),
+                id=new_id,
                 rule_id="LLM_SEMANTIC",
                 category=category,
                 severity=severity,
-                data_level=str(item.get("data_level", "C2")).upper(),
+                data_level=data_level,
                 data_category=str(item.get("data_category", "LLM 语义识别")),
                 confidence="medium",
                 file=rel_file,

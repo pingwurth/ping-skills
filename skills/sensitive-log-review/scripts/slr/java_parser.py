@@ -35,14 +35,11 @@ _SPRING_NON_POJO_RE = re.compile(
 )
 _POJO_MARKER_RE = re.compile(r"@(?:\w+\.)*(?:ConfigurationProperties|Data|Value)\b")
 _LOMBOK_TOSTRING_RE = re.compile(r"@(?:\w+\.)*(?:Data|Value|ToString)\b")
-_SCHEMA_DOC_RE = re.compile(
-    r'@(?:\w+\.)*Schema\s*\([^)]*(?:description|title)\s*=\s*"([^"]+)"',
-    re.S,
-)
-_API_MODEL_DOC_RE = re.compile(
-    r'@(?:\w+\.)*ApiModelProperty\s*\(\s*(?:value\s*=\s*)?"([^"]+)"',
-    re.S,
-)
+# 文档注解逐个参数解析：前面的参数字符串里带括号 / 逗号（example = "(a, b)"）不影响后面的说明
+_DOC_ANNOT_HEAD_RE = re.compile(r"^@(?:[\w.]+\.)*(Schema|ApiModelProperty)\b\s*\(", re.S)
+_DOC_ANNOT_ARG_RE = re.compile(r'(?:^|,)\s*(?:(\w+)\s*=\s*)?"((?:[^"\\]|\\.)*)"(?:\s*\+\s*(?:"(?:[^"\\]|\\.)*"|[\w.$]+))*\s*(?=,|$)', re.S)      # "卡号" + "（必填）"：编译期常量拼接，至少第一段字面量要认
+_DOC_ANNOT_REF_RE = re.compile(r"(?:^|,)\s*(\w+)\s*=\s*[\w.$]+(?:\s*\+\s*[\w.$]+)*\s*(?=,|$)")
+_DOC_VALUE_KEYS = {"Schema": ("description", "title"), "ApiModelProperty": ("value", "notes", None)}
 
 
 @dataclass
@@ -72,6 +69,7 @@ class JavaClassInfo:
     line: int
     end_line: int = 0
     annotations: list[str] = field(default_factory=list)
+    annotation_line: int = 0   # 类声明上方注解块的起始行（多行注解按真实行算）；没有注解时为 0
     parents: list[str] = field(default_factory=list)
     has_manual_tostring: bool = False
     manual_tostring_body: str = ""
@@ -120,7 +118,7 @@ def mask_comments_and_literals(source: str) -> str:
                     out.extend((" ", " ", " "))
                     i += 3
                     break
-                if source[i] == "\\":                    # \" 不结束文本块
+                if source[i] == "\\" and i + 1 < n:     # \" 不结束文本块；文件在反斜杠处截断时没有下一个字符
                     out.append(" ")
                     i += 1
                 out.append("\n" if source[i] == "\n" else " ")
@@ -176,6 +174,21 @@ def _strip_annotations(text: str) -> str:
     return "".join(out)
 
 
+def _generic_still_open(text: str, sep_pos: int) -> bool:
+    """顶层分隔符处 `<` 尚未闭合：其后先遇到 `>` 才是真泛型（Map<String, Integer>），先遇到 `=` / `;` 就是比较运算。
+    括号里的内容整体跳过：类型用途注解形如 @Size(max = 8)，其中的 `=` 不算比较运算。"""
+    depth = 0
+    for i in range(sep_pos + 1, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch in ">;=":
+            return ch == ">"
+    return False
+
+
 def _split_top_level(text: str, sep: str = ",") -> list[str]:
     """按顶层分隔符拆分（忽略 <> / () / [] / {} 内部）。"""
     parts: list[str] = []
@@ -183,10 +196,7 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
     start = 0
     for i, ch in enumerate(text):
         if ch == "<":
-            # shortcut: 两侧带空格的 ` < ` / ` <= ` 按比较运算处理（泛型紧贴类型名书写），否则初始化式里的比较符会吞掉后续声明符
-            spaced = i > 0 and text[i - 1].isspace() and (text[i + 1:i + 2].isspace() or text[i + 1:i + 2] == "=")
-            if not spaced:
-                depth_angle += 1
+            depth_angle += 1
         elif ch == ">" and depth_angle > 0:
             depth_angle -= 1
         elif ch == "(":
@@ -201,16 +211,21 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
             depth_brace += 1
         elif ch == "}" and depth_brace > 0:
             depth_brace -= 1
-        elif ch == sep and depth_angle == depth_paren == depth_brack == depth_brace == 0:
+        elif ch == sep and depth_paren == depth_brack == depth_brace == 0:
+            if depth_angle:
+                if _generic_still_open(text, i):
+                    continue
+                depth_angle = 0                # 初始化式里没闭合的 `<` 是比较运算（a < b），不是泛型
             parts.append(text[start:i])
             start = i + 1
     parts.append(text[start:])
     return parts
 
 
-def _extract_annotations_before(masked: str, original: str, position: int) -> list[str]:
-    """从 position 向前提取紧邻的注解，返回原始源码中的注解文本（保留引号参数）。"""
+def _extract_annotations_before(masked: str, original: str, position: int) -> tuple[list[str], int]:
+    """从 position 向前提取紧邻的注解 → (原始源码中的注解文本（保留引号参数）, 注解块的起始偏移)。"""
     annotations: list[str] = []
+    block_start = position
     pos = position
     while pos > 0:
         while pos > 0 and masked[pos - 1].isspace():
@@ -229,6 +244,7 @@ def _extract_annotations_before(masked: str, original: str, position: int) -> li
                 pos -= 1
             if pos > 0 and masked[pos - 1] == "@":
                 pos -= 1
+                block_start = pos
                 annotations.append(original[pos:end].strip())
                 continue
             break
@@ -237,13 +253,14 @@ def _extract_annotations_before(masked: str, original: str, position: int) -> li
             pos -= 1
         if pos > 0 and masked[pos - 1] == "@":
             pos -= 1
+            block_start = pos
             annotations.append(original[pos:end].strip())
             continue
         word = masked[pos:end].strip()
         if word in _CLASS_MODIFIERS:
             continue
         break
-    return list(reversed(annotations))
+    return list(reversed(annotations)), block_start
 
 
 def _find_matching_delim(masked: str, open_pos: int, open_ch: str, close_ch: str) -> int:
@@ -288,7 +305,20 @@ def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], l
         if s.startswith("@"):
             i -= 1
             continue
-        break
+        # 不以 @ 开头：可能是一个折行注解的尾部（如 `nullable = false)`）。向上找到它的 @ 行，括号配平才算注解
+        j, balance = i, 0
+        while j >= 0:
+            line_s = orig_lines[j].strip()
+            # 遇到注释就停：夹在两个注解之间的注释属于这个字段，不能越过它跳到更上面去
+            if not line_s or line_s.endswith(("{", "}", ";")) or line_s.startswith(("//", "/*", "*")):
+                break
+            balance += masked_lines[j].count("(") - masked_lines[j].count(")")
+            if line_s.startswith("@"):
+                break
+            j -= 1
+        if j < 0 or balance != 0 or not orig_lines[j].strip().startswith("@"):
+            break
+        i = j - 1
 
     if i >= 0:
         s = orig_lines[i].strip()
@@ -313,7 +343,7 @@ def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], l
     return " ".join(p for p in parts if p).strip()
 
 
-def _extract_annotations_in_text(raw: str, masked: str) -> list[str]:
+def extract_annotations_in_text(raw: str, masked: str) -> list[str]:
     """基于掩码文本的括号配平提取原始文本中的全部 `@Name` / `@Name(...)` 注解。"""
     annots: list[str] = []
     n = len(masked)
@@ -343,16 +373,30 @@ def _extract_annotations_in_text(raw: str, masked: str) -> list[str]:
     return annots
 
 
-def _extract_doc_annotation_text(annots: list[str]) -> str:
+def extract_doc_annotation_text(annots: list[str]) -> str:
     """提取 @Schema(description/title=...) / @ApiModelProperty(...) 中的说明文本。"""
     texts: list[str] = []
     for a in annots:
-        m = _SCHEMA_DOC_RE.search(a) or _API_MODEL_DOC_RE.search(a)
-        if m:
-            txt = m.group(1).strip()
-            if txt and txt not in texts:
-                texts.append(txt)
+        head = _DOC_ANNOT_HEAD_RE.match(a)
+        if not head or not a.endswith(")"):
+            continue
+        for m in _DOC_ANNOT_ARG_RE.finditer(a[head.end():-1]):
+            if m.group(1) in _DOC_VALUE_KEYS[head.group(1)]:
+                txt = m.group(2).replace('\\"', '"').replace("\\\\", "\\").strip()
+                if txt and txt not in texts:
+                    texts.append(txt)
     return " ".join(texts)
+
+
+def has_doc_annotation_reference(annots: list[str]) -> bool:
+    """说明项指向常量（@Schema(description = FIELD_DESC)）：取不到说明文字，但字段确实有文档。"""
+    for a in annots:
+        head = _DOC_ANNOT_HEAD_RE.match(a)
+        if head and a.endswith(")") and any(
+            m.group(1) in _DOC_VALUE_KEYS[head.group(1)] for m in _DOC_ANNOT_REF_RE.finditer(a[head.end():-1])
+        ):
+            return True
+    return False
 
 
 def _extract_parents(header_masked: str) -> list[str]:
@@ -450,6 +494,26 @@ def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str], bool,
     return type_name, names, is_static, is_final
 
 
+def _skip_leading_annotations(text: str, start: int) -> int:
+    """返回从 start 起连续的顶层注解（含参数括号）之后的位置：字段名只在这之后找，才不会被注解里同名的参数键带偏。"""
+    pos = start
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    while pos < n and text[pos] == "@":
+        pos += 1
+        while pos < n and (text[pos].isalnum() or text[pos] in "._$"):
+            pos += 1
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "(":
+            close = _find_matching_delim(text, pos, "(", ")")
+            pos = close + 1 if close < n - 1 else n
+        while pos < n and text[pos].isspace():
+            pos += 1
+    return pos
+
+
 def _extract_class_fields(
     masked: str,
     original: str,
@@ -493,17 +557,18 @@ def _extract_class_fields(
                 if parsed is not None:
                     type_name, names, is_static, is_final = parsed
                     raw_stmt = original[stmt_start:i + 1]
-                    annots = _extract_annotations_in_text(raw_stmt, stmt_masked)
-                    doc_annot_text = _extract_doc_annotation_text(annots)
+                    annots = extract_annotations_in_text(raw_stmt, stmt_masked)
+                    doc_annot_text = extract_doc_annotation_text(annots)
                     has_doc_annot = bool(doc_annot_text)
                     search_pos = stmt_start
                     for fname in names:
                         if fname == "serialVersionUID":
                             continue
-                        m_name = re.search(rf"\b{re.escape(fname)}\b", masked[search_pos:i + 1])
-                        pos_for_line = (search_pos + m_name.start()) if m_name else stmt_start
+                        base = max(search_pos, _skip_leading_annotations(masked, stmt_start))
+                        m_name = re.search(rf"\b{re.escape(fname)}\b", masked[base:i + 1])
+                        pos_for_line = (base + m_name.start()) if m_name else stmt_start
                         if m_name:
-                            search_pos = search_pos + m_name.end()
+                            search_pos = base + m_name.end()
                         line_no = bisect.bisect_right(line_starts, pos_for_line)
                         comment = _extract_preceding_comment(orig_lines, masked_lines, line_no)
                         if doc_annot_text and doc_annot_text not in comment:
@@ -550,12 +615,13 @@ def _extract_record_components(
             fname = toks[-1]
             ftype = " ".join(toks[:-1])
             if _IDENT_NAME_RE.match(fname):
-                m_name = re.search(rf"\b{re.escape(fname)}\b", part)
-                pos = offset + (m_name.start() if m_name else 0)
+                lead = _skip_leading_annotations(part, 0)
+                m_name = re.search(rf"\b{re.escape(fname)}\b", part[lead:])
+                pos = offset + lead + (m_name.start() if m_name else 0)
                 line_no = bisect.bisect_right(line_starts, pos)
                 raw_part = header_orig[offset - (paren_pos + 1):offset - (paren_pos + 1) + len(part)]
-                annots = _extract_annotations_in_text(raw_part, part)
-                doc_annot_text = _extract_doc_annotation_text(annots)
+                annots = extract_annotations_in_text(raw_part, part)
+                doc_annot_text = extract_doc_annotation_text(annots)
                 comment = _extract_preceding_comment(orig_lines, masked_lines, line_no)
                 if doc_annot_text and doc_annot_text not in comment:
                     comment = f"{comment} {doc_annot_text}".strip() if comment else doc_annot_text
@@ -587,7 +653,8 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
         kind = match.group("kind")
         name = match.group("name")
         line_no = bisect.bisect_right(line_starts, pos)
-        annotations = _extract_annotations_before(masked, source, pos)
+        annotations, annot_start = _extract_annotations_before(masked, source, pos)
+        annotation_line = bisect.bisect_right(line_starts, annot_start) if annotations else 0
 
         brace_pos = masked.find("{", match.end())
         header_end = brace_pos if brace_pos != -1 else len(masked)
@@ -601,7 +668,8 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
             classes.append(
                 JavaClassInfo(
                     name=name, kind=kind, line=line_no, end_line=line_no,
-                    annotations=annotations, parents=parents, fields=record_fields,
+                    annotations=annotations,
+                    annotation_line=annotation_line, parents=parents, fields=record_fields,
                 )
             )
             continue
@@ -616,6 +684,7 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
                 line=line_no,
                 end_line=end_line,
                 annotations=annotations,
+                annotation_line=annotation_line,
                 parents=parents,
                 has_manual_tostring=has_manual_tostring,
                 manual_tostring_body=manual_tostring_body,
@@ -625,18 +694,74 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
     return classes
 
 
-def read_java_text(path: Path) -> str:
-    """读 Java 源码：UTF-8 优先，失败按 GB18030 兜底（国内银行仓库常见 GBK），再失败才替换成 U+FFFD。
+# UTF-8 解不开时依次尝试的兜底编码（国内银行仓库常见 GBK）；run_scan 会把项目 .slr.json 的 source_encoding 放到最前面
+FALLBACK_ENCODINGS: tuple[str, ...] = ("gb18030",)
 
-    shortcut: 只兜底 GB18030，其他非 UTF-8 编码仍是乱码。
-    """
-    raw = path.read_bytes()
-    for encoding in ("utf-8-sig", "gb18030"):
+
+def _decode_or_none(raw: bytes, encoding: str) -> str | None:
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError:
+        return None
+
+
+def _decode_utf16_without_bom(raw: bytes) -> str | None:
+    """无 BOM 的 UTF-16：Java 源码里不会出现 NUL，NUL 只可能是 ASCII / Latin-1 字符的高位字节。解不出来返回 None。"""
+    if len(raw) % 2:
+        raw = raw[:-1]                        # 截掉了最后一个字节：剩下的照样按 UTF-16 读
+    if not raw or b"\x00" not in raw:
+        return None
+    even_nuls, odd_nuls = raw[0::2].count(0), raw[1::2].count(0)
+    return _decode_or_none(raw, "utf-16-be" if even_nuls > odd_nuls else "utf-16-le")
+
+
+def _mostly_utf8(raw: bytes) -> bool:
+    """严格 UTF-8 解不开，但坏字节至多「1 个 + 每 10 个非 ASCII 字节 1 个」→ 实质是 UTF-8 文件（混进一个坏字节、粘进来一行旧编码注释）。
+    GBK / Big5 文件被 UTF-8 解时约一半字节是坏的，离这个额度很远，仍然走兜底编码。"""
+    broken = raw.decode("utf-8", errors="replace").count("�") - raw.count(b"\xef\xbf\xbd")   # 源码里字面的 U+FFFD 不算坏
+    non_ascii = len(raw.translate(None, bytes(range(0x80))))
+    return broken <= non_ascii // 10 + 1
+
+
+def _decode_java_source(raw: bytes) -> tuple[str, bool]:
+    """→ (源码文本, 是否用了替换解码)。带 BOM 的 UTF-16 按 BOM；否则 UTF-8 优先；坏字节极少时按 UTF-8 替换读（不算解不开，
+    否则整份被兜底编码解成乱码、注释类规则静默失效）；再按 FALLBACK_ENCODINGS 兜底，最后才整体替换成 U+FFFD
+    （引擎据此把该文件记进 failures）。解出来带 NUL 说明是无 BOM 的 UTF-16：交错的 0 字节对 UTF-8 是合法字符。"""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         try:
-            return raw.decode(encoding)
+            return raw.decode("utf-16"), False
         except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8-sig", errors="replace")
+            return raw.decode("utf-16", errors="replace"), True
+    text = _decode_or_none(raw, "utf-8-sig")
+    if text is not None and "\x00" not in text:
+        return text, False
+    if len(raw) % 4 == 0:                               # 无 BOM 的 UTF-32：严格解，解得开就是它
+        for encoding in ("utf-32-le", "utf-32-be"):
+            text = _decode_or_none(raw, encoding)
+            if text is not None:
+                return text, False
+    text = _decode_utf16_without_bom(raw)
+    if text is not None:
+        return text, False
+    if _mostly_utf8(raw):
+        return raw.decode("utf-8-sig", errors="replace"), False
+    for encoding in FALLBACK_ENCODINGS:
+        text = _decode_or_none(raw, encoding)
+        if text is not None and "\x00" not in text:
+            return text, False
+    return raw.decode("utf-8-sig", errors="replace"), True
+
+
+def decode_java_source(raw: bytes) -> tuple[str, bool]:
+    """→ (源码文本, 是否用了替换解码)。"""
+    text, replaced = _decode_java_source(raw)
+    if not replaced and "\x00" in text:      # 解出来带 NUL 说明解成了乱码（Java 源码里不会有 NUL）：按解不开处理，引擎会记 failure
+        return raw.decode("utf-8-sig", errors="replace"), True
+    return text, replaced
+
+
+def read_java_text(path: Path) -> str:
+    return decode_java_source(path.read_bytes())[0]
 
 
 def parse_java_file(path: Path) -> tuple[str, list[JavaClassInfo]]:

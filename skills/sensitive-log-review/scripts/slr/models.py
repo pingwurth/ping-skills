@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,19 @@ SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2}
 VALID_SEVERITIES = frozenset(SEVERITY_ORDER)
 VALID_CATEGORIES = frozenset({"log", "tostring", "field", "comment"})
 VALID_VERDICTS = frozenset({"open", "confirmed", "false_positive", "waived"})
+VALID_DATA_LEVELS = frozenset({"C3", "C2", "C1", "NONE"})
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """先写同目录的临时文件再换名：读者不会读到半份，中途被杀也不留半份正式文件；写失败时不留临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")      # 带进程号：并行跑的两个进程互不覆盖对方的临时文件
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def make_finding_id(rule_id: str, rel_file: str, line: int, symbol: str) -> str:
@@ -33,6 +48,26 @@ def extract_snippet(lines: list[str], start_line: int, end_line: int, radius: in
         }
         for ln in range(lo, hi + 1)
     ]
+
+
+def validate_config_types(
+    data: dict[str, Any],
+    list_keys: tuple[str, ...],
+    bool_keys: tuple[str, ...],
+    source: str,
+) -> None:
+    """配置类型校验：列表键必须是字符串数组，布尔键必须是 JSON 布尔值。
+
+    类型不对就拒绝：字符串曾被逐字符迭代、bool("false") 曾被当成 True，都会让规则静默失效。
+    """
+    for key in list_keys:
+        value = data.get(key)
+        if value is not None and not (isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)):
+            raise ValueError(f"{source} 中 {key} 必须是不含空白项的字符串数组，现在是 {value!r}")      # 空白项会被编译成匹配任意调用的正则
+    for key in bool_keys:
+        value = data.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"{source} 中 {key} 必须是 JSON 布尔值 true/false，现在是 {value!r}")
 
 
 def split_lines(text: str) -> list[str]:
@@ -103,6 +138,7 @@ class ScanMeta:
     version: str = "2.1.0"
     repo_root: str = ""
     config_note: str = ""   # 生效中的项目级配置（.slr.json）及其是否属于本次变更
+    source_encoding: str = ""   # 项目声明的源码编码（.slr.json 的 source_encoding）；空 = 默认兜底
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScanMeta:
@@ -125,10 +161,7 @@ class ReportData:
         }
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_text(path, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
 
     @classmethod
     def load(cls, path: Path) -> ReportData:

@@ -7,26 +7,48 @@ user explicitly asked for it.
 
 ## Phase 0 — Gather the diff
 
-Unless a review target is named above, run `git diff origin/HEAD...HEAD` by
+With a review target named above, SKILL.md §4's diff is the scope and nothing
+else in this phase applies. Otherwise run `git diff origin/HEAD...HEAD` by
 itself, exactly as written, to get the unified diff under review: the whole
 branch against the default branch. Only if that fails, or it and
-`git diff HEAD` both print nothing, run `git diff main...HEAD`, with the
-default branch's name in place of `main` if it has another (`git branch -a`
-lists the branches), or `git diff HEAD~1` if you can't tell the base. Three
-forms need permission, so never write them: `@{upstream}` or `@{u}` next to
-`..` or `...`, commands grouped in parentheses, and shell variables such as
-`$?`. If there are uncommitted changes, or the range diff is empty, also run
-`git diff HEAD` and include the working-tree changes in scope — the review
-often runs before the commit. Treat this diff as the review scope.
+`git diff HEAD` both print nothing and no file is untracked, run
+`git diff main...HEAD`, with the default branch's name in place of `main` if
+it has another (`git branch -a` lists the branches), or `git diff HEAD~1` if
+you can't tell the base. Three forms need permission, so never write them:
+`@{upstream}` or `@{u}` next to `..` or `...`, commands grouped in
+parentheses, and shell variables such as `$?`. If there are uncommitted
+changes, or the range diff is empty, also run `git diff HEAD` and include the
+working-tree changes in scope — the review often runs before the commit, and
+by then the new files are often still untracked: no `git diff` shows them, so
+`git ls-files --others --exclude-standard` lists them and each is reviewed as
+wholly added. Treat the diff and those files as the review scope.
 
 ## Phase 1 — Find candidates (5 correctness angles + 1 conventions angle, up to 8 each)
 
 Run **6 independent finder angles** via the Agent tool. Each surfaces **up to
 8 candidate findings**. Do NOT let one angle's conclusions suppress another's —
 if two angles flag the same line for different reasons, record both. If a
-finder subagent runs, give it the diff itself and the angle text below. If the
-Agent tool is not available in your current tool set, do not error — perform
-each angle (and each verification) yourself, sequentially, in this context.
+finder subagent runs, give it the diff itself — untracked files included as
+wholly added — in a file holding it whenever you can write one outside the
+repository (the path your host persisted the diff to, or one you write by
+re-running the command with its output redirected), otherwise inline: a diff
+pasted into a prompt can drift from the real one, so also give the command
+that reproduces it, and tell the finder to run that command if the file is
+missing and to trust its output over the copy wherever the two differ.
+Every verifier and the Phase 3 finder below is handed the diff this same
+way. Give the finder the angle text as well. A subagent never sees SKILL.md,
+so tell it which side is under review: when this checkout is not that side
+(a PR/MR, or a branch other than the one checked out), hand it the reviewed
+side's copies of the files the diff touches — its own reads of the working
+tree would be stale. Have it say so at the top of its result if it still
+cannot get the diff. Launch subagents in waves of at most three; more at
+once tends to hit account rate limits. If the Agent tool is not available in your
+current tool set, or a subagent fails or is rate-limited, do not error and do
+not wait forever — perform that angle (and that verification) yourself,
+sequentially, in this context, and say so in the report. A subagent still
+not delivered once the rest of its wave has delivered — and, when it was
+launched alone, once everything not waiting on it is done — counts as never
+returning: then do the same, and if its result arrives after all, use it.
 
 ### Angle A — line-by-line diff scan
 
@@ -34,7 +56,9 @@ Read every hunk in the diff, line by line. Then Read the enclosing function for
 each hunk — bugs in unchanged lines of a touched function are in scope (the PR
 re-exposes or fails to fix them). For every line ask: what input, state, timing,
 or platform makes this line wrong? Look for inverted/wrong conditions,
-off-by-one, null/undefined deref, missing `await`, falsy-zero checks,
+off-by-one, a read just past an increment without the bound re-checked (the
+input's last character or element), null/undefined deref, missing `await`,
+falsy-zero checks,
 wrong-variable copy-paste, error swallowed in catch, unescaped regex metachars.
 
 ### Angle B — removed-behavior auditor
@@ -100,10 +124,10 @@ forces a cut.
 ### Optional Angle G — spec conformance (only when `--spec <path>` was passed)
 
 Spawn as its own parallel subagent (fresh context window, given the diff and
-the spec file) so spec evaluation never pollutes correctness or standards.
-Report: (a) requested requirements that are missing or partial; (b) unrequested
-behavior in the diff (scope creep); (c) implemented behavior contradicting the
-spec. Quote the spec line per finding and tag `category: "spec"`. Its
+the spec file — the reviewed side's copy when the diff itself changes it,
+SKILL.md §5) so spec evaluation never pollutes correctness or standards.
+Report (a), (b) and (c) as SKILL.md §5 defines them — each on the quoted
+spec line's own words — and tag `category: "spec"`. Its
 findings have their own cap (SKILL.md §3) and are never dropped to make room
 for correctness/standards findings, nor do they use up that cap.
 
@@ -112,19 +136,30 @@ silently drop half-believed candidates are the dominant cause of misses.
 
 ## Phase 2 — Verify (1-vote, recall-biased)
 
-Dedup near-duplicates (same defect, same location, same reason → keep one). For
+Dedup near-duplicates (same defect, same location, same reason → keep one; a
+candidate raised by both the Spec angle and a correctness angle stays on the
+correctness side, SKILL.md §5). For
 each remaining candidate, run **one verifier** — via the Agent tool (give it
-the diff, the relevant file(s), and one finder angle's candidates at a time,
-not one agent per candidate) if available, otherwise re-check each candidate
-yourself against the diff — returning, per candidate, exactly one of
+the diff, the reviewed side's file(s), the base side's copy of any file the
+diff changed, and one finder angle's candidates at a time, not one agent per
+candidate; tell it to judge each candidate on its own evidence, never against
+its batch-mates — and, for a Spec batch, hand it SKILL.md §5's Spec rules,
+since it never sees SKILL.md) if available, otherwise re-check each candidate
+yourself
+against the diff — returning, per candidate, exactly one of
 **CONFIRMED / PLAUSIBLE / REFUTED**:
 
 - **CONFIRMED** — can name the inputs/state that trigger it and the wrong
   output or crash. Quote the line.
 - **PLAUSIBLE** — mechanism is real, trigger is uncertain (timing, env,
-  config). State what would confirm it.
+  config). State what would confirm it. Real means walked through the code on
+  a concrete input, not inferred from its shape. A step this repo's source
+  cannot settle (a library's or the environment's behaviour) caps the
+  candidate at PLAUSIBLE — name that step.
 - **REFUTED** — factually wrong (code doesn't say that) or guarded elsewhere.
-  Quote the line that proves it.
+  Quote the line that proves it. When the candidate is about a loop, a
+  bound or a parser, a drop also names the boundary input you checked it
+  against (the empty input, its last character or element).
 
 **PLAUSIBLE by default** — do not refute a candidate for being "speculative" or
 "depends on runtime state" when the state is realistic: concurrency races,
@@ -137,13 +172,20 @@ lost an anchor. These are PLAUSIBLE.
 actual line); provably impossible (type/constant/invariant — show it); already
 handled in this diff (cite the guard); or pure style with no observable effect.
 
-Keep **CONFIRMED and PLAUSIBLE**. Drop REFUTED. This is recall mode — a single
-non-REFUTED vote carries the finding. Do NOT drop on uncertainty.
+Keep **CONFIRMED and PLAUSIBLE**. Drop REFUTED — except that a batched
+verifier's REFUTED drops nothing by itself: re-check each such candidate with
+a separate verifier that is given only that candidate (when the Agent tool is
+not available, re-check it yourself instead, with your attention on that one
+candidate) and drop it only if that check REFUTES too, so batch-mates can
+never be what sinks a finding. This is recall mode — a single non-REFUTED
+vote carries the finding. Do NOT drop on uncertainty.
 
 ## Phase 3 — Sweep for gaps
 
-Run **one more finder** as a fresh reviewer who has the verified list. Re-read
-the diff and enclosing functions looking ONLY for defects not already listed.
+Run **one more finder** via the Agent tool as a fresh reviewer. Hand it the
+diff and the reviewed side's files exactly as in Phase 1, plus the verified
+list. It re-reads the diff and enclosing functions looking ONLY for
+defects not already listed.
 Do not re-derive or re-confirm anything already there — the job is gaps. Focus
 on what the first pass tends to miss: moved/extracted code that dropped a guard
 or anchor; second-tier footguns (dataclass default evaluated once, `hash()`
@@ -153,11 +195,15 @@ setup/teardown asymmetry in tests; config defaults flipped.
 Surface **up to 8 additional candidates**, each naming a defect not already on
 the list. If nothing new, return an empty sweep — do not pad.
 
-Then give each finding, the sweep's too, its `severity`, as Output defines it.
+Put the sweep's candidates through Phase 2's verification first (one batched
+verifier; a batched REFUTED still needs the lone re-check before a drop), so
+they join the list only as CONFIRMED or PLAUSIBLE. Then give each finding its
+`severity`, as Output defines it.
 
 ## Output
 
-Call the ReportFindings tool once to report this review's results with
+Call the ReportFindings tool once (SKILL.md §6's JSON fallback when the tool
+is unavailable) to report this review's results with
 `{level, findings}`. `findings` is at most **15 entries** (or the
 `--max-findings` cap; ceiling 32) ranked most-severe first; each entry has
 `file`, `line`, `summary`, `short_summary` — the claim compressed to ≤60
@@ -170,10 +216,18 @@ characters, no rationale or consequence clause — `failure_scenario`, and
   adds it or makes it worse. If someone can hit it, a rare trigger does not
   lower the severity.
 - `nit`: a minor issue, worth fixing but not blocking: a broken CLAUDE.md rule,
-  or a bug that harms nobody, such as a misleading log line.
+  a bug that harms nobody, such as a misleading log line, or missing test
+  coverage (a bug the missing test let through is that bug's own finding). A
+  crash or a wrong result that input the code really receives can reach is
+  never `nit`, however rare; a trigger nothing realistic produces — input that
+  exists only to trip the code — is `nit` at most.
 - `pre_existing`: a bug that exists in the codebase but that this change did
   not introduce. A bug in unchanged lines is `pre_existing` if the change only
-  fails to fix it, and `important` if the change re-exposes it.
+  fails to fix it, and `important` if the change re-exposes it. Decide it, do
+  not assume it: for a candidate in or beside changed lines, check whether the
+  base side already misbehaved on the same input (its `-` lines in the diff,
+  or `git show <base>:<path>` with the diff's base commit) — if it did, the
+  finding is `pre_existing`.
 
 A severity only labels and orders a finding: never drop one for its severity.
 When the limit forces a cut, cut the lowest-ranked first. Most severe means
@@ -190,6 +244,6 @@ Each entry's `category` is a short kebab-case slug for the angle that produced
 it (`correctness`, `conventions`, or a more specific slug like
 `test-coverage` when one fits better).
 
-If nothing survives verification, call it with an empty array. Do not also
-print the findings as text, and do not create or publish an artifact of the
-review — the tool call is the report.
+If nothing survives verification, call it with an empty array. Once the tool
+call has carried them, do not also print the findings as text, and do not
+create or publish an artifact of the review — the tool call is the report.

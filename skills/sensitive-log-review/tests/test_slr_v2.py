@@ -243,11 +243,11 @@ class CommentSensInOf {
 # 5. 去重、端到端 CLI 契约、未变更 POJO 联动、纯重命名、LLM 合并、报告安全转义
 # ---------------------------------------------------------------------------
 
-def test_dedup_prefers_active_over_inactive():
+def test_dedup_keeps_adjudicated_record_and_sorts_active_first():
+    # 已仲裁项即使没写理由也是审计记录：不参与去重，不会被同位置的 LLM 补漏项挤掉
     f_fp = Finding("A", "R", "field", "P0", "C3", "", "high", "A.java", 4, 4, "U.pwd", "", "", verdict="false_positive")
     f_act = Finding("B", "R", "field", "P1", "C2", "", "high", "A.java", 4, 4, "U.pwd", "", "", source="llm", verdict="open")
-    out = deduplicate_and_sort([f_fp, f_act])
-    assert len(out) == 1 and out[0].id == "B" and out[0].is_active()
+    assert [f.id for f in deduplicate_and_sort([f_fp, f_act])] == ["B", "A"]
 
 
 def test_report_html_escapes_comment_and_script_combo():

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
-_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^{}-]+$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@~^{}-]+\Z")     # \Z 而不是 $：$ 在结尾换行符前也能匹配，"main\n" 会被放过
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -66,8 +67,44 @@ def resolve_diff_base(repo: Path, base_ref: str) -> str:
     return base_ref
 
 
+# 文件名 / 目录名里可能有非 UTF-8 字节（Linux 上合法）：原样放进报告，写 UTF-8 JSON 会出错。
+# 扫描统一用「可显示名」——解不开的字节写成 %XX（字面的 % 写成 %25，保证一一对应），读文件时用 real_rel 换回去。
+# 不用 U+FFFD：不同的坏名字会折叠成同一个显示名，分不清是哪个文件
+_ESCAPED_BYTE_RE = re.compile(r"%[0-9a-f]{2}")
+
+
+def to_display_path(real: str) -> str:
+    """真实路径名 → 可显示名。"""
+    text = os.fsencode(real).decode("utf-8", "surrogateescape")
+    return "".join(
+        f"%{ord(ch) - 0xDC00:02x}" if 0xDC80 <= ord(ch) <= 0xDCFF else "%25" if ch == "%" else ch
+        for ch in text
+    )
+
+
+def real_rel(rel: str) -> str:
+    """可显示名 → 真实路径名。%XX 还原成代理字符（os.fsencode 时写回原字节）；普通路径原样返回。"""
+    # ASCII 字节还原成字符本身（%25 → %），高位字节还原成代理字符（os.fsencode 时写回原字节）
+    return _ESCAPED_BYTE_RE.sub(lambda m: (lambda b: chr(b) if b < 0x80 else chr(0xDC00 + b))(int(m.group(0)[1:], 16)), rel)
+
+
+def has_undecodable_bytes(real: str) -> bool:
+    """真实路径名里有没有非 UTF-8 字节（代理字符）。"""
+    return any(0xDC80 <= ord(ch) <= 0xDCFF for ch in real)
+
+
+def _display_rel(raw: bytes) -> str:
+    """git 输出的路径字节 → 仓库相对可显示名。"""
+    return _display_name(os.fsdecode(raw))
+
+
+def _display_name(name: str) -> str:
+    """真实路径名 → 可显示名。Windows 上把分隔符统一成 /；类 Unix 上反斜杠是合法的文件名字符，不能动。"""
+    return to_display_path(name.replace("\\", "/") if os.name == "nt" else name)
+
+
 def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[str]]:
-    """返回 (变更 .java 相对路径列表, 未跟踪 .java 相对路径集合)。"""
+    """返回 (变更 .java 相对路径列表, 未跟踪 .java 相对路径集合)。路径用可显示名，见 to_display_path。"""
     diff_base = resolve_diff_base(repo, base_ref)
     proc = run_git(
         repo,
@@ -77,42 +114,76 @@ def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[st
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"git diff 失败: {err}")
-    raw = proc.stdout.decode("utf-8", errors="replace")
-    files = [p.replace("\\", "/") for p in raw.split("\0") if p and p.endswith(".java")]
+    # 按字节切分再转可显示名：直接按 UTF-8 解码会让非 UTF-8 文件名对不上磁盘上的文件
+    files = [_display_rel(p) for p in proc.stdout.split(b"\0") if p and p.endswith(b".java")]
 
     untracked_set: set[str] = set()
     untracked = run_git(repo, ["ls-files", "--others", "--exclude-standard", "-z"], text=False)
     if untracked.returncode == 0:
-        for p in untracked.stdout.decode("utf-8", errors="replace").split("\0"):
-            if p and p.endswith(".java"):
-                norm = p.replace("\\", "/")
+        for p in untracked.stdout.split(b"\0"):
+            if p and p.endswith(b".java"):
+                norm = _display_rel(p)
                 untracked_set.add(norm)
                 if norm not in files:
                     files.append(norm)
     return sorted(files), untracked_set
 
 
+_C_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, '"': 34, "\\": 92}
+
+
+def _unquote_git_path(raw: str) -> str:
+    """git 会把含引号 / 反斜杠 / 控制字符的路径做 C 转义并加引号（core.quotepath=false 也一样）：还原成原始路径。"""
+    if len(raw) < 2 or not (raw.startswith('"') and raw.endswith('"')):
+        return raw
+    body = raw[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+            continue
+        nxt = body[i + 1:i + 2]
+        if nxt and nxt in "01234567":                # \\NNN = 原始字节
+            j = i + 1
+            while j < len(body) and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(int(body[i + 1:j], 8) & 0xFF)
+            i = j
+            continue
+        out.append(_C_ESCAPES.get(nxt, 63))
+        i += 2
+    return os.fsdecode(bytes(out))
+
+
+def _diff_header_path(raw: str) -> str | None:
+    """`+++ ` 头里的路径 → 仓库相对路径；不是 b/ 侧（如 /dev/null）返回 None。"""
+    path = _unquote_git_path(raw.strip())
+    return _display_name(path[2:]) if path.startswith("b/") else None
+
+
 def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
     """一次 git diff -U0 批量提取每个 .java 文件的新增/修改行号集合（1-indexed）。"""
     diff_base = resolve_diff_base(repo, base_ref)
-    proc = run_git(
-        repo,
-        ["diff", "-U0", "--diff-filter=ACMR", diff_base, "--", "*.java"],
-        text=True,
-    )
+    # 按字节读：非 UTF-8 文件名经 text=True 会被换成 U+FFFD，和变更文件列表里的可显示名对不上
+    proc = run_git(repo, ["diff", "-U0", "--diff-filter=ACMR", diff_base, "--", "*.java"], text=False)
     if proc.returncode != 0:
-        raise ValueError(f"git diff -U0 失败: {proc.stderr.strip()}")
+        raise ValueError("git diff -U0 失败: " + proc.stderr.decode("utf-8", errors="replace").strip())
 
     added: dict[str, set[int]] = {}
     current_file: str | None = None
     hunk_lines_left = 0
-    for line in proc.stdout.splitlines():
+    for raw_line in proc.stdout.split(b"\n"):         # 不用 splitlines()：它还按 \f \v 等分行，会把 hunk 窗口提前关掉
+        line = os.fsdecode(raw_line)                            # 坏字节先保留成代理字符，文件头那一行再转成可显示名
         if hunk_lines_left > 0 and line[:1] in (" ", "+", "-"):
             hunk_lines_left -= 1               # hunk 内的行：内容形如 "++ b/x.java" 的新增行不是文件头
             continue
-        if line.startswith("+++ b/"):
-            current_file = line[6:].replace("\\", "/")
-            added.setdefault(current_file, set())
+        if line.startswith("+++ "):
+            current_file = _diff_header_path(line[4:])
+            if current_file is not None:
+                added.setdefault(current_file, set())
         elif line.startswith("@@ ") and current_file is not None:
             m = _HUNK_RE.match(line)
             if not m:
@@ -129,6 +200,7 @@ def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
 
 def is_path_changed_since(repo: Path, base_ref: str, rel_path: str) -> bool:
     """路径相对 base_ref 有差异（含未提交改动），或是未跟踪的新文件 → True。"""
-    if run_git(repo, ["diff", "--quiet", base_ref, "--", rel_path]).returncode == 1:
+    # 1 = 有差异；其他非 0（如 base_ref 不存在）说不清，按「有变更」处理：附注只会多提示一次评审
+    if run_git(repo, ["diff", "--quiet", base_ref, "--", rel_path]).returncode != 0:
         return True
     return bool(run_git(repo, ["ls-files", "--others", "--exclude-standard", "--", rel_path]).stdout.strip())

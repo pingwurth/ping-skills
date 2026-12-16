@@ -101,6 +101,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         print(f"CONFIG: {report.meta.config_note}")
 
     has_env_failure = any(f.file in _ENV_FAILURE_MARKERS for f in report.failures)
+    if report.failures:
+        # 失败 / 跳过的检查要摆到 stderr 上：否则退 2 时只有一行 failures=N，原因得打开报告才看得到
+        for failure in report.failures:      # 前缀逐条判定：让 scan 以 2 结束的记「错误」，只跳过检查的记「警告」
+            prefix = "错误" if args.strict or failure.file in _ENV_FAILURE_MARKERS else "警告"
+            print(f"{prefix}: [{failure.step}] {failure.file}: {failure.reason}", file=sys.stderr)
     if has_env_failure or (args.strict and report.failures):
         return 2
     return 1 if report.meta.gate_status == "BLOCKED" else 0
@@ -183,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_scan.add_argument("--run-id", default=None, help="CI 并行运行隔离子目录")
     p_scan.add_argument("--fail-on", default="P0,P1", help="触发门禁拦截的严重级别（P0/P1/P2，逗号分隔；空串关闭）")
-    p_scan.add_argument("--strict", action="store_true", help="存在任意文件解析失败时以退出码 2 结束")
+    p_scan.add_argument("--strict", action="store_true", help="存在任何失败或被跳过的检查记录（failures 非空）时以退出码 2 结束")
     p_scan.add_argument("--skip-comments", action="store_true", help="跳过 Checkstyle POJO 注释检查")
     p_scan.add_argument("--include-tests", action="store_true", help="将 src/test/ 下的测试代码纳入日志扫描")
     p_scan.add_argument("--config", default=None, help="项目级覆盖配置 JSON 路径（默认自动读取 <repo>/.slr.json）")
@@ -214,6 +219,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # PYTHONIOENCODING=ascii / C locale 的 CI：提示里的中文不能把进程打成回溯 + 退出码 1（会被当成门禁 BLOCKED）
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

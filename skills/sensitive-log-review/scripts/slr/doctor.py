@@ -46,8 +46,8 @@ def run_doctor(repo_path: Path) -> int:
             report("WARN", "Repo", str(exc))
 
     java_bin = shutil.which("java")
-    # 与 scan 对齐：缺 java 时 scan 以退出码 2 结束（Checkstyle 跑不起来），这里必须报 FAIL
-    report("OK" if java_bin else "FAIL", "Java", java_bin or "未找到 java：POJO 注释检查依赖 java，缺 java 时 scan 以退出码 2 结束；只需日志审查可加 --skip-comments")
+    # 与 scan 对齐：缺 java 时只有变更里含需要做 POJO 注释检查的文件，scan 才以退出码 2 结束；doctor 一律报 FAIL，免得换一次变更就踩上
+    report("OK" if java_bin else "FAIL", "Java", java_bin or "未找到 java：POJO 注释检查依赖 java，变更里有文件需要做 POJO 注释检查时 scan 以退出码 2 结束；只需日志审查可加 --skip-comments")
     cs_ok, cs_msg = verify_checkstyle_jar()
     report("OK" if cs_ok else "FAIL", "Checkstyle JAR", cs_msg)
     report("OK" if CHECKSTYLE_CONFIG.is_file() else "FAIL", "Checkstyle XML", str(CHECKSTYLE_CONFIG))

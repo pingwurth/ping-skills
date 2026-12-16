@@ -109,6 +109,19 @@ def test_existing_jar_failing_verification_only_warns_and_is_never_overwritten(s
     assert jar.read_bytes() == before
 
 
+def test_ensure_existing_jar_with_missing_baseline_names_the_real_fix(skill, capsys):
+    """基线文件缺失时「删掉 jar 重跑」是个死循环提示：重跑 → 下载 → 还是校验不过 → 被丢弃。"""
+    jar, install, calls = skill
+    jar.write_bytes(b"whatever")
+    cs.CHECKSTYLE_SHA256.unlink()
+    install({"wget": 0, "curl": 0})
+
+    code, out = _run(capsys)
+
+    assert code == 0 and calls == [] and jar.read_bytes() == b"whatever"
+    assert "[WARN]" in out and "SHA256 基线缺失" in out and "删除" not in out
+
+
 def test_interrupted_download_leaves_no_part_file(skill, capsys):
     """真实下载器中途失败会留下半截文件：.part 必须被清掉，否则下次会被当成完整 jar。"""
     jar, install, calls = skill

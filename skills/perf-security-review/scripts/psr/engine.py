@@ -82,10 +82,11 @@ def _file_kind(rel_path: str) -> str:
 
 
 def deduplicate_and_sort(findings: list[Finding]) -> list[Finding]:
-    """按 dedup_key 去重（活跃发现优先于误报/豁免，同活跃态取更高严重度），再按严重度/文件/行号排序。"""
-    best: dict[tuple[str, str, int, str], Finding] = {}
+    """按 dedup_key 去重（活跃发现优先于误报/豁免，同活跃态取更高严重度），再按严重度/文件/行号排序；已仲裁项不参与去重。"""
+    best: dict[tuple, Finding] = {}
     for f in findings:
-        key = f.dedup_key
+        # 已仲裁的发现是审计痕迹，按 id 各自保留，否则会被同位置的 LLM 补漏项挤掉
+        key = (f.dedup_key, f.id) if f.verdict_reason else f.dedup_key
         prev = best.get(key)
         if prev is None:
             best[key] = f
