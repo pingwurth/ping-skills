@@ -29,4 +29,11 @@ cd sensitive-log-review
 python3 -m pytest tests/ -q
 ```
 
+改了解析、类型解析或合并逻辑后，再跑一遍差分门禁：同一批夹具（行尾注释、类声明区 diff 窗口、同名类型、数组声明符、`merge-llm` 载荷序列、路径字节 × 区域设置、符号链接，外加按语法生成合法 Java 的两个随机对拍）在两棵代码树上各跑一遍，逐用例比对发现、失败记录、门禁和 POJO 概览，每一处差异都要能归因；有夹具在两棵树上都崩时点名列出并以 2 退出。约 1 分钟，不进 pytest 套件。
+
+```bash
+python3 tests/diff_corpus.py diff --a <回修前的技能目录> --b <工作区技能目录>
+python3 tests/diff_corpus.py check      # 只查手写夹具是不是合法 Java（工作区和基准提交里的都查；diff 开跑前也会查，不过就不比）
+```
+
 详细规则、退出码契约与 LLM 复核说明见 `SKILL.md`。

@@ -5,21 +5,21 @@ from the diff hunks alone, in two turns, no subagents.
 
 ## Turn 1 — read
 
-One step: read the unified diff — one command, or the several SKILL.md §4
-gives for a target. With no target,
-`git diff origin/HEAD...HEAD; git diff HEAD` covers both committed and
-uncommitted changes; when `origin/HEAD` does not resolve, run
-`git diff main...HEAD; git diff HEAD` instead, with the default branch's name
-in place of `main` (`git branch -a` lists the branches). Untracked new files
-count as uncommitted changes — `git ls-files --others --exclude-standard`
-lists them; review each as wholly added. With a target, run each command
-SKILL.md §4 gives for it,
-alone. Skip test/fixture
-hunks (`test/`, `spec/`, `__tests__/`, `*_test.*`, `*.test.*`,
-`fixtures/`, `testdata/`) — test-file changes are not reviewed at this level.
-No subagents, and no full-file reads beyond the diff itself — except what is
-itself the diff (an untracked new file) and the `--spec` file, when SKILL.md
-§5 sends one.
+One step: read the diff, then every untracked file. With no target,
+`git diff origin/HEAD...HEAD; git diff HEAD; git ls-files --others
+--exclude-standard` covers committed, uncommitted and untracked changes; when
+`origin/HEAD` does not resolve, run `git diff main...HEAD; git diff HEAD; git
+ls-files --others --exclude-standard` instead, with the default branch's name
+in place of `main` (`git branch -a` lists the branches). The last command
+names the untracked new files: each is read in full and reviewed as wholly
+added, since no `git diff` shows it — a file the diff shows as new is not one
+of them. With a target, run each command SKILL.md §4 gives for it, alone —
+the untracked listing included, wherever §4 puts the working tree in scope.
+Skip test/fixture hunks (`test/`, `spec/`, `__tests__/`, `*_test.*`,
+`*.test.*`, `fixtures/`, `testdata/`) — test-file changes are not reviewed at
+this level. No subagents, and no full-file reads beyond the diff itself —
+except what is itself the diff (an untracked new file) and the `--spec` file,
+when SKILL.md §5 sends one.
 
 ## Turn 2 — findings
 
@@ -33,7 +33,7 @@ hunk.
 
 ## Output
 
-Report at most **4 findings** (or the `--max-findings` cap if lower, ceiling
+Report at most **4 findings** (or the `--max-findings` cap; ceiling
 32), most-severe first, in one ReportFindings call with `{level, findings}`
 (SKILL.md §6's JSON fallback when the tool is unavailable) — each entry has `file`, `line`, `summary`, `short_summary` (≤60 characters),
 `severity`, and `failure_scenario`.

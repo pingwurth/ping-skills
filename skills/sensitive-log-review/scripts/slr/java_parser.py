@@ -19,6 +19,21 @@ _TYPE_DECL_RE = re.compile(
 _MANUAL_TOSTRING_RE = re.compile(
     r"\bpublic\s+(?:(?:final|synchronized|strictfp)\s+)*String\s+toString\s*\(\s*\)"
 )
+_BRACE_RE = re.compile(r"[{}]")
+
+
+def declaration_levels(masked: str) -> list[int]:
+    """按出现顺序给出每个类型声明（_TYPE_DECL_RE 的命中）所在的花括号深度：0 = 顶层类型，1 = 某个类型的成员，再往里是嵌套类的成员或局部类。"""
+    levels: list[int] = []
+    depth = 0
+    braces = _BRACE_RE.finditer(masked)
+    brace = next(braces, None)
+    for m in _TYPE_DECL_RE.finditer(masked):
+        while brace is not None and brace.start() < m.start():
+            depth += 1 if brace.group() == "{" else -1
+            brace = next(braces, None)
+        levels.append(depth)
+    return levels
 _MODIFIERS_PREFIX_RE = re.compile(
     r"^(?:(?:public|protected|private|static|final|transient|volatile)\s+)*"
 )
@@ -36,7 +51,7 @@ _SPRING_NON_POJO_RE = re.compile(
 _POJO_MARKER_RE = re.compile(r"@(?:\w+\.)*(?:ConfigurationProperties|Data|Value)\b")
 _LOMBOK_TOSTRING_RE = re.compile(r"@(?:\w+\.)*(?:Data|Value|ToString)\b")
 # 文档注解逐个参数解析：前面的参数字符串里带括号 / 逗号（example = "(a, b)"）不影响后面的说明
-_DOC_ANNOT_HEAD_RE = re.compile(r"^@(?:[\w.]+\.)*(Schema|ApiModelProperty)\b\s*\(", re.S)
+_DOC_ANNOT_HEAD_RE = re.compile(r"^@(?:[\w$]+\.)*(Schema|ApiModelProperty)\b\s*\(", re.S)   # 段内不含点：`[\w.]+\.` 在失败时会枚举 2^n 种切分
 _DOC_ANNOT_ARG_RE = re.compile(r'(?:^|,)\s*(?:(\w+)\s*=\s*)?"((?:[^"\\]|\\.)*)"(?:\s*\+\s*(?:"(?:[^"\\]|\\.)*"|[\w.$]+))*\s*(?=,|$)', re.S)      # "卡号" + "（必填）"：编译期常量拼接，至少第一段字面量要认
 _DOC_ANNOT_REF_RE = re.compile(r"(?:^|,)\s*(\w+)\s*=\s*[\w.$]+(?:\s*\+\s*[\w.$]+)*\s*(?=,|$)")
 _DOC_VALUE_KEYS = {"Schema": ("description", "title"), "ApiModelProperty": ("value", "notes", None)}
@@ -70,7 +85,10 @@ class JavaClassInfo:
     end_line: int = 0
     annotations: list[str] = field(default_factory=list)
     annotation_line: int = 0   # 类声明上方注解块的起始行（多行注解按真实行算）；没有注解时为 0
-    parents: list[str] = field(default_factory=list)
+    comment_line: int = 0     # 类声明（含注解）上方紧邻的注释块的起始行，不跨空行、不跨代码；没有就是 0
+    nested: bool = False      # 声明在别的类型（或方法）里面。顶层 False：它的 extends / implements 头里看不到自己的成员类型
+    enclosing: str = ""       # 包住它的类型链（Outer.Mid；方法里的局部类也算被外层类型包着）；顶层类型是空串
+    parents: list[tuple[str, str]] = field(default_factory=list)   # extends / implements 的父类型：(简单类名, 写明的限定名或空串)
     has_manual_tostring: bool = False
     manual_tostring_body: str = ""
     fields: list[JavaFieldInfo] = field(default_factory=list)
@@ -275,6 +293,70 @@ def _find_matching_delim(masked: str, open_pos: int, open_ch: str, close_ch: str
     return len(masked) - 1
 
 
+def type_body_brace(masked: str, name_end: int) -> int:
+    """类型声明里类名之后、类体的左花括号在哪。类头里的注解（父类型上、类型参数上、record 组件上）整体跳过：它的实参括号里可以有花括号
+    （数组值 `@Anno({"x"})`），那些不是类体。先遇到分号、或者到头都没找到，返回 -1。入参是掩码后的源码。"""
+    i = name_end
+    n = len(masked)
+    while i < n:
+        ch = masked[i]
+        if ch == "{":
+            return i
+        if ch == ";":
+            return -1
+        if ch == "@":
+            i += 1
+            while i < n and (masked[i].isalnum() or masked[i] in "._$"):
+                i += 1
+            while i < n and masked[i].isspace():
+                i += 1
+            if i < n and masked[i] == "(":      # 实参括号配平着跳；不配平时 _find_matching_delim 给的是末尾，循环到头返回 -1
+                i = _find_matching_delim(masked, i, "(", ")") + 1
+            continue
+        i += 1
+    return -1
+
+
+_SENTINEL = "Zq7"          # 接在行尾注释前面的文本之后：它还在，说明那段文本停在代码里；被抹掉，说明停在字面量或注释里
+
+
+def _inside_string_literal(prefix: str) -> bool:
+    r"""从代码状态起算的一段文本停在没闭合的字面量 / 注释里：后面的 `//` 不是行尾注释（声明续行、分号在下一行时掩码行尾也是空的，
+    光看掩码行分不出来）。判法：在它后面接一段哨兵再掩码。停在字符串、文本块、块注释里，哨兵会被一起抹掉；同行闭合的不影响。
+    词法规则不在这里再写一遍，复用 mask_comments_and_literals。入口得从代码状态起算，由 _in_code_at 保证。"""
+    return not mask_comments_and_literals(prefix + _SENTINEL).endswith(_SENTINEL)
+
+
+def _in_code_at(curr: str, mcurr: str, idx: int) -> bool:
+    """原始行 curr 上 idx 这个 `//` 的前面是不是停在代码里。mcurr 是整份文件掩码后的同一行（偏移一致）：idx 之前最后一个
+    没被抹掉的字符一定是代码，它到 idx 之间的原文从代码状态起算，交给 _inside_string_literal 接着走一遍就知道停在哪。
+    不能拿整行从头算：这一行可能从上一行开的块注释 / 文本块里接出来，注释文字里的撇号会被当成字符字面量的开头，把真注释吞掉。
+    idx 之前整行都被抹掉，说明行首还在那个注释 / 文本块里，这个 `//` 不是行尾注释。"""
+    before = mcurr[:idx].rstrip()
+    return bool(before) and not _inside_string_literal(curr[len(before):idx])
+
+
+def _trailing_remark_on_comment_line(orig_lines: list[str], masked_lines: list[str], line_idx: int) -> tuple[int, str] | None:
+    """全是注释的一行里，块注释收尾后面接着的那句行尾注释（`*/ // 备注`，粘着写成 `*/// 备注` 也一样）→ (`//` 的列, 备注文字)。
+    这一行 `//` 前面没有代码可以当起点：往上找到最近一行带代码的行，从它最后一个代码字符走到 `//`，停在代码里它才是真的行尾注释
+    （`*///` 的前两个斜杠是一对，但走到那儿块注释还没闭合）。"""
+    curr, mcurr = orig_lines[line_idx], masked_lines[line_idx]
+    anchor = line_idx - 1
+    while anchor >= 0 and not masked_lines[anchor].strip():
+        anchor -= 1
+    lead = "\n".join(orig_lines[anchor + 1:line_idx])
+    if anchor >= 0:
+        lead = orig_lines[anchor][len(masked_lines[anchor].rstrip()) - 1:] + "\n" + lead
+    search_from = 0
+    while True:
+        idx = curr.find("//", search_from)
+        if idx == -1:
+            return None
+        if not _inside_string_literal(lead + curr[:idx]):
+            return idx, curr[idx + 2:].strip()
+        search_from = idx + 1
+
+
 def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], line_no: int) -> str:
     """提取字段声明上方紧邻（不跨空行）的 Javadoc/行注释，以及同行尾部的真实行注释。"""
     parts: list[str] = []
@@ -287,13 +369,12 @@ def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], l
             idx = curr.find("//", search_from)
             if idx == -1:
                 break
-            # 若该 // 在掩码行中被抹成了空格，且前面不是字符串内部（检查 // 前一个字符未被引号包围：
-            # 简单且准确：真实 // 后整行到行尾在掩码行里全是空格）
-            if idx + 2 <= len(mcurr) and mcurr[idx:].strip() == "":
-                # 确认不是字符串内部（字符串闭合引号后通常还有 ; 等非空字符）
+            # 真实 // 后整行到行尾在掩码行里全是空格；反过来不成立——字符串里的 // 在字面量开到行尾时也是这样，所以还要看它前面停在不在代码里
+            if idx + 2 <= len(mcurr) and mcurr[idx:].strip() == "" and _in_code_at(curr, mcurr, idx):
                 parts.append(curr[idx + 2:].strip())
                 break
-            search_from = idx + 2
+            # 只往后挪一个字符：`*///` 里 find("//") 先撞上的是块注释的收尾斜杠和行尾注释的第一个斜杠，挪两个就把真正的行尾注释跳过去了
+            search_from = idx + 1
 
     # 2. 向上跳过注解（不跨空行），收集紧邻的注释块
     i = line_no - 2
@@ -322,23 +403,34 @@ def _extract_preceding_comment(orig_lines: list[str], masked_lines: list[str], l
 
     if i >= 0:
         s = orig_lines[i].strip()
+        first_line: str | None = None
+        remark = ""
+        if not s.startswith("//") and not s.endswith("*/") and masked_lines[i].strip() == "":
+            # 块注释收尾那一行后面还接着一句行尾注释（`*/ // 备注`）：整行都是注释，既不以 // 开头、也不以 */ 结尾，
+            # 以前两头都不认。备注是字段的，它前面的块注释照常往上收
+            found = _trailing_remark_on_comment_line(orig_lines, masked_lines, i)
+            if found is not None:
+                remark = found[1]
+                first_line = orig_lines[i][: found[0]].strip()
         if s.startswith("//"):
             buf: list[str] = []
             while i >= 0 and orig_lines[i].strip().startswith("//"):
                 buf.append(orig_lines[i].strip().lstrip("/").strip())
                 i -= 1
             parts.insert(0, " ".join(reversed(buf)))
-        elif s.endswith("*/"):
+        elif s.endswith("*/") or first_line is not None:
             buf = []
             while i >= 0:
-                line_s = orig_lines[i].strip()
+                line_s = first_line if first_line is not None else orig_lines[i].strip()
+                first_line = None
                 cleaned = re.sub(r"^/\*\*?|\*/$|^\*", "", line_s).strip()
                 if cleaned:
                     buf.append(cleaned)
                 if "/*" in line_s:
                     break
                 i -= 1
-            parts.insert(0, " ".join(reversed(buf)))
+            block = " ".join(reversed(buf))
+            parts.insert(0, f"{block} {remark}".strip())       # 备注在这几行的最下面，排在块注释文字的后面
 
     return " ".join(p for p in parts if p).strip()
 
@@ -399,8 +491,9 @@ def has_doc_annotation_reference(annots: list[str]) -> bool:
     return False
 
 
-def _extract_parents(header_masked: str) -> list[str]:
-    """提取类/接口声明头中的 extends / implements 父类型简单类名。"""
+def _extract_parents(header_masked: str) -> list[tuple[str, str]]:
+    """提取类 / 接口声明头里 extends / implements 的父类型：(简单类名, 写明的限定名或空串)。限定名可能是包名、外层类名，或者两者都有
+    （q.dto.UserIF、Outer.UserIF）——只留简单名的话，`implements com.ext.UserIF` 会被当成仓里任意一个同名的接口。"""
     # 剥离泛型 <...>
     out: list[str] = []
     depth = 0
@@ -418,9 +511,10 @@ def _extract_parents(header_masked: str) -> list[str]:
         if not m:
             continue
         for item in m.group(1).split(","):
-            tok = item.strip().rsplit(".", 1)[-1]
-            if _IDENT_NAME_RE.match(tok) and tok not in parents:
-                parents.append(tok)
+            qualifier, _, simple = item.strip().rpartition(".")
+            simple = simple.strip()
+            if _IDENT_NAME_RE.match(simple) and all(simple != parent for parent, _ in parents):
+                parents.append((simple, qualifier.strip()))
     return parents
 
 
@@ -478,6 +572,8 @@ def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str], bool,
         return None
     # 从 first 末尾拆分出第一个字段名和类型名
     tokens = first.split()
+    while len(tokens) > 2 and tokens[-1].strip("[]") == "":   # C 风格数组声明符 `String names [];` / `String names [][];`：括号和名字之间有空格
+        tokens.pop()
     if len(tokens) < 2:
         return None
     first_name = tokens[-1].rstrip("[]")
@@ -488,7 +584,10 @@ def _parse_field_declarators(decl_no_annots: str) -> tuple[str, list[str], bool,
 
     names = [first_name]
     for extra in decls[1:]:
-        lhs = extra.split("=", 1)[0].strip().rstrip("[]")
+        tokens = extra.split("=", 1)[0].strip().split()      # 后面的声明符也会带 C 风格括号：`idCardNo []`、`idCardNo [ ]`、粘连的 `[][]`
+        while len(tokens) > 1 and tokens[-1].strip("[]") == "":
+            tokens.pop()
+        lhs = " ".join(tokens).rstrip("[]").rstrip()
         if _IDENT_NAME_RE.match(lhs):
             names.append(lhs)
     return type_name, names, is_static, is_final
@@ -639,24 +738,37 @@ def _extract_record_components(
     return fields
 
 
-def parse_java_source(source: str) -> list[JavaClassInfo]:
-    """解析单个 Java 源码字符串，返回所有命名类型及其字段与注解。"""
-    masked = mask_comments_and_literals(source)
+def parse_java_source(source: str, masked: str | None = None) -> list[JavaClassInfo]:
+    """解析单个 Java 源码字符串，返回所有命名类型及其字段与注解。
+    masked：已经掩码好的源码——调用方自己也用得着掩码文本时传进来，同一个文件只掩码一次（7400 个文件能省几秒）。"""
+    if masked is None:
+        masked = mask_comments_and_literals(source)
     orig_lines = split_lines(source)
     masked_lines = split_lines(masked)
     line_starts = [0]
     line_starts.extend(idx + 1 for idx, ch in enumerate(masked) if ch == "\n")
 
     classes: list[JavaClassInfo] = []
-    for match in _TYPE_DECL_RE.finditer(masked):
+    open_bodies: list[tuple[int, str]] = []        # 还没闭合的类型体：(闭括号的位置, 类名)——按声明顺序认每个类型的外层类型
+    for match, level in zip(_TYPE_DECL_RE.finditer(masked), declaration_levels(masked)):
+        while open_bodies and open_bodies[-1][0] < match.start():
+            open_bodies.pop()
+        enclosing = ".".join(name for _, name in open_bodies)
         pos = match.start("kind")
         kind = match.group("kind")
         name = match.group("name")
         line_no = bisect.bisect_right(line_starts, pos)
         annotations, annot_start = _extract_annotations_before(masked, source, pos)
         annotation_line = bisect.bisect_right(line_starts, annot_start) if annotations else 0
+        # 紧贴在声明上方的注释行也属于这个类：只在类上方加一行 Javadoc 的 diff 也要扫它。遇到空行或代码（比如上一个类的 }）就停
+        comment_line = annotation_line or line_no
+        while comment_line > 1:
+            prev = comment_line - 2
+            if not orig_lines[prev].strip() or masked_lines[prev].strip():
+                break
+            comment_line -= 1
 
-        brace_pos = masked.find("{", match.end())
+        brace_pos = type_body_brace(masked, match.end())
         header_end = brace_pos if brace_pos != -1 else len(masked)
         parents = _extract_parents(masked[match.end():header_end])
         record_fields = (
@@ -669,11 +781,13 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
                 JavaClassInfo(
                     name=name, kind=kind, line=line_no, end_line=line_no,
                     annotations=annotations,
-                    annotation_line=annotation_line, parents=parents, fields=record_fields,
+                    annotation_line=annotation_line, comment_line=comment_line, nested=level > 0, enclosing=enclosing,
+                    parents=parents, fields=record_fields,
                 )
             )
             continue
         body_end = _find_matching_delim(masked, brace_pos, "{", "}")
+        open_bodies.append((body_end, name))
         end_line = bisect.bisect_right(line_starts, body_end)
         has_manual_tostring, manual_tostring_body = _extract_manual_tostring(masked, brace_pos, body_end)
         body_fields = _extract_class_fields(masked, source, orig_lines, masked_lines, line_starts, brace_pos, body_end)
@@ -685,6 +799,9 @@ def parse_java_source(source: str) -> list[JavaClassInfo]:
                 end_line=end_line,
                 annotations=annotations,
                 annotation_line=annotation_line,
+                comment_line=comment_line,
+                nested=level > 0,
+                enclosing=enclosing,
                 parents=parents,
                 has_manual_tostring=has_manual_tostring,
                 manual_tostring_body=manual_tostring_body,

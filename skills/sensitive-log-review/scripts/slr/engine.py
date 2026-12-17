@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from slr.dictionary import load_catalog
 from slr.git_diff import (
@@ -24,7 +25,7 @@ from slr.git_diff import (
     to_display_path,
 )
 from slr import java_parser
-from slr.java_parser import JavaClassInfo, decode_java_source, parse_java_file, parse_java_source
+from slr.java_parser import _TYPE_DECL_RE, JavaClassInfo, declaration_levels, decode_java_source, mask_comments_and_literals, parse_java_source, read_java_text
 from slr.models import (
     SEVERITY_ORDER,
     FailureRecord,
@@ -40,7 +41,11 @@ from slr.scanners.field_scan import scan_pojo_fields
 from slr.scanners.log_scan import compile_mask_patterns, load_log_config, scan_logs
 from slr.scanners.tostring_scan import scan_tostring
 
-_SIMPLE_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)\b")
+# 字段类型里的类型标记，带可选的限定名：包名（com.a.UserDO），或者外层类名（OtherDTO.UserDO——这种写法不受简单名 import 的遮蔽），或者两者都有
+_FIELD_TYPE_RE = re.compile(r"\b((?:[A-Za-z_$][\w$]*\.)+)?([A-Z][A-Za-z0-9_$]*)\b")
+_Relations = dict[tuple[str, str], list[tuple[str, str, str | None]]]                  # (包, 类名) → [(字段名, 字段类型的简单类名, 写明的限定名或 None)]
+_Impls = dict[tuple[str, str], list[tuple[str, str, bool]]]                             # (包, 类名) → [(父类型的简单类名, 写明的限定名, 这个类是不是顶层类)]
+_Enclosings = dict[tuple[str, str], set[str]]                                            # (包, 类名) → {包住它的类型链（Outer.Mid）}
 _PROJECT_CONFIG_NAME = ".slr.json"
 _SOURCE_DECODE_REASON = "哪种编码都解不开，部分字符已被替换：注释与日志模板规则对这个文件必然失效"      # 哪种编码都解不开都不能悄悄扫出「无发现」
 _CONFIG_LIST_KEYS = (
@@ -48,6 +53,21 @@ _CONFIG_LIST_KEYS = (
     "logger_names", "safe_wrapper_methods", "pojo_dirs", "pojo_suffixes", "exclude_paths",
 )
 _CONFIG_BOOL_KEYS = ("detect_system_out", "detect_print_stack_trace")
+
+
+def _reject_undecodable(value: Any, where: str) -> None:
+    """配置的键和值里任何一层（含嵌套的对象 / 数组）都不能有孤立代理字符。"""
+    if isinstance(value, str):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError(f"{where} 含无法编码的字符（孤立代理字符），请改成正常的 UTF-8 文本: {ascii(value)}")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in k):
+                raise ValueError(f"{where} 的键 {ascii(k)} 含无法编码的字符（孤立代理字符），请改成正常的 UTF-8 文本")
+            _reject_undecodable(v, f"{where} 中 {k}")
+    elif isinstance(value, list):
+        for v in value:
+            _reject_undecodable(v, where)
 
 
 def _load_project_config(repo: Path, config_path: Path | None = None) -> dict[str, Any]:
@@ -61,11 +81,8 @@ def _load_project_config(repo: Path, config_path: Path | None = None) -> dict[st
     if not isinstance(data, dict):
         raise ValueError(f"项目配置文件格式错误（需为 JSON 对象）: {path}")
     validate_config_types(data, _CONFIG_LIST_KEYS, _CONFIG_BOOL_KEYS, f"项目配置 {path}")
-    for key, value in data.items():
-        # JSON 转义就能写出孤立代理字符：它能一路带到存盘，那时整份 findings.json / report.html 都写不出来
-        for text in (value if isinstance(value, list) else [value]):
-            if isinstance(text, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-                raise ValueError(f"项目配置 {path} 中 {key} 含无法编码的字符（孤立代理字符），请改成正常的 UTF-8 文本: {ascii(text)}")
+    # JSON 转义就能写出孤立代理字符：配置附注里任何一层的键和值都会被原样带着，存盘时整份报告都写不出来
+    _reject_undecodable(data, f"项目配置 {path}")
     encoding = data.get("source_encoding")
     if encoding is not None and not (isinstance(encoding, str) and _is_codec(encoding)):
         raise ValueError(f"项目配置 {path} 中 source_encoding 必须是 Python 认得的编码名（如 gbk、big5），现在是 {encoding!r}")
@@ -87,36 +104,76 @@ def _is_excluded_path(rel: str, exclude_patterns: list[str]) -> bool:
         p = pat.strip().replace("\\", "/")
         if not p:
             continue
-        if rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p):
+        if rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatchcase(rel, p):     # 各平台都区分大小写：fnmatch 只在 Windows 上折叠
             return True
     return False
 
 
 _PKG_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
 _IMPORT_RE = re.compile(r"^\s*import\s+(?!static\b)([\w.]+?)(\.\*)?\s*;", re.M)
-_TYPE_CTX = tuple[str, dict[str, str], tuple[str, ...]]
+class _TypeContext(NamedTuple):
+    """一个文件里「简单类名指哪个定义」的线索。"""
+    package: str                             # 自己的包
+    imports: dict[str, str]                  # 逐项 import 的 类名 → 包（import 的是嵌套类时是「包.外层类型」）
+    top_level: frozenset[str]                # 本文件的顶层类型：整个编译单元都在它们的作用域里
+    members: frozenset[str]                  # 只有一个顶层类型时它的成员类型：类体里都在作用域内（本类自己的 extends / implements 头里不算）
+    narrow: frozenset[str]                   # 作用域盖不到整个文件的声明（局部类、嵌套类的成员、别的顶层类的成员）：分不清用的是哪一处
+    wildcards: tuple[str, ...]               # 通配 import 的包
 
 
-def _type_context(source: str) -> _TYPE_CTX:
-    """一个文件里「简单类名指哪个包」的线索：(自己的包, 逐项 import 的 类名 → 包, 通配 import 的包)。"""
-    pkg = _PKG_RE.search(source)
-    explicit: dict[str, str] = {}
+_TYPE_CTX = _TypeContext
+_OUTSIDE = ""       # _pick_package 的返回值之一：解析到了索引之外的类型（仓库外的类、没进索引的类），它没有敏感字段
+
+
+def _type_context(masked_source: str) -> _TYPE_CTX:
+    """入参是掩码后的源码：注释掉的旧 import 不算，也不能盖掉后面真实的 import。"""
+    pkg = _PKG_RE.search(masked_source)
+    imports: dict[str, str] = {}
     wildcards: list[str] = []
-    for m in _IMPORT_RE.finditer(source):
+    for m in _IMPORT_RE.finditer(masked_source):
         if m.group(2):
             wildcards.append(m.group(1))
         else:
             outer, _, simple = m.group(1).rpartition(".")
-            explicit[simple] = outer
-    return (pkg.group(1) if pkg else ""), explicit, tuple(wildcards)
+            imports[simple] = outer
+    # 本文件声明的类型排在逐项 import 之前：同一个编译单元里声明的类型遮蔽单类型 import（JLS 6.4.1），它们也登记在本文件的包下；
+    # import 的同名类反被它遮蔽。声明的作用域不一定盖到整个文件，按花括号深度分。
+    declared = [(m.group("name"), level) for m, level in zip(_TYPE_DECL_RE.finditer(masked_source), declaration_levels(masked_source))]
+    tops = frozenset(name for name, level in declared if level == 0)
+    wide = frozenset(name for name, level in declared if level == 0 or (level == 1 and len(tops) == 1))   # 同名声明既有文件级的又有窄的：文件级的算
+    return _TypeContext(
+        package=pkg.group(1) if pkg else "",
+        imports=imports,
+        top_level=tops,
+        members=wide - tops,
+        narrow=frozenset(name for name, _ in declared) - wide,
+        wildcards=tuple(wildcards),
+    )
 
 
-def _pick_package(simple: str, packages, ctx: _TYPE_CTX) -> str | None:
-    """简单类名在多个包里都有定义时，这个文件指的是哪一个：同包 → 逐项 import → 通配 import；都对不上返回 None。"""
+def _pick_package(simple: str, packages, ctx: _TYPE_CTX, *, header: bool = False, top_level: bool = True) -> str | None:
+    """simple 这个名字在 ctx 这个文件里指向哪个包下的定义：本文件声明的 → 逐项 import → 同包 → 通配 import。
+    按 Java 的规则：同一个编译单元里声明的类型遮蔽单类型 import，单类型 import 遮蔽同一个包里的同名类（JLS 6.4.1），通配 import 则不遮蔽。
+    返回 _OUTSIDE：本文件声明的类型就是自己包下的那个定义、逐项 import 指向的就是它 import 的那个，没进索引就是没有敏感字段，
+    不会落到别的同名类上。返回 None：分不清（作用域盖不到整个文件的声明、同包和通配都对不上），调用方取并集。
+    header：解析的是类头（extends / implements）里的名字。成员类型的作用域是类体、不含本类自己的头：顶层类的头里看不到它们，
+    嵌套类的头声明在外层类的类体里，照常看得到；作用域更窄的声明在类头里一律不算。"""
+    if simple in ctx.top_level or (not (header and top_level) and simple in ctx.members):
+        return ctx.package
+    if not header and simple in ctx.narrow:
+        return None
+    imported = ctx.imports.get(simple)
+    if imported is not None:
+        # import 的是嵌套类时它登记在定义它的包下，外层类可以嵌好几层（`import q.dto.Outer.UserDO;`、`import a.dto.Outer.Mid.UserDO;`）：
+        # 从整段起把大写开头的尾段逐段剥掉，每一层前缀都拿来试。最后一段不是大写开头就没有外层类，只试它本身
+        candidates = [imported]
+        while imported.rpartition(".")[2][:1].isupper():
+            imported = imported.rpartition(".")[0]
+            candidates.append(imported)
+        return next((p for p in candidates if p in packages), _OUTSIDE)
     if len(packages) == 1:
         return next(iter(packages))
-    pkg, explicit, wildcards = ctx
-    return next((p for p in (pkg, explicit.get(simple), *wildcards) if p in packages), None)
+    return next((p for p in (ctx.package, *ctx.wildcards) if p in packages), None)
 
 
 def _record_class_relations(
@@ -124,14 +181,17 @@ def _record_class_relations(
     ctx: _TYPE_CTX,
     pojo_defs: dict[str, set[str]],
     pojo_interfaces: dict[str, set[str]],
-    impl_to_interfaces: dict[tuple[str, str], list[str]],
-    class_field_types: dict[tuple[str, str], list[tuple[str, str]]],
+    impl_to_interfaces: _Impls,
+    class_field_types: _Relations,
     class_ctx: dict[tuple[str, str], _TYPE_CTX],
+    enclosing_of: _Enclosings,
 ) -> None:
     """记下仓内有哪些类（简单类名 → 包）以及类之间的关系，键是 (包, 类名)：不同模块里的同名类互不串线。"""
-    pkg = ctx[0]
+    pkg = ctx.package
     for cls in classes:
         pojo_defs.setdefault(cls.name, set()).add(pkg)
+        if cls.enclosing:                       # 嵌套的接口 / 枚举一样有外层类限定的写法（OtherDTO.UserIF），所以记在分类之前
+            enclosing_of.setdefault((pkg, cls.name), set()).add(cls.enclosing)
         if cls.kind == "interface":
             pojo_interfaces.setdefault(cls.name, set()).add(pkg)
             continue
@@ -140,32 +200,57 @@ def _record_class_relations(
         key = (pkg, cls.name)
         class_ctx[key] = ctx
         if cls.parents:
-            impl_to_interfaces.setdefault(key, []).extend(cls.parents)
+            impl_to_interfaces.setdefault(key, []).extend((parent, hint, not cls.nested) for parent, hint in cls.parents)
         for f in cls.fields:
             if f.is_static:
                 continue
-            for t in _SIMPLE_TYPE_RE.findall(f.type_name):
+            for hint, t in _FIELD_TYPE_RE.findall(f.type_name):
                 if t != cls.name:
-                    class_field_types.setdefault(key, []).append((f.name, t))
+                    class_field_types.setdefault(key, []).append((f.name, t, hint.rstrip(".") if hint else None))
 
 
-def _sensitivity(simple: str, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]], pojo_index: dict[str, dict[str, set[str]]]) -> set[str] | None:
+def _sensitivity(
+    simple: str, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]], pojo_index: dict[str, dict[str, set[str]]], hint: str | None = None,
+) -> set[str] | None:
     """simple 在 ctx 这个文件里指向的那个定义的敏感字段；分不清是哪个同名定义时取并集（宁多报不漏报）。"""
     packages = pojo_defs.get(simple)
     if not packages:
         return None
+    hits = _resolve_qualified(simple, hint, packages, ctx, pojo_defs)
     by_pkg = pojo_index.get(simple, {})
-    hit = _pick_package(simple, packages, ctx)
-    tags = by_pkg.get(hit, set()) if hit is not None else set().union(*by_pkg.values())
-    return tags or None
+    return set().union(*(by_pkg.get(p, set()) for p in hits)) or None
+
+
+def _candidates(hit: str | None, packages) -> set[str]:
+    """_pick_package 的结果落到 packages 上：解析到了某个包就只留它，分不清（None）是全部，索引之外（_OUTSIDE）是空集合。"""
+    if hit == _OUTSIDE:
+        return set()
+    return set(packages) if hit is None else {hit}
+
+
+def _resolve_qualified(simple: str, hint: str | None, packages, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]]) -> set[str]:
+    """simple 前面带着限定名 hint（最后一个点前面的部分）时，在 ctx 这个文件里可能是哪些包下的定义；空集合 = 索引之外的类型。
+    从整段起逐段往左找：是包名就以它为准；是仓里某个类——嵌套类的外层类型，可以嵌好几层，找到的是链最外层那个简单名——它归哪个包由本文件的
+    声明 / import / 包决定（和简单名同一套规则：同名的外层类有好几个包时看 import），再看 simple 是不是定义在那个包里。都不是就是索引之外。
+    没写限定名按本文件的声明 / import / 包解析。"""
+    if not hint:
+        return _candidates(_pick_package(simple, packages, ctx), packages)
+    head = hint
+    while head:
+        if head in packages:
+            return {head}
+        if head in pojo_defs:
+            return _candidates(_pick_package(head, pojo_defs[head], ctx), packages)
+        head = head.rpartition(".")[0]
+    return set()
 
 
 def _propagate_nested_pojo_sensitivity(
     pojo_defs: dict[str, set[str]],
     pojo_index: dict[str, dict[str, set[str]]],
     pojo_interfaces: dict[str, set[str]],
-    impl_to_interfaces: dict[tuple[str, str], list[str]],
-    class_field_types: dict[tuple[str, str], list[tuple[str, str]]],
+    impl_to_interfaces: _Impls,
+    class_field_types: _Relations,
     class_ctx: dict[tuple[str, str], _TYPE_CTX],
     max_hops: int = 3,
 ) -> None:
@@ -176,20 +261,25 @@ def _propagate_nested_pojo_sensitivity(
         own = pojo_index.get(cls_name, {}).get(pkg)
         if not own:
             continue
-        for parent in parents:
+        for parent, hint, top_level in parents:
             packages = pojo_interfaces.get(parent)
             if not packages:
                 continue
-            hit = _pick_package(parent, packages, class_ctx[(pkg, cls_name)])
-            for target in ([hit] if hit is not None else packages):
+            ctx = class_ctx[(pkg, cls_name)]
+            # 写了限定名就以它为准（指向仓库外的 `implements com.ext.UserIF` 不能落到仓里的同名接口上）；没写按本文件的声明 / import / 包解析
+            if hint:
+                targets = _resolve_qualified(parent, hint, packages, ctx, pojo_defs)
+            else:
+                targets = _candidates(_pick_package(parent, packages, ctx, header=True, top_level=top_level), packages)
+            for target in targets:
                 pojo_index.setdefault(parent, {}).setdefault(target, set()).update(own)
 
     # 2. 组合字段类型敏感 -> 外层 POJO 敏感（如 PayChannelDO.config: PayClientConfig）
     for _ in range(max_hops):
         changed = False
         for key, ftypes in class_field_types.items():
-            for fname, ftype in ftypes:
-                tags = _sensitivity(ftype, class_ctx[key], pojo_defs, pojo_index)
+            for fname, ftype, hint in ftypes:
+                tags = _sensitivity(ftype, class_ctx[key], pojo_defs, pojo_index, hint)
                 if not tags:
                     continue
                 tag = f"{fname}({ftype})"
@@ -202,8 +292,10 @@ def _propagate_nested_pojo_sensitivity(
 
 
 def _collect_all_java_files(repo: Path) -> list[str]:
+    """全仓的 .java 相对路径（可显示名）。符号链接按它自己的路径列，不解析：换了链接的文件和 diff 模式一样归在它的路径上，
+    是不是 POJO 也按这个路径算。目录上的符号链接不进（os.walk 不跟进）；打不开的文件链接（悬空 / 成环）由引擎记 failure。
+    同一份源码的两条路径（链接指向仓内的文件）由 _one_path_per_source 合成一条。"""
     result: list[str] = []
-    repo_resolved = repo.resolve()
     skip = {".git", "target", "build", "node_modules", ".idea", ".gradle"}
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d not in skip]
@@ -211,12 +303,32 @@ def _collect_all_java_files(repo: Path) -> list[str]:
             if fn.endswith(".java"):
                 try:
                     # 非 UTF-8 文件名用可显示名（坏字节写成 %XX），读文件时用 real_rel 换回去
-                    rel = to_display_path(Path(dirpath, fn).resolve().relative_to(repo_resolved).as_posix())
-                except ValueError:
-                    # 跳过指向仓库外部的符号链接，避免中止全量扫描
+                    rel = to_display_path(Path(dirpath, fn).relative_to(repo).as_posix())
+                except ValueError:                  # dirpath 不在仓库里（上级目录上的符号链接被解析进了别的路径）
                     continue
                 result.append(rel)
     return sorted(result)
+
+
+def _one_path_per_source(repo: Path, files: list[str], pojo_dirs: frozenset[str], pojo_suffixes: tuple[str, ...]) -> list[str]:
+    """全量扫描：指向仓内文件的符号链接和它的目标是同一份源码，只留一条路径——否则同一个问题按两条路径各报一次、文件数也多计。
+    两条路径按路径算 POJO 与否可能不一样（POJO 检查只在算得上的那条路径上有），所以算得上 POJO 的优先；
+    都算得上或都算不上，留先列进来的那条。"""
+    kept: dict[str, str] = {}               # 真实文件 → 留下来的路径
+    for rel in files:
+        path = repo / real_rel(rel)
+        try:
+            key = os.path.realpath(path)    # 悬空 / 成环的链接各得各的路径，照常列进来，由引擎记 failure
+        except OSError:
+            key = rel
+        if key in kept:
+            is_pojo = is_pojo_file(path, repo, pojo_dirs, pojo_suffixes)
+            if is_pojo == is_pojo_file(repo / real_rel(kept[key]), repo, pojo_dirs, pojo_suffixes):
+                continue
+            if not is_pojo:
+                continue
+        kept[key] = rel
+    return sorted(kept.values())
 
 
 def deduplicate_and_sort(findings: list[Finding]) -> list[Finding]:
@@ -262,29 +374,44 @@ def _format_config_note(head: str, proj_cfg: dict[str, Any]) -> str:
     return head + ": " + " | ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in proj_cfg.items())
 
 
-def _uncomparable_note(config_file: Path, proj_cfg: dict[str, Any], exc: Exception) -> str:
-    return _format_config_note(f"项目配置 {config_file} 本次变更新增/修改状态无法比对（{exc}）", proj_cfg)
+def _config_label(repo: Path, config_file: Path) -> tuple[str, str | None]:
+    """→ (配置在报告里的叫法, 它在仓库内的真实相对路径或 None)。仓库内写相对路径，仓库外只写文件名：
+    报告是拿去分享的，不带着扫描机的目录结构；叫法用可显示名，文件名里的非 UTF-8 字节不能原样进报告。"""
+    try:
+        rel = config_file.resolve().relative_to(repo).as_posix()
+    except ValueError:                       # 仓库外的 --config：由调用方给定
+        return to_display_path(f"{config_file.name}（仓库外）"), None
+    return to_display_path(rel), rel
+
+
+def _uncomparable_note(label: str, proj_cfg: dict[str, Any], exc: Exception) -> str:
+    return _format_config_note(f"项目配置 {label} 本次变更新增/修改状态无法比对（{exc}）", proj_cfg)
 
 
 def _project_config_note(repo: Path, config_file: Path, proj_cfg: dict[str, Any], compare_ref: str) -> str:
     """把生效中的项目配置摆到明面上：.slr.json 能白名单掉发现，不能让它静默生效。"""
-    note = f"项目配置 {config_file}"
-    try:
-        rel = config_file.resolve().relative_to(repo).as_posix()
-    except ValueError:                       # 仓库外的 --config：由调用方给定，不比对 diff
-        rel = None
+    label, rel = _config_label(repo, config_file)
+    note = f"项目配置 {label}"
     if rel is not None:
-        note = f"项目配置 {rel}"              # 仓库内的配置写相对路径：报告是拿去分享的，不带着扫描机的目录结构
         try:
             changed = is_path_changed_since(repo, compare_ref, rel)
         except (subprocess.SubprocessError, OSError) as exc:   # 附注只是提示：git 超时 / 起不来不能让整个扫描白跑
-            return _uncomparable_note(rel, proj_cfg, exc)
+            return _uncomparable_note(label, proj_cfg, exc)
         if changed:
             note += " 本次变更新增/修改（请评审其中的豁免项）"
     return _format_config_note(note, proj_cfg)
 
 
-def run_scan(
+def run_scan(repo_path: Path, **kwargs: Any) -> ReportData:
+    """扫描入口。兜底编码是进程级状态：按被扫仓库设了之后要还原，不漏给同一进程里之后的解码。"""
+    previous = java_parser.FALLBACK_ENCODINGS
+    try:
+        return _run_scan(repo_path, **kwargs)
+    finally:
+        java_parser.FALLBACK_ENCODINGS = previous
+
+
+def _run_scan(
     repo_path: Path,
     *,
     branch: str | None = None,
@@ -347,6 +474,8 @@ def run_scan(
         extra_sufs = [str(s).strip().lower() for s in proj_cfg["pojo_suffixes"] if str(s).strip()]
         pojo_suffixes = tuple(dict.fromkeys((*pojo_suffixes, *extra_sufs)))
 
+    if mode == "full":
+        java_files = _one_path_per_source(repo, java_files, pojo_dirs, pojo_suffixes)
     pojo_files = [
         rel for rel in java_files
         if is_pojo_file(repo / rel, repo, pojo_dirs, pojo_suffixes)
@@ -356,19 +485,21 @@ def run_scan(
     findings: list[Finding] = []
     failures: list[FailureRecord] = []
     pojo_defs: dict[str, set[str]] = {}                           # 简单类名 → 定义它的包
-    pojo_index: dict[str, dict[str, set[str]]] = {}              # 简单类名 → 包 → 敏感字段
     pojo_interfaces: dict[str, set[str]] = {}
-    impl_to_interfaces: dict[tuple[str, str], list[str]] = {}
-    class_field_types: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    impl_to_interfaces: _Impls = {}
+    class_field_types: _Relations = {}
     class_ctx: dict[tuple[str, str], _TYPE_CTX] = {}
+    enclosing_of: _Enclosings = {}
+    pojo_index: dict[str, dict[str, set[str]]] = {}              # 简单类名 → 包（或外层类的简单类名，见下面的别名）→ 敏感字段
     pojo_summaries: list[dict] = []
     missing: set[str] = set()
 
-    def _skip_missing(rel: str) -> None:
-        """diff 列出的文件在工作区里没有（稀疏检出 / 部分克隆）：留一条记录，不能既不出发现也不吭声。"""
+    def _skip_missing(rel: str, abs_path: Path) -> None:
+        """diff 列出的文件打不开——工作区里没有（稀疏检出 / 部分克隆），或者是个坏掉的符号链接：留一条记录，不能既不出发现也不吭声。"""
         if rel not in missing:
             missing.add(rel)
-            failures.append(FailureRecord("file_missing", rel, "diff 里有这个文件、工作区里没有（稀疏检出 / 部分克隆），已跳过"))
+            why = "符号链接无法解析（悬空或成环）" if abs_path.is_symlink() else "diff 里有这个文件、工作区里没有（稀疏检出 / 部分克隆）"
+            failures.append(FailureRecord("file_missing", rel, f"{why}，已跳过"))
 
     def _file_added_lines(rel: str) -> set[int] | None:
         if added_lines_map is None or rel in untracked_set:
@@ -380,22 +511,24 @@ def run_scan(
     for rel in pojo_files:
         abs_path = repo / real_rel(rel)
         if not abs_path.is_file():
-            _skip_missing(rel)
+            _skip_missing(rel, abs_path)
             continue
         try:
-            source, classes = parse_java_file(abs_path)
+            source = read_java_text(abs_path)
         except OSError as exc:
             failures.append(FailureRecord("pojo_parse", rel, to_display_path(str(exc))))
             continue
+        masked = mask_comments_and_literals(source)
+        classes = parse_java_source(source, masked=masked)
         lines = split_lines(source)
-        ctx = _type_context(source)
+        ctx = _type_context(masked)
         file_added = _file_added_lines(rel)
 
         f_findings, sens_map, summaries = scan_pojo_fields(rel, lines, classes, catalog, file_added)
         findings.extend(f_findings)
         for cname, sfields in sens_map.items():
-            pojo_index.setdefault(cname, {}).setdefault(ctx[0], set()).update(sfields)
-        _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx)
+            pojo_index.setdefault(cname, {}).setdefault(ctx.package, set()).update(sfields)
+        _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of)
         pojo_summaries.extend(summaries)
 
         # 仅当该 POJO 有真实新增行（或全量/未跟踪）时才检查 @ToString，且按类区间过滤未改动内部类
@@ -422,37 +555,69 @@ def run_scan(
                 continue
             if replaced:
                 failures.append(FailureRecord("source_decode", rel, _SOURCE_DECODE_REASON))
-            classes = parse_java_source(source)
-            ctx = _type_context(source)
+            masked = mask_comments_and_literals(source)
+            classes = parse_java_source(source, masked=masked)
+            ctx = _type_context(masked)
             _, sens_map, _ = scan_pojo_fields(rel, split_lines(source), classes, catalog, added_lines=set())
             for cname, sfields in sens_map.items():
-                pojo_index.setdefault(cname, {}).setdefault(ctx[0], set()).update(sfields)
-            _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx)
+                pojo_index.setdefault(cname, {}).setdefault(ctx.package, set()).update(sfields)
+            _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of)
 
+    for name, packages in pojo_defs.items():
+        # 干净的定义也要在索引里占个位置：日志扫描要认得出「写明了包名的那个同名类是干净的」
+        for pkg in packages:
+            pojo_index.setdefault(name, {}).setdefault(pkg, set())
     _propagate_nested_pojo_sensitivity(pojo_defs, pojo_index, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx)
+    nested_outers: dict[str, list[tuple[str, str, str]]] = {}        # 外层类链上某一层的简单类名 → [(包, 嵌套类的简单类名, 从这一层往里的外层类链)]
+    names_by_package: dict[str, set[str]] = {}                       # 包 → 定义在这个包里的类的简单类名
+    for name, packages in pojo_defs.items():
+        for p in packages:
+            names_by_package.setdefault(p, set()).add(name)
+    for (pkg, name), chains in enclosing_of.items():
+        for chain in chains:
+            # 全限定写法（a.dto.Outer.Mid.UserDO）没有第二个主人：登记在全局索引里。外层类的短写法（Outer.UserDO）有好几个主人
+            # ——同名的外层类可以在好几个包里，归谁由引用文件的 import 决定——不进全局索引，建视图时按文件解析
+            pojo_index[name][f"{pkg}.{chain}"] = pojo_index[name][pkg]
+            parts = chain.split(".")
+            for i, part in enumerate(parts):      # import 到链的哪一层，就从那一层写起（import a.dto.Outer.Mid 之后写 Mid.UserDO）
+                nested_outers.setdefault(part, []).append((pkg, name, ".".join(parts[i:])))
     flat_index = {name: set().union(*by_pkg.values()) for name, by_pkg in pojo_index.items() if any(by_pkg.values())}
-    ambiguous = [name for name in pojo_index if len(pojo_defs.get(name, ())) > 1]
+    ambiguous = [name for name in flat_index if len(pojo_defs.get(name, ())) > 1]
 
-    def _pojo_view(source: str) -> dict[str, set[str]]:
-        """日志扫描用的「简单类名 → 敏感字段」：没有同名类就是全局索引；有的话按这个文件的包 / import 挑出它真正引用的那个。"""
-        if not ambiguous:
-            return flat_index
-        ctx = _type_context(source)
+    def _pojo_view(masked_source: str) -> dict[str, set[str]]:
+        """日志扫描用的「类名 → 敏感字段」：按这个文件的声明 / import / 包挑出它真正引用的那个定义。要看的名字：同名类有好几个包的，
+        以及本文件声明过、import 过的——哪怕全仓只有一个同名 POJO，服务类里自己嵌的同名类也不是它。其余的名字没有歧义，照用全局索引。
+        另外带上外层类短写法的键（OtherDTO.UserDO、Outer.Mid.UserDO、Mid.UserDO → 敏感字段）：链上那一层的外层类是个简单名，按这个文件的
+        声明 / import / 包认它指的是哪个包的那个类，只认得出一个定义时就是它，分不清时取并集。解析到干净的定义时是个空集合——
+        日志扫描据此不报，也不退回全局索引。"""
+        ctx = _type_context(masked_source)
         view = dict(flat_index)
-        for name in ambiguous:
+        declared_or_imported = ctx.top_level | ctx.members | ctx.narrow | set(ctx.imports)
+        for name in (set(ambiguous) | (declared_or_imported & view.keys())):
             hit = _pick_package(name, pojo_defs[name], ctx)
-            if hit is not None:
-                if pojo_index[name].get(hit):
-                    view[name] = pojo_index[name][hit]
-                else:
-                    view.pop(name, None)
+            if hit == _OUTSIDE or (hit is not None and not pojo_index[name].get(hit)):
+                view.pop(name, None)
+            elif hit is not None:
+                view[name] = pojo_index[name][hit]
+        # 这个文件看得到的外层类简单名：本文件声明 / import 的、自己包里的、通配 import 的包里的
+        visible = declared_or_imported | names_by_package.get(ctx.package, set())
+        for wildcard in ctx.wildcards:
+            visible |= names_by_package.get(wildcard, set())
+        for outer in visible & nested_outers.keys():
+            hit = _pick_package(outer, pojo_defs[outer], ctx)
+            if hit == _OUTSIDE:
+                continue
+            for pkg, name, chain in nested_outers[outer]:
+                if hit is None or hit == pkg:
+                    spelling = f"{chain}.{name}"
+                    view[spelling] = view.get(spelling, set()) | pojo_index[name][pkg]
         return view
 
     # 2. 日志扫描（全部变更 Java 文件）
     for rel in java_files:
         abs_path = repo / real_rel(rel)
         if not abs_path.is_file():
-            _skip_missing(rel)
+            _skip_missing(rel, abs_path)
             continue
         try:
             source, replaced = decode_java_source(abs_path.read_bytes())
@@ -461,7 +626,8 @@ def run_scan(
             continue
         if replaced:
             failures.append(FailureRecord("source_decode", rel, _SOURCE_DECODE_REASON))
-        findings.extend(scan_logs(rel, source, catalog, log_cfg, _pojo_view(source), _file_added_lines(rel)))
+        masked = mask_comments_and_literals(source)       # 掩码一次，POJO 视图和日志扫描共用
+        findings.extend(scan_logs(rel, source, catalog, log_cfg, _pojo_view(masked), _file_added_lines(rel), pojo_by_package=pojo_index, masked=masked))
 
     # 3. Checkstyle POJO 注释检查（过滤掉纯重命名无新增行的 POJO）
     comment_targets = [rel for rel in pojo_files if _file_added_lines(rel) is None or len(_file_added_lines(rel) or set()) > 0]
@@ -481,10 +647,10 @@ def run_scan(
                 repo, config_file, proj_cfg, resolve_diff_base(repo, base_ref) if mode == "diff" else "HEAD"
             )
         except (subprocess.SubprocessError, OSError) as exc:   # 收尾的 git 调用挂了：扫描结果照常出
-            config_note = _uncomparable_note(config_file, proj_cfg, exc)
+            config_note = _uncomparable_note(_config_label(repo, config_file)[0], proj_cfg, exc)
 
     meta = ScanMeta(
-        repo=repo.name,
+        repo=to_display_path(repo.name),
         branch=base_ref,
         mode=mode,
         timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -493,7 +659,8 @@ def run_scan(
         scanned_pojo_files=len(pojo_files),
         fail_on=fail_levels,
         gate_status=gate_status,
-        repo_root=str(repo),
+        repo_root=to_display_path(str(repo)),      # 可显示名（坏字节写成 %XX）：原样带代理字符的话，存盘时整份报告都写不出来
+        repo_key=hashlib.sha256(os.fsencode(str(repo))).hexdigest()[:12],
         source_encoding=str(proj_cfg.get("source_encoding") or ""),
         config_note=config_note,
     )

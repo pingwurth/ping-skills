@@ -7,9 +7,10 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
-from slr.git_diff import has_undecodable_bytes, real_rel, to_display_path
+from slr.git_diff import real_rel, to_display_path
 from slr.java_parser import (
     extract_annotations_in_text,
     extract_doc_annotation_text,
@@ -59,14 +60,16 @@ def _is_exempt_comment_line(lines: list[str], line_no: int) -> bool:
     return bool(extract_doc_annotation_text(annots)) or has_doc_annotation_reference(annots)
 
 
-def verify_checkstyle_jar() -> tuple[bool, str]:
-    if not CHECKSTYLE_JAR.is_file():
-        return False, f"Checkstyle jar 不存在: {CHECKSTYLE_JAR}"
+def verify_checkstyle_jar(jar_path: Path | None = None) -> tuple[bool, str]:
+    """校验 jar 的 SHA256。默认校验引擎用的那个；ensure_checkstyle 传入还没上正式路径的临时文件。"""
+    jar = CHECKSTYLE_JAR if jar_path is None else jar_path
+    if not jar.is_file():
+        return False, f"Checkstyle jar 不存在: {jar}"
     if not CHECKSTYLE_SHA256.is_file():
         return False, f"Checkstyle SHA256 基线缺失: {CHECKSTYLE_SHA256}"
     try:
         baseline = CHECKSTYLE_SHA256.read_text(encoding="utf-8", errors="replace").split()
-        actual = hashlib.sha256(CHECKSTYLE_JAR.read_bytes()).hexdigest()
+        actual = hashlib.sha256(jar.read_bytes()).hexdigest()
     except OSError as exc:                 # 读不了（权限/被并发删除）也算校验失败，不让 doctor 崩溃
         return False, f"读取 Checkstyle jar / SHA256 基线失败: {exc}"
     if not baseline:
@@ -106,32 +109,70 @@ def scan_pojo_comments(
         return [], [FailureRecord("comment_scan", "<env>", "未找到 java 运行时：POJO 注释检查依赖 java，scan 以退出码 2 结束；只需日志审查可加 --skip-comments")]
 
     # jar 不存在：只跳过本项，其余审查照常。file 必须保持非 <checkstyle> 标记，否则 slr.py 会让 scan 以 2 退出
+    # jar 的路径也可能带非 UTF-8 字节（技能装在了这样的目录下）：failure 里只放可显示名
+    jar_shown = to_display_path(str(CHECKSTYLE_JAR))
     if not CHECKSTYLE_JAR.is_file():
-        return [], [FailureRecord("comment_scan", str(CHECKSTYLE_JAR), f"Checkstyle jar 不存在: {CHECKSTYLE_JAR}")]
+        return [], [FailureRecord("comment_scan", jar_shown, f"Checkstyle jar 不存在: {jar_shown}")]
 
     ok, msg = verify_checkstyle_jar()
     if not ok:
-        return [], [FailureRecord("comment_scan", str(CHECKSTYLE_JAR), msg)]
+        return [], [FailureRecord("comment_scan", jar_shown, to_display_path(msg))]
 
+    # JVM 按区域设置解码命令行参数：路径里有它解不了的字节时（LANG=C 的 CI 镜像遇上中文目录名、非 UTF-8 的文件名），Checkstyle 打不开
+    # 这个文件，混在一批里还不报错（JDK 21 实测：直接忽略）。不去猜 JVM 的编码——问不出来或字符集名对不上时照样会无声丢检查——
+    # 非 ASCII 路径的文件原样复制到一个纯 ASCII 的临时目录里去查，发现和失败记录映射回原路径。副本按字节复制，行号和原文件一致。
+    failures: list[FailureRecord] = []
+    shown_of: dict[str, str] = {}               # 交给 Checkstyle 的路径（原件和副本） → 原文件的可显示相对路径
+    check_paths: list[str] = []
+    work: Path | None = None
+    try:
+        for rel in pojo_rel_files:
+            path = repo / real_rel(rel)          # 扫描用的是可显示名，读文件要换回真实路径
+            if not path.is_file():
+                continue
+            # 不解析符号链接：路径换成链接的文件也在 diff 范围里，发现要归在 diff 列出的这个路径上。解析了就归到它指向的文件头上——
+            # 那个文件可能根本没改（整套缺注释全报在它身上，diff 行过滤也被绕过），指向仓库外时还会把机器上的绝对路径带进报告
+            abs_path = str(path)
+            shown_of[abs_path] = rel
+            if abs_path.isascii():
+                check_paths.append(abs_path)
+                continue
+            if work is None:
+                work = Path(tempfile.mkdtemp(prefix="slr-checkstyle-")).resolve()
+            copy = str(work / f"F{len(shown_of)}.java")
+            try:
+                shutil.copyfile(abs_path, copy)
+            except OSError as exc:
+                failures.append(FailureRecord("comment_scan", rel, f"复制到临时目录失败，已跳过该文件的注释检查: {to_display_path(str(exc))}"))
+                continue
+            shown_of[copy] = rel
+            check_paths.append(copy)
+        found, run_failures = _run_checkstyle(repo, check_paths, shown_of, added_lines_map)
+    finally:
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)      # 副本里有源码，查完就删
+    # shortcut: 进程被杀时副本目录会留下来（0700，只有本用户能读）；系统临时目录本身带非 ASCII 字符时（Windows 的用户目录）副本路径
+    # 还是非 ASCII——Windows 没有实跑过，真遇到了改成在仓库的上级目录里建临时目录
+    return found, failures + run_failures
+
+
+def _run_checkstyle(
+    repo: Path, check_paths: list[str], shown_of: dict[str, str], added_lines_map: dict[str, set[int]] | None,
+) -> tuple[list[Finding], list[FailureRecord]]:
+    """对（必要时已经是 ASCII 副本的）文件跑 Checkstyle，收集 POJO_MISSING_COMMENT。shown_of：交给它的路径 → 原文件的可显示相对路径。"""
+    abs_files = list(check_paths)
+    if not abs_files:
+        return [], []
+    repo_resolved = repo.resolve()
     findings: list[Finding] = []
     failures: list[FailureRecord] = []
-    abs_files: list[str] = []
-    for rel in pojo_rel_files:
-        real = real_rel(rel)                      # 扫描用的是可显示名，读文件要换回真实路径
-        if has_undecodable_bytes(real):
-            # Checkstyle 打不开非 UTF-8 文件名：UTF-8 locale 的 JVM 直接忽略它（实测 JDK 21，不报错也没输出），
-            # 别的 locale 又会把路径打印成别的样子。不交给它，记一条只跳过这个文件的 failure。
-            # shortcut: 这类文件做不了注释检查，真遇到再改成「用 ASCII 文件名的副本去跑」
-            failures.append(FailureRecord("comment_scan", rel, "文件名含非 UTF-8 字节，Checkstyle 打不开，已跳过该文件的注释检查"))
-        elif (repo / real).is_file():
-            abs_files.append(str((repo / real).resolve()))
-    if not abs_files:
-        return [], failures
-    repo_resolved = repo.resolve()
     file_lines_cache: dict[str, list[str]] = {}
     isolation_runs = 0
 
-    def rel_of(path: str | Path) -> str:
+    def rel_of(path: str) -> str:
+        shown = shown_of.get(path)
+        if shown:
+            return shown
         try:
             rel = Path(path).resolve().relative_to(repo_resolved).as_posix()
         except ValueError:
@@ -143,42 +184,49 @@ def scan_pojo_comments(
             m = _CS_LINE_RE.match(raw.strip())
             if not m:
                 continue
-            hit_path = Path(m.group("path")).resolve()
-            try:
-                rel = hit_path.relative_to(repo_resolved).as_posix()
-            except ValueError:
-                rel = m.group("path").replace("\\", "/")
+            # Checkstyle 打印的就是交给它的路径：先按它对，发现归在 diff 列出的那个路径上
+            display = shown_of.get(m.group("path"))
+            hit_path = Path(m.group("path"))
+            if not display:
+                # 打印的写法和交给它的不一样（分隔符、相对化了）：退回按位置——仓库里的哪个文件
+                hit_path = hit_path.resolve()
+                try:
+                    rel = hit_path.relative_to(repo_resolved).as_posix()
+                except ValueError:
+                    rel = m.group("path").replace("\\", "/")
+                # 新增行表和报告里都是可显示名（文件名里的 % 转义成 %25）；读文件仍按 Checkstyle 打印的路径
+                display = to_display_path(rel)
             line_no = int(m.group("line"))
             if added_lines_map is not None:
-                file_added = added_lines_map.get(rel)
+                file_added = added_lines_map.get(display)
                 if file_added is not None and line_no not in file_added:
                     continue
 
-            if rel not in file_lines_cache:
+            if display not in file_lines_cache:
                 try:
-                    file_lines_cache[rel] = split_lines(read_java_text(hit_path))
+                    file_lines_cache[display] = split_lines(read_java_text(hit_path))
                 except OSError:
-                    file_lines_cache[rel] = []
+                    file_lines_cache[display] = []
 
-            if _is_exempt_comment_line(file_lines_cache[rel], line_no):
+            if _is_exempt_comment_line(file_lines_cache[display], line_no):
                 continue
 
             findings.append(
                 Finding(
-                    id=make_finding_id("POJO_MISSING_COMMENT", rel, line_no, "javadoc"),
+                    id=make_finding_id("POJO_MISSING_COMMENT", display, line_no, "javadoc"),
                     rule_id="POJO_MISSING_COMMENT",
                     category="comment",
                     severity="P2",
                     data_level="NONE",
                     data_category="",
                     confidence="high",
-                    file=rel,
+                    file=display,
                     line=line_no,
                     end_line=line_no,
                     symbol=f"line:{line_no}",
                     reason=f"POJO 字段缺少文档注释（{m.group('msg').strip()}）",
                     fix_suggestion="补充清晰字段注释，便于人工与工具判断该字段是否涉及敏感数据。",
-                    snippet=extract_snippet(file_lines_cache[rel], line_no, line_no),
+                    snippet=extract_snippet(file_lines_cache[display], line_no, line_no),
                     evidence=m.group("msg").strip(),
                 )
             )

@@ -468,7 +468,7 @@ def test_agent_config_codegraph_native_wiring_for_all_agents_with_fallback(tmp_p
 # setup.sh 应当转传的参数、清单里登记的版本。文件名与顶层布局照真实的来。
 OFFICIAL_PKGS = {
     "codegraph": ("codegraph-offline-v1.6.7-linux-x64", "codegraph-offline-v1.6.7-linux-x64", "install.sh", "", "v1.6.7"),
-    "openwiki": ("openwiki-0.9.0-offline-linux-x64", "openwiki-0.9.0-offline-linux-x64", "install.sh", "--force --no-configure", "0.9.0"),
+    "openwiki": ("openwiki-0.10.0-offline-linux-x64", "openwiki-0.10.0-offline-linux-x64", "install.sh", "--force --no-configure", "0.9.0"),
     "graphify": ("graphify-0.9.129-offline-linux-x86_64", "graphify-0.9.129-offline-linux-x86_64", "install.sh", "", "0.9.129"),
     # agent-browser 的顶层目录不带版本号，安装脚本也不叫 install.sh
     "agent-browser": ("agent-browser-0.42.0-offline-uos20-x64", "agent-browser-offline-uos20-x64", "install-offline.sh", "", "0.42.0"),

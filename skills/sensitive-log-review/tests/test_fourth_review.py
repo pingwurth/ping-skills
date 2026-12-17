@@ -122,18 +122,17 @@ def _odd_pojo_repo(repo: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("java") is None, reason="需要真实 Checkstyle")
-def test_undecodable_filename_is_skipped_by_checkstyle_with_a_writable_failure(tmp_path: Path):
-    """Checkstyle 打不开非 UTF-8 文件名（JDK 21 实测：直接忽略，不报错也没输出）。不能悄悄不查，
-    跳过记录里也只能放可显示名——带上真实路径里的代理字符，整份 findings.json / report.html 都写不出来。"""
+def test_a_file_with_a_non_utf8_name_is_checked_through_an_ascii_copy_and_keeps_its_display_name(tmp_path: Path):
+    """Checkstyle 打不开非 UTF-8 文件名（JDK 21 实测：直接忽略，不报错也没输出）。以前跳过并记一条 failure；现在复制到纯 ASCII 的
+    临时文件里去查，发现落在可显示名上——带上真实路径里的代理字符，整份 findings.json / report.html 都写不出来。"""
     repo = tmp_path / "repo"
     _odd_pojo_repo(repo)
 
     findings, failures = scan_pojo_comments(repo, ["src/main/java/dto/caf%e9DTO.java", "src/main/java/dto/GoodDTO.java"], None)
 
-    assert [(f.file, f.symbol) for f in findings] == [("src/main/java/dto/GoodDTO.java", "line:3")]
-    assert [(e.step, e.file) for e in failures] == [("comment_scan", "src/main/java/dto/caf%e9DTO.java")]
-    assert "非 UTF-8" in failures[0].reason
-    json.dumps(failures[0].file, ensure_ascii=False).encode("utf-8")             # 能原样写进报告
+    assert [(f.file, f.symbol) for f in findings] == [("src/main/java/dto/caf%e9DTO.java", "line:3"), ("src/main/java/dto/GoodDTO.java", "line:3")]
+    assert failures == []
+    json.dumps([f.file for f in findings], ensure_ascii=False).encode("utf-8")       # 能原样写进报告
 
     out = tmp_path / "out"
     r = subprocess.run(
@@ -141,7 +140,9 @@ def test_undecodable_filename_is_skipped_by_checkstyle_with_a_writable_failure(t
         capture_output=True, text=True, timeout=120,
     )
     assert (out / "findings.json").is_file() and (out / "report.html").is_file(), r.stdout + r.stderr
-    assert "警告: [comment_scan] src/main/java/dto/caf%e9DTO.java" in r.stderr, r.stderr
+    data = json.loads((out / "findings.json").read_text(encoding="utf-8"))
+    assert sorted(f["file"] for f in data["findings"] if f["rule_id"] == "POJO_MISSING_COMMENT") == ["src/main/java/dto/GoodDTO.java", "src/main/java/dto/caf%e9DTO.java"]
+    assert data["failures"] == [] and "[comment_scan]" not in r.stderr
 
 
 def _fake_checkstyle(monkeypatch, bad: set[str] = frozenset(), *, fail_if_more_than: int | None = None) -> list[list[str]]:

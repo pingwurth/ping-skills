@@ -139,6 +139,7 @@ class ScanMeta:
     repo_root: str = ""
     config_note: str = ""   # 生效中的项目级配置（.slr.json）及其是否属于本次变更
     source_encoding: str = ""   # 项目声明的源码编码（.slr.json 的 source_encoding）；空 = 默认兜底
+    repo_key: str = ""          # 仓库根路径的短哈希：报告页用它区分「已复核」勾选状态属于哪个仓库，本身看不出路径
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScanMeta:

@@ -77,9 +77,11 @@ def is_pojo_file(
     directories: frozenset[str],
     suffixes: tuple[str, ...],
 ) -> bool:
+    # 不解析符号链接：是不是 POJO 按给出的路径算（diff 列出的路径换了链接，检查跟着这个路径走），内容照常读链接指向的文件。
+    # 以前按解析后的路径算：POJO 目录下的文件换成指向别的目录的链接，整个文件就静默失去了 POJO 检查
     try:
-        parts = rel_or_abs.resolve().relative_to(repo.resolve()).parts
-    except ValueError:
+        parts = rel_or_abs.relative_to(repo).parts
+    except ValueError:                           # 相对路径（不经仓库根拼出来），或者不在仓库里
         parts = rel_or_abs.parts
     java_idx = _src_main_java_index(parts)
     if java_idx is None:

@@ -112,8 +112,9 @@ bound or a parser, a drop also names the boundary input you checked it
 against (the empty input, its last character or element): "traced and found
 correct" without one is not a refutation. Then pool what is left, dedup
 near-duplicates (same defect, same location, same reason → keep one, and
-keep the correctness/standards candidate over its Spec-axis twin — SKILL.md
-§5), give
+keep the correctness/standards candidate over its Spec-axis twin, and
+keep that twin aside: when the cap cuts the correctness/standards one, its
+Spec finding is reported on the Spec axis instead — SKILL.md §5), give
 each finding its `severity`, as Output defines it, and sort by severity.
 
 ## Output

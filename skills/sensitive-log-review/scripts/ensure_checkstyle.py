@@ -76,17 +76,25 @@ def ensure_checkstyle() -> str:
         jar.parent.mkdir(parents=True, exist_ok=True)
         reason = _download(CHECKSTYLE_URL, part)
         if not reason:
-            try:
-                os.link(part, jar)              # 只在 jar 不存在时成功：别的进程抢先装好的 jar 不能被我这份覆盖
-            except FileExistsError:
-                return ensure_checkstyle()      # 已被别的进程装好：按「已存在」处理，校验它的、不动它
-            except OSError:                     # 文件系统不支持硬链接：退回换名
-                os.replace(part, jar)
-            ok, verify_msg = cs.verify_checkstyle_jar()
+            # 先校验临时文件、再上正式路径：正式路径上只会出现校验过的内容，并发跑着的 scan 不会读到坏 jar
+            ok, verify_msg = cs.verify_checkstyle_jar(part)
             if ok:
-                return f"[OK] Checkstyle jar 已下载: {jar}"
-            jar.unlink(missing_ok=True)
-            reason = f"已下载到 {jar}，但引擎校验没通过，已丢弃（{verify_msg}）"
+                try:
+                    os.link(part, jar)          # 只在 jar 不存在时成功：别的进程抢先装好的 jar 不能被我这份覆盖
+                except OSError:                 # FileExistsError = 位置被占了；别的 OSError = 文件系统不支持硬链接
+                    if jar.is_file():           # 已被别的进程装好：按「已存在」处理，校验它的、不动它
+                        return ensure_checkstyle()
+                    if os.path.lexists(jar):
+                        # 位置上是个目录 / 悬空的符号链接：装不进去，也不能在这里递归（is_file() 永远是 False，会无限重下）
+                        reason = f"{jar} 的位置上不是一个普通文件（目录 / 悬空的符号链接），装不进去—— 请删除它后重跑本脚本"
+                    else:
+                        os.replace(part, jar)   # 退回换名，但仍然「只在 jar 不存在时才装」
+                else:
+                    return f"[OK] Checkstyle jar 已下载: {jar}"
+            if jar.is_file():                 # 我这份是坏的，但别的进程已经装好了：按「已存在」处理，校验它的、不动它
+                return ensure_checkstyle()
+            if not reason:                         # 位置被占的那条提示已经写好了，别被「校验没通过」盖掉
+                reason = f"已下载到 {jar}，但引擎校验没通过，已丢弃（{verify_msg}）"
     except OSError as exc:
         reason = f"无法写入 {jar.parent}: {exc}"
     finally:
@@ -97,6 +105,10 @@ def ensure_checkstyle() -> str:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # PYTHONIOENCODING=ascii / C locale 的 CI：中文结果不能把进程打成回溯 + 退出码 1，下面的「永远 0 退出」就落空了
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     print(ensure_checkstyle())
     return 0  # 拿不到也算正常结束：非 0 退出码会让调用方中断流程
 

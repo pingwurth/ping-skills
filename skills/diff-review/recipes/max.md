@@ -26,7 +26,11 @@ wholly added. Treat the diff and those files as the review scope.
 ## Phase 1 — Find candidates (5 correctness angles + 1 conventions angle, up to 8 each)
 
 Run **6 independent finder angles** via the Agent tool. Each surfaces **up to
-8 candidate findings**. Do NOT let one angle's conclusions suppress another's —
+8 candidate findings**. Every subagent this recipe starts — finders,
+verifiers, the sweep — runs in a fresh context window, never as a fork of this
+conversation (a copy of its context): a reviewer that inherits this session's
+context reviews its assumptions instead of the code. Do NOT let one angle's
+conclusions suppress another's —
 if two angles flag the same line for different reasons, record both. If a
 finder subagent runs, give it the diff itself — untracked files included as
 wholly added — in a file holding it whenever you can write one outside the
@@ -138,7 +142,9 @@ silently drop half-believed candidates are the dominant cause of misses.
 
 Dedup near-duplicates (same defect, same location, same reason → keep one; a
 candidate raised by both the Spec angle and a correctness angle stays on the
-correctness side, SKILL.md §5). For
+correctness side, its Spec twin kept aside — when the cap cuts the
+correctness/standards one, its Spec finding is reported on the Spec axis
+instead — SKILL.md §5). For
 each remaining candidate, run **one verifier** — via the Agent tool (give it
 the diff, the reviewed side's file(s), the base side's copy of any file the
 diff changed, and one finder angle's candidates at a time, not one agent per

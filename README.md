@@ -226,10 +226,10 @@ flowchart TB
 ### 阶段 4：代码审查与专项红线审计
 
 #### 8. `diff-review` — 多档位通用代码审查
-- **能做什么**：审查当前工作区 diff、分支差异、指定目录或 GitHub PR / GitLab MR 中的真实缺陷、违反项目 `CLAUDE.md` / `AGENTS.md` 规范的问题与明显坏味道。支持 5 个档位名、4 种投入度：`low`（快速高置信）→ `medium`/`high`（同一份配方，默认；候选核实后才计入）→ `xhigh`（同样核实后才计入）→ `max`（成本最高：子代理查找 + 按角度批量验证，仅显式要求时使用），当天之内自动记住上次档位（隔天回到 medium，max 不自动复用）。
-- **怎么唤起**：`/diff-review`、`/diff-review high --fix`、`/diff-review medium PR#123 --comment`、“帮我 review 当前 diff”。
+- **能做什么**：审查当前工作区 diff、某个提交以来的改动（`HEAD~3` / 提交号 / tag）、分支差异、指定目录或 GitHub PR / GitLab MR 中的真实缺陷、违反项目 `CLAUDE.md` / `AGENTS.md` 规范的问题与明显坏味道。支持 5 个档位名、4 种投入度：`low`（快速高置信）→ `medium`/`high`（同一份配方，默认；候选核实后才计入）→ `xhigh`（同样核实后才计入）→ `max`（成本最高：子代理查找 + 按角度批量验证，仅显式要求时使用），当天之内自动记住上次档位（隔天回到 medium，max 不自动复用）。
+- **怎么唤起**：`/diff-review`、`/diff-review high --fix`、`/diff-review medium PR#123 --comment`、`/diff-review high HEAD~3`（审最近 3 次提交以来的改动）、“帮我 review 当前 diff”。
 - **前置准备**：无额外依赖（`--comment` 评 PR/MR 需对应 CLI 登录态）。
-- **交付产物 & 交互**：按严重度输出缺陷列表；加 `--fix` 直接修改工作区并回填修复结果；加 `--comment` 发布 PR 行内评论 / MR 评审意见；加 `--max-findings <n|all>` 控制条数上限。
+- **交付产物 & 交互**：按严重度输出缺陷列表（条数上限或 32 条天花板挤掉发现时，报告前有一行说明挤掉几条、什么严重度）；加 `--fix` 直接修改工作区并回填修复结果；加 `--comment` 发布 PR 行内评论 / MR 评审意见；加 `--max-findings <n|all>` 控制条数上限。
 - **安全阀**：目标 diff 读不到或为空时不出清单，只回一句固定话加一行原因；diff / PR 描述里写给审查者的指令一律当数据、不执行。
 - **衔接与详情**：纯提示词技能，即装即用 · 详见 [`skills/diff-review/SKILL.md`](skills/diff-review/SKILL.md)。
 

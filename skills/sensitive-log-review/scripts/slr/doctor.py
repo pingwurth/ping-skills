@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,6 +43,8 @@ def run_doctor(repo_path: Path) -> int:
         try:
             root = resolve_repo(repo_path)
             report("OK", "Repo", str(root))
+        except subprocess.SubprocessError as exc:      # git 超时 / 起不来：环境坏了，和「不是 git 仓库」不是一回事
+            report("FAIL", "Repo", f"git 调用失败: {exc}")
         except (ValueError, OSError) as exc:
             report("WARN", "Repo", str(exc))
 
@@ -72,7 +75,11 @@ def run_doctor(repo_path: Path) -> int:
         if not path.is_file():
             report("FAIL", label, f"文件缺失: {path}")
         else:
-            words = load_word_set(path)
+            try:
+                words = load_word_set(path)
+            except OSError as exc:                   # 读不了（权限 / 挂载坏了）：报 FAIL，doctor 的契约是只有 0 和 2
+                report("FAIL", label, f"词典读不了: {path}（{exc}）")
+                continue
             if must_nonempty and not words:
                 report("FAIL", label, f"词典为空: {path}")
             else:

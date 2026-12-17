@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from slr.dictionary import RULES_DIR, SensitiveCatalog
-from slr.java_parser import mask_comments_and_literals
+from slr.java_parser import _generic_still_open, _strip_annotations, _TYPE_DECL_RE, mask_comments_and_literals, type_body_brace
 from slr.models import Finding, extract_snippet, make_finding_id, split_lines, validate_config_types
 
 LOG_SCANNER_CONFIG = RULES_DIR / "log-scanner.json"
@@ -65,19 +65,29 @@ _VAR_GETTER_RE = re.compile(
     r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:[\w$]+\.)*?(?:get|find|load|query|fetch|select|list|build|create|to)([A-Z][A-Za-z0-9_$]*)\s*\("
 )
 _VAR_NEW_RE = re.compile(
-    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)|\(\s*([A-Z][A-Za-z0-9_$]*)\s*\))"
+    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)|\(\s*(?:[\w$]+\s*\.\s*)*([A-Z][A-Za-z0-9_$]*)\s*\))"
 )
-_TYPE_TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_$]*\b")
+# 类型标记 + 可选的限定名：包名（com.a.UserDO）、外层类名（OtherDTO.UserDO），或者两者都有（a.dto.Outer.UserDO）。
+# 外层类限定的写法不受简单名 import 的遮蔽（JLS 6.4.1），所以限定名要整个留下来，不能折成简单名再去撞 import
+_QUALIFIED_TYPE_RE = re.compile(r"\b((?:[A-Za-z_$][\w$]*\.)+)?([A-Z][A-Za-z0-9_$]*)\b")
+_TYPE_QUALIFIER_RE = re.compile(r"\b(?:[A-Za-z_$][\w$]*\.)+\Z")       # \b：不能从中间（vcDTO.）当成限定名
 _ANNOTATION_RE = re.compile(r"@(?:[\w$]+\.)*[\w$]+(?:\([^()]*\))?")
 # toString() 不打印泛型实参的类型：函数式接口（lambda / 方法引用）、Class、Stream、Iterator
 _NON_PRINTING_TYPE_RE = re.compile(
     r"\b(?:Comparator|Class|(?:Bi)?(?:Function|Predicate|Consumer|Supplier)|(?:Unary|Binary)Operator|Stream|Iterator)\s*<"
 )
-_LOCAL_ASSIGN_RE = re.compile(
-    r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*=\s*([^;]+);"
-)
+# 带初始化式的声明（String / var / CharSequence / Object）的左半边；初始化式由 _typed_declarations 读
+_LOCAL_DECL_HEAD_RE = re.compile(r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*=(?!=)\s*")
+_NEXT_DECLARATOR_RE = re.compile(r"\s*([a-z_$][\w$]*)\s*=(?!=)\s*")
+# 普通再赋值 `s = ...;`（不带类型）的左半边：`=` 前面不能是 = < > ! + - * / % & | ^（== <= += 这些都不算），名字前面不能是 `.`（字段 / 限定名）。
+# 右边由 _reassignment_rhs 读：正则写不了不限层数的括号配平
+_LOCAL_REASSIGN_HEAD_RE = re.compile(r"(?<![\w$.])([a-z_$][\w$]*)\s*(?<![=<>!+\-*/%&|^])=(?!=)")
+_NEW_TYPE_RE = re.compile(r"\bnew\s+[\w$]+(?:\s*\.\s*[\w$]+)*")
+_RECORD_HEADER_RE = re.compile(r"\s*(?:<[^{}]*>)?\s*\(")        # record 的类头：类型参数之后紧跟组件括号
+_BODY_BRACE_RE = re.compile(r"\s*\{")
+_WS_RE = re.compile(r"\s*")
 _SENSITIVE_TEMPLATE_RE = re.compile(
-    r"(?:密码|口令|私钥|主密钥|工作密钥|验证码|身份证号?|银行卡号)\s*[:=：(（\[]*\s*(?:\{\}|[\"']?\s*\+)"
+    r"(?:密码|口令|私钥|主密钥|工作密钥|验证码|身份证号?|银行卡号)\s*[][:=：(（,，；]*\s*(?:\{\}|[\"']?\s*\+)"
 )
 _HTTP_HEADER_VARS = frozenset({"headers", "headermap", "httpheaders", "requestheaders"})
 _HTTP_BODY_VARS = frozenset({"body", "reqbody", "requestbody", "responsebody", "respbody", "rawbody", "params", "reqparam"})
@@ -248,6 +258,90 @@ def _enclosing_scope_end(pos: int, scopes: list[tuple[int, int]], fallback_end: 
     return best_end
 
 
+def _type_body_opens(masked: str) -> set[int]:
+    """哪些左花括号开的是类型体（类 / 接口 / 枚举 / record / 匿名类）。
+    命名类型：声明之后的类体左花括号（type_body_brace：类头里的注解连同实参一起跳过，实参里可以有数组值的花括号）——类头多长都找得到，
+    不看左花括号前面那一小段文本。类头（去掉注解之后）里出现了括号 / 等号，就不是类型声明（`record instanceof X) {` 里的 record 是个变量名）；
+    record 的类头是类型参数之后紧跟组件括号。
+    匿名类：`new T<...>(...)` 的实参括号配平之后紧跟的 `{`，实参里带 lambda 花括号体也一样；类型名和 `<`、`(` 之间可以有空白和换行；
+    带方括号的是数组创建，它的 `{` 是初始化器。枚举常量自己的类体见 _enum_constant_bodies。方法体、lambda 体、数组初始化器都不算。"""
+    opens: set[int] = set()
+    for m in _TYPE_DECL_RE.finditer(masked):
+        brace = type_body_brace(masked, m.end())
+        header = _strip_annotations(masked[m.end():brace])        # 父类型上的注解带参数（extends @Anno(x = 1) B）：括号和等号不算数
+        is_type_header = _RECORD_HEADER_RE.match(header) if m.group("kind") == "record" else not re.search(r"[()=]", header)
+        if brace != -1 and is_type_header:
+            opens.add(brace)
+            if m.group("kind") == "enum":
+                opens |= _enum_constant_bodies(masked, brace)
+    for m in _NEW_TYPE_RE.finditer(masked):
+        pos = _WS_RE.match(masked, m.end()).end()
+        if masked[pos:pos + 1] == "<":
+            pos = _skip_generic(masked, pos)
+        if pos != -1:
+            pos = _WS_RE.match(masked, pos).end()
+            if masked[pos:pos + 1] == "(":
+                body = _BODY_BRACE_RE.match(masked, _matching_paren(masked, pos) + 1)
+                if body is not None:
+                    opens.add(body.end() - 1)
+    return opens
+
+
+def _enum_constant_bodies(masked: str, body_open: int) -> set[int]:
+    """枚举常量自己的类体（`enum E { A { ... }, B(args) { ... }; 其余成员 }`）：常量区在枚举体的第一个分号之前，
+    那里顶层的左花括号都是常量体。实参括号里的花括号（lambda、匿名类）不算。"""
+    opens: set[int] = set()
+    depth = paren = 0
+    for i in range(body_open + 1, len(masked)):
+        ch = masked[i]
+        if depth == paren == 0:
+            if ch == ";":                      # 常量区结束，后面是普通成员
+                break
+            if ch == "{":
+                opens.add(i)
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:                     # 枚举体结束
+                break
+            depth -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+    return opens
+
+
+def _reassignment_rhs(masked: str, start: int) -> str | None:
+    """再赋值 `=` 之后、这条语句结束之前的右边：括号按深度配平，层数不限，实参里的 lambda 花括号体也在括号里。
+    深度为 0 时遇到 `;`（或 for 初始化里的 `,`）为止；遇到 `{` `}`、多出来的右括号（`while ((line = it.next()) != null) {`）
+    或者到头都没配平，就不是一条普通再赋值，返回 None。"""
+    depth = 0
+    for i in range(start, len(masked)):
+        ch = masked[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if ch in ";,":
+                return masked[start:i]
+            if ch in "{}":
+                return None
+    return None
+
+
+def _local_declaration(var_name: str, assign_pos: int, locals_: dict[str, list[tuple[int, int]]]) -> tuple[int, int] | None:
+    """再赋值的时候这个名字是哪个局部变量：取声明在它之前、作用域盖得住它的最近一个声明。"""
+    best: tuple[int, int] | None = None
+    for decl_pos, scope_end in locals_.get(var_name, ()):
+        if decl_pos <= assign_pos <= scope_end and (best is None or decl_pos > best[0]):
+            best = (decl_pos, scope_end)
+    return best
+
+
 def _skip_generic(text: str, open_pos: int) -> int:
     """返回与 text[open_pos] 的 `<` 配平的 `>` 之后的位置；出现类型实参里不该有的字符、或到头没配平，返回 -1。
     类型用途注解的括号内容整体跳过：@Size(max = 8) 里的括号和 `=` 不算越界。"""
@@ -310,7 +404,7 @@ def _extract_scoped_var_types(
         tail = _VAR_DECL_TAIL_RE.match(masked_source, end)
         if not tail:
             continue
-        type_name = masked_source[m.start():end]
+        type_name = masked_source[_with_qualifier(masked_source, m.start()):end]     # 带上包名：com.a.UserDO 和同包的 UserDO 可能不是同一个类
         var_name = tail.group(1)
         decl_pos = m.start()
         tail_char = masked_source[tail.end() - 1]
@@ -331,7 +425,9 @@ def _extract_scoped_var_types(
     # var 没有声明类型，只能从初始化式推断：new Xxx(...) / (Xxx) 强转，或按类名命名的取值器（getUserVO / getUserVOList）；
     # 其余方法返回值静态推断不了
     for m in _VAR_NEW_RE.finditer(masked_source):
-        _add_var_decl(decls, m, m.group(2) or m.group(3), scopes, n)
+        type_span = m.span(2) if m.group(2) is not None else m.span(3)       # 2 = new Xxx(...)，3 = (Xxx) 强转
+        # 类型文本带上包名前缀（new b.UserDO()、(b.UserDO) x）：同包有同名类时，不带包名就分不清是哪一个
+        _add_var_decl(decls, m, masked_source[_with_qualifier(masked_source, type_span[0]):type_span[1]], scopes, n)
     for m in _VAR_GETTER_RE.finditer(masked_source):
         cls_name = m.group(2)                      # 先按原样匹配：BlackList 这类类名本身以 List 结尾
         if cls_name not in pojo_types:
@@ -339,6 +435,12 @@ def _extract_scoped_var_types(
         if cls_name in pojo_types:
             _add_var_decl(decls, m, cls_name, scopes, n)
     return decls
+
+
+def _with_qualifier(text: str, start: int) -> int:
+    """类型名前面带了包名（com.a.UserDO）时把起点挪到包名开头；只在类型名前的一小段里找。"""
+    q = _TYPE_QUALIFIER_RE.search(text, max(0, start - 200), start)
+    return q.start() if q else start
 
 
 def _add_var_decl(decls: dict, m: re.Match, type_name: str, scopes: list[tuple[int, int]], n: int) -> None:
@@ -371,6 +473,66 @@ def _extract_log_value_identifiers(cleaned_args: str) -> list[str]:
     return result
 
 
+def _qualified_fields(by_package: dict[str, dict[str, set[str]]] | None, cls_name: str, qualifier: str) -> set[str] | None:
+    """写明了限定名的类型去全局索引里找，键是写全的那一段、没有第二个主人：包名（com.a.UserDO）、包名加外层类链（a.dto.Outer.UserDO、
+    a.dto.Outer.Mid.UserDO）。外层类的短写法（OtherDTO.UserDO）不在这里——那个简单名归谁由引用文件的 import 决定，引擎建视图时解析好放进视图。
+    写明的限定名对不上任何一处就是仓库外的类：不报，也不退回本文件的视图。"""
+    return (by_package or {}).get(cls_name, {}).get(qualifier)
+
+
+def _initializer_end(masked: str, start: int) -> int:
+    """从 start 起（初始化式的开头）这条声明到哪儿结束：花括号外面的分号（for 头里的声明也在括号里，照样在它的分号处结束）；
+    多声明符之间的逗号只在花括号 / 括号 / 方括号 / 尖括号外面才算。花括号体（匿名类、lambda、数组初始化器）里自己的分号和逗号不算。
+    尖括号分不清是比较还是泛型时由 _generic_still_open 分辨：逗号后面先遇到 `>` 是泛型实参里的逗号，先遇到 `=` / `;` 是比较运算
+    （`String s = a < b, t = ...`）。先遇到落单的右括号 / 右花括号，或者到头都没遇到，返回 -1。"""
+
+    braces = parens = angle = 0
+    for i in range(start, len(masked)):
+        ch = masked[i]
+        if ch == "{":
+            braces += 1
+        elif ch == "}":
+            if braces == 0:
+                return -1
+            braces -= 1
+        elif braces == 0:
+            if ch == "(":
+                parens += 1
+            elif ch == ")":
+                if parens == 0:
+                    return -1
+                parens -= 1
+            elif ch == ";":
+                return i
+            elif ch == "<":
+                angle += 1
+            elif ch == ">" and angle > 0:
+                angle -= 1
+            elif ch == "," and parens == 0:
+                if angle and _generic_still_open(masked, i):
+                    continue                # 泛型实参里的逗号
+                return i                     # 多声明符之间的逗号
+    return -1
+
+
+def _typed_declarations(masked: str) -> list[tuple[int, str, str]]:
+    """带初始化式的声明（String / var / CharSequence / Object）→ (变量名的位置, 变量名, 初始化式)。
+    初始化式读到这条语句在外面的分隔符为止：匿名类、lambda、数组初始化器体里自己的分号不算（正则的 `[^;]+` 会停在那儿，
+    还把同一条语句里后面的声明整段吞掉）。一条语句里有几个声明符（`String s = "x", t = "pwd=" + password;`）就各算一条。"""
+    out: list[tuple[int, str, str]] = []
+    for m in _LOCAL_DECL_HEAD_RE.finditer(masked):
+        pos, name, rhs_start = m.start(1), m.group(1), m.end()
+        end = _initializer_end(masked, rhs_start)
+        while end != -1:
+            out.append((pos, name, masked[rhs_start:end]))
+            nxt = _NEXT_DECLARATOR_RE.match(masked, end + 1)
+            if masked[end] == ";" or nxt is None:
+                break
+            pos, name, rhs_start = nxt.start(1), nxt.group(1), nxt.end()
+            end = _initializer_end(masked, rhs_start)
+    return out
+
+
 def _extract_standalone_vars(cleaned_args: str) -> list[str]:
     """提取作为独立值传递（或调用 .toString()）的变量名，用于整对象 POJO 与局部污点判定。"""
     return list(dict.fromkeys(_STANDALONE_VAR_RE.findall(cleaned_args)))
@@ -382,24 +544,55 @@ def _extract_tainted_locals(
     catalog: SensitiveCatalog,
     mask_res: list[re.Pattern],
     safe_wrapper_re: re.Pattern,
+    clean_decls: dict[str, list[tuple[int, int]]] | None = None,
 ) -> dict[str, list[tuple[int, int, str, Any]]]:
-    """轻量 1 跳方法内局部变量污点：追踪 `String msg = ... + password;` 或 `String json = toJsonString(...);`。"""
-    tainted: dict[str, list[tuple[int, int, str, Any]]] = {}
+    """轻量 1 跳方法内局部变量污点：追踪 `String msg = ... + password;`、`String json = toJsonString(...);`，以及局部变量的普通再赋值
+    `msg = MaskUtil.mask(msg);`——后面的赋值盖住前面的，离日志最近的那条算数。clean_decls 是参数 / 先声明后赋值 / 增强 for 的声明，
+    这些变量的再赋值同样跟踪；字段的不跟踪（字段的数据流跨方法，按文本顺序算会误报）。
+    再赋值让变量变脏，管到变量声明的作用域结束；让它变干净，只在再赋值所在的块里算数——`if (c) { s = "safe"; }` 之后 s 可能还是脏的。
+    再赋值的右边引用了脏的局部变量（`s = s.trim()`、`t = s + x`）时沿用它的污点。"""
     n = len(masked)
-    for m in _LOCAL_ASSIGN_RE.finditer(masked):
-        var_name = m.group(1)
-        rhs = m.group(2)
-        assign_pos = m.start()
-        scope_end = _enclosing_scope_end(assign_pos, scopes, n)
-        rhs_clean = _strip_safe_expressions(rhs, mask_res, safe_wrapper_re)
-        if _has_unsafe_json_call(rhs_clean, catalog):
-            tainted.setdefault(var_name, []).append((assign_pos, scope_end, "json", None))
+    type_bodies = _type_body_opens(masked)
+    typed = _typed_declarations(masked)                              # 带初始化式的声明（多声明符的每一段各算一条）
+    declared_locals: dict[str, list[tuple[int, int]]] = {}
+    for decl_pos, name, _rhs in typed:
+        declared_locals.setdefault(name, []).append((decl_pos, _enclosing_scope_end(decl_pos, scopes, n)))
+    for name, decls in (clean_decls or {}).items():
+        declared_locals.setdefault(name, []).extend(decls)
+    tracked: dict[str, list[tuple[int, int]]] = {}
+    for name, decls in declared_locals.items():
+        for decl_pos, scope_end in decls:
+            # 声明所在的最内层花括号不是类型体才是局部变量（参数的声明在方法体左花括号之前，按作用域终点找回去）
+            body_open = next((start for start, end in scopes if end == scope_end), None)
+            if body_open is not None and body_open not in type_bodies:
+                tracked.setdefault(name, []).append((decl_pos, scope_end))
+
+    assignments: list[tuple[int, str, str, tuple[int, int] | None]] = []     # (位置, 变量名, 右边, 声明的作用域；带类型的声明是 None)
+    assignments.extend((decl_pos, name, rhs, None) for decl_pos, name, rhs in typed)
+    typed_starts = {decl_pos for decl_pos, _, _ in typed}
+    for m in _LOCAL_REASSIGN_HEAD_RE.finditer(masked):
+        if m.start(1) in typed_starts:       # 声明自己的 `名字 = 初始化式` 也长得像再赋值（初始化式里面的再赋值不算）
             continue
-        high_hits: list[tuple[str, str, Any]] = []
-        for ident in _extract_log_value_identifiers(rhs_clean):
+        declared = _local_declaration(m.group(1), m.start(1), tracked)
+        rhs = _reassignment_rhs(masked, m.end()) if declared is not None else None
+        if rhs is not None:
+            assignments.append((m.start(1), m.group(1), rhs, declared))
+
+    tainted: dict[str, list[tuple[int, int, str, Any]]] = {}
+    for assign_pos, var_name, rhs, declared in sorted(assignments, key=lambda a: a[0]):
+        block_end = _enclosing_scope_end(assign_pos, scopes, n)
+        rhs_clean = _strip_safe_expressions(rhs, mask_res, safe_wrapper_re)
+        idents = _extract_log_value_identifiers(rhs_clean)
+        inherited = [prior for ident in idents if (prior := _resolve_taint(ident, assign_pos, tainted)) is not None] if declared else []
+        if _has_unsafe_json_call(rhs_clean, catalog) or any(prior[0] == "json" for prior in inherited):
+            tainted.setdefault(var_name, []).append((assign_pos, declared[1] if declared else block_end, "json", None))
+            continue
+        high_hits: list[tuple[str, str, Any]] = [hit for prior in inherited for hit in prior[1] or ()]
+        for ident in idents:
             res = catalog.classify_identifier(ident)
             if res is not None and res[0] == "high":
                 high_hits.append((ident, res[1], res[2]))
+        scope_end = declared[1] if declared and high_hits else block_end     # 变脏管到声明的作用域结束，变干净只管到所在块结束
         # 没命中的赋值也记一条「干净」：后面的日志引用它时，不能被外层（如类级字段）同名污点带偏
         tainted.setdefault(var_name, []).append((assign_pos, scope_end, "high" if high_hits else "clean", high_hits or None))
     return tainted
@@ -483,10 +676,14 @@ def scan_logs(
     config: dict[str, Any],
     pojo_sensitive_index: dict[str, set[str]],
     added_lines: set[int] | None = None,
+    pojo_by_package: dict[str, dict[str, set[str]]] | None = None,
+    masked: str | None = None,
 ) -> list[Finding]:
-    """扫描单个 Java 文件的日志输出合规性。"""
+    """扫描单个 Java 文件的日志输出合规性。pojo_sensitive_index 是本文件的「简单类名 → 敏感字段」视图；
+    pojo_by_package 是按包分开的完整索引，用来认写明了包名的类型（com.a.UserDO）——写明的包不在索引里就不报，不退回本文件的视图。"""
     findings: list[Finding] = []
-    masked = mask_comments_and_literals(source)
+    if masked is None:                        # 调用方已经掩码过就不再重复（整份源码的掩码是大仓库里最贵的一步）
+        masked = mask_comments_and_literals(source)
     orig_lines = split_lines(source)
 
     logger_names = config.get("logger_names") or _DEFAULT_LOGGER_NAMES
@@ -502,7 +699,7 @@ def scan_logs(
     scopes = _build_brace_scopes(masked)
     clean_decls: dict[str, list[tuple[int, int]]] = {}
     scoped_var_types = _extract_scoped_var_types(masked, scopes, set(pojo_sensitive_index), clean_decls)
-    tainted_locals = _extract_tainted_locals(masked, scopes, catalog, mask_res, safe_wrapper_re)
+    tainted_locals = _extract_tainted_locals(masked, scopes, catalog, mask_res, safe_wrapper_re, clean_decls)
     for name, decls in clean_decls.items():      # 参数 / 先声明后赋值 / 增强 for 的变量：声明处遮蔽外层同名污点
         tainted_locals.setdefault(name, []).extend((pos, end, "clean", None) for pos, end in decls)
 
@@ -577,8 +774,17 @@ def scan_logs(
             vtype = _resolve_var_type(v, call_pos, scoped_var_types)
             # List<UserDO> / Map<String, List<UserDO>> 的 toString() 同样会打印元素 POJO；类型用途注解（@Size(...)）不是类型
             printable_type = _strip_non_printing_generics(vtype or "")
-            for cls_name in sorted({t for t in _TYPE_TOKEN_RE.findall(_ANNOTATION_RE.sub(" ", printable_type)) if t in pojo_sensitive_index}):
-                pojo_hits.append((v, cls_name, pojo_sensitive_index[cls_name]))
+            plain_type = _ANNOTATION_RE.sub(" ", printable_type)
+            for pkg, cls_name in sorted({(m.group(1) or "", m.group(2)) for m in _QUALIFIED_TYPE_RE.finditer(plain_type)}):
+                # 写明了限定名就以它为准：对得上就是它（干净的话就是不报），对不上就是仓库外的类。外层类的短写法（OtherDTO.UserDO）
+                # 在视图里——引擎按这个文件的 import 解析过，解析到干净的定义时是个空集合，不退回全局索引；包名、全限定名去全局索引精确找
+                if pkg:
+                    spelling = pkg + cls_name            # pkg 自带结尾的点
+                    fields = pojo_sensitive_index[spelling] if spelling in pojo_sensitive_index else _qualified_fields(pojo_by_package, cls_name, pkg.rstrip("."))
+                else:
+                    fields = pojo_sensitive_index.get(cls_name)
+                if fields:
+                    pojo_hits.append((v, cls_name, fields))
 
         if high_hits:
             symbols = ", ".join(h[0] for h in high_hits)

@@ -31,13 +31,17 @@ def run_git(repo: Path, args: list[str], *, text: bool = True) -> subprocess.Com
 
 
 def resolve_repo(repo_path: Path) -> Path:
-    resolved = repo_path.resolve()
+    try:
+        resolved = repo_path.resolve()
+    except RuntimeError as exc:          # 指向自己的符号链接：Python 3.12 及以前 resolve() 会抛；路径明明在，不能说「目录不存在」
+        raise ValueError(f"目录解析不了: {exc}") from None
     if not resolved.is_dir():
         raise ValueError(f"目录不存在: {resolved}")
-    proc = run_git(resolved, ["rev-parse", "--show-toplevel"])
+    # 按字节读：仓库路径里有非 UTF-8 字节时，text=True 会把它换成 U+FFFD，后面的 git -C 全都失败
+    proc = run_git(resolved, ["rev-parse", "--show-toplevel"], text=False)
     if proc.returncode != 0:
         raise ValueError(f"不是有效的 Git 仓库: {resolved}")
-    return Path(proc.stdout.strip()).resolve()
+    return Path(os.fsdecode(proc.stdout.strip())).resolve()
 
 
 def resolve_default_branch(repo: Path, requested: str | None) -> str:
@@ -83,14 +87,22 @@ def to_display_path(real: str) -> str:
 
 
 def real_rel(rel: str) -> str:
-    """可显示名 → 真实路径名。%XX 还原成代理字符（os.fsencode 时写回原字节）；普通路径原样返回。"""
-    # ASCII 字节还原成字符本身（%25 → %），高位字节还原成代理字符（os.fsencode 时写回原字节）
-    return _ESCAPED_BYTE_RE.sub(lambda m: (lambda b: chr(b) if b < 0x80 else chr(0xDC00 + b))(int(m.group(0)[1:], 16)), rel)
-
-
-def has_undecodable_bytes(real: str) -> bool:
-    """真实路径名里有没有非 UTF-8 字节（代理字符）。"""
-    return any(0xDC80 <= ord(ch) <= 0xDCFF for ch in real)
+    """可显示名 → 真实路径名：对结果做 os.fsencode 得到磁盘上的原始字节。可显示名是按 UTF-8 读出来的，所以字面字符按 UTF-8 编回、
+    %XX 还原成单字节（%25 → %），最后按进程自己的文件系统编码解成 str——进程不是 UTF-8 编码时（如 zh_CN.GBK）也回得到原字节。
+    纯 ASCII、不带 % 的路径就是它本身，直接返回。"""
+    if rel.isascii() and "%" not in rel:
+        return rel
+    raw = bytearray()
+    i = 0
+    while i < len(rel):
+        m = _ESCAPED_BYTE_RE.match(rel, i)
+        if m:
+            raw.append(int(m[0][1:], 16))
+            i = m.end()
+        else:
+            raw.extend(rel[i].encode("utf-8"))
+            i += 1
+    return os.fsdecode(bytes(raw))
 
 
 def _display_rel(raw: bytes) -> str:
@@ -104,7 +116,8 @@ def _display_name(name: str) -> str:
 
 
 def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[str]]:
-    """返回 (变更 .java 相对路径列表, 未跟踪 .java 相对路径集合)。路径用可显示名，见 to_display_path。"""
+    """返回 (变更 .java 相对路径列表, 按整个文件算新增的 .java 相对路径集合)。路径用可显示名，见 to_display_path。
+    第二项是未跟踪的新文件和类型变了的文件（文件换成了符号链接，或反过来）：它们没有可比的行，diff 里的行号对不上内容。"""
     diff_base = resolve_diff_base(repo, base_ref)
     proc = run_git(
         repo,
@@ -117,7 +130,16 @@ def get_changed_java_files(repo: Path, base_ref: str) -> tuple[list[str], set[st
     # 按字节切分再转可显示名：直接按 UTF-8 解码会让非 UTF-8 文件名对不上磁盘上的文件
     files = [_display_rel(p) for p in proc.stdout.split(b"\0") if p and p.endswith(b".java")]
 
+    # 类型变了的文件不在 ACMR 里（文件换成指向别处的符号链接，内容就全变了；悬空的由引擎记 file_missing），单列一次
     untracked_set: set[str] = set()
+    replaced = run_git(repo, ["diff", "--name-only", "--diff-filter=T", "-z", diff_base, "--"], text=False)
+    if replaced.returncode == 0:
+        for p in replaced.stdout.split(b"\0"):
+            if p and p.endswith(b".java"):
+                norm = _display_rel(p)
+                untracked_set.add(norm)
+                if norm not in files:
+                    files.append(norm)
     untracked = run_git(repo, ["ls-files", "--others", "--exclude-standard", "-z"], text=False)
     if untracked.returncode == 0:
         for p in untracked.stdout.split(b"\0"):
@@ -168,7 +190,10 @@ def get_added_line_numbers(repo: Path, base_ref: str) -> dict[str, set[int]]:
     """一次 git diff -U0 批量提取每个 .java 文件的新增/修改行号集合（1-indexed）。"""
     diff_base = resolve_diff_base(repo, base_ref)
     # 按字节读：非 UTF-8 文件名经 text=True 会被换成 U+FFFD，和变更文件列表里的可显示名对不上
-    proc = run_git(repo, ["diff", "-U0", "--diff-filter=ACMR", diff_base, "--", "*.java"], text=False)
+    # 前缀写死：仓库配了 diff.noprefix / mnemonicPrefix 时 `+++` 头没有 b/，新增行号表会整个是空的
+    proc = run_git(
+        repo, ["diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMR", diff_base, "--", "*.java"], text=False,
+    )
     if proc.returncode != 0:
         raise ValueError("git diff -U0 失败: " + proc.stderr.decode("utf-8", errors="replace").strip())
 

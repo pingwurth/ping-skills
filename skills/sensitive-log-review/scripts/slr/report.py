@@ -316,13 +316,29 @@ function fallbackCopy(text, okMsg) {{
   }}
 }}
 
+// 「已复核」勾选状态按仓库区分：目录名会重名而发现 id 不会；旧版 findings.json 没带 repo_key 时退回目录名
+const REPO_KEY = "slr_checked_" + (REPORT.meta.repo_key || REPORT.meta.repo);
+function parseChecked(raw) {{                     // → {{已勾选的 id: true}}；不是这个形状（坏 JSON、null、数组）就当没有勾选
+  try {{
+    const value = JSON.parse(raw);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  }} catch (_) {{
+    return null;
+  }}
+}}
 try {{
-  const saved = localStorage.getItem("slr_checked_" + REPORT.meta.repo);
-  if (saved) state.checked = JSON.parse(saved);
+  let checked = parseChecked(localStorage.getItem(REPO_KEY));
+  if (!checked && REPORT.meta.repo_key) {{        // 技能升级前按目录名存的勾选：读一次并搬到新 key，升级后重扫不丢；形状不对的不搬
+    // 升级前的 key 用的是原始目录名；现在的 meta.repo 是可显示名（% 写成 %25），两种拼法都找一遍
+    const legacy = localStorage.getItem("slr_checked_" + REPORT.meta.repo) || localStorage.getItem("slr_checked_" + REPORT.meta.repo.replace(/%25/g, "%"));
+    checked = parseChecked(legacy);
+    if (checked) localStorage.setItem(REPO_KEY, legacy);
+  }}
+  if (checked) state.checked = checked;
 }} catch (_) {{}}
 
 function saveChecked() {{
-  try {{ localStorage.setItem("slr_checked_" + REPORT.meta.repo, JSON.stringify(state.checked)); }} catch (_) {{}}
+  try {{ localStorage.setItem(REPO_KEY, JSON.stringify(state.checked)); }} catch (_) {{}}
 }}
 
 let toastTimer = null;
@@ -427,6 +443,9 @@ function renderCard(f) {{
     ? `<span class="badge b-neutral">${{esc(f.data_level)}} · ${{esc(f.data_category)}}</span>` : "";
   const srcBadge = f.source === "llm"
     ? `<span class="badge b-llm">LLM 语义复核</span>` : `<span class="badge b-neutral">规则 · ${{esc(f.confidence)}}</span>`;
+  // 复核过的活跃发现要让人看得出「复核过」（不然和没看过的一模一样）：裁定「确认成立」的即使没写理由也算复核过
+  const review = f.verdict_reason || f.verdict === "confirmed"
+    ? `<span class="badge b-llm">已复核 · ${{f.verdict === "confirmed" ? "确认成立" : "留有意见"}}</span>` : "";
   return `
   <div class="card sev-${{esc(f.severity)}} ${{isDone ? "checked" : ""}}" data-id="${{esc(f.id)}}">
     <div class="card-head">
@@ -435,6 +454,7 @@ function renderCard(f) {{
         <span class="badge b-neutral">${{esc(f.rule_id)}}</span>
         ${{dataBadge}}
         ${{srcBadge}}
+        ${{review}}
       </div>
       <label style="font-size:12px;color:var(--muted);cursor:pointer;">
         <input type="checkbox" class="chk" data-id="${{esc(f.id)}}" ${{isDone ? "checked" : ""}} /> 已复核
@@ -442,6 +462,7 @@ function renderCard(f) {{
     </div>
     <div><span class="loc" data-copy="${{esc(f.file)}}:${{f.line}}" title="点击复制路径">${{esc(f.file)}}:${{f.line}}</span> · <strong>${{esc(f.symbol)}}</strong></div>
     <div class="reason">${{esc(f.reason)}}</div>
+    ${{f.verdict_reason ? `<div class="fix"><strong>复核意见：</strong>${{esc(f.verdict_reason)}}</div>` : ""}}
     ${{codeHtml}}
     <div class="fix"><strong>修复建议：</strong>${{esc(f.fix_suggestion)}}</div>
   </div>`;

@@ -129,7 +129,8 @@ def scan_tostring(
             continue
         if added_lines is not None:
             cls_end = cls.end_line if cls.end_line >= cls.line else cls.line
-            cls_start = max(1, (cls.annotation_line or cls.line) - 1)     # 注解块的真实起始行：多行 @ToString(of = {...}) 也算在内
+            cls_start = max(1, cls.comment_line or cls.annotation_line or cls.line)   # 声明区的起点：紧贴上方的注释、注解块（多行 @ToString(of = {...}) 也算在内）；
+            #                                                            再往上的空行、别的类的 } 不属于这个类，上方只加一个空行的 diff 不会把没动过的类拉进来
             if not any(cls_start <= ln <= cls_end for ln in added_lines):
                 continue
 

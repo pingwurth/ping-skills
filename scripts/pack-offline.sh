@@ -17,7 +17,7 @@
 #   ./scripts/pack-offline.sh [--out <dir>] [--only <pkg1,pkg2>]
 #
 # 官方离线包的文件名示例（版本号紧跟工具名，清单里的版本就是从这儿取的）：
-#   codegraph-offline-v1.6.7-linux-x64.tar.gz      openwiki-0.9.0-offline-linux-x64.tar.gz
+#   codegraph-offline-v1.6.7-linux-x64.tar.gz      openwiki-0.10.0-offline-linux-x64.tar.gz
 #   graphify-0.9.129-offline-linux-x86_64.tar.gz   agent-browser-0.42.0-offline-uos20-x64.tar.gz
 #
 # 环境变量：

@@ -1,7 +1,7 @@
 ---
 name: diff-review
-description: Review the current diff, or a PR/MR/branch/path target, for correctness bugs, CLAUDE.md violations, and Fowler smell heuristics (plus optional --spec conformance check), at effort low|medium|high|xhigh|max. Supports --fix, --comment, --spec <path>, and --max-findings <n|all|default>. Use for "review this diff", "code review", "review my PR", or /diff-review.
-argument-hint: "[low|medium|high|xhigh|max] [--fix] [--comment] [--spec <path>] [<pr#>|<branch>|<path>] [--max-findings <n>|all|default]"
+description: Review the current diff, or a PR/MR/branch/base/path target, for correctness bugs, CLAUDE.md violations, and Fowler smell heuristics (plus optional --spec conformance check), at effort low|medium|high|xhigh|max. Supports --fix, --comment, --spec <path>, and --max-findings <n|all|default>. Use for "review this diff", "code review", "review my PR", "review since <commit>", or /diff-review.
+argument-hint: "[low|medium|high|xhigh|max] [--fix] [--comment] [--spec <path>] [<pr#>|<branch>|<base>|<path>] [--max-findings <n>|all|default]"
 ---
 
 # Diff review
@@ -17,31 +17,37 @@ Split the typed arguments into:
 
 - **level** — the first token if it matches `^(lo|med|hig|xhi|max)[a-z]*$`
   (case-insensitive prefix match, so `lo`, `med`, `hig`, `xhi`, `max` all
-  work). A level word is always the level, even when a branch or path goes
-  by that name.
+  work). A level word is always the level, even when a branch, base or path
+  goes by that name.
 - **ultra** — if `ultra` appears as a token, this skill has no cloud review:
   run a local `max`-effort review instead and say so in one short line as you
   begin.
 - **flags** — `--fix`, `--comment`, `--spec <path>` (originating spec/design/issue file to check conformance against on a separate Spec axis), and `--max-findings <n|all|default>` (last occurrence wins; values other than a positive whole number, `all`, or `default` are ignored with a note).
 - **target** — everything left: a PR/MR number (`123`, `#123`, `PR#123`,
-  `!123`, `MR!123`), a PR/MR URL, a branch name, or a file path. A token
+  `!123`, `MR!123`), a PR/MR URL, a branch name, a base (`HEAD~3`, a commit
+  id or a tag — the changes since it are reviewed), or a file path. A token
   that is a level word with one letter wrong, missing or swapped (`hihg`,
-  `meduim`, `xhgh`) is a mistyped level — unless a branch or path of exactly
-  that name exists (`git rev-parse --verify <token>` prints a commit id, or
-  `ls -d <token>` lists it on disk): then it is the target. A mistyped level
+  `meduim`, `xhgh`) is a mistyped level — unless a branch, base or path of
+  exactly that name exists: §4's classification makes it a branch or a base,
+  or it is a path in the checkout or in the index (`ls -d <token>` lists
+  it, `git ls-files -- <token>` prints it). Then it is the target. A
+  mistyped level
   is never part of the target and never counts as a typed level: leave it
   out and name it in §2's notice line — and when it was the only level-like
   token, pick the level as if none had been typed. Any other token is the
   target even when you are unsure it exists — a wrong guess then ends in §4's
   failure sentence, which is visible, whereas dropping it would silently
-  change what is reviewed. A branch or path that goes by a level word is
-  passed twice: `/diff-review max max` reviews the branch (or path) `max`.
+  change what is reviewed. A branch, base or path that goes by a level word
+  is passed twice: `/diff-review max max` reviews the branch, base or path
+  `max`.
 
 ## 2. Pick the level
 
 - The state file is `diff-review-state.json` in this host's config directory —
-  `~/.claude/` on Claude Code (`$CLAUDE_CONFIG_DIR` when that is set). On a
-  host whose config directory you cannot name, skip the state file altogether.
+  `~/.claude/` on Claude Code (`$CLAUDE_CONFIG_DIR` when that is set). Read
+  it before anything else, before the diff. On a host whose config directory
+  you cannot name, skip the state file altogether: finding it out is worth at
+  most one command — when that is refused or fails, go on without the file.
 - Explicit level wins. Otherwise reuse `lastEffort` from the state file, but
   only on the day it was written (`lastUsed` is today's date where the user
   is — take it from the session's date, or `date +%F`; when you cannot
@@ -49,16 +55,18 @@ Split the typed arguments into:
   with no `lastUsed` — is not reused and the review runs at `medium`. A
   remembered `max` is reused as `xhigh`, since `max` always needs its own
   explicit ask. With nothing to reuse, run `medium`.
-- Once the diff is in hand (so a run that stops at §4 writes nothing), write
-  the level run back to that file
-  (`{"lastEffort": "...", "lastUsed": "<today's date, YYYY-MM-DD>", "lastMaxFindings": ...}`)
-  — it is a convenience, so if reading or writing it fails, go on without it.
-- In the same step, if no level was typed, say in one short line which level
-  runs and why: "No level given — reusing high from earlier today; type
+- Once the diff is in hand, if no level was typed, say in one short line
+  which level runs and why: "No level given — reusing high from earlier today; type
   `/diff-review medium` to change it." or "No level given — not reusing
   xhigh remembered from 12-01; running medium." Name in that line every
   token left out under §1 — with a level typed, the line says only that:
   "`hihg` is not a level — left out; running high."
+- Write the level run back to that file only when the review is over — after
+  the report, and after the fixes when `--fix` was passed — so a run that
+  stops at §4, or one that never reports, writes nothing
+  (`{"lastEffort": "...", "lastUsed": "<today's date, YYYY-MM-DD>", "lastMaxFindings": ...}`).
+  It is a convenience, so if reading or writing it fails, go on without it.
+  Nothing about that file comes in between, so the diff is read in one go.
 - Use `max` only when the user (or CLAUDE.md / a skill) explicitly asked for
   it: it is the costliest level and spawns verifier subagents.
 
@@ -92,30 +100,77 @@ Dispatch:
   and a `/-/merge_requests/<n>` URL name an MR. A bare number follows the
   repo's remote host (`git remote get-url origin`, run on its own): gitlab →
   MR, anything else → PR.
-- Any other token is a branch when `git rev-parse --verify <token>` prints
-  a commit id, otherwise a path. A PR is read with `gh pr diff <n>` (`-R <owner/repo>` when the URL names
-  another repo); an MR with `glab mr diff <n>`; a branch with
-  `git diff origin/HEAD...<branch>`, or `git diff main...<branch>` (the
-  default branch's name in place of `main`) when `origin/HEAD` does not
-  resolve — and, when `<branch>` is the branch checked out here
-  (`git rev-parse --abbrev-ref HEAD` prints it), also `git diff <branch>`:
-  a branch's changes may sit in its commits or, uncommitted, in the working
-  tree. A path is read with `git diff origin/HEAD...HEAD -- <path>` and
-  `git diff HEAD -- <path>` (the same `origin/HEAD` fallback) — both are the
-  path's diff, since its changes may sit in either. Wherever the working
-  tree is in scope (no target, a path, or a branch checked out here),
-  untracked new files are part of it, since no `git diff` shows them:
-  `git ls-files --others --exclude-standard` (with `-- <path>` for a path)
-  lists them; review each as wholly added.
-- The target's own diff replaces Phase 0's diff commands. Run each target
-  command alone — nothing chained, piped, or redirected; context reads made
-  afterwards are free to pipe or redirect (saving a copy of the diff for
-  subagents is one). This checkout may be on another branch, so before
+- Any other token is classified in this order; the first line that fits
+  decides:
+  - `git rev-parse --verify --symbolic-full-name refs/heads/<token>`
+    printing `refs/heads/<token>` makes it that local **branch**. Looked up
+    first and by its full name, it is never taken by a tag of the same name.
+  - Otherwise `git rev-parse --verify --symbolic-full-name <token>` prints
+    the full name of the ref it resolves to.
+    - A name under `refs/heads/` or `refs/remotes/` makes it a **branch**. A
+      typed `HEAD` or `@` that resolves to `refs/heads/<branch>` is that
+      branch, the one checked out here.
+    - Bare `HEAD` means a detached checkout: it is no target — review it
+      exactly as with no target, as if none had been passed.
+    - No output with a warning that the refname is ambiguous means the name
+      is shared by refs outside `refs/heads/` (a tag is one of them — the
+      first line took the local branches): read it as a base by
+      `refs/tags/<token>`, or by the bare token when no tag carries the
+      name, and one line says so.
+    - Anything else it prints — a name under `refs/tags/`, another ref such
+      as `ORIG_HEAD` or `refs/stash` — or no output and no warning at all (a
+      commit id, `HEAD~3`) makes it a **base**.
+    - A non-zero exit makes it a **path** — unless the token is in neither
+      the checkout nor the index (`ls -d <token>` and `git ls-files --
+      <token>` both come back empty) and the same probe on
+      `<remote>/<token>` prints `refs/remotes/…` (try the remotes `git
+      remote` lists; the first that has it wins): a branch that exists only
+      on the remote, passed by its short name, is that branch — and when
+      more than one remote has it, one line names the remote taken and the
+      others left out.
+- A target is read with these commands. A branch is read by the full name
+  the probe printed, never by the bare token: git gives the bare token to a
+  tag of the same name.
+  - A PR: `gh pr diff <n>` (`-R <owner/repo>` when the URL names
+    another repo). An MR: `glab mr diff <n>`.
+  - A branch: `git diff origin/HEAD...<full name>`. When `origin/HEAD` does
+    not resolve, `git diff main...<full name>`, then `git diff
+    master...<full name>` when `main` is no branch there; the default
+    branch's own name replaces both when you know it, and one line says
+    which name was taken. When that range diff prints nothing, the branch is
+    the default branch's tip if `git rev-parse <full name>` prints the
+    commit `git rev-parse origin/HEAD` prints (`main`, or the name taken,
+    in place of `origin/HEAD` under the fallback) — `origin/HEAD` lands
+    there itself. A tip has no diff of its own against itself: read it as a
+    base, with the full name as `<base>`, and one line says so.
+  - A base: `git diff <base>...HEAD`. It starts at the merge base, so a base
+    on another branch (`git merge-base <base> HEAD` prints another commit
+    id) reviews this side's changes since the two diverged: say so in one
+    line.
+  - A path: `git diff origin/HEAD...HEAD -- <path>` (the same `origin/HEAD`
+    fallback).
+- A target's changes may sit in its commits or, uncommitted, in the working
+  tree, so when the target is a base or a path, or a branch whose tip HEAD
+  is at (`git rev-parse <full name>` and `git rev-parse HEAD` print the same
+  commit, whether HEAD is detached or the name is the remote-tracking one),
+  also run `git diff HEAD` (`git diff HEAD -- <path>` for a path). Wherever
+  the working tree is in scope (no target, a base, a path, or a branch whose
+  tip HEAD is at), untracked new files are part of it, since no `git diff`
+  shows them: `git ls-files --others --exclude-standard` (with `-- <path>`
+  for a path) lists them; review each as wholly added.
+- The target's own diff replaces the recipe's own diff commands — Phase 0,
+  which the `low` recipe calls Turn 1. Run each target
+  command alone — nothing chained, piped, or redirected — with a `<token>`
+  or `<path>` that holds spaces or glob characters in quotes, since the
+  shell would split or expand it; context reads made afterwards are free to
+  pipe or redirect (saving a copy of the diff for subagents is one). This
+  checkout may be on another branch, so before
   leaning on its copy of a file the diff changes, check that copy
   already contains the diff's added lines; where it does not, read the
-  reviewed side's copy instead (`git show <branch>:<path>`; for a PR/MR, the
-  file at its head commit) and only when that is impossible, judge from the
-  diff alone and report nothing from that file.
+  reviewed side's copy instead (`git show <full name>:<path>` for a branch,
+  `git show HEAD:<path>` for a base or a path; for a PR/MR, the file at its
+  head commit) and only when that is impossible, judge from the diff alone
+  and report nothing from that file.
 - **Failure protocol.** Stop only when the target's diff cannot be read:
   every command above for the target is refused or fails (a command with a
   named fallback has failed only when the fallback form fails too), or the
@@ -124,7 +179,7 @@ Dispatch:
   this sentence, word for word, and no list of findings, not even an empty
   one: "Could not read the target's diff, so nothing was reviewed." After
   it, one line naming the target and the error, or that its diff was empty
-  — nothing else, not even the notice lines §1–§3 ask for. An empty diff is
+  — nothing else, not even the notice lines §1–§4 ask for. An empty diff is
   never a clean review: a
   mistyped path exits 0 with no output. When one command for the target
   fails or prints nothing but another yields its diff, review that diff and
@@ -138,13 +193,19 @@ Dispatch:
 ## 5. Run the review
 
 Read the recipe file for the level and follow it exactly. Every recipe starts
-at Phase 0 (gather the diff — already adjusted if a target was passed).
+by gathering the diff — Phase 0, which the `low` recipe calls Turn 1; already
+adjusted if a target was passed.
 
 Verifying a candidate may run the reviewed code only in a repository you own
 or otherwise trust, only in a way that writes no file there — no caches or
 test artifacts either: `python3 -B`, `pytest -p no:cacheprovider`, or a copy
-of the tree unpacked outside the repository (`git archive <branch> | tar -x
--C <scratch dir>`) — and only when the code is the user's own: this working
+of the reviewed side's tree outside the repository: a plain copy of the
+working tree wherever the working tree is in scope (§4), since no
+`git archive` holds its uncommitted changes and the tree at a base's own ref
+is the one from before the change; otherwise
+`git archive <full name> | tar -x -C <scratch dir>`, the PR/MR's head commit
+in place of `<full name>` for a PR/MR — and only when the code is the user's
+own: this working
 tree, or their branch or PR/MR. Verification stays headless and leaves
 nothing behind outside a scratch directory: it installs nothing, and
 anything it has to launch — a browser, an office suite — runs headless with
@@ -167,8 +228,11 @@ the spec line itself when nothing does.
 Severity is the axis's own: (a) and (c) are `important`, (b) is `nit`. The
 axis has a cap of its own (see §3), so neither axis's findings are ever
 dropped to make room for the other's — but one
-defect is reported once: what the correctness/standards side already reports
-(a crash that also breaks a requirement) is left out of the Spec axis. Read
+defect is reported once: what the correctness/standards side reports (a
+crash that also breaks a requirement) is left out of the Spec axis. A defect
+the cap has cut from the correctness/standards report is not: its Spec
+finding is reported instead, under the Spec axis's own cap, and is not
+counted as left out. Read
 the spec file as it stands — only when the diff itself changes it, read the
 reviewed side's copy (§4). In `max` effort, spawn Spec as its own parallel
 subagent with a fresh context window and let its candidates join Phase 2
@@ -179,6 +243,19 @@ its candidates are verified together with the others and carry the same
 
 ## 6. Report
 
+- When the cap (§3) or the 32 ceiling leaves findings out, say so in one line
+  before the report — how many, and of which severities, per axis — and
+  nothing else about them, not their files, lines or what they are:
+  "Left out by the cap of 15: 15 findings — 8 `nit`, 4 `pre_existing` on
+  correctness/standards; 3 `important` on spec."
+  Then say how to see them: when a cap left them out, `--max-findings all`
+  lifts it (up to 32). Only when more than 32 survived, add how to go
+  further: a target reviewed as `origin/HEAD...HEAD` plus the working tree
+  (no target, a directory path, a detached `HEAD`, a branch whose tip HEAD
+  is at, or a tip read as a base) is re-run path by path; a PR/MR, any
+  other base, any other branch or a path naming one file has no smaller
+  scope to split into — a path target cannot carry a base or a branch
+  along. A report with no such line is every finding that survived.
 - If the **ReportFindings** tool is available in this session, report through
   it as each recipe's Output section defines, and do not also print the
   findings as text, and do not create or publish an artifact of the review —
@@ -208,7 +285,8 @@ its candidates are verified together with the others and carry the same
   incidentally — call ReportFindings again with the same findings, each
   carrying an `outcome`: `fixed`, `no_change_needed` (the finding was wrong
   or already handled), or `skipped` (real but not applied). Make that call
-  immediately after the fixes land, before any prose summary.
+  immediately after the fixes land, before any prose summary — and when the
+  first report carried a left-out line, say that line again before the call.
 
 ## 7. --fix
 
@@ -234,6 +312,9 @@ issue). If that tool is not available, fall back to
 When the target is a GitLab MR, post the findings as ONE general MR note via
 `glab mr note -m "<body>"` (every finding with its file:line, the issue, and
 the suggested fix) — glab has no line-anchored comment verb.
+
+A left-out line (§6) is said to the user before posting and goes into no
+comment and no note.
 
 Open each finding's text with its severity in words, never with an emoji:
 "Important:", "Pre-existing (not from this change, not blocking):" or
