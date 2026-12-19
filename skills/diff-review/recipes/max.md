@@ -41,15 +41,23 @@ pasted into a prompt can drift from the real one, so also give the command
 that reproduces it, and tell the finder to run that command if the file is
 missing and to trust its output over the copy wherever the two differ.
 Every verifier and the Phase 3 finder below is handed the diff this same
-way. When the target is a PR/MR whose head commit is not in this repository
-(SKILL.md §5), no reviewed-side copy exists to hand over: every subagent —
-finders, verifiers and the sweep alike — gets the diff alone and is told that
-it does; it judges from the diff, trusts nothing in this checkout's files
-and runs nothing. Give the finder the angle text as well. A subagent never
-sees SKILL.md, so tell it which side is under review: when this checkout is
-not that side (a PR/MR, or a branch other than the one checked out), hand it
-the reviewed side's copies of the files the diff touches — its own reads of
-the working tree would be stale. Have it say so at the top of its result if
+way. When the target is a PR/MR judged from the diff alone (SKILL.md §4), no
+reviewed-side copy exists to hand over: every subagent — finders, verifiers
+and the sweep alike — gets the diff alone and is told that it does; it
+judges from the diff, leans on no copy of the reviewed code in this checkout
+and runs none of it. The command that reproduces the diff, the convention
+files (Angle F) and a spec file are not reviewed code: they are used as
+usual. Give the finder the angle text as well. A subagent never
+sees SKILL.md, so tell it which side is under review, and that a file git
+ignores is untracked and never read as reviewed code: when this checkout
+is not that side (a PR/MR that is not judged from the diff alone and that
+SKILL.md §4's check does not let this checkout stand for, or a branch
+other than the one checked out), hand it
+the reviewed side's copies of the files the diff touches, and the name it
+finds and reads any other file of that side by — `git grep <symbol> <full
+name> --` and `git show <full name>:<path>`, a PR/MR's head commit for
+`<full name>` — since its own searches and reads of the working tree are
+not that side's. Have it say so at the top of its result if
 it still cannot get the diff. Launch subagents in waves of at most three;
 more at once tends to hit account rate limits. If the Agent tool is not
 available in your current tool set, or a subagent fails or is rate-limited,
@@ -134,8 +142,10 @@ forces a cut.
 ### Optional Angle G — spec conformance (only when `--spec <path>` was passed)
 
 Spawn as its own parallel subagent (fresh context window, given the diff and
-the spec file — the reviewed side's copy when the diff itself changes it,
-SKILL.md §5) so spec evaluation never pollutes correctness or standards.
+the spec file — the reviewed side's copy when the diff itself changes it
+and it can be read, else the file as it stands with the diff's hunks of it
+applied, SKILL.md §5) so spec
+evaluation never pollutes correctness or standards.
 Report (a), (b) and (c) as SKILL.md §5 defines them — each on the quoted
 spec line's own words — and tag `category: "spec"`. Its
 findings have their own cap (SKILL.md §3) and are never dropped to make room
@@ -152,8 +162,9 @@ correctness side, its Spec twin kept aside — when the cap cuts the
 correctness/standards one, its Spec finding is reported on the Spec axis
 instead — SKILL.md §5). For
 each remaining candidate, run **one verifier** — via the Agent tool (give it
-the diff and the reviewed side's file(s) as Phase 1 hands them, the base
-side's copy of any file the diff changed, and one finder angle's candidates
+the diff, the reviewed side's file(s) as Phase 1 hands them and the base
+side's copy of any file the diff changed — neither kind for a target judged
+from the diff alone (SKILL.md §4) — and one finder angle's candidates
 at a time, not one agent per candidate; tell it to judge each candidate on
 its own evidence, never against
 its batch-mates — and, for a Spec batch, hand it SKILL.md §5's Spec rules,

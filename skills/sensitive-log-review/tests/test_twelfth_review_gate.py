@@ -37,7 +37,7 @@ def _corpus():
 # ---- #5：语料夹具的结果 -------------------------------------------------------------------------------------------
 # 门禁比对的是两棵树的差：夹具烂掉（助手函数改错、手滑写错类型名）之后两棵树同错，门禁零信号。所以每个夹具「应该是什么」要在这里钉住：
 # [规则, 文件, 行, severity, data_level, confidence]，合并后的再加裁定和来源。
-# 分组只说明期望是哪一轮核过、怎么来的。第十二轮（ROUND12）、第十一轮（ROUND11）和第十三轮（ROUND13）的期望是逐条按语义推的；
+# 分组只说明期望是哪一轮核过、怎么来的。第十二轮（ROUND12）、第十一轮（ROUND11）、第十三轮（ROUND13）和第十四轮（ROUND14）的期望是逐条按语义推的；
 # 第十轮那批（ROUND10）在 test_tenth_review 的 _NEW_CASES 里另有一份按语义推的期望，这里是带全字段的现行结果；
 # 更早的（第八、九轮，EARLIER）当时没钉，这里钉的是第十二轮核过的工作区结果——那批的意图写在 diff_corpus.py 各自的注释里，没有逐条重新推导过。
 # 数据段由 tests/gen_corpus_pins.py 按工作区的 emit 输出生成，上面的说明和下面的测试不归它管。
@@ -159,7 +159,6 @@ _EARLIER_CASES = [
     ("p10_symlink_loop_file", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/CardDTO.java", 5, "P0", "C3", "high"], ["TOSTRING_MISSING", "src/main/java/dto/CardDTO.java", 4, "P1", "C2", "high"]], "failures": [["file_missing", "src/main/java/dto/Loop.java"]]}),
     ("p11_tracked_file_replaced_by_dangling_symlink", {"gate": "PASS", "findings": [], "failures": [["file_missing", "src/main/java/dto/X.java"]]}),
     ("p12_full_scan_covers_unchanged_files", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 5, "P0", "C3", "high"]], "failures": []}),
-    ("p17_symlink_to_changed_pojo_file", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/Real.java", 5, "P0", "C3", "high"], ["FIELD_SENSITIVE", "src/main/java/dto/Victim.java", 5, "P0", "C3", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Real.java", 5, "P2", "NONE", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Victim.java", 5, "P2", "NONE", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Real.java", 4, "P1", "C2", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Victim.java", 4, "P1", "C2", "high"]], "failures": []}),
     ("r01_record_annotated_generic", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/R.java", 5, "P0", "C3", "high"], ["TOSTRING_MISSING", "src/main/java/dto/R.java", 5, "P1", "C2", "high"]], "failures": []}),
     ("t01_import_sensitive_own_clean", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/p/UserDO.java", 4, "P2", "C1", "low"], ["FIELD_SENSITIVE", "src/main/java/q/UserDO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 6, "P1", "C2", "medium"]], "failures": []}),
     ("t02_import_clean_own_sensitive", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/p/UserDO.java", 5, "P1", "C2", "high"], ["FIELD_SENSITIVE", "src/main/java/q/UserDO.java", 4, "P2", "C1", "low"]], "failures": []}),
@@ -215,6 +214,7 @@ _ROUND10_CASES = [
     ("p14_symlink_to_file_outside_repo", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/Victim.java", 4, "P1", "C2", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Victim.java", 4, "P2", "NONE", "high"]], "failures": []}),
     ("p15_pojo_path_symlink_into_non_pojo_dir", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/Victim.java", 5, "P0", "C3", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Victim.java", 5, "P2", "NONE", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Victim.java", 4, "P1", "C2", "high"]], "failures": []}),
     ("p16_full_scan_pojo_path_symlink_into_non_pojo_dir", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/Victim.java", 5, "P0", "C3", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Victim.java", 5, "P2", "NONE", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Victim.java", 4, "P1", "C2", "high"]], "failures": []}),
+    ("p17_symlink_to_changed_pojo_file", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/dto/Real.java", 5, "P0", "C3", "high"], ["FIELD_SENSITIVE", "src/main/java/dto/Victim.java", 5, "P0", "C3", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Real.java", 5, "P2", "NONE", "high"], ["POJO_MISSING_COMMENT", "src/main/java/dto/Victim.java", 5, "P2", "NONE", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Real.java", 4, "P1", "C2", "high"], ["TOSTRING_MISSING", "src/main/java/dto/Victim.java", 4, "P1", "C2", "high"]], "failures": []}),
     ("p18_non_pojo_path_symlink_to_pojo_file", {"gate": "PASS", "findings": [], "failures": []}),
     ("t35_outer_qualified_type_with_outside_import", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/OtherDTO.java", 6, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/b/Svc.java", 8, "P1", "C2", "medium"]], "failures": []}),
     ("t36_fully_qualified_nested_type", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/OtherDTO.java", 6, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/b/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
@@ -330,7 +330,47 @@ _ROUND13_CASES = [
     ("t84_sibling_class_parent_does_not_override_same_package_outer_class", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/BaseVO.java", 5, "P2", "C1", "low"], ["FIELD_SENSITIVE", "src/main/java/b/NVO.java", 6, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/b/Svc.java", 8, "P1", "C2", "medium"]], "failures": []}),
 ]
 
-_ALL_CASES = [*_EARLIER_CASES, *_ROUND10_CASES, *_ROUND11_CASES, *_ROUND12_CASES, *_ROUND13_CASES]
+_ROUND14_CASES = [
+    ("l100_a_pattern_variable_with_a_when_guard_is_tracked", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l101_a_pattern_variable_with_a_when_guard_containing_a_ternary_is_tracked", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l102_guard_a_colon_style_pattern_variable_with_a_when_guard_does_not_reach_the_default_arm", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l103_a_generic_pattern_variable_with_a_when_guard_is_typed", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/BoxVO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 8, "P1", "C2", "medium"]], "failures": []}),
+    ("l104_guard_an_annotated_pattern_variable_does_not_reach_the_default_arm", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l105_guard_a_var_initialized_from_a_member_of_a_new_pojo_is_not_typed_as_the_pojo", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"], ["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 8, "P1", "C2", "high"]], "failures": []}),
+    ("l106_guard_an_annotated_final_pattern_variable_does_not_reach_the_default_arm", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l107_an_annotated_final_qualified_generic_pattern_variable_with_a_when_guard_is_typed", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/BoxVO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 8, "P1", "C2", "medium"]], "failures": []}),
+    ("l79_anonymous_tostring_created_in_an_instance_initializer_does_not_taint", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l80_anonymous_tostring_with_a_throws_clause", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l81_guard_anonymous_tostring_that_is_an_array_element_taints", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l82_guard_tostring_overload_with_a_throws_clause_does_not_taint", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l83_guard_member_head_longer_than_the_lookback_window", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l84_colon_style_pattern_variable_does_not_reach_the_default_arm", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l85_pattern_variable_reassigned_inside_its_arrow_arm", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l86_guard_colon_style_pattern_variable_reassigned_inside_its_own_arm", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 10, "P0", "C3", "high"]], "failures": []}),
+    ("l87_braceless_for_with_a_braceless_if_else", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 11, "P0", "C3", "high"]], "failures": []}),
+    ("l88_braceless_for_with_a_braceless_if_and_a_braced_else", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 11, "P0", "C3", "high"]], "failures": []}),
+    ("l89_braceless_for_with_an_else_if_chain", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 11, "P0", "C3", "high"]], "failures": []}),
+    ("l90_guard_braceless_for_whose_body_is_one_statement", {"gate": "PASS", "findings": [], "failures": []}),
+    ("l91_guard_var_array_created_with_a_size", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"]], "failures": []}),
+    ("l92_guard_var_empty_array_initializer", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"]], "failures": []}),
+    ("l93_guard_var_array_initializer_with_elements", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 9, "P1", "C2", "medium"]], "failures": []}),
+    ("l94_for_header_closes_a_pair_of_parentheses_before_its_block", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 20, "P1", "C2", "medium"]], "failures": []}),
+    ("l95_parameter_list_with_an_annotation_taking_an_array_argument", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
+    ("l96_response_headers_in_a_payload_log", {"gate": "WARN", "findings": [["LOG_HTTP_PAYLOAD", "src/main/java/p/Svc.java", 5, "P2", "C2", "medium"]], "failures": []}),
+    ("l97_fluent_api_entered_through_at_level", {"gate": "BLOCKED", "findings": [["LOG_SENSITIVE_VAR", "src/main/java/p/Svc.java", 28, "P0", "C3", "high"]], "failures": []}),
+    ("l98_a_generic_pojo_created_with_var_is_typed", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/BoxVO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 9, "P1", "C2", "medium"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 10, "P1", "C2", "medium"]], "failures": []}),
+    ("l99_guard_a_generic_container_created_with_var_is_not_typed_as_its_element_type", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/q/dto/UserDO.java", 5, "P1", "C2", "high"]], "failures": []}),
+    ("t85_nested_class_header_with_a_same_name_member_declared_at_two_levels", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/DeepVO.java", 16, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
+    ("t86_two_qualified_parents_one_qualifier_brought_in_by_the_other", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Outer.java", 9, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
+    ("t87_enum_with_a_sensitive_field_type_is_reported_when_printed_whole", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/UserDO.java", 5, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
+    ("t88_enum_own_sensitive_fields_are_reported_and_enum_constants_are_not_fields", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 12, "P0", "C3", "high"], ["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 14, "P1", "C2", "high"]], "failures": []}),
+    ("t89_enum_passes_its_sensitivity_to_the_interface_it_implements", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 6, "P1", "C2", "high"], ["LOG_WHOLE_POJO", "src/main/java/p/Svc.java", 7, "P1", "C2", "medium"]], "failures": []}),
+    ("t90_enum_with_lombok_tostring_and_a_sensitive_field", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 7, "P0", "C3", "high"], ["TOSTRING_MISSING", "src/main/java/a/dto/Op.java", 4, "P1", "C2", "high"]], "failures": []}),
+    ("t91_enum_with_a_manual_tostring_that_prints_a_sensitive_field", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 6, "P0", "C3", "high"], ["TOSTRING_SENSITIVE_FIELD", "src/main/java/a/dto/Op.java", 3, "P0", "C3", "high"]], "failures": []}),
+    ("t92_guard_enum_whose_lombok_tostring_excludes_the_sensitive_field", {"gate": "BLOCKED", "findings": [["FIELD_SENSITIVE", "src/main/java/a/dto/Op.java", 8, "P0", "C3", "high"]], "failures": []}),
+]
+
+_ALL_CASES = [*_EARLIER_CASES, *_ROUND10_CASES, *_ROUND11_CASES, *_ROUND12_CASES, *_ROUND13_CASES, *_ROUND14_CASES]
 
 
 @pytest.mark.parametrize("name, want", _ALL_CASES, ids=[name for name, _ in _ALL_CASES])

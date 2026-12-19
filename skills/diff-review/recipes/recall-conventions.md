@@ -30,6 +30,11 @@ Run **4 independent finder angles** in sequence yourself, in THIS context — do
 NOT spawn subagents for them. Each surfaces **up to 6 candidate findings** with
 `file`, `line`, a short `summary`, and a concrete `failure_scenario`.
 
+A PR/MR judged from the diff alone (SKILL.md §4) has no reviewed-side copy to
+read: every read of code this recipe asks for — an enclosing function, a
+caller, a callee — is then a read of the diff's own lines, and a candidate is
+checked only against what the diff shows.
+
 ### Angle A — line-by-line diff scan
 
 Read every hunk in the diff, line by line. Then Read the enclosing function for

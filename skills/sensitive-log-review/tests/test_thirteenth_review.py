@@ -29,6 +29,9 @@ def _whole(repo: Path) -> list[str]:
     return sorted(f.symbol.split(" ")[0] for f in run_scan(repo, skip_comments=True).findings if f.rule_id == "LOG_WHOLE_POJO")
 
 
+CASE_LABELS = ("case String s ->", "case java.lang.String s ->", "case final String s ->", "case String s:")      # 都是 javac 认的写法
+
+
 def _rules(src: str) -> list[tuple[str, int, str]]:
     """→ 一段 Java 里日志扫描报的 (规则, 行, 符号)。"""
     return sorted((f.rule_id, f.line, f.symbol) for f in scan_logs("F.java", src, load_catalog(), load_log_config(), {}))
@@ -331,8 +334,8 @@ def test_typed_lambda_parameters_do_not_make_a_same_named_field_a_local():
            + '        log.info("s={}", s);\n    }\n}\n')
 
     assert _rules(src) == []
-    # 模式匹配 switch 的一个 case 里写几个模式（case String s, Integer i -> …）也不多记声明符——那条「类型 名字,」不是声明语句
-    for label in ("case String s, Integer i ->", "case java.lang.String s, Integer i ->", "case final String s, Integer i ->"):
+    # switch 的 case 标签里声明的模式变量（单模式才是合法 Java：一个标签里不能有两个绑定模式）不记成带初始化式的声明
+    for label in CASE_LABELS:
         masked = mask_comments_and_literals("public class Svc {\n    void f(Object x) {\n        switch (x) {\n            " + label + " {\n            }\n        }\n    }\n}\n")
 
         assert _typed_declaration_spans(masked) == ([], []), label

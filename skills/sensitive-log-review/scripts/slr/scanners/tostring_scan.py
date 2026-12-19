@@ -125,7 +125,7 @@ def scan_tostring(
     findings: list[Finding] = []
 
     for cls in classes:
-        if cls.kind in ("interface", "enum") or cls.is_spring_bean_only:
+        if cls.kind == "interface" or cls.is_spring_bean_only:      # 枚举和类一样查：@ToString 能标在枚举上，手写的 toString() 也打印实例字段
             continue
         if added_lines is not None:
             cls_end = cls.end_line if cls.end_line >= cls.line else cls.line

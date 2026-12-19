@@ -28,7 +28,7 @@ def scan_pojo_fields(
     summaries: list[dict[str, Any]] = []
 
     for cls in classes:
-        if cls.kind in ("interface", "enum") or cls.is_spring_bean_only:
+        if cls.kind == "interface" or cls.is_spring_bean_only:      # 枚举的实例字段和类一样查（枚举常量不是字段，解析器不记）
             continue
         cls_sensitive: set[str] = set()
         cls_fields_summary: list[dict[str, Any]] = []

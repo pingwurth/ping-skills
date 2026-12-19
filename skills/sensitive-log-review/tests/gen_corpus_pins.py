@@ -17,9 +17,15 @@ import re
 import sys
 from pathlib import Path
 
-GROUPS = ("_EARLIER_CASES", "_ROUND10_CASES", "_ROUND11_CASES", "_ROUND12_CASES", "_ROUND13_CASES")
+GROUPS = ("_EARLIER_CASES", "_ROUND10_CASES", "_ROUND11_CASES", "_ROUND12_CASES", "_ROUND13_CASES", "_ROUND14_CASES")
 NAME = r"[a-z]\d+[a-z]?(?:_[a-z0-9_]+)?"                                                  # 用例名：c47、p13、l38_try_…、a01
 ENTRY_RE = re.compile(rf'^\s*\("({NAME})", (\{{.*\}})\),$', re.M)           # 每个用例一行：("名字", {…}),
+
+
+def round10_names(tenth: str) -> list[str]:
+    """test_tenth_review.py 的 _NEW_CASES 里钉过的用例名（期望行有 `[ … ]` 也有 `sorted([ … ])` 两种写法）。"""
+    block = tenth[tenth.index("_NEW_CASES = ["):tenth.index('@pytest.mark.parametrize("name, expected", _NEW_CASES')]
+    return re.findall(rf'^\s*\("({NAME})", (?:sorted\()?\[', block, re.M)
 
 
 def entry(results: dict, name: str) -> str:
@@ -41,8 +47,7 @@ def main() -> int:
     results = json.load(open(sys.argv[1], encoding="utf-8"))
     path = Path(sys.argv[2] if len(sys.argv) > 2 else "tests/test_twelfth_review_gate.py")
     t10 = open("tests/test_tenth_review.py", encoding="utf-8").read()
-    block = t10[t10.index("_NEW_CASES = ["):t10.index('@pytest.mark.parametrize("name, expected", _NEW_CASES')]
-    round10 = re.findall(rf'^\s*\("({NAME})", \[', block, re.M)
+    round10 = round10_names(t10)
 
     s = path.read_text(encoding="utf-8")
     # 已经钉着的用例留在原来的组：各组那段数据从「<组名> = [」到下一个组名为止

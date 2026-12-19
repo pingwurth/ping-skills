@@ -59,13 +59,16 @@ _SAFE_METHOD_CALL_RE = re.compile(
 _PREDICATE_CALL_RE = re.compile(r"\b(?:[\w.]+\.)?(?:is|has)[A-Z]\w*\s*\(")
 # 只认类型名；其后的泛型实参由 _skip_generic 按尖括号配平跳过（不限层数），整对象联动据此识别容器元素类型
 _VAR_TYPE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*)")
-_VAR_DECL_TAIL_RE = re.compile(r"\s+([a-z_$][\w$]*)\s*(?:[=,;):])")
+_VAR_DECL_TAIL_RE = re.compile(r"\s+([a-z_$][\w$]*)\s*(?:[=,;):]|->)")      # `->`：switch 的 case 标签里声明的模式变量
 _GENERIC_OPEN_RE = re.compile(r"\s*<")
 _VAR_GETTER_RE = re.compile(
     r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:[\w$]+\.)*?(?:get|find|load|query|fetch|select|list|build|create|to)([A-Z][A-Za-z0-9_$]*)\s*\("
 )
+# new X(…) 才按 X 算（new X<String>(…)、new X<>(…) 的类型名后面是 `<`；泛型数组创建不是合法 Java）；new X[0] 是数组（打印出来是 [L…;@hash，
+# 不打元素），只有带初始化器的 new X[]{…} / new X[1]{…} 才按元素类型算
 _VAR_NEW_RE = re.compile(
-    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)|\(\s*(?:[\w$]+\s*\.\s*)*([A-Z][A-Za-z0-9_$]*)\s*\))"
+    r"\bvar\s+([a-z_$][\w$]*)\s*=\s*(?:new\s+(?:[\w$]+\.)*([A-Z][A-Za-z0-9_$]*)(?=\s*(?:[<(]|\[[^\]\[]*\]\s*\{))"
+    r"|\(\s*(?:[\w$]+\s*\.\s*)*([A-Z][A-Za-z0-9_$]*)\s*\))"
 )
 # 类型标记 + 可选的限定名：包名（com.a.UserDO）、外层类名（OtherDTO.UserDO），或者两者都有（a.dto.Outer.UserDO）。
 # 外层类限定的写法不受简单名 import 的遮蔽（JLS 6.4.1），所以限定名要整个留下来，不能折成简单名再去撞 import
@@ -98,7 +101,7 @@ _WS_RE = re.compile(r"\s*")
 _SENSITIVE_TEMPLATE_RE = re.compile(
     r"(?:密码|口令|私钥|主密钥|工作密钥|验证码|身份证号?|银行卡号)\s*[][:=：(（,，；]*\s*(?:\{\}|[\"']?\s*\+)"
 )
-_HTTP_HEADER_VARS = frozenset({"headers", "headermap", "httpheaders", "requestheaders"})
+_HTTP_HEADER_VARS = frozenset({"headers", "headermap", "httpheaders", "requestheaders", "responseheaders", "respheaders"})
 _HTTP_BODY_VARS = frozenset({"body", "reqbody", "requestbody", "responsebody", "respbody", "rawbody", "params", "reqparam"})
 _HTTP_DIRECT_BODY_VARS = frozenset({"requestbody", "responsebody", "reqbody", "respbody"})
 _CONFIG_LIST_KEYS = ("logger_names", "mask_call_patterns", "safe_wrapper_methods")
@@ -401,6 +404,103 @@ def _strip_non_printing_generics(type_text: str) -> str:
     return "".join(kept)
 
 
+_GUARDED_VAR_HEAD_RE = re.compile(r"\s+([a-z_$][\w$]*)\s+when\b")
+
+
+def _pattern_label_start(masked: str, type_start: int) -> int:
+    """把模式类型的起点往前挪到它的限定名、`final` 和注解之前（`case @UA final java.lang.String s`：变量修饰符和限定名都不属于简单类型名），
+    `_in_case_label` 才走得到 case。前面不是这些就停在原地。"""
+    i = type_start
+    while i > 0 and masked[i - 1].isspace():                # 限定名：`java.lang.String` 的起点挪到 java
+        i -= 1
+    while i > 0 and masked[i - 1] == ".":
+        i -= 1
+        while i > 0 and (masked[i - 1].isalnum() or masked[i - 1] in "_$"):
+            i -= 1
+        if masked[i] == ".":                                # `..`、`.String`：不是限定名
+            return type_start
+        while i > 0 and masked[i - 1].isspace():
+            i -= 1
+    while True:                                             # 再往前是变量修饰符：注解、final，个数和顺序不限
+        while i > 0 and masked[i - 1].isspace():
+            i -= 1
+        j = i - 1
+        if j < 0:
+            return i
+        if masked[j] == ")":                                # 带实参的注解：越过括号里的内容，落在注解名的最后一个字符上
+            depth = 0
+            while j >= 0:
+                if masked[j] == ")":
+                    depth += 1
+                elif masked[j] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            if j < 0:
+                return i
+            j -= 1
+            while j >= 0 and masked[j].isspace():
+                j -= 1
+        k = j
+        while k >= 0 and (masked[k].isalnum() or masked[k] in "_$."):
+            k -= 1
+        if j < k:
+            return i
+        if masked[k + 1:j + 1] == "final":                  # `final` 是关键字，不会是注解名
+            i = k + 1
+        elif k >= 0 and masked[k] == "@":
+            i = k
+        else:
+            return i
+
+
+def _chained_after_constructor(masked: str, type_end: int) -> bool:
+    """`new X(…)` / `new X<…>(…)` 的括号后面还接着 `.`（取字段、调方法）：结果的类型看不出来，不按 X 算。"""
+    i = _WS_RE.match(masked, type_end).end()
+    if masked[i:i + 1] == "<":
+        i = _skip_generic(masked, i)
+        if i == -1:
+            return True
+        i = _WS_RE.match(masked, i).end()
+    if masked[i:i + 1] != "(":
+        return False
+    after = _WS_RE.match(masked, _matching_paren(masked, i) + 1).end()
+    return masked[after:after + 1] == "."
+
+
+def _guarded_label_tail(masked: str, pos: int, type_start: int) -> tuple[str, str, int] | None:
+    """`case String s when 条件 ->` / `case String s when 条件:`（带守卫的模式标签，Java 21）——pos 在类型名（含泛型实参）之后、type_start 是类型名的开头
+    → (变量名, 尾巴字符, 尾巴之后的下标)。尾巴是括号外面、没被 `? :` 配掉的第一对 `->` / `:`；三目里的冒号不算，花括号算一层括号
+    （守卫里的 switch 表达式照样配平）。括号外面出现 `;`、或者认不准（`instanceof X<?> x` 这种通配符和三目分不清）就返回 None：这条声明不记。"""
+    head = _GUARDED_VAR_HEAD_RE.match(masked, pos)
+    if head is None or not _in_case_label(masked, _pattern_label_start(masked, type_start)):   # `when` 也是普通标识符：只认 case 标签里的
+        return None
+    depth = ternaries = 0
+    for i in range(head.end(), len(masked)):
+        ch = masked[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            if ch == ";":
+                return None
+            if ch == "?":
+                if masked[:i].rstrip().endswith(("<", ",")):     # `instanceof X<?> x` 这种通配符和三目分不清：这条不记（三目的 `?` 前面是条件，不会是 `<` 或 `,`）
+                    return None
+                ternaries += 1
+            elif masked.startswith("->", i):
+                return head.group(1), ">", i + 2
+            elif ch == ":":
+                if masked.startswith("::", i):
+                    continue
+                if not ternaries:
+                    return head.group(1), ":", i + 1
+                ternaries -= 1
+    return None
+
+
 def _extract_scoped_var_types(
     masked_source: str,
     scopes: list[tuple[int, int]],
@@ -422,17 +522,31 @@ def _extract_scoped_var_types(
             if end == -1:
                 continue
         tail = _VAR_DECL_TAIL_RE.match(masked_source, end)
-        if not tail:
+        guarded = None if tail else _guarded_label_tail(masked_source, end, m.start())   # 带守卫的模式标签：变量名和箭头 / 冒号之间隔着条件
+        if not tail and guarded is None:
             continue
         type_name = masked_source[_with_qualifier(masked_source, m.start()):end]     # 带上包名：com.a.UserDO 和同包的 UserDO 可能不是同一个类
-        var_name = tail.group(1)
+        var_name = tail.group(1) if tail else guarded[0]
         decl_pos = m.start()
-        tail_char = masked_source[tail.end() - 1]
+        tail_char = masked_source[tail.end() - 1] if tail else guarded[1]
+        tail_end = tail.end() if tail else guarded[2]
         scope_end = _enclosing_scope_end(decl_pos, scopes, n)
-        # 方法参数声明：作用域延伸至紧随 `)` 后的 `{ ... }` 方法体末尾
-        if tail_char in (",", ")", ":"):        # `:` = 增强 for 的元素变量
-            # 找到所在参数列表的闭合 `)` 及随后的 `{`
-            paren_close = masked_source.find(")", tail.end() - 1)
+        if tail_char in (":", ">") and _in_case_label(masked_source, _pattern_label_start(masked_source, decl_pos)):   # switch 的模式变量：作用域是它所在的 case 臂
+            scope_end = _case_arm_end(masked_source, tail_end, scopes, n)
+        elif tail_char in (",", ")", ":"):        # 方法参数声明、增强 for 的元素变量：作用域延伸到这个头后面的那个块末尾
+            # 头的结尾是小括号配平的那个 `)`：头里先闭合一对小括号、再出现花括号的（可迭代表达式带数组初始化器、参数表后面的注解带数组实参），
+            # 名字之后第一个 `)` 不是它
+            depth = 0
+            paren_close = -1
+            for i in range(tail.end(), n):
+                ch = masked_source[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        paren_close = i
+                        break
             if paren_close != -1:
                 brace_open = masked_source.find("{", paren_close + 1)
                 semi_pos = masked_source.find(";", paren_close + 1)
@@ -442,10 +556,17 @@ def _extract_scoped_var_types(
         if clean_decls is not None and tail_char != "=":
             clean_decls.setdefault(var_name, []).append((decl_pos, scope_end))
         decls.setdefault(var_name, []).append((decl_pos, scope_end, type_name))
-    # var 没有声明类型，只能从初始化式推断：new Xxx(...) / (Xxx) 强转，或按类名命名的取值器（getUserVO / getUserVOList）；
+    # var 没有声明类型，只能从初始化式推断：new Xxx(...) / new Xxx[]{…}（带元素的数组初始化器）/ (Xxx) 强转，或按类名命名的取值器
     # 其余方法返回值静态推断不了
     for m in _VAR_NEW_RE.finditer(masked_source):
-        type_span = m.span(2) if m.group(2) is not None else m.span(3)       # 2 = new Xxx(...)，3 = (Xxx) 强转
+        bracket = _WS_RE.match(masked_source, m.end()).end()
+        if masked_source[bracket:bracket + 1] == "[":                         # new Xxx[]{…} / new Xxx[1]{…}：空的初始化器里没有元素
+            brace = masked_source.find("{", bracket)
+            if not masked_source[brace + 1:masked_source.find("}", brace)].strip():
+                continue
+        if m.group(2) is not None and _chained_after_constructor(masked_source, m.end()):
+            continue                                                         # new Xxx(…).field / new Xxx<…>(…).getter()：类型看不出来
+        type_span = m.span(2) if m.group(2) is not None else m.span(3)       # 2 = new Xxx(…)，3 = (Xxx) 强转
         # 类型文本带上包名前缀（new b.UserDO()、(b.UserDO) x）：同包有同名类时，不带包名就分不清是哪一个
         _add_var_decl(decls, m, masked_source[_with_qualifier(masked_source, type_span[0]):type_span[1]], scopes, n)
     for m in _VAR_GETTER_RE.finditer(masked_source):
@@ -636,6 +757,12 @@ def _declaration_scope_end(
     k = _WS_RE.match(masked, close + 1).end()
     if masked[k:k + 1] == "{":
         return next((e for start, e in scopes if start == k), fallback_end)
+    return _statement_end(masked, k, fallback_end)
+
+
+def _statement_end(masked: str, k: int, fallback_end: int) -> int:
+    """从 k 起的那条语句到哪儿（循环体、case 臂没有花括号时的单条语句）：小括号和花括号深度 0 的分号为止；
+    语句自己带花括号（if (…) { … }）时到块结束为止。分号、块结束后面还接着 else / catch / finally 的，这条语句还没完。"""
     depth = braces = 0
     for i in range(k, len(masked)):
         ch = masked[i]
@@ -648,20 +775,66 @@ def _declaration_scope_end(
                 braces += 1
             elif ch == "}":
                 braces -= 1
-                if braces <= 0 and (braces < 0 or not _BLOCK_TAIL_RE.match(masked, _WS_RE.match(masked, i + 1).end())):
-                    return i + 1                 # 体是一条带花括号的语句：块结束这条语句就结束（后面还接着 else / catch / finally 的不算完）
-            elif ch == ";" and braces == 0:
-                return i + 1
+                if braces < 0:
+                    return i + 1
+                if braces == 0 and not _BLOCK_TAIL_RE.match(masked, _WS_RE.match(masked, i + 1).end()):
+                    return i + 1                 # 带花括号的语句到块结束为止
+            elif ch == ";" and braces == 0 and not _BLOCK_TAIL_RE.match(masked, _WS_RE.match(masked, i + 1).end()):
+                return i + 1                     # `if (c) nop(); else …` 的第一个分号后面还接着 else，不算完
     return fallback_end
 
 
-def _block_kind(masked: str, brace: int, end: int, stack: list[str], type_bodies: set[int]) -> str:
-    """初始化式里 brace 这个左花括号开的是什么块（stack 是还没闭合的外层块的种类）：
-    keep = 里面的表达式是这个变量的来源；type = 类型体，只算成员层的初始化块；skip = 不算。
+def _case_arm_end(masked: str, pos: int, scopes: list[tuple[int, int]], fallback_end: int) -> int:
+    """switch 里声明的模式变量（case String s -> …、case String s: …，pos 是标签 `->` / `:` 之后的位置）的作用域：
+    箭头式到这一条语句 / 这个块结束；冒号式到同一个 switch 块里的 default 标签为止，没有 default 就到块结束
+    （Java 里冒号式的模式变量一直管到 switch 块结束，default 臂除外——javap 钉过 default 臂里的同名变量是字段）。"""
+    k = _WS_RE.match(masked, pos).end()
+    if masked[pos - 1] == ">":
+        if masked[k:k + 1] == "{":
+            return next((e for start, e in scopes if start == k), fallback_end)
+        return _statement_end(masked, k, fallback_end)
+    end = _enclosing_scope_end(k, scopes, fallback_end)
+    depth = 0
+    for i in range(k, end):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0 and masked.startswith("default", i) and not re.match(r"[\w$.]", masked[i - 1]) and not re.match(r"\w", masked[i + 7:i + 8]):
+            return i
+    return end
+
+
+def _member_head(masked: str, j: int) -> tuple[str, int]:
+    """类型体成员层上、前一个非空白字符在 j 的那个块所属成员的头：到上一个成员的结尾为止（throws 列表再长都够得着）。
+    返回 (成员头, 方法参数表右括号的下标)：不是方法时下标就是 j；带 throws 的方法头（`void m() throws E {`）先把 throws 子句剥掉。
+    成员头比回看窗口还长、认不出开头时返回 ("", -1)。"""
+    start = max(0, j - 20000)
+    window = masked[start:j + 1]
+    cut = max(window.rfind(c) for c in ";{}") + 1
+    if cut == 0 and start > 0:
+        return "", -1
+    head = window[cut:]
+    close = j
+    m = _THROWS_RE.search(head)
+    if m:
+        close = start + cut + m.start()       # throws 的位置：往前跳过空白就是参数表的右括号
+        while masked[close - 1].isspace():
+            close -= 1
+        close -= 1
+    return head, close
+
+
+def _block_kind(masked: str, brace: int, end: int, stack: list[str], type_bodies: set[int], in_stmt: bool = False) -> str:
+    """初始化式里 brace 这个左花括号开的是什么块（stack 是还没闭合的外层块的种类；in_stmt：它开在初始化块里的语句上下文）：
+    keep = 里面的表达式是这个变量的来源；type = 类型体，只算成员层的初始化块和匿名类重写的 toString()；init = 类型体成员层的实例初始化块，
+    里面的语句照算；skip = 不算。
     类型体的成员层上只认实例初始化块（`{{ … }}`）和匿名类重写的 toString()——打印这个对象走的就是它。方法体、static 块、
-    字段初始化式（数组、lambda、switch 表达式、嵌套的匿名类）都不算：打印外面这个对象打不出它们。"""
+    字段初始化式（数组、lambda、switch 表达式、嵌套的匿名类）都不算：打印外面这个对象打不出它们。
+    初始化块里再创建的对象（赋给字段的、放进数组的）不是这个变量，它们的 toString() 也不算；直接作为数组元素、switch 分支的值的那个才算。"""
     if brace in type_bodies:
-        return "skip" if stack[-1:] == ["type"] else "type"           # 字段初始化式里再嵌的匿名类是字段的值，不算
+        return "skip" if stack[-1:] == ["type"] or in_stmt else "type"
     j = _prev_sig_index(masked, brace)       # 左花括号前最后一个非空白字符的下标
     ch = masked[j] if j >= 0 else ""
     arrow = ch == ">" and j > 0 and masked[j - 1] == "-"
@@ -670,15 +843,16 @@ def _block_kind(masked: str, brace: int, end: int, stack: list[str], type_bodies
     if stack[-1:] == ["type"]:                                 # 类型体的成员层
         if arrow:
             return "skip"                                      # 字段的初始化式：lambda 的体
-        if ch == ")":                                          # 方法 / 构造器的体：只认重写的 toString()
-            open_paren = _matching_open_paren(masked, j)
+        head, close = _member_head(masked, j)
+        if close == -1:
+            return "skip"                                      # 成员头比回看窗口还长（认不出是哪个成员）：别赌它是初始化块
+        if masked[close] == ")":                               # 方法 / 构造器的体：只认重写的 toString()
+            open_paren = _matching_open_paren(masked, close)
             # 方法名是 toString、参数表是空的才算；带参的 toString(int) 是重载，打印对象不会调它
-            return "keep" if open_paren != -1 and _word_before(masked, open_paren) == "toString" and not masked[open_paren + 1:j].strip() else "skip"
+            return "keep" if open_paren != -1 and _word_before(masked, open_paren) == "toString" and not masked[open_paren + 1:close].strip() else "skip"
         if ch in "=,]":                                        # 字段的初始化式：数组初始化器
             return "skip"
-        window = masked[max(0, j - 20000):j + 1]
-        head = window[max(window.rfind(c) for c in ";{}") + 1:]      # 这一个成员的头：到上一个成员的结尾为止，throws 列表再长都够得着
-        return "skip" if _STATIC_BLOCK_RE.search(window) or _THROWS_RE.search(head) else "keep"      # 以外的裸块是实例初始化块（双花括号的里层也在这一支）
+        return "skip" if _STATIC_BLOCK_RE.search(head) or _THROWS_RE.search(head) else "init"      # 以外的裸块是实例初始化块（双花括号的里层也在这一支）
     if arrow:
         # lambda 的体不算，但只在整个初始化式就是这一条 lambda 时（var r = (Runnable) () -> {…}）；
         # lambda 当实参传进去、或者后面还接着调用（(Supplier<String>) () -> {…}).get()），结果从哪来看不出来，照旧算
@@ -693,20 +867,25 @@ def _block_kind(masked: str, brace: int, end: int, stack: list[str], type_bodies
 def _taint_source(masked: str, start: int, end: int, type_bodies: set[int]) -> str:
     """初始化式 [start, end) 里能让变量变脏的那部分，其余抹成空格（长度不变，括号还是配平的）。
     算的：花括号外面的表达式；数组初始化器；switch 表达式的块和 case 的块（箭头式、冒号式，它们的值就是这个变量的值）；
-    类型体里直接写在成员层的初始化块（`new HashMap<>() {{ put("k", password); }}`，这是真脏）、匿名类重写的 toString() 的方法体。
-    不算的：别的方法体、lambda 体、字段初始化式里的引用——打印这个对象打不出它们。初始化式整个就是一条 lambda
+    类型体里直接写在成员层的初始化块（`new HashMap<>() {{ put("k", password); }}`，这是真脏）、匿名类重写的 toString() 的方法体
+    （数组元素里、switch 分支里直接创建的那个也算：SLF4J 把单元素数组摊开当参数，打印得到）。
+    不算的：别的方法体、lambda 体、字段初始化式里的引用、初始化块里再创建的对象的方法体——打印这个对象打不出它们。初始化式整个就是一条 lambda
     （`var r = (Runnable) () -> {…}`）时它的体也不算；lambda 在别的位置（当实参传进去、或者后面还接着 `.get()`）就看不出结果从哪来，照旧算。
     认不出是类型体的块按语句层的块算。"""
     out = [" "] * (end - start)
     stack: list[str] = []
+    in_stmt: list[bool] = []                  # 这一帧是不是开在初始化块里（语句上下文：里面再创建的对象不是这个变量）
     for i in range(start, end):
         ch = masked[i]
         if ch == "{":
-            stack.append(_block_kind(masked, i, end, stack, type_bodies))
+            stmt = stack[-1:] == ["init"] or bool(in_stmt) and in_stmt[-1]
+            stack.append(_block_kind(masked, i, end, stack, type_bodies, stmt))
+            in_stmt.append(stmt)
         elif ch == "}":
             if stack:
                 stack.pop()
-        elif "skip" not in stack and (not stack or stack[-1] == "keep"):     # 类型体的成员层自己不算，里面嵌着的 keep 块才算
+                in_stmt.pop()
+        elif "skip" not in stack and (not stack or stack[-1] in ("keep", "init")):     # 类型体的成员层自己不算，里面嵌着的 keep / init 块才算
             out[i - start] = ch
     return "".join(out)
 
@@ -808,6 +987,8 @@ def _extract_tainted_locals(
         for decl_pos, scope_end in decls:
             # 声明所在的最内层花括号不是类型体才是局部变量（参数的声明在方法体左花括号之前，按作用域终点找回去）
             body_open = next((start for start, end in scopes if end == scope_end), None)
+            if body_open is None:               # 作用域的终点不是哪个花括号块的结尾（switch 里声明的模式变量）：看声明自己所在的那个块
+                body_open = max((start for start, end in scopes if start < decl_pos < end), default=None)
             if body_open is not None and body_open not in type_bodies:
                 tracked.setdefault(name, []).append((decl_pos, scope_end))
 
@@ -878,7 +1059,7 @@ def _iter_log_calls(
         seen_spans.add(span)
         calls.append((start_line, end_line, m.start(), masked[m.end():end_pos], source[m.start():end_pos + 1]))
 
-    # SLF4J 2.0 Fluent API: log.atInfo().addArgument(pwd).log("...")
+    # SLF4J 2.0 Fluent API: log.atInfo().addArgument(pwd).log("...")、log.atLevel(Level.INFO).addArgument(pwd)…
     for m in fluent_call_re.finditer(masked):
         depth = 0
         end_pos = len(masked)
@@ -942,7 +1123,7 @@ def scan_logs(
         r"\b(?:" + logger_alt + r")\s*\.\s*(?:trace|debug|info|warn|error|fatal)\s*\("
     )
     fluent_call_re = re.compile(
-        r"\b(?:" + logger_alt + r")\s*\.\s*at(?:Trace|Debug|Info|Warn|Error)\s*\(\s*\)"
+        r"\b(?:" + logger_alt + r")\s*\.\s*(?:at(?:Trace|Debug|Info|Warn|Error)\s*\(\s*\)|atLevel\s*\(\s*[^()]*\s*\))"
     )
     mask_res, safe_wrapper_re = compile_strip_rules(config)
 

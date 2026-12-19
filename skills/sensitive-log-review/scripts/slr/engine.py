@@ -124,6 +124,7 @@ class _TypeContext(NamedTuple):
     top_level: frozenset[str]                # 本文件的顶层类型：整个编译单元都在它们的作用域里
     members: frozenset[str]                  # 只有一个顶层类型时它的成员类型：类体里都在作用域内（本类自己的 extends / implements 头里不算）
     narrow: frozenset[str]                   # 作用域盖不到整个文件的声明（局部类、嵌套类的成员、别的顶层类的成员，同一个简单名在更里层又声明了一次的也是）：分不清用的是哪一处
+    deep: frozenset[str]                     # narrow 里同时也是唯一的顶层类型的成员的那几个（同一个简单名在更里层又声明了一次）：嵌套类的类头里看得到，取并集
     wildcards: tuple[str, ...]               # 通配 import：包名（import a.dto.*），或者一个类（import a.dto.Outer.*：它的嵌套类）
     static_wildcards: tuple[str, ...]        # 静态通配 import 的类（import static a.dto.Base.*）
     parents: tuple[tuple[str, str], ...]     # 本文件各个类型的父类型：(简单类名, 写明的限定名或空串)
@@ -159,7 +160,7 @@ def _type_context(masked_source: str) -> _TYPE_CTX:
     tops = frozenset(name for name, level in declared if level == 0)
     wide = frozenset(name for name, level in declared if level == 0 or (level == 1 and len(tops) == 1))   # 同名声明既有文件级的又有窄的：文件级的算
     # 同一个简单名在这个文件的几层里各声明了一次（Top.UserDO 和 Top.Mid.UserDO）：类体里裸写时，里外两层指的各是自己的那个，分不清，不算成员
-    deep = frozenset(name for name, level in declared if level > 1)
+    deep = (wide - tops) & frozenset(name for name, level in declared if level > 1)
     # 父类型：子类看得到父类型里的成员类型（Svc extends Base 里写 Inner.UserDO）
     parents: list[tuple[str, str]] = []
     for m in _TYPE_DECL_RE.finditer(masked_source):
@@ -176,6 +177,7 @@ def _type_context(masked_source: str) -> _TYPE_CTX:
         top_level=tops,
         members=(wide - tops) - deep,
         narrow=frozenset(name for name, _ in declared) - tops - ((wide - tops) - deep),
+        deep=deep,
         wildcards=tuple(wildcards),
         static_wildcards=tuple(static_wildcards),
         parents=tuple(parents),
@@ -195,12 +197,15 @@ def _pick_package(simple: str, keys, ctx: _TYPE_CTX, *, header: bool = False, to
     返回 _OUTSIDE：逐项 import 指向的就是它 import 的那个定义（顶层类，或者 import 的就是那个嵌套类），没进索引就是没有敏感字段，
     不会落到别的同名类上。返回 None：分不清（作用域盖不到整个文件的声明、同包和通配都对不上），调用方取并集。
     header：解析的是类头（extends / implements）里的名字。成员类型的作用域是类体、不含本类自己的头：顶层类的头里看不到它们，
-    嵌套类的头声明在外层类的类体里，照常看得到；作用域更窄的声明在类头里一律不算。"""
+    嵌套类的头声明在外层类的类体里，照常看得到；作用域更窄的声明在类头里一律不算。
+    唯一的例外是 ctx.deep：它既是外层类的成员（嵌套类的头里看得到、压过逐项 import），又在更里层又声明了一次——嵌套类的头里分不清，取并集。"""
     if simple in ctx.top_level:
         return ctx.package
     if not (header and top_level) and simple in ctx.members:
         return f"{ctx.package}.{next(iter(ctx.top_level))}"       # 本文件唯一的顶层类型里的成员：嵌套类的定义键
     if not header and simple in ctx.narrow:
+        return None
+    if header and not top_level and simple in ctx.deep:
         return None
     imported = ctx.imports.get(simple)
     if imported is not None:
@@ -293,7 +298,7 @@ def _record_class_relations(
         if cls.kind == "interface":
             pojo_interfaces.setdefault(cls.name, set()).add(key[0])
             continue
-        if cls.kind == "enum" or cls.is_spring_bean_only:
+        if cls.is_spring_bean_only:
             continue
         if cls.parents:
             impl_to_interfaces.setdefault(key, []).extend((parent, hint, not cls.nested) for parent, hint in cls.parents)
@@ -356,8 +361,9 @@ class _Scope:
         """这个文件的类型从父类型那里继承来的成员类型：简单名 → 定义键。沿继承链一直往上找，每个父类型按它自己那个文件的 import 解析。
         结果连着 ctx 一起缓存：非 POJO 文件的 ctx 用完就没了，光按 id() 缓存会被后来者顶掉。
         解析父类型时会回头问这个文件的继承（类头里写 extends Outer.UserIF，Outer 没 import、靠同包看得见），所以先登记再算：
-        重入进来的拿到「到目前为止」的结果，不会再往下递归。没写限定名的父类型先走完，写了的才轮到——Outer.UserIF 里的 Outer
-        可能就是前面那个父类型带进来的成员。"""
+        重入进来的拿到「到目前为止」的结果，不会再往下递归。父类型逐个解析、解析一个走完再解析下一个：写了限定名的那个，它的限定符
+        （Outer.UserIF 里的 Outer、嵌套类头里 Sub.Token 的 Sub）可能是前面某个父类型带进来的成员；一时解析不上的等别的都走完再试，
+        到没有进展为止。"""
         cached = self._inherited.get(id(ctx))
         if cached is not None and cached[0] is ctx:
             return cached[1]
@@ -365,22 +371,27 @@ class _Scope:
         self._inherited[id(ctx)] = (ctx, out)
         seen: set[tuple[str, str]] = set()
         frontier: list[tuple[str, str]] = []
-        for hinted in (False, True):
-            for parent, hint in ctx.parents:
-                if bool(hint) == hinted:
-                    frontier.extend((k, parent) for k in _resolve_qualified(parent, hint, self.defs.get(parent), ctx, self.defs, self))
-            while frontier:
-                key = frontier.pop()
-                if key in seen:
-                    continue
-                seen.add(key)
-                outer_key, name = key
-                for member in self.members_of.get(key, ()):
-                    out.setdefault(member, set()).add(f"{outer_key}.{name}")
-                parent_ctx = self.class_ctx.get(key)
-                if parent_ctx is not None:
-                    for grand, g_hint in self.supers.get(key, ()):
-                        frontier.extend((k, grand) for k in _resolve_qualified(grand, g_hint, self.defs.get(grand), parent_ctx, self.defs, self))
+        pending = sorted(ctx.parents, key=lambda parent: bool(parent[1]))     # 没写限定名的排前面：它们带进来的成员，后面的父类型用得上
+        while pending:
+            waiting: list[tuple[str, str]] = []
+            moved = False
+            for parent, hint in pending:
+                keys = _resolve_qualified(parent, hint, self.defs.get(parent), ctx, self.defs, self)
+                (frontier.extend((k, parent) for k in keys) if keys else waiting.append((parent, hint)))
+                moved = moved or bool(keys)
+                while frontier:                     # 解析一个就走完：下一个父类型的限定符可能是这一个带进来的成员
+                    key = frontier.pop()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    outer_key, name = key
+                    for member in self.members_of.get(key, ()):
+                        out.setdefault(member, set()).add(f"{outer_key}.{name}")
+                    parent_ctx = self.class_ctx.get(key)
+                    if parent_ctx is not None:
+                        for grand, g_hint in self.supers.get(key, ()):
+                            frontier.extend((k, grand) for k in _resolve_qualified(grand, g_hint, self.defs.get(grand), parent_ctx, self.defs, self))
+            pending = waiting if moved else []      # 一时没解析上的（限定符要靠别的父类型带进来）等一轮再试；这一轮谁也没解析上就到头了
         return out
 
 

@@ -62,6 +62,10 @@ SENTENCES = [
     ("sweep action", _flex(
         "Surface **up to 8 additional candidates**, each naming a defect not already on the list."),
      SWEEP_PAIR),
+    ("diff alone", _flex(
+        "A PR/MR judged from the diff alone (SKILL.md §4) has no reviewed-side copy to read: every read "
+        "of code this recipe asks for — an enclosing function, a caller, a callee — is then a read of "
+        "the diff's own lines, and a candidate is checked only against what the diff shows."), INLINE_PAIR),
 ]
 # recipe file -> the level(s) that SKILL.md's "Recipe default caps" line lists for it
 CAP_OWNERS = {
@@ -114,10 +118,22 @@ CAP = ("## 3. Cap the findings", "## 4.")
 RESOLVE = ("## 4. Resolve the target", "## 5.")
 RUN = ("## 5. Run the review", "## 6.")
 REPORT = ("## 6. Report", "## 7.")
+FIX = ("## 7. --fix", "## 8.")
+COMMENT = ("## 8. --comment", "## 9.")
+AFTER = ("## 9. After the review", None)  # the last section: it runs to the end of the file
+SECTIONS = (PARSE, PICK, CAP, RESOLVE, RUN, REPORT, FIX, COMMENT, AFTER)
 
 
 def skill_section(bounds) -> str:
-    return section(skill_text(), *bounds)
+    text = skill_text().split(bounds[0])[1]
+    return text.split(bounds[1])[0] if bounds[1] else text
+
+
+def test_every_section_of_skill_md_has_its_own_bounds():
+    """Three pins searched the whole SKILL.md because no bounds existed for §7–§9: a sentence moved
+    into the wrong section — or left nowhere but there — stayed green."""
+    assert [bounds[0] for bounds in SECTIONS] == re.findall(r"(?m)^## \d+\. .+$", skill_text()), \
+        "the section bounds no longer cover every section of SKILL.md, in order"
 
 
 def test_base_target_is_named_in_every_list_of_target_kinds():
@@ -202,42 +218,190 @@ def test_a_quoted_path_with_glob_characters_is_disclosed_as_a_pattern():
         "§4 switches glob paths to literal pathspecs: a glob typed on purpose would then match nothing"
 
 
-def test_a_pr_head_that_is_not_local_is_judged_from_the_diff_in_both_layers():
+def test_a_pr_mr_judged_from_the_diff_alone_is_judged_so_in_both_layers():
     """§4 ended "judge from the diff alone and report nothing from that file" while §5 said "judge the
-    candidates by reading". For the same target — a PR/MR whose head commit is not in this repository
-    — one layer read as a zero-finding review and the other as a review that reads."""
-    text = skill_text()
-    assert "report nothing from that file" not in text, "§4 reads as 'report no finding for that file' again"
-    assert re.search(_flex("judge from the diff alone: a finding may rest on the diff, never on this checkout's "
-                           "copy of the file"), text), \
+    candidates by reading". For the same target — a PR/MR judged from the diff alone — one layer read
+    as a zero-finding review and the other as a review that reads."""
+    resolve = skill_section(RESOLVE)
+    assert "report nothing from that file" not in resolve, "§4 reads as 'report no finding for that file' again"
+    assert re.search(_flex("judge that file from the diff alone: a finding may rest on the diff, never on this "
+                           "checkout's copy of the file"), resolve), \
         "§4 lost how a file whose reviewed copy cannot be read is judged"
 
 
-def test_subagents_get_the_diff_alone_for_a_pr_head_that_is_not_local():
-    """A subagent never sees SKILL.md, so §5's rule for a PR/MR whose head commit is not in this
-    repository could not reach it, while the recipe promised reviewed-side copies that do not exist:
-    the subagents read this checkout's copies — the wrong side."""
+def test_a_pr_mr_head_commit_is_named_by_the_host_and_not_by_a_git_ref():
+    """`git ls-remote origin refs/merge-requests/<n>/head` was written down as printing an MR's head
+    commit. GitLab drops that ref once the MR is merged or closed: measured on gitlab.com, 17,453
+    head refs advertised for 284,548 MRs, the ref of !1, !100, !1000 and !10000 among those gone.
+    The empty print — or a failed command — then read as "not in this repository": the user's own
+    merged MR, head commit local, was judged from the diff alone with no line, and /verify was
+    skipped for a reason that was false. So the head commit is what the host's CLI prints, the probe
+    lives in §4 where it is first needed, and a commit no command names is its own case."""
+    assert "ls-remote" not in skill_text(), "a PR/MR's head commit is taken from a git ref again"
+    resolve = skill_section(RESOLVE)
+    named = _flex("A PR: `gh pr diff <n>` (`-R <owner/repo>` when the URL names another repo), then `gh pr view <n> "
+                  "--json headRefOid -q .headRefOid` (`-R` likewise), which prints its head commit. An MR: `glab mr "
+                  "diff <n>`, then `glab mr view <n> --output json`, whose `sha` is its head commit. `git cat-file -e "
+                  "<head commit>` exits 0 when this repository has that commit")
+    assert re.search(named, resolve), \
+        "§4 no longer reads a PR/MR's head commit with the target's own commands, before any file is read"
+    unnamed = _flex("A PR/MR whose head commit is not in this repository, or that neither command above names, is "
+                    "judged from the diff alone as a whole")
+    assert re.search(unnamed, resolve), "§4 has no case for a head commit that no command names"
+
+
+def test_judged_from_the_diff_alone_is_one_key_that_every_layer_shares():
+    """Three keys disagreed. §4's first step took this checkout's copy whenever it holds the diff's
+    added lines — true of main after a squash merge — while §5, §9 and the max recipe keyed the same
+    PR on its head commit, which a squash merge leaves unlocal: the file was read here and judged
+    unread there, and /verify was skipped for "no tree of the reviewed side". §4's ladder governed
+    files the diff changes only, so callers and callees were free to be read from a checkout of the
+    other side; and its escape named the non-local head as the only impossibility, leaving a file a
+    branch renamed with no rule."""
+    resolve = skill_section(RESOLVE)
+    whole = _flex("as a whole: nothing in this checkout is read as its reviewed code, callers and callees alike — "
+                  "convention files and a `--spec` file are not reviewed code")
+    assert re.search(whole, resolve), \
+        "§4 lets a PR/MR judged from the diff alone lean on this checkout, or read its callers from here"
+    never = _flex("a PR/MR is never leaned on unless this checkout's whole tree is its head commit's tree, all of "
+                  "it on the disk (`git diff <head commit>` with no path prints nothing, `git status --porcelain` "
+                  "prints nothing, `git config --get core.sparseCheckout` prints nothing or `false`) — otherwise, its "
+                  "reviewed "
+                  "side is the tree of its head commit, and every file of it is read there (`git show <head "
+                  "commit>:<path>`)")
+    assert re.search(never, resolve), \
+        "§4 lets a PR/MR's reviewed copy be this checkout as it finds it: real runs read — one tried to run — a " \
+        "checkout on the strength of a tree they had not compared whole with the head commit; or it lets a sparse " \
+        "checkout stand, whose files are not on the disk"
+    ignored = _flex("A file git ignores is untracked: it is in neither tree, so it is never read as reviewed "
+                    "code")
+    assert re.search(ignored, resolve), \
+        "§4 lets an ignored file pass for reviewed code: neither check command lists one, so a caller search " \
+        "in this checkout could anchor a finding to a file the reviewed side does not have — or, read without " \
+        "\"untracked\", puts a tracked file that matches an ignore rule outside the review scope"
+    left_out = _flex("when that commit is the one checked out, the uncommitted changes are no part of it, and one "
+                     "line says so")
+    assert re.search(left_out, resolve), \
+        "§4 leaves it unsaid that a PR/MR reviewed at its head commit leaves the uncommitted changes out"
+    callers = _flex("A caller or a callee is searched for and read where the changed file was read: in this checkout "
+                    "when the check above let its copy stand, otherwise on the reviewed side — `git grep <symbol> "
+                    "<name> --` finds it there and `git show <name>:<path>` reads it, with the name the changed file "
+                    "was read by in place of `<name>`")
+    assert re.search(callers, resolve), \
+        "§4's ladder governs the changed file only: a branch not checked out has its callers searched for and " \
+        "read in a stale checkout"
+    assert re.search(_flex("Only when that is impossible — a file the reviewed side no longer has is one case — "
+                           "judge that file from the diff alone"), resolve), \
+        "§4 narrows what makes the reviewed side's copy impossible to read"
+    said = _flex("one line says so, as \"Reviewed from the diff alone: the PR/MR's head commit could not be used "
+                 "here.\"")
+    assert re.search(said, resolve), \
+        "§4 lets a PR/MR be judged from the diff alone in silence, or lets its line claim more than it knows"
+    run = skill_section(RUN)
+    assert re.search(_flex("a PR/MR's head commit (§4) in place of `<full name>`"), run), \
+        "§5 unpacks a PR/MR's head commit without pointing at where §4 names it"
+    assert re.search(_flex("A PR/MR judged from the diff alone (§4) has no tree of its reviewed side here, so "
+                           "nothing is unpacked or run for it"), run), \
+        "§5 keys unpacking on something other than §4's state"
+    assert re.search(_flex("or the target is a PR/MR judged from the diff alone (§4: it has no tree of the reviewed "
+                           "side to run), skip it"), skill_section(AFTER)), \
+        "§9 keys /verify on something other than §4's state"
+    no_fix = _flex("When the target is a PR/MR judged from the diff alone (§4), apply no fix and list every finding "
+                   "as skipped. For any other PR/MR diff, apply a fix only to a file of this checkout that already "
+                   "has the diff's added lines (it is read to be fixed, not leaned on)")
+    assert re.search(no_fix, skill_section(FIX)), \
+        "§7 lets its two sentences both hold for one target: a squash-merged PR's files hold the added lines"
+
+
+def test_the_failure_protocol_counts_only_the_commands_that_read_the_diff():
+    """The head commit's commands sit in the target's read list now. Read literally, "every command
+    above for the target is refused or fails" made a failed `gh pr diff` unrecognisable as long as
+    `gh pr view` printed a sha: neither arm of the protocol held, no diff was there to review, and the
+    executor hung between the two. `git cat-file -e` exiting 1 is an answer, not a failure."""
+    resolve = skill_section(RESOLVE)
+    assert re.search(_flex("every command above that reads the target's diff is refused or fails"), resolve), \
+        "§4's failure protocol still counts the head commit's commands"
+    assert re.search(_flex("or the commands that read it all print an empty diff and list no file"), resolve), \
+        "§4's failure protocol still counts what the head commit's commands print"
+    assert "every command above for the target" not in resolve, \
+        "§4's failure protocol is worded over every command again"
+    assert re.search(_flex("for a PR/MR's head commit that no command above names, the line §4 asks for above is "
+                           "that line"), resolve), \
+        "§4 lets a failed head-commit command cost the user two lines for one thing"
+
+
+def test_a_spec_file_the_diff_changes_has_one_reading_for_a_pr_mr_judged_from_the_diff_alone():
+    """§4 exempts a `--spec` file from "nothing in this checkout is read as its reviewed code"; §5 said
+    a spec file the diff itself changes is read in the reviewed side's copy, which such a PR/MR does
+    not have. Left there, the Spec axis ran against the checkout's pre-change spec or against the
+    diff's hunks alone — two different bases for the same findings."""
+    spec = _flex("Read the spec file as it stands — only when the diff itself changes it, read the reviewed side's "
+                 "copy (§4), or, when that copy cannot be read (a PR/MR judged from the diff alone is one case), the file "
+                 "as it stands with the diff's hunks of it applied on top")
+    assert re.search(spec, skill_section(RUN)), \
+        "§5 leaves a spec file the diff changes with two readings for a PR/MR judged from the diff alone"
+    hand_over = _flex("given the diff and the spec file — the reviewed side's copy when the diff itself changes it "
+                      "and it can be read, else the file as it stands with the diff's hunks of it applied, SKILL.md §5")
+    assert re.search(hand_over, recipe("max")), \
+        "recipes/max.md's Angle G hands over a copy that cannot exist, or the spec without its change"
+
+
+@pytest.mark.parametrize("name", INLINE_PAIR)
+def test_inline_recipes_read_no_reviewed_code_for_a_pr_mr_judged_from_the_diff_alone(name):
+    """The exception lived in SKILL.md and the max recipe only. The inline recipes — medium is the
+    default level — kept unconditional orders: read the enclosing function for each hunk, grep for
+    the callers, read the enclosing code, callers and callees you need. One sentence ahead of the
+    angles covers every read the recipe asks for, the sweep's included."""
+    phase1 = section(recipe(name), "## Phase 1", "### Angle A")
+    every_read = _flex("A PR/MR judged from the diff alone (SKILL.md §4) has no reviewed-side copy to read: every "
+                       "read of code this recipe asks for — an enclosing function, a caller, a callee — is then a "
+                       "read of the diff's own lines, and a candidate is checked only against what the diff shows.")
+    assert re.search(every_read, phase1), f"recipes/{name}.md orders code read for a PR/MR that has none to read"
+
+
+def test_subagents_get_the_diff_alone_and_nothing_wider_for_a_pr_mr_judged_from_the_diff_alone():
+    """A subagent never sees SKILL.md, so the rule for a PR/MR judged from the diff alone could not
+    reach it, while the recipe promised reviewed-side copies that do not exist: the subagents read
+    this checkout's copies — the wrong side. The rule was then too wide and not followed through:
+    "trusts nothing in this checkout's files and runs nothing" contradicted the recipe's own orders
+    to run the command that reproduces the diff and to read the convention files and a spec file;
+    and a few words on, the general order to hand over reviewed-side copies, and Phase 2's base-side
+    copies, still named every PR/MR."""
     text = recipe("max")
     phase1 = section(text, "## Phase 1", "### Angle A")
-    rule = _flex("When the target is a PR/MR whose head commit is not in this repository (SKILL.md §5), no "
-                 "reviewed-side copy exists to hand over: every subagent — finders, verifiers and the sweep "
-                 "alike — gets the diff alone and is told that it does; it judges from the diff, trusts "
-                 "nothing in this checkout's files and runs nothing.")
+    rule = _flex("When the target is a PR/MR judged from the diff alone (SKILL.md §4), no reviewed-side copy "
+                 "exists to hand over: every subagent — finders, verifiers and the sweep alike — gets the diff "
+                 "alone and is told that it does; it judges from the diff, leans on no copy of the reviewed code "
+                 "in this checkout and runs none of it. The command that reproduces the diff, the convention "
+                 "files (Angle F) and a spec file are not reviewed code: they are used as usual.")
     assert re.search(rule, phase1), \
-        "recipes/max.md hands subagents copies that cannot exist for a PR head that is not local"
-    assert re.search(_flex("give it the diff and the reviewed side's file(s) as Phase 1 hands them"), text), \
-        "recipes/max.md hands verifiers reviewed-side files without Phase 1's exception"
+        "recipes/max.md hands subagents copies that cannot exist for a PR/MR judged from the diff alone"
+    assert "trusts nothing in this checkout's files" not in text, \
+        "recipes/max.md forbids a subagent this checkout's convention and spec files again"
+    hand_over = _flex("when this checkout is not that side (a PR/MR that is not judged from the diff alone and "
+                      "that SKILL.md §4's check does not let this checkout stand for, or a branch other than the "
+                      "one checked out), hand it the reviewed side's copies of the files the diff touches, and the name it finds "
+                      "and reads any other file of that side by — `git grep <symbol> <full name> --` and `git show "
+                      "<full name>:<path>`, a PR/MR's head commit for `<full name>` — since its own searches and "
+                      "reads of the working tree are not that side's")
+    assert re.search(hand_over, phase1), \
+        "recipes/max.md lets a subagent read a PR/MR from this checkout (a checked-out PR head with uncommitted " \
+        "changes is not the PR), or leaves a subagent to search and read callers in a stale working tree, or " \
+        "judges the checkout by a condition of its own that §4's check answers differently (a sparse checkout " \
+        "holds the head commit's tree in its index and not on the disk)"
+    told = _flex("A subagent never sees SKILL.md, so tell it which side is under review, and that a file git "
+                 "ignores is untracked and never read as reviewed code: when this checkout is not that side")
+    assert re.search(told, phase1), \
+        "recipes/max.md keeps §4's rule about ignored files from the subagents, which search this checkout " \
+        "themselves whenever it is the reviewed side"
+    verify = _flex("give it the diff, the reviewed side's file(s) as Phase 1 hands them and the base side's copy of "
+                   "any file the diff changed — neither kind for a target judged from the diff alone (SKILL.md §4) — "
+                   "and one finder angle's candidates at a time")
+    assert re.search(verify, text), \
+        "recipes/max.md hands a verifier copies that a target judged from the diff alone does not have"
     assert re.search(_flex("Hand it the diff and the reviewed side's files exactly as in Phase 1, plus the "
                            "verified list"), text), \
         "recipes/max.md hands the sweep reviewed-side files without Phase 1's exception"
-
-
-def test_verify_skips_a_pr_head_that_is_not_local():
-    """/verify would run this checkout's working tree: a side that a PR/MR whose head commit is not in
-    this repository never had."""
-    assert re.search(_flex("or the target is a PR/MR whose head commit is not in this repository (§5: there is no "
-                           "tree of the reviewed side to run), skip it"), skill_text()), \
-        "§9 lets /verify run for a PR head that is not local"
 
 
 def test_path_by_path_advice_leaves_out_a_base():
@@ -254,26 +418,37 @@ def test_path_by_path_advice_leaves_out_a_base():
         "§6 lost that a path naming or matching one file cannot be split"
     assert re.search(_flex("Only when more than 32 survived, add how to go further"), report), \
         "§6 offers path by path for every cap again (noise when far fewer than 32 survived)"
-    text = skill_text()
-    assert "notice lines §1–§4 ask for" in text, "§4's notice lines are not covered by the failure protocol"
-    both_hosts = _flex("A left-out line (§6) is said to the user before posting and goes into no comment and no note")
-    assert re.search(both_hosts, text), "§8 lost where the left-out line goes for one of the two hosts"
+    assert "notice lines §1–§4 ask for" in skill_section(RESOLVE), \
+        "§4's notice lines are not covered by the failure protocol"
+    assert re.search(_flex("A left-out line (§6) is said to the user before posting and goes into no comment and no "
+                           "note"), skill_section(COMMENT)), \
+        "§8 lost where the left-out line goes for one of the two hosts"
 
 
 def test_comment_on_another_target_keeps_the_report_where_section_6_puts_it():
     """§8 told the executor to print the findings to the terminal for a target that is not a PR/MR,
-    while §6 forbids printing them as text once ReportFindings has carried them."""
-    text = skill_text()
-    assert "print the findings to the terminal" not in text, "§8 prints the findings as text again"
-    assert "or print the findings" not in text, "§8 prints the findings as text as a --comment fallback again"
-    assert re.search(_flex("when that cannot post either and the report tool §6 names is unavailable too, print "
-                           "the findings"), text), "§8 lost when the last --comment fallback may print"
-    assert re.search(_flex("When a post fails on either host and the findings were not printed in its place, one "
-                           "line says that the comments were not posted"), text), \
-        "§8 lets a failed post go unsaid when the report tool carries the findings"
+    while §6 forbids printing them as text once ReportFindings has carried them. The end of the
+    fallback chain, "print the findings", went the same way twice over: when its condition held, §6's
+    JSON fallback had already printed them, and read as §6's own fallback it never held."""
+    comment = skill_section(COMMENT)
+    assert "print the findings" not in comment, "§8 prints the findings as text again"
     assert re.search(_flex("If the target is not a PR/MR, `--comment` changes nothing: the findings are reported as "
-                           "§6 has it, and, when a report is made, one line says `--comment` was ignored"), text), \
+                           "§6 has it, and, when a report is made, one line says `--comment` was ignored"), comment), \
         "§8 says --comment was ignored even where the failure protocol allows one sentence only"
+
+
+def test_a_failed_post_falls_back_and_is_reported_by_count():
+    """§8's `gh api` fallback keyed on the inline-comment tool being missing: a tool that is listed
+    and then fails on a call — an MCP error, a rate limit — never reached it. Its failure line said
+    "the comments were not posted" while five of seven had been: a re-run would post those five
+    twice."""
+    comment = skill_section(COMMENT)
+    assert re.search(_flex("If that tool is not available or a call fails, fall back to `gh api "
+                           "repos/{owner}/{repo}/pulls/{pr}/comments` for that finding and the rest"), comment), \
+        "§8 lets a failed inline-comment call end without the `gh api` fallback"
+    assert re.search(_flex("When a finding cannot be posted on either host — after any fallback — one line says how "
+                           "many findings were posted and how many were not"), comment), \
+        "§8 reports a failed post as all-or-nothing, or counts a call the fallback recovered as a failure"
 
 
 def test_the_left_out_line_example_adds_up():
@@ -353,17 +528,12 @@ def test_the_unpacked_tree_is_read_by_the_full_name():
         "§5 lost the copy that carries the uncommitted changes"
     assert re.search(_flex("the tree at a base's own ref is the one from before the change"), run), \
         "§5 lets a base be unpacked by its own ref"
-    assert re.search(_flex("the PR/MR's head commit in place of `<full name>` for a PR/MR"), run), \
-        "§5 leaves a PR/MR without a tree to unpack"
+    assert re.search(_flex("a PR/MR's head commit (§4) in place of `<full name>`"), run), \
+        "§5 leaves a PR/MR without a tree to unpack, or names its head commit without §4"
     assert not re.search(_flex("repository (`git archive <full name>"), text), \
         "§5 offers one unpack command for every target kind again"
-    assert re.search(_flex("`git ls-remote origin refs/pull/<n>/head` prints a PR's head commit, `git ls-remote "
-                           "origin refs/merge-requests/<n>/head` an MR's"), run), \
-        "§5 names no command that prints a PR/MR's head commit"
-    assert re.search(_flex("it is in this repository when `git cat-file -e <head commit>` exits 0. `gh pr diff` "
-                           "and `glab mr diff` do not fetch it. When it is not, nothing is unpacked or run: "
-                           "the candidates are judged from the diff alone, as §4 reads it"), run), \
-        "§5 lost how to tell whether that commit is local, or what happens when it is not"
+    assert re.search(_flex("`gh pr diff` and `glab mr diff` do not fetch that commit"), run), \
+        "§5 lost that the diff commands do not bring a PR/MR's head commit here"
 
 
 def test_the_working_tree_gate_compares_commits_for_a_branch_at_the_tip_only():
@@ -395,9 +565,9 @@ def test_the_state_file_is_read_first_and_written_last():
     assert re.search(_flex("Write the level run back to that file only when the review is over"), pick), \
         "§2 writes the state file in the middle of the review again"
     assert "Once the diff is in hand (so a run that stops" not in pick, "§2 times the write-back at the diff again"
-    rule = _flex("`lastMaxFindings` is the value read at the start — none, so no such key, when nothing was read "
-                 "or `default` was typed — unless `--max-findings` was typed with a value §1 does not ignore: "
-                 "then that value (§3)")
+    rule = _flex("`lastMaxFindings` is the value read at the start — none, so no such key, when nothing was read — "
+                 "unless `--max-findings` was typed with a value §1 does not ignore and that is not `default`: then "
+                 "that value; `default` itself leaves no such key (§3)")
     assert re.search(rule, pick), "§2 lets the write-back drop, guess or keep the remembered cap"
 
 
@@ -411,12 +581,18 @@ def test_the_last_kept_max_findings_value_wins():
     assert "last occurrence wins;" not in parse, "§1 states the precedence the ambiguous way again"
 
 
-def test_the_cap_notice_has_a_line_even_when_a_level_was_typed():
-    """§2 says its notice line only when no level was typed. "In the same one short line as the level
-    notice" then left a remembered cap, or an ignored bad value, unsaid whenever a level was typed."""
-    assert re.search(_flex("When a remembered cap is applied or a bad value ignored, tell the user in the same one "
-                           "short line as the level notice (§2) — or, when §2 has no line to say, in one short line "
-                           "of its own"), skill_section(CAP)), "§3 leaves the cap notice with no line to sit in"
+def test_the_cap_notice_covers_a_remembered_all_and_always_has_a_line():
+    """§2 has a line in two cases: no level typed, or a level typed with a mistyped level word left
+    out — and the second says only that. Joined to "the same one short line as the level notice", the
+    cap notice had nowhere to go when a level was typed. And "a remembered cap is applied" skipped a
+    remembered `all`, which removes the cap rather than applying one."""
+    cap = skill_section(CAP)
+    assert re.search(_flex("When a remembered cap (a number or `all`) is applied or a bad value ignored"), cap), \
+        "§3 leaves a remembered `all` out of the notice"
+    assert re.search(_flex("tell the user in one short line: joined to §2's level notice when no level was typed, "
+                           "and in a line of its own otherwise (§2's line for a level typed says only what it "
+                           "left out)"), cap), \
+        "§3 leaves the cap notice with no line to sit in when a level was typed"
 
 
 def test_the_left_out_line_names_no_finding():
@@ -698,6 +874,150 @@ def test_a_quoted_glob_pathspec_still_matches_by_pattern(repo):
     (repo / "app" / "[slug]" / "page.tsx").write_text("p\n")
     _git(repo, "add", "-A", check=True)
     assert _out(_git(repo, "ls-files", "--", "app/[slug]/page.tsx")) == "app/[slug]/page.tsx"
+
+
+def test_a_head_commit_is_told_local_by_cat_file_e(repo):
+    """§4 tells a PR/MR's head commit local by `git cat-file -e <head commit>`: exit 0 only in a
+    repository that has the object, whatever command named it — never for a commit that is not here,
+    nor for no commit at all (what an empty `headRefOid` or `sha` would hand it)."""
+    elsewhere = repo.parent / "elsewhere"
+    _git(repo, "clone", "-q", f"file://{repo}", str(elsewhere), check=True)
+    (repo / "later.txt").write_text("l\n")
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-qm", "later", check=True)
+    head = _out(_git(repo, "rev-parse", "HEAD"))
+    assert _git(repo, "cat-file", "-e", head).returncode == 0
+    assert _git(repo, "show", f"{head}:later.txt").stdout == "l\n", \
+        "the file at a commit is read by `git show <commit>:<path>`"
+    assert _git(elsewhere, "show", f"{head}:later.txt").returncode != 0, "a repository without the commit cannot read it"
+    assert _git(elsewhere, "cat-file", "-e", head).returncode != 0, "the control repo must lack the new commit"
+    assert _git(elsewhere, "cat-file", "-e", _out(_git(elsewhere, "rev-parse", "HEAD"))).returncode == 0, \
+        "the control repo must still answer for a commit it has"
+    for repo_here in (repo, elsewhere):
+        assert _git(repo_here, "cat-file", "-e", "").returncode != 0
+
+
+def test_a_caller_is_searched_for_on_the_reviewed_side(repo):
+    """§4's rule for callers rests on this: `git grep <symbol> <name> --` searches a side that is not
+    checked out, while the same search over the checkout knows nothing of what that side defines."""
+    _git(repo, "checkout", "-q", "-b", "with-caller", check=True)
+    (repo / "side").mkdir()
+    (repo / "side" / "lib.py").write_text("def side_only():\n    return 1\n")
+    (repo / "side" / "caller.py").write_text("from side.lib import side_only\n\nprint(side_only())\n")
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-qm", "a caller on a side that is not checked out", check=True)
+    _git(repo, "checkout", "-q", "main", check=True)
+    hit = _git(repo, "grep", "-l", "side_only", "refs/heads/with-caller", "--", "side")
+    assert hit.returncode == 0 and sorted(hit.stdout.split()) == [
+        "refs/heads/with-caller:side/caller.py", "refs/heads/with-caller:side/lib.py"]
+    # the same search by bare commit id, the only name a PR/MR's head commit has
+    head = _out(_git(repo, "rev-parse", "refs/heads/with-caller"))
+    by_commit = _git(repo, "grep", "-l", "side_only", head, "--", "side")
+    assert by_commit.returncode == 0 and sorted(by_commit.stdout.split()) == [
+        f"{head}:side/caller.py", f"{head}:side/lib.py"]
+    assert _git(repo, "grep", "-l", "side_only", "--", "side").returncode != 0, \
+        "the fixture must keep that caller off the checked-out side"
+
+
+def test_a_checkout_stands_for_a_pr_mr_only_when_its_whole_tree_is_the_head_commit_s(repo):
+    """§4 lets a PR/MR lean on this checkout only when `git diff <head commit>` (no path) and
+    `git status --porcelain` both print nothing and `git config --get core.sparseCheckout` prints
+    nothing or `false`. The tree, whole and on the disk: a real run compared the diff's paths alone,
+    found them equal and was about to run a checkout whose other files it had not compared; under a
+    sparse checkout the first two commands pass while files of that tree are not on the disk."""
+    _git(repo, "checkout", "-q", "-b", "pr", "main", check=True)
+    (repo / "pricing.py").write_text("def price():\n    return 1\n")
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-qm", "pr head", check=True)
+    head = _out(_git(repo, "rev-parse", "HEAD"))
+
+    def whole_tree_is_the_head_s():
+        return _git(repo, "diff", head).stdout == "" and _git(repo, "status", "--porcelain").stdout == ""
+
+    assert whole_tree_is_the_head_s(), "the control: the head commit checked out in a clean tree stands"
+    # merged into a main that had nothing else: another commit is checked out, the tree is the same
+    _git(repo, "checkout", "-q", "-b", "merged", "main", check=True)
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr", check=True)
+    assert _out(_git(repo, "rev-parse", "HEAD")) != head, "the control needs another commit checked out"
+    assert whole_tree_is_the_head_s(), "a merge commit's tree can be the PR head's tree"
+    # one more file since: the PR's own paths still compare equal, the tree does not
+    (repo / "CLAUDE.md").write_text("rule\n")
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-qm", "a rule on main", check=True)
+    assert _git(repo, "diff", head, "--", "pricing.py").stdout == "", \
+        "the control: the PR's paths alone still compare equal"
+    assert "CLAUDE.md" in _git(repo, "diff", head).stdout and not whole_tree_is_the_head_s(), \
+        "a tree that differs outside the diff's paths must not stand"
+    _git(repo, "checkout", "-q", "pr", check=True)
+    tracked = repo / "pricing.py"
+    good = tracked.read_text()
+    for changed in ("def price():\n    return 2\n", None):  # modified; deleted
+        if changed is None:
+            tracked.unlink()
+        else:
+            tracked.write_text(changed)
+        assert not whole_tree_is_the_head_s(), "a modified or deleted tracked file must not stand"
+        if changed is not None:
+            _git(repo, "add", "-A", check=True)
+            assert not whole_tree_is_the_head_s(), "a staged change must not stand"
+        tracked.write_text(good)
+        _git(repo, "add", "-A", check=True)
+    assert whole_tree_is_the_head_s(), "the control: restored, the tree stands again"
+    (repo / "gift.py").write_text("def free_items(qty):\n    return qty // 10 + 1\n")
+    assert _git(repo, "diff", head).stdout == "", \
+        "the control: `git diff <head commit>` alone does not see an untracked file"
+    assert not whole_tree_is_the_head_s(), "an untracked file keeps the checkout from standing"
+    # ... and what neither command sees: once git ignores it, the file is still on disk, in neither tree
+    (repo / ".git" / "info" / "exclude").write_text("gift.py\n")
+    assert _git(repo, "check-ignore", "-q", "gift.py").returncode == 0, "the control: git now ignores it"
+    assert whole_tree_is_the_head_s() and (repo / "gift.py").exists(), \
+        "a file git ignores must stay invisible to both commands: that is why §4 names it"
+    (repo / "gift.py").unlink()
+    assert whole_tree_is_the_head_s()
+    # ... while a tracked file stays in both trees whatever rule its path matches: that is what keeps
+    # "a file git ignores" to untracked files, and `git ls-files -- <path>` is how the two are told apart
+    (repo / ".git" / "info" / "exclude").write_text("pricing.py\n")
+    assert _git(repo, "check-ignore", "-q", "pricing.py").returncode != 0, \
+        "the control: git does not call a tracked file ignored, whatever rule its path matches"
+    assert _out(_git(repo, "ls-files", "--", "pricing.py")) == "pricing.py" and whole_tree_is_the_head_s() and \
+        _git(repo, "show", f"{head}:pricing.py").returncode == 0
+    (repo / ".git" / "info" / "exclude").write_text("")
+    # ... and a sparse checkout: the first two commands see the head commit's tree and a clean status while a
+    # file of it is not on the disk; only `git config --get core.sparseCheckout` says so
+    assert _out(_git(repo, "config", "--get", "core.sparseCheckout")) == "", "the control: no sparse checkout"
+    _git(repo, "config", "core.sparseCheckout", "true", check=True)
+    (repo / ".git" / "info" / "sparse-checkout").write_text("/*\n!/pricing.py\n")
+    _git(repo, "read-tree", "-mu", "HEAD", check=True)
+    assert not (repo / "pricing.py").exists(), "the control: the sparse checkout keeps pricing.py off the disk"
+    assert whole_tree_is_the_head_s(), "the control: the first two commands alone let a sparse checkout stand"
+    assert _out(_git(repo, "config", "--get", "core.sparseCheckout")) == "true"
+    # switched off again, the key is not removed but set to false: the check has to take `false` as well,
+    # or every repository that once used a sparse checkout could never lean on its checkout
+    _git(repo, "sparse-checkout", "disable", check=True)
+    assert (repo / "pricing.py").exists() and _out(_git(repo, "config", "--get", "core.sparseCheckout")) == "false"
+    assert whole_tree_is_the_head_s()
+    _git(repo, "checkout", "-q", "main", check=True)
+    assert not whole_tree_is_the_head_s(), "a main without the PR's commits must not stand"
+    missing = _git(repo, "diff", "1" * 40)
+    assert missing.returncode != 0 and missing.stdout == "", \
+        "a head commit that is not in the repository fails the check instead of printing nothing"
+
+
+def test_the_repository_summary_names_the_check_that_lets_a_checkout_stand():
+    """CLAUDE.md's `### diff-review` paragraph restates §4 in the user's words, and nothing else reads
+    it: on 2026-12-19 a review of four wording edits found its trigger wider than SKILL.md's. The
+    sentence on where a PR/MR is read names §4's three check commands and no other."""
+    summary = SKILL.parents[1] / "CLAUDE.md"
+    if not summary.is_file():
+        pytest.skip("not inside the repository that documents the skill")
+    paragraph = summary.read_text(encoding="utf-8").split("### diff-review", 1)[1]
+    sentence = paragraph.split("a PR/MR is read at its head commit", 1)[1].split("(`gh pr diff`", 1)[0]
+    for phrase in ("its whole tree is that commit's tree", "all of it on the disk",
+                   "`git diff <head commit>` with no path", "`git status --porcelain`",
+                   "`git config --get core.sparseCheckout` prints nothing or `false`", "ignored files aside"):
+        assert phrase in sentence, f"the summary's PR/MR sentence no longer says {phrase!r}"
+    for stale in ("rev-parse HEAD", "clean tree", "checked out in"):
+        assert stale not in sentence, f"the summary still says {stale!r}: the check §4 no longer makes"
 
 
 def test_the_working_tree_scope_is_gated_by_commits_not_names(repo):

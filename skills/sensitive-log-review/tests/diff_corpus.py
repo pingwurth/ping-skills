@@ -784,6 +784,183 @@ def corpus() -> list[Case]:
                                         "    void f(NVO.UserDO u) {\n" + LOG_U + "    }\n}\n"),
         }),
     ]
+    # ---- 第十四轮：初始化块里嵌的类型、switch 的模式变量、循环头与声明头的作用域、var 的类型推断、日志调用的识别（L）；父类型解析、枚举（T） --------
+    toString = "public String toString() {\n                return password;\n        }"
+    # switch 的模式变量：冒号式的到 default 标签为止（default 臂里的 s 是字段，再赋值不跟踪）；箭头式的是这个臂里的局部变量
+    def _pattern(arms: str) -> str:
+        return ("package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(Object o, String password) {\n"
+                "        switch (o) {\n" + arms + "        }\n    }\n}\n")
+
+    # 无花括号的循环体是 if (…) …; else …;：第一个分号后面还接着 else，这条语句没完
+    def _for_body(body: str) -> str:
+        return ("package p;\n\npublic class Svc {\n    private String t = \"field-safe\";\n\n    void nop() {\n    }\n\n    void f(String password) {\n"
+                "        boolean x = false;\n        for (String t = password; !x; ) " + body + '        log.info("after={}", t);\n    }\n}\n')
+
+    cases += [
+        # 初始化块里赋给字段的对象不是外面这个变量，它的 toString() 打印不出来（数组元素里直接创建的那个才是，见 l81）
+        tcase("l79_anonymous_tostring_created_in_an_instance_initializer_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n            Object inner;\n"
+            "            { inner = new Object() {\n                " + toString + "\n            }; }\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l80_anonymous_tostring_with_a_throws_clause", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            public String toString() throws RuntimeException {\n                return password;\n            }\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+        # SLF4J 把单元素数组摊开当参数，打印出来就是它的 toString()
+        tcase("l81_guard_anonymous_tostring_that_is_an_array_element_taints", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        var v = new Object[]{ new Object() {\n"
+            "            " + toString + "\n        } };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l82_guard_tostring_overload_with_a_throws_clause_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            public String toString(int mode) throws RuntimeException {\n                return password;\n            }\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+        # 成员头比回看窗口（2 万字符）还长：认不出是哪个成员，别赌它是初始化块
+        tcase("l83_guard_member_head_longer_than_the_lookback_window", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n            void big() throws "
+            + ", ".join(["RuntimeException"] * 2600) + " {\n                String q = password;\n            }\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l84_colon_style_pattern_variable_does_not_reach_the_default_arm", {P + "Svc.java": _pattern(
+            "            case String s: break;\n            default: s = \"pwd=\" + password; log.info(\"{}\", s);\n")}),
+        tcase("l85_pattern_variable_reassigned_inside_its_arrow_arm", {P + "Svc.java": _pattern(
+            "            case String s -> {\n                s = \"pwd=\" + password;\n                log.info(\"{}\", s);\n            }\n            default -> {\n            }\n")}),
+        tcase("l86_guard_colon_style_pattern_variable_reassigned_inside_its_own_arm", {P + "Svc.java": _pattern(
+            "            case String s:\n                s = \"pwd=\" + password;\n                log.info(\"{}\", s);\n                break;\n            default:\n                break;\n")}),
+        tcase("l87_braceless_for_with_a_braceless_if_else", {P + "Svc.java": _for_body("if (x) nop(); else log.info(\"else={}\", t);\n")}),
+        tcase("l88_braceless_for_with_a_braceless_if_and_a_braced_else", {P + "Svc.java": _for_body("if (x) nop(); else { log.info(\"else={}\", t); }\n")}),
+        tcase("l89_braceless_for_with_an_else_if_chain", {P + "Svc.java": _for_body(
+            "if (x) nop(); else if (!x) nop(); else log.info(\"else={}\", t);\n")}),
+        tcase("l90_guard_braceless_for_whose_body_is_one_statement", {P + "Svc.java": _for_body("if (x) nop();\n")}),
+        # var 从 new 推断类型：new UserDO[0] 是数组、不打元素；带元素的数组初始化器才按元素类型算
+        tcase("l91_guard_var_array_created_with_a_size", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f() {\n        var arr = new q.dto.UserDO[0];\n" + '        log.info("arr={}", arr);\n    }\n}\n'),
+            "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        tcase("l92_guard_var_empty_array_initializer", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f() {\n        var arr = new q.dto.UserDO[]{};\n" + '        log.info("arr={}", arr);\n    }\n}\n'),
+            "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        tcase("l93_guard_var_array_initializer_with_elements", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.UserDO;\n\npublic class Svc {\n    void f() {\n        UserDO u = new UserDO();\n        var v = new UserDO[]{u};\n"
+            + '        log.info("v={}", v);\n    }\n}\n'), "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        # 声明头里先闭合一对小括号、再出现花括号：第一个 `)` 不是头的结尾
+        tcase("l94_for_header_closes_a_pair_of_parentheses_before_its_block", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.UserDO;\n\npublic class Svc {\n    java.util.List<UserDO> list() {\n        return null;\n    }\n\n"
+            "    java.util.List<UserDO> concat(java.util.List<UserDO> a, UserDO[] b) {\n        return null;\n    }\n\n    UserDO make() {\n        return null;\n    }\n\n"
+            "    void f() {\n        for (UserDO u : concat(list(), new UserDO[]{make()})) {\n" + LOG_U + "        }\n    }\n}\n"),
+            "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        tcase("l95_parameter_list_with_an_annotation_taking_an_array_argument", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.UserDO;\n\npublic class Svc {\n    void save(UserDO user, @java.lang.SuppressWarnings({\"y\"}) String extra) {\n"
+            '        log.info("u={}", user);\n    }\n}\n'), "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        tcase("l96_response_headers_in_a_payload_log", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String responseHeaders, String body) {\n" + '        log.info("headers={}, body={}", responseHeaders, body);\n    }\n}\n')}),
+        tcase("l97_fluent_api_entered_through_at_level", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    static final LoggingEventBuilder log = null;\n\n"
+            "    enum Level {\n        INFO\n    }\n\n"
+            "    static class LoggingEventBuilder {\n        LoggingEventBuilder atLevel(Level level) {\n            return this;\n        }\n\n"
+            "        LoggingEventBuilder addArgument(Object o) {\n            return this;\n        }\n\n"
+            "        LoggingEventBuilder setMessage(String m) {\n            return this;\n        }\n\n"
+            "        void log() {\n        }\n    }\n\n"
+            "    void f(String password) {\n"
+            "        log.atLevel(Level.INFO).addArgument(password).setMessage(\"pwd={}\").log();\n    }\n}\n")}),
+        # 独立复查报的两条：泛型 POJO 用 var 接住（修 `new Xxx[0]` 时加的前瞻把类型名后面的 `<` 挡了）；带 when 守卫的模式变量原先整条不记
+        # （守卫里引用的局部变量必须事实上 final——臂里要再赋值的模式变量自己不能出现在守卫里，javac 报错）
+        tcase("l98_a_generic_pojo_created_with_var_is_typed", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.BoxVO;\n\npublic class Svc {\n    void f() {\n        var b = new BoxVO<String>();\n        var c = new BoxVO<>();\n"
+            + '        log.info("b={}", b);\n        log.info("c={}", c);\n    }\n}\n'),
+            "src/main/java/q/dto/BoxVO.java": "package q.dto;\n\npublic class BoxVO<T> {\n    /** 身份证号 */\n    public String idCard;\n}\n"}),
+        tcase("l99_guard_a_generic_container_created_with_var_is_not_typed_as_its_element_type", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.UserDO;\n\npublic class Svc {\n    void f() {\n        var m = new java.util.HashMap<String, UserDO>();\n"
+            + '        log.info("m={}", m);\n    }\n}\n'), "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        tcase("l100_a_pattern_variable_with_a_when_guard_is_tracked", {P + "Svc.java": _pattern(
+            "            case String s when o != null -> {\n                s = \"pwd=\" + password;\n                log.info(\"{}\", s);\n            }\n            default -> {\n            }\n")}),
+        tcase("l101_a_pattern_variable_with_a_when_guard_containing_a_ternary_is_tracked", {P + "Svc.java": _pattern(
+            "            case String s when o != null ? password.isEmpty() : false -> {\n                s = \"pwd=\" + password;\n                log.info(\"{}\", s);\n            }\n            default -> {\n            }\n")}),
+        tcase("l102_guard_a_colon_style_pattern_variable_with_a_when_guard_does_not_reach_the_default_arm", {P + "Svc.java": _pattern(
+            "            case String s when o != null: break;\n            default: s = \"pwd=\" + password; log.info(\"{}\", s);\n")}),
+        # 第二次复查报的三条：泛型模式类型 + when 守卫（门原先拿类型名之后的位置找 case，隔着 `>` 找不到）；模式类型前带的注解挡住找 case
+        # （冒号式作用域退化到整个方法块，default 臂里给同名字段赋值被当成本地变量）；`new Xxx().field` / `new Xxx<…>().getter()` 后面还接着调用
+        tcase("l103_a_generic_pattern_variable_with_a_when_guard_is_typed", {
+            P + "Svc.java": (
+                "package p;\n\nimport q.dto.BoxVO;\n\npublic class Svc {\n    void f(BoxVO<String> o) {\n        switch (o) {\n"
+                "            case BoxVO<String> b when b != null -> log.info(\"b={}\", b);\n            default -> {\n            }\n        }\n    }\n}\n"),
+            "src/main/java/q/dto/BoxVO.java": "package q.dto;\n\npublic class BoxVO<T> {\n    /** 身份证号 */\n    public String idCard;\n}\n",
+        }),
+        tcase("l104_guard_an_annotated_pattern_variable_does_not_reach_the_default_arm", {
+            P + "Svc.java": (
+                "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(Object o, String password) {\n"
+                "        switch (o) {\n            case @p.UA(\"x\") String s when o != null: break;\n"
+                "            default: s = \"pwd=\" + password; log.info(\"{}\", s);\n        }\n    }\n}\n"),
+            "src/main/java/p/UA.java": "package p;\n\npublic @interface UA {\n    String value() default \"\";\n}\n",
+        }),
+        tcase("l105_guard_a_var_initialized_from_a_member_of_a_new_pojo_is_not_typed_as_the_pojo", {P + "Svc.java": (
+            "package p;\n\nimport q.dto.UserDO;\n\npublic class Svc {\n    void f() {\n        var s = new UserDO().idCard;\n"
+            + '        log.info("s={}", s);\n    }\n}\n'), "src/main/java/q/dto/UserDO.java": userdo("q.dto", True)}),
+        # 第三次复查报的残枝：注解和 final 一起（`@UA final` 是合法的修饰符顺序）、注解在整个限定名前面——往回找 case 时都得越过
+        tcase("l106_guard_an_annotated_final_pattern_variable_does_not_reach_the_default_arm", {
+            P + "Svc.java": (
+                "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(Object o, String password) {\n"
+                "        switch (o) {\n            case @p.UA(\"x\") final String s: break;\n"
+                "            default: s = \"pwd=\" + password; log.info(\"{}\", s);\n        }\n    }\n}\n"),
+            "src/main/java/p/UA.java": "package p;\n\npublic @interface UA {\n    String value() default \"\";\n}\n",
+        }),
+        tcase("l107_an_annotated_final_qualified_generic_pattern_variable_with_a_when_guard_is_typed", {
+            P + "Svc.java": (
+                "package p;\n\nimport q.dto.BoxVO;\n\npublic class Svc {\n    void f(BoxVO<String> o) {\n        switch (o) {\n"
+                "            case @p.UA final q.dto.BoxVO<String> b when b != null -> log.info(\"b={}\", b);\n            default -> {\n            }\n        }\n    }\n}\n"),
+            "src/main/java/p/UA.java": "package p;\n\npublic @interface UA {\n    String value() default \"\";\n}\n",
+            "src/main/java/q/dto/BoxVO.java": "package q.dto;\n\npublic class BoxVO<T> {\n    /** 身份证号 */\n    public String idCard;\n}\n",
+        }),
+    ]
+    # 父类型的解析、枚举（T）
+    cases += [
+        # 同一个简单名既在成员层又在两层：Impl 的类头里写的 XIF 是 DeepVO 的成员（压过逐项 import b.other.XIF）
+        tcase("t85_nested_class_header_with_a_same_name_member_declared_at_two_levels", {
+            "src/main/java/b/other/XIF.java": "package b.other;\n\npublic interface XIF {\n}\n",
+            "src/main/java/a/dto/DeepVO.java": (
+                "package a.dto;\n\nimport b.other.XIF;\n\npublic class DeepVO {\n    public interface XIF {\n    }\n\n"
+                "    public static class Mid2 {\n        public interface XIF {\n        }\n    }\n\n"
+                "    public static class Impl implements XIF {\n" + SENS_FIELDS + "    }\n}\n"),
+            "src/main/java/a/dto/ChannelDO.java": "package a.dto;\n\nimport a.dto.DeepVO.XIF;\n\npublic class ChannelDO {\n    private XIF x;\n}\n",
+            "src/main/java/p/Svc.java": "package p;\n\nimport a.dto.ChannelDO;\n\npublic class Svc {\n    void f(ChannelDO c) {\n" + '        log.info("c={}", c);\n' + "    }\n}\n",
+        }),
+        # 两个父类型都写了限定名：嵌套类头里 Sub.Token 的 Sub 是另一个父类型 Outer.UserIF 带进来的成员
+        tcase("t86_two_qualified_parents_one_qualifier_brought_in_by_the_other", {
+            "src/main/java/a/dto/Outer.java": (
+                "package a.dto;\n\npublic class Outer {\n    public static class UserIF {\n        public static class Sub {\n            public static class Token {\n"
+                "                public static class Secret {\n" + SENS_FIELDS + "                }\n            }\n        }\n    }\n}\n"),
+            "src/main/java/a/dto2/Secret.java": "package a.dto2;\n\npublic class Secret {\n    public String name;\n}\n",
+            "src/main/java/a/dto/VictimVO.java": (
+                "package a.dto;\n\nimport a.dto2.Secret;\n\npublic class VictimVO extends Outer.UserIF implements Runnable {\n"
+                "    public static class Mid extends Sub.Token {\n        private Secret remark;\n    }\n\n    public void run() {\n    }\n}\n"),
+            "src/main/java/p/Svc.java": "package p;\n\nimport a.dto.VictimVO.Mid;\n\npublic class Svc {\n    void f(Mid m) {\n" + '        log.info("m={}", m);\n' + "    }\n}\n",
+        }),
+        # 枚举和类一样：实例字段查敏感、字段类型和 implements 的接口参与传播（枚举常量不是字段）
+        tcase("t87_enum_with_a_sensitive_field_type_is_reported_when_printed_whole", {
+            "src/main/java/a/dto/UserDO.java": userdo("a.dto", True),
+            "src/main/java/a/dto/Op.java": (
+                "package a.dto;\n\npublic enum Op {\n    OK(\"o\"), BAD(\"b\");\n\n    private UserDO user;\n    private final String label;\n\n"
+                "    Op(String label) {\n        this.label = label;\n    }\n}\n"),
+            "src/main/java/p/Svc.java": "package p;\n\nimport a.dto.Op;\n\npublic class Svc {\n    void f(Op o) {\n" + '        log.info("o={}", o);\n' + "    }\n}\n",
+        }),
+        tcase("t88_enum_own_sensitive_fields_are_reported_and_enum_constants_are_not_fields", {
+            "src/main/java/a/dto/Op.java": (
+                "package a.dto;\n\npublic enum Op {\n    OK,\n    BAD {\n        String label() {\n            return \"b\";\n        }\n    },\n    UGLY;\n\n"
+                "    private String password;\n" + SENS_FIELDS + "}\n"),
+        }),
+        tcase("t89_enum_passes_its_sensitivity_to_the_interface_it_implements", {
+            "src/main/java/a/dto/UserIF.java": "package a.dto;\n\npublic interface UserIF {\n}\n",
+            "src/main/java/a/dto/Op.java": "package a.dto;\n\npublic enum Op implements UserIF {\n    OK;\n" + SENS_FIELDS + "}\n",
+            "src/main/java/p/Svc.java": "package p;\n\nimport a.dto.UserIF;\n\npublic class Svc {\n    void f(UserIF x) {\n" + '        log.info("x={}", x);\n' + "    }\n}\n",
+        }),
+        # ToString 检查里的枚举：Lombok 的 @ToString 能标在枚举上（@Data / @Value 标不上），手写的 toString() 也一样查，和类同形状同报
+        tcase("t90_enum_with_lombok_tostring_and_a_sensitive_field", {
+            "src/main/java/a/dto/Op.java": "package a.dto;\n\n@lombok.ToString\npublic enum Op {\n    OK;\n\n    private String password;\n}\n",
+        }),
+        tcase("t91_enum_with_a_manual_tostring_that_prints_a_sensitive_field", {
+            "src/main/java/a/dto/Op.java": (
+                "package a.dto;\n\npublic enum Op {\n    OK;\n\n    private String password;\n\n    public String toString() {\n        return password;\n    }\n}\n"),
+        }),
+        tcase("t92_guard_enum_whose_lombok_tostring_excludes_the_sensitive_field", {
+            "src/main/java/a/dto/Op.java": (
+                "package a.dto;\n\n@lombok.ToString\npublic enum Op {\n    OK;\n\n    @lombok.ToString.Exclude\n    private String password;\n}\n"),
+        }),
+    ]
     # M：merge-llm 的载荷序列
     svc_repo = {P + "Svc.java": svc("p", "", "String password", '        log.info("pwd={}", password);\n')}
     item = nf("src/main/java/svc/New.java", 7, "New.card", data_level="C1")
@@ -980,6 +1157,8 @@ def fuzz_invalid_sources(sources) -> list[int]:
 # 仓外的类：Lombok / 校验注解，以及夹具里 import 或限定名指向的「仓库外同名类」
 _LIBRARY_STUBS = {
     "lombok/Data.java": "package lombok;\n\npublic @interface Data {\n}\n",
+    "lombok/ToString.java": ("package lombok;\n\npublic @interface ToString {\n    boolean onlyExplicitlyIncluded() default false;\n\n    String[] of() default {};\n\n"
+                                 "    String[] exclude() default {};\n\n    @interface Exclude {\n    }\n}\n"),
     "javax/validation/constraints/Size.java": (
         "package javax.validation.constraints;\n\n@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)\n\npublic @interface Size {\n"
         "    int max() default 0;\n}\n"),
@@ -1268,6 +1447,9 @@ def run_cli(tree: Path, case: Case, repo: Path, root: Path) -> dict:
     shutil.rmtree(out, ignore_errors=True)
     args = [sys.executable, str(tree / "scripts/slr.py"), "scan", "--repo", str(repo), "-o", str(out)] + (["--full-scan"] if case.full_scan else [])
     proc = subprocess.run(args, capture_output=True, text=True, errors="replace", env=env)
+    if not (out / "findings.json").exists() and proc.returncode != 0:       # 子进程崩了（回溯在 stderr 里）：记下来，不然两棵树各崩各的也看着「一致」
+        lines = [line for line in (proc.stderr.strip() + "\n" + proc.stdout.strip()).splitlines() if line.strip()]
+        return {"crashed": f"命令行子进程退 {proc.returncode}、没有产出 findings.json： {_PATH_IN_TEXT_RE.sub('<path>', lines[-1] if lines else '')[:160]}"}
     data = json.loads((out / "findings.json").read_text(encoding="utf-8")) if (out / "findings.json").exists() else {}
     return {
         "exit": proc.returncode,
@@ -1398,7 +1580,7 @@ def main() -> int:
         print("没找到 git：每个夹具都要建一个基准提交，git 起不来时两棵树在每个夹具上都「崩」，比不出任何东西")
         return 2
     only = getattr(args, "only", "")          # check 没有这个参数
-    if only and not any(only in case.name for case in corpus()):
+    if only and not only.startswith("fuzz") and not any(only in case.name for case in corpus()):      # fuzz 是随机对拍的选择器，不是夹具名
         print(f"没有名字含「{only}」的用例：什么都没跑、什么都没比")      # 以前是「0 / 0」退 0，看着像全绿
         return 2
     if args.cmd in ("check", "diff"):
