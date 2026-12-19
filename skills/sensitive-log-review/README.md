@@ -29,10 +29,10 @@ cd sensitive-log-review
 python3 -m pytest tests/ -q
 ```
 
-改了解析、类型解析或合并逻辑后，再跑一遍差分门禁：同一批夹具（行尾注释、类声明区 diff 窗口、同名类型、数组声明符、`merge-llm` 载荷序列、路径字节 × 区域设置、符号链接，外加按语法生成合法 Java 的两个随机对拍）在两棵代码树上各跑一遍，逐用例比对发现、失败记录、门禁和 POJO 概览，每一处差异都要能归因；有夹具在两棵树上都崩时点名列出并以 2 退出。约 1 分钟，不进 pytest 套件。
+改了解析、类型解析或合并逻辑后，再跑一遍差分门禁：同一批夹具（行尾注释、类声明区 diff 窗口、同名类型、数组声明符、`merge-llm` 载荷序列、路径字节 × 区域设置、符号链接，外加按语法生成合法 Java 的两个随机对拍）在两棵代码树上各跑一遍，逐用例比对每条发现的全部字段、失败记录的原因、门禁、POJO 概览和扫描文件数，每一处差异都要能归因；有夹具在两棵树上都崩、都没跑时点名列出并以 2 退出（都没跑指缺 java 或区域设置，明确放行加 `--allow-skip`）；缺 git、工作目录建不出来、`--only` 一个用例都没匹配上时直接说明原因并以 2 退出。约 1 分半，不进 pytest 套件。每个夹具「应该是什么」另外钉在 pytest 里（`tests/test_tenth_review.py`、`tests/test_twelfth_review_gate.py`；后者的数据段由 `tests/gen_corpus_pins.py` 按工作区的 `emit` 输出生成，每行带 severity / data_level / confidence）：夹具烂掉后两棵树同错，光靠差分比对是零信号。
 
 ```bash
-python3 tests/diff_corpus.py diff --a <回修前的技能目录> --b <工作区技能目录>
+python3 tests/diff_corpus.py diff --a <回修前的技能目录> --b <工作区技能目录> [--allow-skip]
 python3 tests/diff_corpus.py check      # 只查手写夹具是不是合法 Java（工作区和基准提交里的都查；diff 开跑前也会查，不过就不比）
 ```
 

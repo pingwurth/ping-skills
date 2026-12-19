@@ -25,7 +25,7 @@ from slr.git_diff import (
     to_display_path,
 )
 from slr import java_parser
-from slr.java_parser import _TYPE_DECL_RE, JavaClassInfo, declaration_levels, decode_java_source, mask_comments_and_literals, parse_java_source, read_java_text
+from slr.java_parser import _TYPE_DECL_RE, JavaClassInfo, _extract_parents, declaration_levels, decode_java_source, mask_comments_and_literals, parse_java_source, read_java_text, type_body_brace
 from slr.models import (
     SEVERITY_ORDER,
     FailureRecord,
@@ -43,9 +43,10 @@ from slr.scanners.tostring_scan import scan_tostring
 
 # 字段类型里的类型标记，带可选的限定名：包名（com.a.UserDO），或者外层类名（OtherDTO.UserDO——这种写法不受简单名 import 的遮蔽），或者两者都有
 _FIELD_TYPE_RE = re.compile(r"\b((?:[A-Za-z_$][\w$]*\.)+)?([A-Z][A-Za-z0-9_$]*)\b")
-_Relations = dict[tuple[str, str], list[tuple[str, str, str | None]]]                  # (包, 类名) → [(字段名, 字段类型的简单类名, 写明的限定名或 None)]
-_Impls = dict[tuple[str, str], list[tuple[str, str, bool]]]                             # (包, 类名) → [(父类型的简单类名, 写明的限定名, 这个类是不是顶层类)]
+_Relations = dict[tuple[str, str], list[tuple[str, str, str | None]]]                  # (定义键, 类名) → [(字段名, 字段类型的简单类名, 写明的限定名或 None)]
+_Impls = dict[tuple[str, str], list[tuple[str, str, bool]]]                             # (定义键, 类名) → [(父类型的简单类名, 写明的限定名, 这个类是不是顶层类)]
 _Enclosings = dict[tuple[str, str], set[str]]                                            # (包, 类名) → {包住它的类型链（Outer.Mid）}
+_Supers = dict[tuple[str, str], list[tuple[str, str]]]                                  # (定义键, 类名) → [(父类型的简单类名, 写明的限定名)]，接口也算
 _PROJECT_CONFIG_NAME = ".slr.json"
 _SOURCE_DECODE_REASON = "哪种编码都解不开，部分字符已被替换：注释与日志模板规则对这个文件必然失效"      # 哪种编码都解不开都不能悄悄扫出「无发现」
 _CONFIG_LIST_KEYS = (
@@ -111,14 +112,21 @@ def _is_excluded_path(rel: str, exclude_patterns: list[str]) -> bool:
 
 _PKG_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
 _IMPORT_RE = re.compile(r"^\s*import\s+(?!static\b)([\w.]+?)(\.\*)?\s*;", re.M)
+_STATIC_IMPORT_RE = re.compile(r"^\s*import\s+static\s+([\w.]+?)(\.\*)?\s*;", re.M)
+_HEADER_STOP_RE = re.compile(r"[;{}]")
+
+
 class _TypeContext(NamedTuple):
     """一个文件里「简单类名指哪个定义」的线索。"""
     package: str                             # 自己的包
-    imports: dict[str, str]                  # 逐项 import 的 类名 → 包（import 的是嵌套类时是「包.外层类型」）
+    imports: dict[str, str]                  # 逐项 import 的名字 → 定义键的前缀：包名（import a.dto.UserDO），或者 import 的就是那个嵌套类时是
+                                             # 「包名.外层类链」（import a.dto.Outer.UserDO → a.dto.Outer）。静态导入的成员类型也在里面
     top_level: frozenset[str]                # 本文件的顶层类型：整个编译单元都在它们的作用域里
     members: frozenset[str]                  # 只有一个顶层类型时它的成员类型：类体里都在作用域内（本类自己的 extends / implements 头里不算）
-    narrow: frozenset[str]                   # 作用域盖不到整个文件的声明（局部类、嵌套类的成员、别的顶层类的成员）：分不清用的是哪一处
-    wildcards: tuple[str, ...]               # 通配 import 的包
+    narrow: frozenset[str]                   # 作用域盖不到整个文件的声明（局部类、嵌套类的成员、别的顶层类的成员，同一个简单名在更里层又声明了一次的也是）：分不清用的是哪一处
+    wildcards: tuple[str, ...]               # 通配 import：包名（import a.dto.*），或者一个类（import a.dto.Outer.*：它的嵌套类）
+    static_wildcards: tuple[str, ...]        # 静态通配 import 的类（import static a.dto.Base.*）
+    parents: tuple[tuple[str, str], ...]     # 本文件各个类型的父类型：(简单类名, 写明的限定名或空串)
 
 
 _TYPE_CTX = _TypeContext
@@ -136,69 +144,157 @@ def _type_context(masked_source: str) -> _TYPE_CTX:
         else:
             outer, _, simple = m.group(1).rpartition(".")
             imports[simple] = outer
+    static_wildcards: list[str] = []
+    for m in _STATIC_IMPORT_RE.finditer(masked_source):
+        if m.group(2):
+            static_wildcards.append(m.group(1))
+        else:
+            # 静态导入只把这一个名字带进来（import static a.dto.Base.Inner）：它指的是 Base 里那个成员类型。同名的逐项 import 优先
+            outer, _, simple = m.group(1).rpartition(".")
+            if simple[:1].isupper():
+                imports.setdefault(simple, outer)
     # 本文件声明的类型排在逐项 import 之前：同一个编译单元里声明的类型遮蔽单类型 import（JLS 6.4.1），它们也登记在本文件的包下；
     # import 的同名类反被它遮蔽。声明的作用域不一定盖到整个文件，按花括号深度分。
     declared = [(m.group("name"), level) for m, level in zip(_TYPE_DECL_RE.finditer(masked_source), declaration_levels(masked_source))]
     tops = frozenset(name for name, level in declared if level == 0)
     wide = frozenset(name for name, level in declared if level == 0 or (level == 1 and len(tops) == 1))   # 同名声明既有文件级的又有窄的：文件级的算
+    # 同一个简单名在这个文件的几层里各声明了一次（Top.UserDO 和 Top.Mid.UserDO）：类体里裸写时，里外两层指的各是自己的那个，分不清，不算成员
+    deep = frozenset(name for name, level in declared if level > 1)
+    # 父类型：子类看得到父类型里的成员类型（Svc extends Base 里写 Inner.UserDO）
+    parents: list[tuple[str, str]] = []
+    for m in _TYPE_DECL_RE.finditer(masked_source):
+        brace = type_body_brace(masked_source, m.end())
+        if brace != -1:
+            end = brace
+        else:
+            stop = _HEADER_STOP_RE.search(masked_source, m.end(), m.end() + 2000)
+            end = stop.start() if stop else m.end() + 2000
+        parents.extend(_extract_parents(masked_source[m.end():end]))
     return _TypeContext(
         package=pkg.group(1) if pkg else "",
         imports=imports,
         top_level=tops,
-        members=wide - tops,
-        narrow=frozenset(name for name, _ in declared) - wide,
+        members=(wide - tops) - deep,
+        narrow=frozenset(name for name, _ in declared) - tops - ((wide - tops) - deep),
         wildcards=tuple(wildcards),
+        static_wildcards=tuple(static_wildcards),
+        parents=tuple(parents),
     )
 
 
-def _pick_package(simple: str, packages, ctx: _TYPE_CTX, *, header: bool = False, top_level: bool = True) -> str | None:
-    """simple 这个名字在 ctx 这个文件里指向哪个包下的定义：本文件声明的 → 逐项 import → 同包 → 通配 import。
+def _def_key(enclosing: str, pkg: str) -> str:
+    """类的定义键：顶层类是它的包名，嵌套类是「包名.外层类链」（a.dto.Outer.Mid）。索引按它分桶——
+    同一个包里的顶层类和别的类里的嵌套类可以同名（a.dto.UserDO 和 a.dto.HolderVO.UserDO），不能并在一起。"""
+    return f"{pkg}.{enclosing}" if enclosing else pkg
+
+
+def _pick_package(simple: str, keys, ctx: _TYPE_CTX, *, header: bool = False, top_level: bool = True) -> str | None:
+    """simple 这个名字在 ctx 这个文件里指向哪个定义（返回定义键，见 _def_key）：本文件声明的 → 逐项 import → 同包 → 通配 import。
+    类体里继承来的同名成员类型不在这里分高下，由调用方用 _inherited_keys 并上去。
     按 Java 的规则：同一个编译单元里声明的类型遮蔽单类型 import，单类型 import 遮蔽同一个包里的同名类（JLS 6.4.1），通配 import 则不遮蔽。
-    返回 _OUTSIDE：本文件声明的类型就是自己包下的那个定义、逐项 import 指向的就是它 import 的那个，没进索引就是没有敏感字段，
+    返回 _OUTSIDE：逐项 import 指向的就是它 import 的那个定义（顶层类，或者 import 的就是那个嵌套类），没进索引就是没有敏感字段，
     不会落到别的同名类上。返回 None：分不清（作用域盖不到整个文件的声明、同包和通配都对不上），调用方取并集。
     header：解析的是类头（extends / implements）里的名字。成员类型的作用域是类体、不含本类自己的头：顶层类的头里看不到它们，
     嵌套类的头声明在外层类的类体里，照常看得到；作用域更窄的声明在类头里一律不算。"""
-    if simple in ctx.top_level or (not (header and top_level) and simple in ctx.members):
+    if simple in ctx.top_level:
         return ctx.package
+    if not (header and top_level) and simple in ctx.members:
+        return f"{ctx.package}.{next(iter(ctx.top_level))}"       # 本文件唯一的顶层类型里的成员：嵌套类的定义键
     if not header and simple in ctx.narrow:
         return None
     imported = ctx.imports.get(simple)
     if imported is not None:
-        # import 的是嵌套类时它登记在定义它的包下，外层类可以嵌好几层（`import q.dto.Outer.UserDO;`、`import a.dto.Outer.Mid.UserDO;`）：
-        # 从整段起把大写开头的尾段逐段剥掉，每一层前缀都拿来试。最后一段不是大写开头就没有外层类，只试它本身
-        candidates = [imported]
-        while imported.rpartition(".")[2][:1].isupper():
-            imported = imported.rpartition(".")[0]
-            candidates.append(imported)
-        return next((p for p in candidates if p in packages), _OUTSIDE)
-    if len(packages) == 1:
-        return next(iter(packages))
-    return next((p for p in (ctx.package, *ctx.wildcards) if p in packages), None)
+        return imported if imported in keys else _OUTSIDE
+    if len(keys) == 1:
+        return next(iter(keys))
+    return next((k for k in (ctx.package, *ctx.wildcards) if k in keys), None)
+
+
+def _candidates(hit: str | None, keys) -> set[str]:
+    """_pick_package 的结果落到 keys 上：解析到了某个定义就只留它，分不清（None）是全部，索引之外（_OUTSIDE）是空集合。"""
+    if hit == _OUTSIDE:
+        return set()
+    return set(keys) if hit is None else {hit}
+
+
+def _inherited_keys(name: str, ctx: _TYPE_CTX, scope: _Scope | None) -> set[str]:
+    """类体里从父类型继承来的同名成员类型（定义键）。本文件自己声明的同名类型遮蔽它（JLS 6.4.1），这时不看。
+    父类型是按整个文件记的，分不清是文件里哪个类型继承来的：所以它不和逐项 import / 同包 / 通配分高下，由调用方并上去（宁多报不漏报）。"""
+    if scope is None or name in ctx.top_level or name in ctx.members:
+        return set()
+    return scope.inherited(ctx).get(name, set())
+
+
+def _outer_keys(name: str, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]], scope: _Scope | None = None) -> set[str] | None:
+    """外层类的简单类名 name 在这个文件里是哪个（些）定义。和普通简单名同一套规则（声明 / 逐项 import / 同包 / 通配），
+    另外静态导入的成员类型、从父类型继承来的成员类型（_inherited_keys）也看得到。同包和通配只带得来顶层类：别的类里的嵌套类不 import 就不在作用域里。
+    返回 None：有顶层定义、这个文件里却认不出是哪一个，调用方取并集；空集合：索引之外，或者不在这个文件的作用域里。"""
+    keys = pojo_defs.get(name)
+    if not keys:
+        return set()
+    if name in ctx.top_level or name in ctx.members:            # 本文件声明的类型遮蔽继承来的同名成员类型，以它为准
+        return _candidates(_pick_package(name, keys, ctx), keys)
+    inherited = _inherited_keys(name, ctx, scope)
+    if name in ctx.narrow or name in ctx.imports:
+        return _candidates(_pick_package(name, keys, ctx), keys) | inherited
+    top = set(scope.top_keys.get(name, ())) if scope is not None else set(keys)
+    visible = {ctx.package} & top or {w for w in (*ctx.wildcards, *ctx.static_wildcards) if w in keys}
+    if visible or inherited:
+        return visible | inherited
+    return None if top else set()
+
+
+def _resolve_qualified(
+    simple: str, hint: str | None, keys, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]], scope: _Scope | None = None,
+) -> set[str]:
+    """simple 前面带着限定名 hint（最后一个点前面的部分）时，在 ctx 这个文件里可能是哪些定义：返回定义键的集合，空集合 = 索引之外 / 不在这个文件的作用域里。
+    限定名是定义键（包名 a.dto，或者包名加外层类链 a.dto.Outer.Mid）时就以它为准；全用简单类名写的外层类链（OtherDTO.UserDO、Outer.Mid.UserDO）
+    从最外层起逐段解析——每一层归哪个定义由本文件的声明 / import / 包 / 继承决定，里一层是嵌套在外层定义里的那个（键 = 外层的键 + "." + 外层的类名）。
+    没写限定名按本文件的声明 / import / 包解析。"""
+    keys = keys or set()
+    if not hint:
+        return _candidates(_pick_package(simple, keys, ctx), keys)
+    if hint in keys:
+        return {hint}
+    names = hint.split(".")
+    if names[0] not in pojo_defs:
+        return set()
+    outer = _outer_keys(names[0], ctx, pojo_defs, scope)
+    if outer is None:                    # 最外层分不清是哪个同名类：同名的那些里面嵌着的都算
+        return {k for k in keys if k.endswith("." + hint)}
+    for depth, name in enumerate(names[1:], 1):
+        outer = {f"{k}.{names[depth - 1]}" for k in outer} & pojo_defs.get(name, set())
+    return {f"{k}.{names[-1]}" for k in outer} & keys
 
 
 def _record_class_relations(
     classes: list[JavaClassInfo],
     ctx: _TYPE_CTX,
     pojo_defs: dict[str, set[str]],
+    top_keys: dict[str, set[str]],
     pojo_interfaces: dict[str, set[str]],
     impl_to_interfaces: _Impls,
     class_field_types: _Relations,
     class_ctx: dict[tuple[str, str], _TYPE_CTX],
     enclosing_of: _Enclosings,
+    supers: _Supers,
 ) -> None:
-    """记下仓内有哪些类（简单类名 → 包）以及类之间的关系，键是 (包, 类名)：不同模块里的同名类互不串线。"""
+    """记下仓里有哪些类（简单类名 → 定义键）以及类之间的关系，键是 (定义键, 类名)：不同模块里的同名类、同一个包里的顶层类和别的类里的嵌套类，互不串线。"""
     pkg = ctx.package
     for cls in classes:
-        pojo_defs.setdefault(cls.name, set()).add(pkg)
+        key = (_def_key(cls.enclosing, pkg), cls.name)
+        pojo_defs.setdefault(cls.name, set()).add(key[0])
         if cls.enclosing:                       # 嵌套的接口 / 枚举一样有外层类限定的写法（OtherDTO.UserIF），所以记在分类之前
             enclosing_of.setdefault((pkg, cls.name), set()).add(cls.enclosing)
+        else:
+            top_keys.setdefault(cls.name, set()).add(pkg)
+        class_ctx[key] = ctx
+        supers[key] = cls.parents
         if cls.kind == "interface":
-            pojo_interfaces.setdefault(cls.name, set()).add(pkg)
+            pojo_interfaces.setdefault(cls.name, set()).add(key[0])
             continue
         if cls.kind == "enum" or cls.is_spring_bean_only:
             continue
-        key = (pkg, cls.name)
-        class_ctx[key] = ctx
         if cls.parents:
             impl_to_interfaces.setdefault(key, []).extend((parent, hint, not cls.nested) for parent, hint in cls.parents)
         for f in cls.fields:
@@ -209,40 +305,98 @@ def _record_class_relations(
                     class_field_types.setdefault(key, []).append((f.name, t, hint.rstrip(".") if hint else None))
 
 
+def _index_fields(pojo_index: dict[str, dict[str, set[str]]], classes: list[JavaClassInfo], sens_map: dict[str, set[str]], pkg: str) -> None:
+    """把一个 POJO 文件里的敏感字段记进索引：桶按定义键分，同名的顶层类和别的类里的嵌套类不混在一起。
+    sens_map 按简单类名给（field_scan 分不开同一个文件里的同名类）：一个文件里有几个同名类时，每一处都记上这同一份。"""
+    def_keys: dict[str, set[str]] = {}
+    for cls in classes:
+        def_keys.setdefault(cls.name, set()).add(_def_key(cls.enclosing, pkg))
+    for cname, sfields in sens_map.items():
+        for k in def_keys.get(cname, {pkg}):
+            pojo_index.setdefault(cname, {}).setdefault(k, set()).update(sfields)
+
+
+class _Scope:
+    """一次扫描里的类型索引，外加按定义键派生的几张表。"""
+
+    def __init__(
+        self,
+        pojo_defs: dict[str, set[str]],
+        top_keys: dict[str, set[str]],
+        class_ctx: dict[tuple[str, str], _TYPE_CTX],
+        supers: _Supers,
+    ) -> None:
+        self.defs = pojo_defs                             # 简单类名 → 定义键
+        self.top_keys = top_keys                           # 简单类名 → 它的顶层定义所在的包
+        self.class_ctx = class_ctx
+        self.supers = supers
+        self.top_names: dict[str, set[str]] = {}            # 包 → 这个包里的顶层类的简单类名
+        self.members_of: dict[tuple[str, str], set[str]] = {}   # (定义键, 类名) → 直接写在它里面的成员类型的简单类名
+        self.nested_outers: dict[str, list[tuple[str, str, str, str]]] = {}
+        # 外层类链上某一层的简单类名 → [(那一层的外层类的定义键, 从这一层往里的写法, 嵌套类的定义键, 嵌套类的简单类名)]
+        self._inherited: dict[int, tuple[_TYPE_CTX, dict[str, set[str]]]] = {}
+
+    def finalize(self, enclosing_of: _Enclosings) -> _Scope:
+        for name, pkgs in self.top_keys.items():
+            for p in pkgs:
+                self.top_names.setdefault(p, set()).add(name)
+        for (pkg, name), chains in enclosing_of.items():
+            for chain in chains:
+                parts = chain.split(".")
+                # 嵌套类的定义键 = 包名 + "." + 外层类链；它直接的外层类是链的最后一段（键 = 链去掉最后一段）。同包的顶层类定义键相同，
+                # 所以这张表按 (定义键, 类名) 记
+                self.members_of.setdefault((pkg if len(parts) == 1 else f"{pkg}.{'.'.join(parts[:-1])}", parts[-1]), set()).add(name)
+                for i in range(len(parts)):
+                    # import 到链的哪一层，就从那一层写起（import a.dto.Outer.Mid 之后写 Mid.UserDO）
+                    outer_key = pkg if i == 0 else f"{pkg}.{'.'.join(parts[:i])}"
+                    self.nested_outers.setdefault(parts[i], []).append((outer_key, ".".join(parts[i:]) + "." + name, f"{pkg}.{chain}", name))
+        return self
+
+    def inherited(self, ctx: _TYPE_CTX) -> dict[str, set[str]]:
+        """这个文件的类型从父类型那里继承来的成员类型：简单名 → 定义键。沿继承链一直往上找，每个父类型按它自己那个文件的 import 解析。
+        结果连着 ctx 一起缓存：非 POJO 文件的 ctx 用完就没了，光按 id() 缓存会被后来者顶掉。
+        解析父类型时会回头问这个文件的继承（类头里写 extends Outer.UserIF，Outer 没 import、靠同包看得见），所以先登记再算：
+        重入进来的拿到「到目前为止」的结果，不会再往下递归。没写限定名的父类型先走完，写了的才轮到——Outer.UserIF 里的 Outer
+        可能就是前面那个父类型带进来的成员。"""
+        cached = self._inherited.get(id(ctx))
+        if cached is not None and cached[0] is ctx:
+            return cached[1]
+        out: dict[str, set[str]] = {}
+        self._inherited[id(ctx)] = (ctx, out)
+        seen: set[tuple[str, str]] = set()
+        frontier: list[tuple[str, str]] = []
+        for hinted in (False, True):
+            for parent, hint in ctx.parents:
+                if bool(hint) == hinted:
+                    frontier.extend((k, parent) for k in _resolve_qualified(parent, hint, self.defs.get(parent), ctx, self.defs, self))
+            while frontier:
+                key = frontier.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                outer_key, name = key
+                for member in self.members_of.get(key, ()):
+                    out.setdefault(member, set()).add(f"{outer_key}.{name}")
+                parent_ctx = self.class_ctx.get(key)
+                if parent_ctx is not None:
+                    for grand, g_hint in self.supers.get(key, ()):
+                        frontier.extend((k, grand) for k in _resolve_qualified(grand, g_hint, self.defs.get(grand), parent_ctx, self.defs, self))
+        return out
+
+
 def _sensitivity(
     simple: str, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]], pojo_index: dict[str, dict[str, set[str]]], hint: str | None = None,
+    scope: _Scope | None = None,
 ) -> set[str] | None:
     """simple 在 ctx 这个文件里指向的那个定义的敏感字段；分不清是哪个同名定义时取并集（宁多报不漏报）。"""
-    packages = pojo_defs.get(simple)
-    if not packages:
+    keys = pojo_defs.get(simple)
+    if not keys:
         return None
-    hits = _resolve_qualified(simple, hint, packages, ctx, pojo_defs)
+    hits = _resolve_qualified(simple, hint, keys, ctx, pojo_defs, scope)
+    if hint is None:                        # 裸简单名：字段在类体里，继承来的同名成员类型也看得到
+        hits = hits | _inherited_keys(simple, ctx, scope)
     by_pkg = pojo_index.get(simple, {})
-    return set().union(*(by_pkg.get(p, set()) for p in hits)) or None
-
-
-def _candidates(hit: str | None, packages) -> set[str]:
-    """_pick_package 的结果落到 packages 上：解析到了某个包就只留它，分不清（None）是全部，索引之外（_OUTSIDE）是空集合。"""
-    if hit == _OUTSIDE:
-        return set()
-    return set(packages) if hit is None else {hit}
-
-
-def _resolve_qualified(simple: str, hint: str | None, packages, ctx: _TYPE_CTX, pojo_defs: dict[str, set[str]]) -> set[str]:
-    """simple 前面带着限定名 hint（最后一个点前面的部分）时，在 ctx 这个文件里可能是哪些包下的定义；空集合 = 索引之外的类型。
-    从整段起逐段往左找：是包名就以它为准；是仓里某个类——嵌套类的外层类型，可以嵌好几层，找到的是链最外层那个简单名——它归哪个包由本文件的
-    声明 / import / 包决定（和简单名同一套规则：同名的外层类有好几个包时看 import），再看 simple 是不是定义在那个包里。都不是就是索引之外。
-    没写限定名按本文件的声明 / import / 包解析。"""
-    if not hint:
-        return _candidates(_pick_package(simple, packages, ctx), packages)
-    head = hint
-    while head:
-        if head in packages:
-            return {head}
-        if head in pojo_defs:
-            return _candidates(_pick_package(head, pojo_defs[head], ctx), packages)
-        head = head.rpartition(".")[0]
-    return set()
+    return set().union(*(by_pkg.get(k, set()) for k in hits)) or None
 
 
 def _propagate_nested_pojo_sensitivity(
@@ -252,25 +406,26 @@ def _propagate_nested_pojo_sensitivity(
     impl_to_interfaces: _Impls,
     class_field_types: _Relations,
     class_ctx: dict[tuple[str, str], _TYPE_CTX],
+    scope: _Scope | None = None,
     max_hops: int = 3,
 ) -> None:
     """将敏感度沿领域接口实现（Impl->Interface）与字段组合（Outer->FieldType）最多传递 3 跳。
-    简单类名在多个包里都有定义时，按引用方所在文件的包 / import 认它是哪一个；都对不上才取并集。"""
+    简单类名在多个包里都有定义时，按引用方所在文件的包 / import / 继承认它是哪一个；都对不上才取并集。"""
     # 1. 实现类敏感 -> 仓内领域 POJO 接口敏感（如 AlipayPayClientConfig -> PayClientConfig）
-    for (pkg, cls_name), parents in impl_to_interfaces.items():
-        own = pojo_index.get(cls_name, {}).get(pkg)
+    for (def_key, cls_name), parents in impl_to_interfaces.items():
+        own = pojo_index.get(cls_name, {}).get(def_key)
         if not own:
             continue
         for parent, hint, top_level in parents:
-            packages = pojo_interfaces.get(parent)
-            if not packages:
+            keys = pojo_interfaces.get(parent)
+            if not keys:
                 continue
-            ctx = class_ctx[(pkg, cls_name)]
+            ctx = class_ctx[(def_key, cls_name)]
             # 写了限定名就以它为准（指向仓库外的 `implements com.ext.UserIF` 不能落到仓里的同名接口上）；没写按本文件的声明 / import / 包解析
             if hint:
-                targets = _resolve_qualified(parent, hint, packages, ctx, pojo_defs)
+                targets = _resolve_qualified(parent, hint, keys, ctx, pojo_defs, scope)
             else:
-                targets = _candidates(_pick_package(parent, packages, ctx, header=True, top_level=top_level), packages)
+                targets = _candidates(_pick_package(parent, keys, ctx, header=True, top_level=top_level), keys)
             for target in targets:
                 pojo_index.setdefault(parent, {}).setdefault(target, set()).update(own)
 
@@ -279,7 +434,7 @@ def _propagate_nested_pojo_sensitivity(
         changed = False
         for key, ftypes in class_field_types.items():
             for fname, ftype, hint in ftypes:
-                tags = _sensitivity(ftype, class_ctx[key], pojo_defs, pojo_index, hint)
+                tags = _sensitivity(ftype, class_ctx[key], pojo_defs, pojo_index, hint, scope)
                 if not tags:
                     continue
                 tag = f"{fname}({ftype})"
@@ -311,16 +466,17 @@ def _collect_all_java_files(repo: Path) -> list[str]:
 
 
 def _one_path_per_source(repo: Path, files: list[str], pojo_dirs: frozenset[str], pojo_suffixes: tuple[str, ...]) -> list[str]:
-    """全量扫描：指向仓内文件的符号链接和它的目标是同一份源码，只留一条路径——否则同一个问题按两条路径各报一次、文件数也多计。
+    """全量扫描：同一份源码的两条路径只留一条——指向仓内文件的符号链接和它的目标、同一个文件的硬链接。否则同一个问题按两条路径各报一次、文件数也多计。
     两条路径按路径算 POJO 与否可能不一样（POJO 检查只在算得上的那条路径上有），所以算得上 POJO 的优先；
-    都算得上或都算不上，留先列进来的那条。"""
-    kept: dict[str, str] = {}               # 真实文件 → 留下来的路径
+    都算得上或都算不上，留先列进来的那条。打不开的文件链接（悬空 / 成环）各得各的路径，由引擎各记一条 failure。"""
+    kept: dict[tuple, str] = {}               # 真实文件 → 留下来的路径
     for rel in files:
         path = repo / real_rel(rel)
         try:
-            key = os.path.realpath(path)    # 悬空 / 成环的链接各得各的路径，照常列进来，由引擎记 failure
+            st = path.stat()                  # 跟着链接看目标：硬链接 / 软链接指向的同一个文件，(设备号, inode) 相同
         except OSError:
-            key = rel
+            st = None
+        key = ("file", st.st_dev, st.st_ino) if st is not None and st.st_ino else ("path", os.path.realpath(path)) if st is not None else ("missing", rel)
         if key in kept:
             is_pojo = is_pojo_file(path, repo, pojo_dirs, pojo_suffixes)
             if is_pojo == is_pojo_file(repo / real_rel(kept[key]), repo, pojo_dirs, pojo_suffixes):
@@ -484,13 +640,15 @@ def _run_scan(
 
     findings: list[Finding] = []
     failures: list[FailureRecord] = []
-    pojo_defs: dict[str, set[str]] = {}                           # 简单类名 → 定义它的包
-    pojo_interfaces: dict[str, set[str]] = {}
+    pojo_defs: dict[str, set[str]] = {}                           # 简单类名 → 定义键（_def_key）
+    top_keys: dict[str, set[str]] = {}                            # 简单类名 → 它的顶层定义所在的包
+    pojo_interfaces: dict[str, set[str]] = {}                     # 简单类名 → 定义键
     impl_to_interfaces: _Impls = {}
     class_field_types: _Relations = {}
     class_ctx: dict[tuple[str, str], _TYPE_CTX] = {}
     enclosing_of: _Enclosings = {}
-    pojo_index: dict[str, dict[str, set[str]]] = {}              # 简单类名 → 包（或外层类的简单类名，见下面的别名）→ 敏感字段
+    supers: _Supers = {}
+    pojo_index: dict[str, dict[str, set[str]]] = {}              # 简单类名 → 定义键 → 敏感字段
     pojo_summaries: list[dict] = []
     missing: set[str] = set()
 
@@ -526,9 +684,8 @@ def _run_scan(
 
         f_findings, sens_map, summaries = scan_pojo_fields(rel, lines, classes, catalog, file_added)
         findings.extend(f_findings)
-        for cname, sfields in sens_map.items():
-            pojo_index.setdefault(cname, {}).setdefault(ctx.package, set()).update(sfields)
-        _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of)
+        _index_fields(pojo_index, classes, sens_map, ctx.package)
+        _record_class_relations(classes, ctx, pojo_defs, top_keys, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of, supers)
         pojo_summaries.extend(summaries)
 
         # 仅当该 POJO 有真实新增行（或全量/未跟踪）时才检查 @ToString，且按类区间过滤未改动内部类
@@ -559,58 +716,53 @@ def _run_scan(
             classes = parse_java_source(source, masked=masked)
             ctx = _type_context(masked)
             _, sens_map, _ = scan_pojo_fields(rel, split_lines(source), classes, catalog, added_lines=set())
-            for cname, sfields in sens_map.items():
-                pojo_index.setdefault(cname, {}).setdefault(ctx.package, set()).update(sfields)
-            _record_class_relations(classes, ctx, pojo_defs, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of)
+            _index_fields(pojo_index, classes, sens_map, ctx.package)
+            _record_class_relations(classes, ctx, pojo_defs, top_keys, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, enclosing_of, supers)
 
-    for name, packages in pojo_defs.items():
+    for name, keys in pojo_defs.items():
         # 干净的定义也要在索引里占个位置：日志扫描要认得出「写明了包名的那个同名类是干净的」
-        for pkg in packages:
-            pojo_index.setdefault(name, {}).setdefault(pkg, set())
-    _propagate_nested_pojo_sensitivity(pojo_defs, pojo_index, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx)
-    nested_outers: dict[str, list[tuple[str, str, str]]] = {}        # 外层类链上某一层的简单类名 → [(包, 嵌套类的简单类名, 从这一层往里的外层类链)]
-    names_by_package: dict[str, set[str]] = {}                       # 包 → 定义在这个包里的类的简单类名
-    for name, packages in pojo_defs.items():
-        for p in packages:
-            names_by_package.setdefault(p, set()).add(name)
-    for (pkg, name), chains in enclosing_of.items():
-        for chain in chains:
-            # 全限定写法（a.dto.Outer.Mid.UserDO）没有第二个主人：登记在全局索引里。外层类的短写法（Outer.UserDO）有好几个主人
-            # ——同名的外层类可以在好几个包里，归谁由引用文件的 import 决定——不进全局索引，建视图时按文件解析
-            pojo_index[name][f"{pkg}.{chain}"] = pojo_index[name][pkg]
-            parts = chain.split(".")
-            for i, part in enumerate(parts):      # import 到链的哪一层，就从那一层写起（import a.dto.Outer.Mid 之后写 Mid.UserDO）
-                nested_outers.setdefault(part, []).append((pkg, name, ".".join(parts[i:])))
+        for k in keys:
+            pojo_index.setdefault(name, {}).setdefault(k, set())
+    scope = _Scope(pojo_defs, top_keys, class_ctx, supers).finalize(enclosing_of)
+    _propagate_nested_pojo_sensitivity(pojo_defs, pojo_index, pojo_interfaces, impl_to_interfaces, class_field_types, class_ctx, scope)
     flat_index = {name: set().union(*by_pkg.values()) for name, by_pkg in pojo_index.items() if any(by_pkg.values())}
     ambiguous = [name for name in flat_index if len(pojo_defs.get(name, ())) > 1]
 
     def _pojo_view(masked_source: str) -> dict[str, set[str]]:
-        """日志扫描用的「类名 → 敏感字段」：按这个文件的声明 / import / 包挑出它真正引用的那个定义。要看的名字：同名类有好几个包的，
+        """日志扫描用的「类名 → 敏感字段」：按这个文件的声明 / import / 包 / 继承挑出它真正引用的那个定义。要看的名字：同名类有好几个定义的、
+        从父类型继承来的成员类型的简单名、
         以及本文件声明过、import 过的——哪怕全仓只有一个同名 POJO，服务类里自己嵌的同名类也不是它。其余的名字没有歧义，照用全局索引。
         另外带上外层类短写法的键（OtherDTO.UserDO、Outer.Mid.UserDO、Mid.UserDO → 敏感字段）：链上那一层的外层类是个简单名，按这个文件的
-        声明 / import / 包认它指的是哪个包的那个类，只认得出一个定义时就是它，分不清时取并集。解析到干净的定义时是个空集合——
+        声明 / import / 包 / 继承认它指的是哪个定义，只认得出一个时就是它，分不清时取并集。认不到、或者解析到干净的定义时没有这个键——
         日志扫描据此不报，也不退回全局索引。"""
         ctx = _type_context(masked_source)
         view = dict(flat_index)
         declared_or_imported = ctx.top_level | ctx.members | ctx.narrow | set(ctx.imports)
-        for name in (set(ambiguous) | (declared_or_imported & view.keys())):
+        inherited = scope.inherited(ctx)
+        for name in (set(ambiguous) | (declared_or_imported & view.keys()) | (inherited.keys() & pojo_defs.keys())):
             hit = _pick_package(name, pojo_defs[name], ctx)
-            if hit == _OUTSIDE or (hit is not None and not pojo_index[name].get(hit)):
-                view.pop(name, None)
-            elif hit is not None:
-                view[name] = pojo_index[name][hit]
-        # 这个文件看得到的外层类简单名：本文件声明 / import 的、自己包里的、通配 import 的包里的
-        visible = declared_or_imported | names_by_package.get(ctx.package, set())
-        for wildcard in ctx.wildcards:
-            visible |= names_by_package.get(wildcard, set())
-        for outer in visible & nested_outers.keys():
-            hit = _pick_package(outer, pojo_defs[outer], ctx)
-            if hit == _OUTSIDE:
+            if hit is None:                 # 分不清是哪个同名定义：照用全局的并集
                 continue
-            for pkg, name, chain in nested_outers[outer]:
-                if hit is None or hit == pkg:
-                    spelling = f"{chain}.{name}"
-                    view[spelling] = view.get(spelling, set()) | pojo_index[name][pkg]
+            # 解析到了某个定义：类体里继承来的同名成员类型也看得到，并上去（_inherited_keys）
+            resolved = _candidates(hit, pojo_defs[name]) | _inherited_keys(name, ctx, scope)
+            fields = set().union(*(pojo_index[name].get(k, set()) for k in resolved))
+            if fields:
+                view[name] = fields
+            else:
+                view.pop(name, None)
+        # 这个文件看得到的外层类简单名：本文件声明 / import 的（含静态导入的成员类型）、从父类型继承来的、自己包里的和通配 import 的包里的顶层类，
+        # 以及通配 import 带进来的：包里的顶层类（import a.dto.*），或者一个类的成员类型（import a.dto.Base.*、import static a.dto.Base.*）
+        visible = declared_or_imported | inherited.keys()
+        for pkg in (ctx.package, *ctx.wildcards):
+            visible |= scope.top_names.get(pkg, set())
+        for spelled in (*ctx.wildcards, *ctx.static_wildcards):
+            outer_key, _, outer_name = spelled.rpartition(".")
+            visible |= scope.members_of.get((outer_key, outer_name), set())
+        for outer in visible & scope.nested_outers.keys():
+            hit = _outer_keys(outer, ctx, pojo_defs, scope)
+            for outer_key, spelling, key, name in scope.nested_outers[outer]:
+                if hit is None or outer_key in hit:
+                    view[spelling] = view.get(spelling, set()) | pojo_index[name][key]
         return view
 
     # 2. 日志扫描（全部变更 Java 文件）

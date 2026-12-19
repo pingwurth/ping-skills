@@ -85,8 +85,10 @@ def test_trailing_comments_on_generated_sources():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from diff_corpus import fuzz_sources
 
+    sources = fuzz_sources(800)
+    assert len(sources) == 800                  # 生成器退化成空的话下面的循环空转、恒真
     missed = []
-    for i, (src, expected, split) in enumerate(fuzz_sources(800)):
+    for i, (src, expected, split) in enumerate(sources):
         if split:
             continue
         got = _comment(src.split("public class CardDTO {\n", 1)[1].rsplit("}", 1)[0], field="remark")
@@ -589,4 +591,4 @@ def test_diff_corpus_tool_runs(tmp_path: Path):
                           capture_output=True, text=True, timeout=120)
 
     assert proc.returncode == 0, proc.stderr[-400:]
-    assert [row[0] for row in json.loads(proc.stdout)["c01_plain"]["findings"]] == ["FIELD_COMMENT_SENSITIVE", "TOSTRING_MISSING"]
+    assert [json.loads(row)["rule_id"] for row in json.loads(proc.stdout)["c01_plain"]["findings"]] == ["FIELD_COMMENT_SENSITIVE", "TOSTRING_MISSING"]

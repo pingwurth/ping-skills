@@ -8,6 +8,7 @@ M4 是第九轮 #9 修复没盖到的形态，M3 是既有缺陷，另 3 条是�
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -420,7 +421,8 @@ def test_reassignment_rhs_reading_stops_at_the_statement_end():
 
     masked = mask_comments_and_literals(
         "        s = foo(bar(password));\n        while ((t = it.next()) != null) {\n            int q = 1;\n        }\n"
-        "        for (u = 1, v = password; u < 1; u++) {\n        }\n        w = { 1 };\n"
+        "        for (u = 1, v = password; u < 1; u++) {\n        }\n        w = switch (k) {\n            case 1 -> {\n"
+        "                yield 1;\n            }\n            default -> 0;\n        };\n        g = new java.util.HashMap<String, Object>();\n"
         "        x = wrap((y) -> {\n            return 1;\n        });\n        z = foo(1")
 
     def rhs_after(text: str) -> str | None:
@@ -431,7 +433,8 @@ def test_reassignment_rhs_reading_stops_at_the_statement_end():
     assert rhs_after("v =") == " password"
     assert rhs_after("x =") == " wrap((y) -> {\n            return 1;\n        })"
     assert rhs_after("t =") is None                 # 条件里的赋值：多出来的右括号
-    assert rhs_after("w =") is None                 # 数组初始化器
+    assert rhs_after("w =") == " switch (k) {\n            case 1 -> {\n                yield 1;\n            }\n            default -> 0;\n        }"
+    assert rhs_after("g =") == " new java.util.HashMap<String, Object>()"      # 泛型实参里的逗号不是语句的结束（第十三轮 #14）
     assert rhs_after("z =") is None                 # 到头没配平
     src = "class A {\n    void f(String password, int i) {\n        String s = \"x\";\n        for (i = 0, s = \"pwd=\" + password; i < 1; i++) {\n"
     src += "            log.info(\"{}\", s);\n        }\n    }\n}\n"
@@ -472,8 +475,10 @@ def test_the_taint_fuzz_matches_its_own_truth():
 
     catalog = load_catalog()
     cfg = load_log_config()
+    sources = _corpus().fuzz_taint(800)
+    assert len(sources) == 800                  # 生成器退化成空的话下面恒真
     bad = [
-        (i, sorted(expected), sorted(got)) for i, (src, expected) in enumerate(_corpus().fuzz_taint(800))
+        (i, sorted(expected), sorted(got)) for i, (src, expected) in enumerate(sources)
         if (got := {f.symbol for f in scan_logs("F.java", src, catalog, cfg, {}) if f.rule_id == "LOG_SENSITIVE_VAR"}) != expected
     ]
 
@@ -538,7 +543,9 @@ def test_the_corpus_fixtures_for_the_new_shapes_behave_as_intended(tmp_path: Pat
 
     result = dc.scan_inproc(REPO, case, dc.build(case, tmp_path))
 
-    assert result["failures"] == [] and [row[:3] for row in result["findings"]] == expected
+    # 比对载荷从第十二轮起是每条发现的全部字段（JSON 串），这里只看规则 / 文件 / 行
+    rows = [(f["rule_id"], f["file"], f["line"]) for f in map(json.loads, result["findings"])]
+    assert result["failures"] == [] and sorted(rows) == sorted(map(tuple, expected))
 
 
 # ---- LOG_SYSOUT / LOG_STACK_TRACE：以前全仓没有测试 ------------------------------------------------------

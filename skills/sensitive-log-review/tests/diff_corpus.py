@@ -3,8 +3,9 @@
 （要么是这次有意修的行为，要么是回归）。「对拍真实仓库零差异」拦不住走不到的路径，这个语料专门补那些路径。
 
 用法（在技能目录下）：
-    python3 tests/diff_corpus.py diff --a <回修前的技能目录> --b <工作区技能目录> [--work DIR] [--only 子串]
-        # 比对发现、失败记录、门禁、POJO 概览；有夹具在两棵树上都崩时以 2 退出（那种夹具什么都没验证）
+    python3 tests/diff_corpus.py diff --a <回修前的技能目录> --b <工作区技能目录> [--work DIR] [--only 子串] [--allow-skip]
+        # 比对发现、失败记录、门禁、POJO 概览、文件数；有夹具在两棵树上都崩、都没跑时以 2 退出（那种夹具什么都没验证；
+        # 「都没跑」是缺 java 或区域设置，明确放行用 --allow-skip）
     python3 tests/diff_corpus.py emit --tree <技能目录> [--work DIR] [--only 子串]      # 打出某棵树的全部结果（diff 内部用）
     python3 tests/diff_corpus.py check [--work DIR]                                     # 手写夹具是不是合法 Java（diff 开跑前也查）
 
@@ -26,12 +27,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 B = chr(92)
 Q = chr(34)
-ENV_MARKERS = ("<env>", "<checkstyle>")
 FUZZ_SEED = 20261217
 
 
@@ -328,9 +328,89 @@ def corpus() -> list[Case]:
         tcase("t52_three_level_chain_import_simple_name", {"src/main/java/a/dto/OtherDTO.java": other_deep, "src/main/java/b/Svc.java": (
             "package b;\n\nimport a.dto.OtherDTO.Mid.UserDO;\n\npublic class Svc {\n    void f(java.util.List<UserDO> list) {\n        log.info(\"l={}\", list);\n    }\n}\n")}),
     ]
+    # 第十二轮：类型索引按定义分桶（同一个包里的顶层类和别的类里的嵌套类可以同名）；子类 / 静态导入 / 通配 import 带进来的成员类型
+    top_sens = "package a.dto;\n\npublic class UserDO {\n" + SENS_FIELDS + "}\n"
+    top_clean = "package a.dto;\n\npublic class UserDO {\n    public String name;\n}\n"
+    deep_clean = "package a.dto;\n\npublic class HolderVO {\n    public static class Mid {\n        public static class UserDO {\n" + CLEAN_FIELDS + "        }\n    }\n}\n"
+    deep_sens = deep_clean.replace(CLEAN_FIELDS, SENS_FIELDS)
+    holder_vo = "package a.dto;\n\npublic class HolderVO {\n    public static class UserDO {\n%s    }\n}\n"       # 直接嵌一层，%s 处是字段
+    base_inner = "package a.dto;\n\npublic class Base {\n    public static class Inner {\n        public static class UserDO {\n" + SENS_FIELDS + "        }\n    }\n}\n"
+    holder_p = "package a.dto;\n\npublic class Holder {\n    public static class p {\n        public static class UserDO {\n            public String pwd;\n        }\n    }\n}\n"
+
+    def svc_b(imports: str, param: str = "UserDO u", extends: str = "") -> str:
+        """包 b 的 Svc，打印一个参数；imports 是 import 那一段（每行自带换行）。"""
+        return ("package b;\n\n" + imports + "\npublic class Svc" + (f" {extends}" if extends else "") + " {\n    void f(" + param + ") {\n"
+                + LOG_U + "    }\n}\n")
+
+    def svc_a(param: str) -> str:
+        """包 a.dto 的 Svc，打印一个参数。"""
+        return "package a.dto;\n\npublic class Svc {\n    void f(" + param + ") {\n" + LOG_U + "    }\n}\n"
+
+    holder_dto = "package b.dto;\n\nimport a.dto.HolderVO;\n\npublic class HolderDTO {\n    public HolderVO.UserDO item;\n}\n"
+    cases += [
+        # 子类看得到父类型里的成员类型；隔两层也看得到
+        tcase("t55_subclass_sees_inherited_member_type", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.Base;\n", "Inner.UserDO u", "extends Base"), "src/main/java/a/dto/Base.java": base_inner}),
+        tcase("t56_member_type_inherited_through_two_levels", {
+            "src/main/java/b/Svc.java": svc_b("import b.dto.Mid;\n", "Inner.UserDO u", "extends Mid"), "src/main/java/a/dto/Base.java": base_inner,
+            "src/main/java/b/dto/Mid.java": "package b.dto;\n\nimport a.dto.Base;\n\npublic class Mid extends Base {\n}\n"}),
+        # 对照：同包有个顶层的 Inner（没进索引），Inner.UserDO 指的是它里面的，不是别的类里同名的嵌套类
+        tcase("t57_guard_same_named_top_level_class_shadows_the_nested_one", {
+            "src/main/java/b/Svc.java": svc_b("", "Inner.UserDO u"), "src/main/java/b/dto/Base.java": base_inner.replace("package a.dto;", "package b.dto;"),
+            "src/main/java/b/Inner.java": "package b;\n\npublic class Inner {\n    public static class UserDO {\n        public String name;\n    }\n}\n"}),
+        # 静态导入：import static a.dto.Base.Inner、import static a.dto.Base.*；通配 import 一个类的嵌套类
+        tcase("t58_static_import_of_nested_type", {"src/main/java/b/Svc.java": svc_b("import static a.dto.Base.Inner;\n", "Inner.UserDO u"), "src/main/java/a/dto/Base.java": base_inner}),
+        tcase("t59_static_wildcard_import", {"src/main/java/b/Svc.java": svc_b("import static a.dto.Base.*;\n", "Inner.UserDO u"), "src/main/java/a/dto/Base.java": base_inner}),
+        tcase("t60_wildcard_import_of_nested_types", {"src/main/java/b/Svc.java": svc_b("import a.dto.Base.*;\n", "Inner.UserDO u"), "src/main/java/a/dto/Base.java": base_inner}),
+        # 对照：静态导入只带进来那一个名字，Holder.UserDO 还是另一个 import 指的那个 Holder 里的（干净）
+        tcase("t61_guard_static_import_of_a_member_does_not_hijack_the_outer_class", {
+            "src/main/java/b/Svc.java": svc_b("import static x.dto.Holder.MEMBER;\nimport y.dto.Holder;\n", "Holder.UserDO u"),
+            "src/main/java/x/dto/Holder.java": "package x.dto;\n\npublic class Holder {\n    public static final int MEMBER = 1;\n\n    public static class UserDO {\n" + SENS_FIELDS + "    }\n}\n",
+            "src/main/java/y/dto/Holder.java": holder_vo.replace("HolderVO", "Holder").replace("package a.dto;", "package y.dto;") % CLEAN_FIELDS}),
+        # 同包另有同名的顶层 POJO：写的是嵌套的那个（干净 / 敏感）就按嵌套的那个算，四种写法都一样
+        tcase("t62_nested_import_next_to_same_named_top_level_pojo", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.HolderVO.Mid.UserDO;\n"), "src/main/java/a/dto/UserDO.java": top_sens,
+            "src/main/java/a/dto/HolderVO.java": deep_clean}),
+        tcase("t63_guard_sensitive_nested_import_next_to_same_named_top_level_pojo", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.HolderVO.Mid.UserDO;\n"), "src/main/java/a/dto/UserDO.java": top_clean,
+            "src/main/java/a/dto/HolderVO.java": deep_sens}),
+        tcase("t64_fully_qualified_nested_next_to_same_named_top_level_pojo", {
+            "src/main/java/b/Svc.java": svc_b("", "a.dto.HolderVO.Mid.UserDO u"), "src/main/java/a/dto/UserDO.java": top_sens,
+            "src/main/java/a/dto/HolderVO.java": deep_clean}),
+        tcase("t65_outer_qualified_nested_next_to_same_named_top_level_pojo", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.HolderVO;\n", "HolderVO.UserDO u"), "src/main/java/a/dto/UserDO.java": top_sens,
+            "src/main/java/a/dto/HolderVO.java": holder_vo % CLEAN_FIELDS}),
+        tcase("t66_guard_outer_qualified_sensitive_nested_next_to_same_named_top_level_pojo", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.HolderVO;\n", "HolderVO.UserDO u"), "src/main/java/a/dto/UserDO.java": top_clean,
+            "src/main/java/a/dto/HolderVO.java": holder_vo % SENS_FIELDS}),
+        # 外层类没进索引（文件名带非 POJO 后缀）：import 是决定性的，不能剥掉外层类落到同包的同名 POJO 上
+        tcase("t67_import_of_nested_class_in_unindexed_outer_class", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.HolderUtil.Mid.UserDO;\n"),
+            "src/main/java/a/dto/HolderUtil.java": deep_clean.replace("HolderVO", "HolderUtil"), "src/main/java/a/dto/UserDO.java": top_sens}),
+        # 外层类名小写开头（合法的 Java）：以前按「段首大写」剥不动
+        tcase("t68_outer_class_name_in_lower_case", {
+            "src/main/java/b/Svc.java": svc_b("import a.dto.wrapper.UserVO;\n", "UserVO u"),
+            "src/main/java/a/dto/wrapper.java": "package a.dto;\n\npublic class wrapper {\n    public static class UserVO {\n" + SENS_FIELDS + "    }\n}\n"}),
+        # 同包别的文件里的嵌套类名撞上真实包名：p.UserDO 是包限定的写法；写了外层类才是那个嵌套类
+        tcase("t69_same_package_nested_class_named_like_a_package", {
+            "src/main/java/a/dto/Svc.java": svc_a("p.UserDO u"), "src/main/java/a/dto/Holder.java": holder_p, "src/main/java/p/UserDO.java": userdo("p", False)}),
+        tcase("t70_guard_same_package_outer_qualified_nested_class", {"src/main/java/a/dto/Svc.java": svc_a("Holder.p.UserDO u"), "src/main/java/a/dto/Holder.java": holder_p}),
+        # 字段传播那条路是同一个规则：字段类型写的是嵌套的那个，同包的同名顶层 POJO 不掺进来
+        tcase("t71_field_typed_nested_next_to_same_named_top_level_pojo", {
+            "src/main/java/a/dto/UserDO.java": top_sens, "src/main/java/a/dto/HolderVO.java": holder_vo % CLEAN_FIELDS,
+            "src/main/java/b/dto/HolderDTO.java": holder_dto, "src/main/java/b/Svc.java": log_holder}),
+        tcase("t72_guard_field_typed_sensitive_nested_next_to_same_named_top_level_pojo", {
+            "src/main/java/a/dto/UserDO.java": top_clean, "src/main/java/a/dto/HolderVO.java": holder_vo % SENS_FIELDS,
+            "src/main/java/b/dto/HolderDTO.java": holder_dto, "src/main/java/b/Svc.java": log_holder}),
+        # var 从强转推断类型时，限定链指向仓库外：不报（t50–t52 的反向守卫）
+        tcase("t73_guard_cast_to_outside_qualified_chain", {
+            "src/main/java/a/dto/OtherDTO.java": other_deep, "src/main/java/b/Svc.java": (
+                "package b;\n\npublic class Svc {\n    void f(Object o) {\n        var u = (com.ext.OtherDTO.Mid.UserDO) o;\n" + LOG_U + "    }\n}\n")}),
+    ]
     # 第十轮：implements / extends 写全限定名，指向仓库外的接口——仓里有同名接口也不能把敏感度传过去
     pay_if = "package q.dto;\n\npublic interface UserIF {\n}\n"
     svc_if = "package s;\n\nimport q.dto.UserIF;\n\npublic class Svc {\n    void f(UserIF u) {\n" + LOG_U + "    }\n}\n"
+    anno_with_default = anno_type.replace("    String[] value();", "    String[] value() default {};")     # 当标记注解用（不带实参）得有默认值
     cases += [
         tcase("t41_implements_qualified_outside_interface", {
             "src/main/java/p/dto/PayDTO.java": "package p.dto;\n\npublic class PayDTO implements com.ext.UserIF {\n    /** 身份证号 */\n    public String idCard;\n}\n",
@@ -338,6 +418,18 @@ def corpus() -> list[Case]:
         # 对照：全限定名指向仓里的接口，敏感度照常传过去
         tcase("t42_guard_implements_qualified_indexed_interface", {
             "src/main/java/p/dto/PayDTO.java": "package p.dto;\n\npublic class PayDTO implements q.dto.UserIF {\n    /** 身份证号 */\n    public String idCard;\n}\n",
+            "src/main/java/q/dto/UserIF.java": pay_if, "src/main/java/s/Svc.java": svc_if}),
+        # 第十二轮：父类型上带注解——以前父类型整段读错，接口的敏感度传不过去。
+        # 合法的写法只有两种：注解在简单类名前面（implements @Anno UserIF），或者在限定名和简单类名之间（implements q.dto.@Anno UserIF）；
+        # 注解写在限定名前面（implements @Anno q.dto.UserIF）javac 不认（它把 @Anno 后面的第一段当成类型名）
+        tcase("t74_class_implementing_annotated_interface", {
+            "src/main/java/p/dto/PayDTO.java": "package p.dto;\n\nimport q.dto.UserIF;\n\n" + anno_with_default + "public class PayDTO implements @Anno UserIF {\n    /** 身份证号 */\n    public String idCard;\n}\n",
+            "src/main/java/q/dto/UserIF.java": pay_if, "src/main/java/s/Svc.java": svc_if}),
+        tcase("t75_class_implementing_qualified_interface_annotated_before_the_simple_name", {
+            "src/main/java/p/dto/PayDTO.java": "package p.dto;\n\nimport q.dto.UserIF;\n\n" + anno_with_default + 'public class PayDTO implements q.dto.@Anno({"x"}) UserIF {\n    /** 身份证号 */\n    public String idCard;\n}\n',
+            "src/main/java/q/dto/UserIF.java": pay_if, "src/main/java/s/Svc.java": svc_if}),
+        tcase("t76_class_implementing_interface_annotated_with_brace_args", {
+            "src/main/java/p/dto/PayDTO.java": "package p.dto;\n\nimport q.dto.UserIF;\n\n" + anno_with_default + 'public class PayDTO implements @Anno({"x"}) UserIF {\n    /** 身份证号 */\n    public String idCard;\n}\n',
             "src/main/java/q/dto/UserIF.java": pay_if, "src/main/java/s/Svc.java": svc_if}),
     ]
     cases += [
@@ -379,6 +471,17 @@ def corpus() -> list[Case]:
     def anno_class(head: str) -> str:
         """类头里带花括号实参的注解的类，注解类型声明在同一个文件里。"""
         return field_class(head).replace("package p;\n\n", "package p;\n\n" + anno_type)
+    # ---- 第十二轮（L）的辅助函数 ----
+    def try_res(resources: str, body: str = 'log.info("s={}", s);\n') -> str:
+        # try-with-resources 的最后一个资源：初始化式在 try 自己的右括号处结束，以前当成落单的右括号、整条声明丢掉
+        return ("package p;\n\npublic class Svc {\n    java.io.StringReader wrap(String s) {\n        return new java.io.StringReader(s);\n    }\n\n"
+                "    void f(String password) {\n        try (" + resources + ") {\n            " + body + "        } catch (Exception e) {\n        }\n    }\n}\n")
+
+    def anon_init(decl: str, init: str) -> str:
+        # 匿名类 / lambda 的体里的引用不染脏外面声明的变量（打印这个对象打不出它们）；成员层的初始化块（双花括号）是真脏
+        return ("package p;\n\npublic class Svc {\n    String password;\n\n    void use(Object o) {\n    }\n\n    void f(String password) {\n        " + decl
+                + " = " + init + ";\n        log.info(\"v={}\", v);\n    }\n}\n")
+
     cases += [
         tcase("l01_sensitive_var", {P + "Svc.java": svc("p", "", "String password", '        log.info("pwd={}", password);\n')}),
         tcase("l02_masked_call", {P + "Svc.java": svc("p", "", "String password", '        log.info("{}", DesensitizeUtil.mask(password));\n')}),
@@ -457,10 +560,230 @@ def corpus() -> list[Case]:
         tcase("l26_reassignment_rhs_lambda_in_arguments", {P + "Svc.java": (
             "package p;\n\npublic class Svc {\n    String wrap(java.util.function.Supplier<String> s) {\n        return s.get();\n    }\n\n"
             "    void f(String password) {\n        String s = \"x\";\n        s = wrap(() -> {\n            return password;\n        });\n        log.info(\"{}\", s);\n    }\n}\n")}),
+        # ---- 第十二轮 ----
+        tcase("l38_try_with_resources_last_resource", {P + "Svc.java": try_res('var s = wrap("pwd=" + password)')}),
+        tcase("l39_try_with_resources_last_of_several_resources", {P + "Svc.java": try_res('var a = wrap("x"); var s = wrap("pwd=" + password)')}),
+        # 对照：带污点的是第一个资源
+        tcase("l40_guard_try_with_resources_first_resource", {P + "Svc.java": try_res(
+            'var s = wrap("pwd=" + password); var a = wrap("x")', 'log.info("a={}", a);\n            log.info("s={}", s);\n')}),
+        tcase("l41_anonymous_method_body_does_not_taint_the_variable", {P + "Svc.java": anon_init("Object v", (
+            "new Thread() {\n            public void run() {\n                int z = 1;\n                use(password);\n            }\n        }"))}),
+        tcase("l42_lambda_block_as_whole_initializer_does_not_taint_the_variable", {P + "Svc.java": anon_init("var v", (
+            "(Runnable) () -> {\n            int z = 1;\n            use(password);\n        }"))}),
+        tcase("l43_guard_double_brace_initializer_taints_the_variable", {P + "Svc.java": anon_init("var v", (
+            'new java.util.HashMap<String, Object>() {{\n            put("k", password);\n        }}'))}),
+        tcase("l44_guard_lambda_invoked_in_place_taints_the_variable", {P + "Svc.java": anon_init("var v", (
+            "((java.util.function.Supplier<String>) () -> {\n            return password;\n        }).get()"))}),
+        tcase("l45_guard_switch_expression_block_taints_the_variable", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        int x = 1;\n        var v = switch (x) {\n            case 1 -> {\n"
+            "                int z = 1;\n                yield password;\n            }\n            default -> \"\";\n        };\n" + '        log.info("v={}", v);\n' + "    }\n}\n")}),
+        # 窄形态：引用在第一个分号之前，正则 `[^;]+;` 的时代就一直误报
+        tcase("l46_field_initializer_in_anonymous_body_does_not_taint_the_variable", {P + "Svc.java": anon_init("Object v", (
+            "new Thread() {\n            String name = password;\n        }"))}),
+        tcase("l47_anonymous_json_call_does_not_mark_the_variable", {P + "Svc.java": anon_init("Object v", (
+            "new Thread() {\n            public void run() {\n                int z = 1;\n                String j = JSON.toJSONString(this);\n            }\n        }"))}),
+        # 多声明符里没有初始化式的那一截、以及它后面的声明符
+        tcase("l48_bare_declarator_in_multi_declarator_statement", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String s = \"a\", multi;\n        multi = password;\n"
+            '        log.info("m={}", multi);\n    }\n}\n')}),
+        tcase("l49_declarators_after_a_bare_one", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String a = \"x\", b, c = \"pwd=\" + password;\n"
+            '        log.info("c={}", c);\n    }\n}\n')}),
+        # for 头里声明的变量只管到循环结束：循环之后打印的是同名字段
+        tcase("l50_for_header_variable_is_tainted_only_inside_the_loop", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(String password) {\n"
+            "        for (String s = password; s.length() > 1; s = s.substring(1)) {\n            log.info(\"in={}\", s);\n        }\n"
+            '        log.info("field={}", s);\n    }\n}\n')}),
+        tcase("l51_guard_taint_inside_the_loop_body", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(String password) {\n"
+            "        for (int i = 0; i < 1; i++) {\n            String t = \"pwd=\" + password;\n            log.info(\"t={}\", t);\n        }\n"
+            '        log.info("s={}", s);\n    }\n}\n')}),
+        # 再赋值的右边是数组初始化器；多声明符里的 C 风格数组声明符
+        tcase("l52_reassignment_rhs_array_initializer", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        var t = new String[]{\"safe\"};\n"
+            '        t = new String[]{"pwd=" + password};\n        log.info("t={}", t);\n    }\n}\n')}),
+        tcase("l53_c_style_array_declarator_in_multi_declarator_statement", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String s = \"x\", t[] = {\"safe\"};\n"
+            '        t = new String[]{"pwd=" + password};\n        log.info("t={}", t);\n    }\n}\n')}),
+        # 反向守卫：类头带花括号实参注解的类，局部变量照常跟踪（找类体时跳过注解，不能把真类体也跳过去）
+        tcase("l54_guard_local_in_class_with_header_annotation_brace_args", {P + "Svc.java": (
+            "package p;\n\n" + anno_type + "public class Svc extends @Anno({\"x\"}) Object {\n    void f(String password) {\n"
+            '        String s = "pwd=" + password;\n        log.info("s={}", s);\n    }\n}\n')}),
+        tcase("l55_guard_local_in_class_with_type_parameter_annotation", {P + "Svc.java": (
+            "package p;\n\n" + anno_type + "public class Svc<@Anno({\"x\"}) T> {\n    void f(String password) {\n"
+            '        String s = "pwd=" + password;\n        log.info("s={}", s);\n    }\n}\n')}),
         ccase("r01_record_annotated_generic", ""),  # 占位，下面替换
     ]
     cases[-1] = Case("r01_record_annotated_generic", {"src/main/java/dto/R.java": (
         "package dto;\n\nimport javax.validation.constraints.Size;\n\npublic record R(java.util.Map<String, @Size(max = 8) String> cache, String password) {\n}\n")})
+    # 第十二轮：record 的类型参数上带实参的注解——组件括号以前用 find("(") 找，停在注解的括号上，组件全丢
+    cases.append(Case("r02_record_type_parameter_annotated_with_arguments", {"src/main/java/dto/R.java": (
+        "package dto;\n\n" + anno_type + 'public record R<@Anno({"x"}) T>(String password, String remark) {\n}\n')}))
+    # ---- 第十三轮：初始化式里的块、声明与作用域（L）；继承来的成员类型、同文件同名的成员类型（T）--------------------------
+    # 多资源 try：资源之间隔着分号，第二个（中间的）资源的作用域同样只到 try 块结束；块之后打印同名字段不报
+    def try_stmt(resources: str) -> str:
+        return ("package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    java.io.StringReader wrap(String x) {\n"
+                "        return new java.io.StringReader(x);\n    }\n\n    void f(String password) {\n        try (" + resources + ") {\n"
+                + '            log.info("in={}", s);\n        } catch (Exception e) {\n        }\n' + '        log.info("field={}", s);\n    }\n}\n')
+
+    def switch_stmt(first_case: str, default_case: str) -> str:
+        """String a = switch (x) { <第一个 case>  <default> }; 随后打印 a。一个 switch 里冒号式和箭头式不能混用。"""
+        return ("package p;\n\npublic class Svc {\n    void f(String password) {\n        int x = 1;\n        String a = switch (x) {\n            "
+                + first_case + "            " + default_case + "\n        };\n" + '        log.info("a={}", a);\n    }\n}\n')
+
+    cases += [
+        tcase("l56_try_second_resource_dirty_only_inside_the_try", {P + "Svc.java": try_stmt('var a = wrap("x"); var s = wrap("pwd=" + password)')}),
+        tcase("l57_try_middle_resource_of_three_dirty_only_inside_the_try", {P + "Svc.java": try_stmt(
+            'var a = wrap("x"); var s = wrap("pwd=" + password); var z = wrap("y")')}),
+        # 匿名类重写的 toString()：打印这个对象走的就是它
+        tcase("l58_anonymous_tostring_override_taints_the_variable", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n            @Override\n"
+            "            public String toString() {\n                return password;\n            }\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        # 匿名类成员层的字段初始化式（lambda 块、双花括号、switch 表达式的块、再嵌一层匿名类）：打印外面这个对象打不出
+        tcase("l59_guard_lambda_field_in_anonymous_class_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            Runnable r = () -> {\n                String z = password;\n            };\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l60_guard_double_brace_field_in_anonymous_class_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            java.util.Map<String, Object> m = new java.util.HashMap<String, Object>() {{\n"
+            "                put(\"k\", password);\n            }};\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l61_guard_switch_expression_field_in_anonymous_class_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n            int x = 1;\n"
+            "            String y = switch (x) {\n                case 1 -> {\n                    yield password;\n                }\n                default -> \"\";\n            };\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l62_guard_anonymous_tostring_stored_in_a_field_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n            Object inner = new Object() {\n"
+            "                @Override\n                public String toString() {\n                    return password;\n                }\n            };\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+        # 第一个声明符没有初始化式
+        tcase("l63_first_declarator_bare_second_initialized", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String a, b = \"pwd=\" + password;\n"
+            '        log.info("b={}", b);\n    }\n}\n')}),
+        tcase("l64_first_declarator_bare_then_reassigned", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String a, b;\n        b = password;\n"
+            '        log.info("b={}", b);\n    }\n}\n')}),
+        # 守卫：裸声明符之后不再多出一条 span（第十二轮多出来的那条初始化式是 ", phone"，只是账面错了，结果没变）
+        tcase("l65_guard_bare_declarator_named_like_a_sensitive_field_does_not_taint_the_previous_one", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        String s = \"a\", phone;\n"
+            '        log.info("s={}", s);\n    }\n}\n')}),
+        # switch 表达式：冒号式 case 的块、带标号的语句块
+        tcase("l66_colon_style_case_block_of_switch_expression", {P + "Svc.java": switch_stmt(
+            'case 1: {\n                yield "v=" + password;\n            }\n', 'default:\n                yield "b";')}),
+        tcase("l67_labeled_block_inside_a_case_block_of_switch_expression", {P + "Svc.java": switch_stmt(
+            'case 1 -> {\n                lbl: {\n                    yield "v=" + password;\n                }\n            }\n', 'default -> "b";')}),
+        # 嵌套数组初始化器的第一个元素紧跟在外层的左花括号后面
+        tcase("l68_first_element_of_nested_array_initializer", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        var m = new String[][]{{\"k\", password}, {\"z\"}};\n"
+            '        log.info("m={}", m);\n    }\n}\n')}),
+        # 无花括号 for 的体是带花括号的语句：污点只到那条语句结束
+        tcase("l69_braceless_for_with_a_braced_if_body", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(String password) {\n"
+            "        for (String s = password; s.length() > 1; s = s.substring(1)) if (s.length() > 0) {\n"
+            "            log.info(\"in={}\", s);\n        }\n" + '        log.info("field={}", s);\n    }\n}\n')}),
+        tcase("l70_braceless_for_with_a_braced_if_else_body", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    private String s = \"field-safe\";\n\n    void f(String password) {\n"
+            "        for (String s = password; s.length() > 1; s = s.substring(1)) if (s.length() > 0) {\n"
+            "            log.info(\"in={}\", s);\n        } else {\n            int z = 1;\n        }\n" + '        log.info("field={}", s);\n    }\n}\n')}),
+        # 再赋值的右边是非数组的花括号形态
+        tcase("l71_reassignment_rhs_switch_expression", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        int x = 1;\n        String s = \"x\";\n"
+            "        s = switch (x) {\n            case 1 -> {\n                yield password;\n            }\n            default -> \"\";\n        };\n"
+            '        log.info("s={}", s);\n    }\n}\n')}),
+        tcase("l72_reassignment_rhs_double_brace_initializer", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        java.util.Map<String, Object> s;\n"
+            "        s = new java.util.HashMap<String, Object>() {{\n            put(\"k\", password);\n        }};\n"
+            '        log.info("s={}", s);\n    }\n}\n')}),
+        tcase("l73_guard_reassignment_rhs_anonymous_class_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object s = \"x\";\n        s = new Object() {\n"
+            "            void m() {\n                String z = password;\n            }\n        };\n" + '        log.info("s={}", s);\n    }\n}\n')}),
+        # 匿名类方法头的 throws 列表很长（四十个异常名，约 680 字符）
+        tcase("l74_long_throws_clause_in_anonymous_method", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n" + "".join(f"    static class Failure{i:08d} extends Exception {{\n    }}\n" for i in range(40))
+            + "    void f(String password) {\n        Object v = new Object() {\n            void m() throws "
+            + ", ".join(f"Failure{i:08d}" for i in range(40))
+            + " {\n                String z = password;\n            }\n        };\n" + '        log.info("v={}", v);\n    }\n}\n')}),
+        # 守卫：资源初始化式里的 lambda 体、匿名类体里面声明的同名变量是那个块自己的，不是资源——try 块里再赋值的 s 是字段，照旧不跟踪
+        tcase("l75_guard_declaration_inside_a_body_nested_in_a_resource_is_not_a_resource", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    interface Fn {\n        int get();\n    }\n\n    int run(Fn f) {\n        return f.get();\n    }\n\n"
+            "    java.io.Closeable wrap(Object x) {\n        return null;\n    }\n\n    private String s = \"field-safe\";\n\n"
+            "    void f(String password) {\n        try (var a = wrap(run(() -> {\n            String s = password;\n            return s.length();\n        }))) {\n"
+            "            s = password;\n" + '            log.info("in={}", s);\n' + "        } catch (Exception e) {\n        }\n"
+            '        log.info("field={}", s);\n    }\n}\n')}),
+        # 守卫：带类型的 lambda 参数表长得像「第一个声明符没有初始化式」，它不是声明语句——lambda 之后给同名字段赋值照旧不跟踪
+        tcase("l76_guard_typed_lambda_parameters_do_not_make_a_same_named_field_a_local", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    interface Fn {\n        int get(String x, String y);\n    }\n\n"
+            "    int run(Fn f) {\n        return f.get(\"a\", \"b\");\n    }\n\n    private String s = \"field-safe\";\n\n"
+            "    void f(String password) {\n        run((String s, String t) -> {\n            return s.length() + t.length();\n        });\n"
+            "        s = password;\n" + '        log.info("s={}", s);\n    }\n}\n')}),
+        # 对抗复查（第十三轮回修之后）：toString 带参的重载不是重写，打印对象不会调它；名字和括号之间隔着空白也算重写
+        tcase("l77_guard_anonymous_tostring_overload_with_parameters_does_not_taint", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            public String toString(int mode) {\n                return password;\n            }\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+        tcase("l78_anonymous_tostring_with_whitespace_before_the_parentheses", {P + "Svc.java": (
+            "package p;\n\npublic class Svc {\n    void f(String password) {\n        Object v = new Object() {\n"
+            "            @Override\n            public String toString     () {\n                return password;\n            }\n        };\n"
+            + '        log.info("v={}", v);\n    }\n}\n')}),
+    ]
+    # 继承来的成员类型、同文件同名的成员类型（T）
+    base_nested = "package a.dto;\n\npublic class Base {\n    public static class UserDO {\n%s    }\n}\n"
+    top_clean = "package a.dto;\n\npublic class UserDO {\n    public String name;\n}\n"
+    uses_userdo = "    void f(UserDO u) {\n" + LOG_U + "    }\n"
+    cases += [
+        # 同一个简单名在这个文件的几层里各声明了一次：Top.UserDO 干净，Top.Mid.UserDO 的字段是敏感的 SecretVO
+        tcase("t77_same_name_member_declared_at_two_nesting_levels", {
+            "src/main/java/a/dto/SecretVO.java": "package a.dto;\n\npublic class SecretVO {\n" + SENS_FIELDS + "}\n",
+            "src/main/java/a/dto/Top.java": (
+                "package a.dto;\n\npublic class Top {\n    public static class UserDO {\n        public String name;\n    }\n\n"
+                "    public static class Mid {\n        public static class UserDO {\n            public SecretVO item;\n\n            void f(UserDO u) {\n"
+                + LOG_U + "            }\n        }\n    }\n}\n"),
+        }),
+        # 类头里的父类型写成外层类链，外层类只靠同包看得见：原先解析它时无限重入，整个仓扫不出来
+        tcase("t78_header_implements_member_of_same_package_outer_class", {
+            "src/main/java/a/dto/Outer.java": "package a.dto;\n\npublic class Outer {\n    public interface UserIF {\n        class Inner {\n"
+            + SENS_FIELDS + "        }\n    }\n}\n",
+            "src/main/java/a/dto/Svc.java": "package a.dto;\n\npublic class Svc implements Outer.UserIF {\n    void f(Inner i) {\n"
+            + '        log.info("i={}", i);\n' + "    }\n}\n",
+        }),
+        tcase("t79_header_extends_member_of_same_package_outer_class", {
+            "src/main/java/a/dto/Outer.java": "package a.dto;\n\npublic class Outer {\n    public static class Base {\n        public static class Inner {\n"
+            + SENS_FIELDS + "        }\n    }\n}\n",
+            "src/main/java/a/dto/Svc.java": "package a.dto;\n\npublic class Svc extends Outer.Base {\n    void f(Inner i) {\n"
+            + '        log.info("i={}", i);\n' + "    }\n}\n",
+        }),
+        # 类体里继承来的成员类型遮蔽同包的顶层类（JLS 6.4.1）：同包另有干净的顶层 UserDO
+        tcase("t80_inherited_member_type_over_same_package_top_level_class", {
+            "src/main/java/a/dto/Base.java": base_nested % SENS_FIELDS,
+            "src/main/java/a/dto/UserDO.java": top_clean,
+            "src/main/java/a/dto/Svc.java": "package a.dto;\n\npublic class Svc extends Base {\n" + uses_userdo + "}\n",
+        }),
+        tcase("t81_inherited_member_type_over_wildcard_import", {
+            "src/main/java/a/dto/Base.java": base_nested % SENS_FIELDS,
+            "src/main/java/a/dto/UserDO.java": top_clean,
+            "src/main/java/b/Svc.java": "package b;\n\nimport a.dto.*;\n\npublic class Svc extends a.dto.Base {\n" + uses_userdo + "}\n",
+        }),
+        # 另一个消费点：POJO 的字段类型
+        tcase("t82_field_typed_with_inherited_member_type", {
+            "src/main/java/a/dto/Base.java": base_nested % SENS_FIELDS,
+            "src/main/java/a/dto/UserDO.java": top_clean,
+            "src/main/java/a/dto/CardVO.java": "package a.dto;\n\npublic class CardVO extends Base {\n    private UserDO user;\n}\n",
+            "src/main/java/b/Svc.java": "package b;\n\nimport a.dto.CardVO;\n\npublic class Svc {\n    void f(CardVO c) {\n"
+            + '        log.info("c={}", c);\n' + "    }\n}\n",
+        }),
+        # 并集的另一头：继承来的是干净的、同包顶层的是敏感的。父类型按整个文件记，分不清，照报（宁多报不漏报）
+        tcase("t83_inherited_clean_member_counted_on_top_of_sensitive_same_package_class", {
+            "src/main/java/a/dto/Base.java": base_nested % "        public String name;\n",
+            "src/main/java/a/dto/UserDO.java": "package a.dto;\n\npublic class UserDO {\n" + SENS_FIELDS + "}\n",
+            "src/main/java/a/dto/Svc.java": "package a.dto;\n\npublic class Svc extends Base {\n" + uses_userdo + "}\n",
+        }),
+        # 兄弟类的父类型：Svc 里嵌了个 Inner extends BaseVO（BaseVO 里嵌着同名的 NVO）。Svc.f 写的 NVO.UserDO 是同包的 b.NVO 里的那个
+        tcase("t84_sibling_class_parent_does_not_override_same_package_outer_class", {
+            "src/main/java/a/dto/BaseVO.java": "package a.dto;\n\npublic class BaseVO {\n    public static class NVO {\n        public String name;\n    }\n}\n",
+            "src/main/java/b/NVO.java": "package b;\n\npublic class NVO {\n    public static class UserDO {\n" + SENS_FIELDS + "    }\n}\n",
+            "src/main/java/b/Svc.java": ("package b;\n\npublic class Svc {\n    static class Inner extends a.dto.BaseVO {\n    }\n\n"
+                                        "    void f(NVO.UserDO u) {\n" + LOG_U + "    }\n}\n"),
+        }),
+    ]
     # M：merge-llm 的载荷序列
     svc_repo = {P + "Svc.java": svc("p", "", "String password", '        log.info("pwd={}", password);\n')}
     item = nf("src/main/java/svc/New.java", 7, "New.card", data_level="C1")
@@ -662,6 +985,7 @@ _LIBRARY_STUBS = {
         "    int max() default 0;\n}\n"),
     "com/ext/UserDO.java": "package com.ext;\n\npublic class UserDO {\n}\n",
     "com/ext/UserIF.java": "package com.ext;\n\npublic interface UserIF {\n}\n",
+    "com/ext/OtherDTO.java": "package com.ext;\n\npublic class OtherDTO {\n    public static class Mid {\n        public static class UserDO {\n        }\n    }\n}\n",
     "com/a/UserDO.java": "package com.a;\n\npublic class UserDO {\n}\n",
     "com/b/UserDO.java": "package com.b;\n\npublic class UserDO {\n}\n",
 }
@@ -885,16 +1209,32 @@ def norm_failures(items) -> list:
     return sorted([x if isinstance(x, list) else list(x) for x in items])
 
 
+_PATH_IN_TEXT_RE = re.compile(r"(?<![\w.$])/(?:[\w.-]+/)*[\w.-]+")      # 机器上的绝对路径（临时目录、JDK 的位置）：原因文字里带着它，两棵树上就比不出东西
+
+
+def _rows(items, ascii_only: bool = False) -> list[str]:
+    """每条发现 / 失败的全部字段，按 JSON 串排好序（字典之间比不了大小）。原因文字里的绝对路径换成占位符。
+    ascii_only：非 ASCII 字符写成转义——路径字节解不开时文件名里带着代理字符，原样写出来存不了盘。"""
+    rows = []
+    for item in items:
+        d = asdict(item) if hasattr(item, "__dataclass_fields__") else dict(item)
+        if d.get("reason"):
+            d["reason"] = _PATH_IN_TEXT_RE.sub("<path>", d["reason"])
+        rows.append(json.dumps(d, sort_keys=True, ensure_ascii=ascii_only, default=str))
+    return sorted(rows)
+
+
 def scan_inproc(tree: Path, case: Case, repo: Path) -> dict:
     sys.path.insert(0, str(tree / "scripts"))
     import slr.engine as engine  # noqa: PLC0415
 
     report = engine.run_scan(repo, skip_comments=case.skip_comments, full_scan=case.full_scan)
     out = {
-        "findings": sorted([f.rule_id, f.file, f.line, f.symbol, f.severity, f.data_level] for f in report.findings),
-        "failures": sorted([x.step, x.file, x.file in ENV_MARKERS] for x in report.failures),
+        "findings": _rows(report.findings),                                           # 每条发现的全部字段
+        "failures": _rows(report.failures),                                           # 每条失败的 step / file / reason
         "gate": report.meta.gate_status,
         "pojo_summaries": sorted(json.dumps(x, sort_keys=True, ensure_ascii=False, default=str) for x in report.pojo_summaries),      # 报告的 POJO 概览
+        "meta": [report.meta.scanned_java_files, report.meta.scanned_pojo_files],     # 只掉文件、不掉发现的回归要看得见
     }
     if case.merges:
         from slr.llm_bridge import merge_llm_results  # noqa: PLC0415
@@ -910,7 +1250,7 @@ def scan_inproc(tree: Path, case: Case, repo: Path) -> dict:
             real = json.loads(json.dumps(payload).replace("{repo}", json.dumps(str(repo))[1:-1]))
             real["verdicts"] = [dict(v, id=report.findings[0].id if v["id"] == "@L01" else llm_ids(report)[int(v["id"][1:])]) for v in real.get("verdicts", [])]
             report, _, _ = merge_llm_results(report, real, repo_path=None if case.merge_without_repo else repo)
-        out["after_merge"] = sorted([f.rule_id, f.file, f.line, f.symbol, f.severity, f.data_level, f.verdict, f.verdict_reason, f.source] for f in report.findings)
+        out["after_merge"] = _rows(report.findings)
         out["gate"] = report.meta.gate_status
     return out
 
@@ -931,9 +1271,12 @@ def run_cli(tree: Path, case: Case, repo: Path, root: Path) -> dict:
     data = json.loads((out / "findings.json").read_text(encoding="utf-8")) if (out / "findings.json").exists() else {}
     return {
         "exit": proc.returncode,
-        "findings": sorted([f["rule_id"], f["file"], f["line"]] for f in data.get("findings", [])),
-        "failures": sorted([x["step"], x["file"], x["file"] in ENV_MARKERS] for x in data.get("failures", [])),
-        "stderr": sorted(set(re.findall(r"^(?:错误|警告): \[([^\]]+)\] ([^:]+):", proc.stderr, re.M))),
+        "findings": _rows(data.get("findings", []), ascii_only=True),                  # 报告里的每条发现，字段全比
+        "failures": _rows(data.get("failures", []), ascii_only=True),                  # 每条失败：step / file / reason 都比
+        "pojo_summaries": sorted(json.dumps(x, sort_keys=True, ensure_ascii=False, default=str) for x in data.get("pojo_summaries", [])),
+        "meta": [data.get("meta", {}).get("scanned_java_files"), data.get("meta", {}).get("scanned_pojo_files")],
+        # 扫描没出报告时的兜底：每条「错误: [步骤] 文件: 原因」整行都比（原因里带着临时目录的换成占位符）
+        "stderr": sorted(set((step, _PATH_IN_TEXT_RE.sub("<path>", rest)) for step, rest in re.findall(r"^(?:错误|警告): \[([^\]]+)\] (.*)$", proc.stderr, re.M))),
         "stdout_gate": (re.search(r"^\[(\w+)\]", proc.stdout, re.M) or [None, None])[1],
     }
 
@@ -943,6 +1286,11 @@ def run_fuzz(tree: Path) -> dict:
     from slr.java_parser import parse_java_source  # noqa: PLC0415
 
     sources = fuzz_sources(1500)
+    taint_sources = fuzz_taint(800)
+    declarators = fuzz_declarators()
+    if len(sources) != 1500 or len(taint_sources) != 800 or not declarators:
+        # 生成器退化成空的话，「 mismatched = 0」是空转出来的全绿
+        raise RuntimeError(f"随机对拍的生成器退化了：尾注释 {len(sources)} / 1500 份，再赋值 {len(taint_sources)} / 800 份，声明符 {len(declarators)} 组")
     bad: list[list] = []
     split_bad = 0
     for i, (src, expected, split) in enumerate(sources):
@@ -955,7 +1303,7 @@ def run_fuzz(tree: Path) -> dict:
             else:
                 bad.append([i, expected, got])
     decl_bad = []
-    for decl, names in fuzz_declarators():
+    for decl, names in declarators:
         got = sorted(f.name for f in parse_java_source("public class X {\n    " + decl + "\n}")[0].fields)
         if got != sorted(names):
             decl_bad.append([decl, names, got])
@@ -964,7 +1312,6 @@ def run_fuzz(tree: Path) -> dict:
 
     catalog = load_catalog()
     cfg = load_log_config()
-    taint_sources = fuzz_taint(800)
     taint_bad = [
         [i, sorted(expected), sorted(got)] for i, (src, expected) in enumerate(taint_sources)
         if (got := {f.symbol for f in scan_logs("F.java", src, catalog, cfg, {}) if f.rule_id == "LOG_SENSITIVE_VAR"}) != expected
@@ -986,10 +1333,10 @@ def emit(tree: Path, work: Path, only) -> dict:
             if not available:
                 results[case.name] = {"skipped": f"缺 java 或区域设置 {case.locale}"}
                 continue
-        repo = build(case, work)
         try:
+            repo = build(case, work)
             results[case.name] = run_cli(tree, case, repo, work) if case.locale else scan_inproc(tree, case, repo)
-        except Exception as exc:  # noqa: BLE001 —— 某棵树在这个夹具上崩了也是一种结果，记下来继续跑
+        except Exception as exc:  # noqa: BLE001 —— 夹具建不起来、或者某棵树在这个夹具上崩了，也是一种结果，记下来继续跑
             results[case.name] = {"crashed": f"{type(exc).__name__}: {str(exc)[:160]}"}
     if not only or only.startswith("fuzz"):
         results["fuzz"] = run_fuzz(tree)
@@ -1033,6 +1380,8 @@ def main() -> int:
         p.add_argument("--work", default="/tmp/slr_diff_corpus")
         if name != "check":
             p.add_argument("--only", default="", help="只跑名字含这个子串的用例")
+        if name == "diff":
+            p.add_argument("--allow-skip", action="store_true", help="有夹具在两棵树上都没跑（缺 java / 区域设置）时照常以 0 退出")
         if name == "emit":
             p.add_argument("--tree", required=True)
         elif name == "diff":
@@ -1040,13 +1389,27 @@ def main() -> int:
             p.add_argument("--b", required=True, help="工作区技能目录")
     args = parser.parse_args()
     work = Path(args.work).resolve()
-    work.mkdir(parents=True, exist_ok=True)
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:                   # 工作目录建不出来 / 不可写：裸 traceback 看着像夹具的问题
+        print(f"工作目录用不了（{work}）: {exc}")
+        return 2
+    if args.cmd in ("check", "diff") and shutil.which("git") is None:
+        print("没找到 git：每个夹具都要建一个基准提交，git 起不来时两棵树在每个夹具上都「崩」，比不出任何东西")
+        return 2
+    only = getattr(args, "only", "")          # check 没有这个参数
+    if only and not any(only in case.name for case in corpus()):
+        print(f"没有名字含「{only}」的用例：什么都没跑、什么都没比")      # 以前是「0 / 0」退 0，看着像全绿
+        return 2
     if args.cmd in ("check", "diff"):
         # 真值得站在「夹具是合法 Java」上：先查这个，不对就不比（否则两边错得一样，看不出问题）
         try:
             bad = invalid_fixtures(work)
         except RuntimeError as exc:           # 桩源码自己编译不过：报出来就停，别把错安到夹具头上
             print(exc)
+            return 2
+        except (OSError, subprocess.SubprocessError) as exc:   # git / 文件系统的问题，不是夹具的问题
+            print(f"夹具建不起来（不是夹具的错）: {type(exc).__name__}: {str(exc)[:200]}")
             return 2
         if bad:
             print(f"手写夹具不是合法 Java 的 {len(bad)} 个（先修夹具再比）：")
@@ -1079,7 +1442,9 @@ def main() -> int:
     for key, label in (("crashed", "两棵树都崩（这个形态没被验证）"), ("skipped", "两棵树都没跑")):
         if unrun[key]:
             print(f"  {label}: {' '.join(unrun[key])}")
-    return 2 if unrun["crashed"] else 0
+    if unrun["crashed"] or (unrun["skipped"] and not args.allow_skip):
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

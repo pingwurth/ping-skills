@@ -76,9 +76,18 @@ _ANNOTATION_RE = re.compile(r"@(?:[\w$]+\.)*[\w$]+(?:\([^()]*\))?")
 _NON_PRINTING_TYPE_RE = re.compile(
     r"\b(?:Comparator|Class|(?:Bi)?(?:Function|Predicate|Consumer|Supplier)|(?:Unary|Binary)Operator|Stream|Iterator)\s*<"
 )
-# 带初始化式的声明（String / var / CharSequence / Object）的左半边；初始化式由 _typed_declarations 读
+# 带初始化式的声明（String / var / CharSequence / Object）的左半边；初始化式由 _typed_declaration_spans 读
 _LOCAL_DECL_HEAD_RE = re.compile(r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*=(?!=)\s*")
-_NEXT_DECLARATOR_RE = re.compile(r"\s*([a-z_$][\w$]*)\s*=(?!=)\s*")
+_NEXT_DECLARATOR_RE = re.compile(r"\s*([a-z_$][\w$]*)\s*(?:\[\s*\])*\s*=(?!=)\s*")     # 名字后面可以有 C 风格的方括号（String s = "x", t[] = {...}）
+_BARE_DECLARATOR_RE = re.compile(r"\s*([a-z_$][\w$]*)\s*(?:\[\s*\])*(?=\s*[,;])")        # 同一条语句里没有初始化式的那一截（String s = "a", multi;）
+_BARE_DECL_HEAD_RE = re.compile(r"\b(?:final\s+)?(?:String|var|CharSequence|Object)\s+([a-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?=\s*,)")   # 第一个声明符就没有初始化式（String a, b = …）
+_LOOP_PAREN_RE = re.compile(r"\b(?:for|try)\s*$")
+_TRY_HEADER_RE = re.compile(r"\btry\s*\(")
+_BLOCK_TAIL_RE = re.compile(r"(?:else|catch|finally)\b")
+_SWITCH_RULE_RE = re.compile(r"\b(?:case\b[^:;{}]*|default)\s*$")
+_STATIC_BLOCK_RE = re.compile(r"\bstatic\s*$")
+_THROWS_RE = re.compile(r"\bthrows\b[^{};]*$")           # 配合「到一个成员的开头为止」的那一段用：throws 列表再长都够得着
+_STATEMENT_BLOCK_RE = re.compile(r"\b(?:else|try|do|finally)\s*$")
 # 普通再赋值 `s = ...;`（不带类型）的左半边：`=` 前面不能是 = < > ! + - * / % & | ^（== <= += 这些都不算），名字前面不能是 `.`（字段 / 限定名）。
 # 右边由 _reassignment_rhs 读：正则写不了不限层数的括号配平
 _LOCAL_REASSIGN_HEAD_RE = re.compile(r"(?<![\w$.])([a-z_$][\w$]*)\s*(?<![=<>!+\-*/%&|^])=(?!=)")
@@ -313,10 +322,12 @@ def _enum_constant_bodies(masked: str, body_open: int) -> set[int]:
 
 
 def _reassignment_rhs(masked: str, start: int) -> str | None:
-    """再赋值 `=` 之后、这条语句结束之前的右边：括号按深度配平，层数不限，实参里的 lambda 花括号体也在括号里。
-    深度为 0 时遇到 `;`（或 for 初始化里的 `,`）为止；遇到 `{` `}`、多出来的右括号（`while ((line = it.next()) != null) {`）
+    """再赋值 `=` 之后、这条语句结束之前的右边：括号和花括号都配平着读，层数不限（实参里的 lambda 体、switch 表达式的块、双花括号的初始化块、
+    匿名类体、数组初始化器）；里面的花括号体算不算由 _taint_source 分。
+    花括号和括号外面的分号（或 for 初始化里的逗号）是这条语句的结束；泛型实参里的逗号不算（new HashMap<String, Object>()，
+    分不清是比较还是泛型时由 _generic_still_open 分辨）。多出来的右括号（`while ((line = it.next()) != null) {`）、多出来的右花括号，
     或者到头都没配平，就不是一条普通再赋值，返回 None。"""
-    depth = 0
+    depth = braces = angle = 0
     for i in range(start, len(masked)):
         ch = masked[i]
         if ch in "([":
@@ -325,11 +336,20 @@ def _reassignment_rhs(masked: str, start: int) -> str | None:
             if depth == 0:
                 return None
             depth -= 1
-        elif depth == 0:
-            if ch in ";,":
-                return masked[start:i]
-            if ch in "{}":
+        elif ch == "{":
+            braces += 1
+        elif ch == "}":
+            if braces == 0:
                 return None
+            braces -= 1
+        elif depth == 0 and braces == 0:
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and angle > 0:
+                angle -= 1
+            elif ch in ";,":
+                if ch != "," or not angle or not _generic_still_open(masked, i):
+                    return masked[start:i]
     return None
 
 
@@ -480,12 +500,83 @@ def _qualified_fields(by_package: dict[str, dict[str, set[str]]] | None, cls_nam
     return (by_package or {}).get(cls_name, {}).get(qualifier)
 
 
+def _prev_sig_index(masked: str, pos: int) -> int:
+    """pos 之前最后一个非空白字符的下标（掩码后的注释和字面量都是空格）；前面只有空白时返回 -1。"""
+    i = pos - 1
+    while i >= 0 and masked[i].isspace():
+        i -= 1
+    return i
+
+
+
+def _word_before(masked: str, pos: int) -> str:
+    """pos 之前（隔着空白）紧挨着的那个标识符；前面不是标识符时是空串。掩码后的注释也是空白。"""
+    end = pos
+    while end > 0 and masked[end - 1].isspace():
+        end -= 1
+    start = end
+    while start > 0 and (masked[start - 1].isalnum() or masked[start - 1] in "_$"):
+        start -= 1
+    return masked[start:end]
+
+
+def _in_case_label(masked: str, pos: int) -> bool:
+    """pos 落在 case 标签里（case Foo f, java.lang.String s, …）：往回只隔着标识符、点、空白、逗号就遇到 case。"""
+    i = pos
+    while i > 0:
+        ch = masked[i - 1]
+        if ch.isspace() or ch in ".,":
+            i -= 1
+        elif ch.isalnum() or ch in "_$":
+            j = i
+            while j > 0 and (masked[j - 1].isalnum() or masked[j - 1] in "_$"):
+                j -= 1
+            if masked[j:i] == "case":
+                return True
+            i = j
+        else:
+            return False
+    return False
+
+
+def _enclosing_paren_open(masked: str, pos: int) -> int:
+    """pos 所在的最内层小括号的左括号下标；往上找（至多 2000 个字符）隔着分号 / 花括号都没找到，返回 -1。"""
+    depth = 0
+    for i in range(pos - 1, max(-1, pos - 2000), -1):
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif depth == 0 and ch in ";{}":
+            return -1
+    return -1
+
+
+def _matching_open_paren(masked: str, close: int) -> int:
+    """close 这个右括号配平的左括号下标；隔着花括号 / 分号都没配平，返回 -1。"""
+    depth = 0
+    for i in range(close - 1, -1, -1):
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch in "{};":
+            return -1
+    return -1
+
+
 def _initializer_end(masked: str, start: int) -> int:
     """从 start 起（初始化式的开头）这条声明到哪儿结束：花括号外面的分号（for 头里的声明也在括号里，照样在它的分号处结束）；
-    多声明符之间的逗号只在花括号 / 括号 / 方括号 / 尖括号外面才算。花括号体（匿名类、lambda、数组初始化器）里自己的分号和逗号不算。
+    try-with-resources 最后一个资源的初始化式在 try 自己的右括号处结束（那个左括号在 start 之前，这里看到的是落单的右括号）。
+    多声明符之间的逗号只在花括号 / 括号 / 尖括号外面才算。花括号体（匿名类、lambda、数组初始化器）里自己的分号和逗号不算。
     尖括号分不清是比较还是泛型时由 _generic_still_open 分辨：逗号后面先遇到 `>` 是泛型实参里的逗号，先遇到 `=` / `;` 是比较运算
-    （`String s = a < b, t = ...`）。先遇到落单的右括号 / 右花括号，或者到头都没遇到，返回 -1。"""
-
+    （`String s = a < b, t = ...`）。先遇到落单的右花括号，或者到头都没遇到，返回 -1。"""
     braces = parens = angle = 0
     for i in range(start, len(masked)):
         ch = masked[i]
@@ -500,7 +591,7 @@ def _initializer_end(masked: str, start: int) -> int:
                 parens += 1
             elif ch == ")":
                 if parens == 0:
-                    return -1
+                    return i
                 parens -= 1
             elif ch == ";":
                 return i
@@ -515,22 +606,168 @@ def _initializer_end(masked: str, start: int) -> int:
     return -1
 
 
-def _typed_declarations(masked: str) -> list[tuple[int, str, str]]:
-    """带初始化式的声明（String / var / CharSequence / Object）→ (变量名的位置, 变量名, 初始化式)。
+def _try_headers(masked: str) -> list[tuple[int, int]]:
+    """try-with-resources 的括号：(左括号下标, 右括号下标)。资源之间隔着分号，从第二个资源起往回找左括号会被分号挡住，所以整段先找出来。"""
+    headers: list[tuple[int, int]] = []
+    for m in _TRY_HEADER_RE.finditer(masked):
+        close = _matching_paren(masked, m.end() - 1)
+        if close < len(masked):
+            headers.append((m.end() - 1, close))
+    return headers
+
+
+def _declaration_scope_end(
+    masked: str, decl_pos: int, scopes: list[tuple[int, int]], fallback_end: int, try_headers: list[tuple[int, int]] = (),
+) -> int:
+    """声明的作用域到哪儿。在 for / try 的括号里声明的（for (String s = …)、try (var r = …)）只管到跟着的那个块结束；
+    循环体没有花括号（单条语句）就到那条语句结束——体是带花括号的语句（if (…) { … }、lbl: { … }）时到那个块结束，
+    后面还接着 else / catch / finally 的一并算这条语句。其余的声明就是所在的花括号块。
+    try 的括号由调用方整段找好带进来（_try_headers）。"""
+    # 花括号配平着数：资源初始化式里的 lambda 体、匿名类体里面也有声明，那些不是资源
+    header = next(((o, c) for o, c in try_headers if o < decl_pos < c and masked.count("{", o, decl_pos) == masked.count("}", o, decl_pos)), None)
+    if header is None:
+        open_paren = _enclosing_paren_open(masked, decl_pos)
+        if open_paren == -1 or not _LOOP_PAREN_RE.search(masked, max(0, open_paren - 10), open_paren):
+            return _enclosing_scope_end(decl_pos, scopes, fallback_end)
+        header = (open_paren, _matching_paren(masked, open_paren))
+    close = header[1]
+    if close >= len(masked):
+        return fallback_end
+    k = _WS_RE.match(masked, close + 1).end()
+    if masked[k:k + 1] == "{":
+        return next((e for start, e in scopes if start == k), fallback_end)
+    depth = braces = 0
+    for i in range(k, len(masked)):
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0:
+            if ch == "{":
+                braces += 1
+            elif ch == "}":
+                braces -= 1
+                if braces <= 0 and (braces < 0 or not _BLOCK_TAIL_RE.match(masked, _WS_RE.match(masked, i + 1).end())):
+                    return i + 1                 # 体是一条带花括号的语句：块结束这条语句就结束（后面还接着 else / catch / finally 的不算完）
+            elif ch == ";" and braces == 0:
+                return i + 1
+    return fallback_end
+
+
+def _block_kind(masked: str, brace: int, end: int, stack: list[str], type_bodies: set[int]) -> str:
+    """初始化式里 brace 这个左花括号开的是什么块（stack 是还没闭合的外层块的种类）：
+    keep = 里面的表达式是这个变量的来源；type = 类型体，只算成员层的初始化块；skip = 不算。
+    类型体的成员层上只认实例初始化块（`{{ … }}`）和匿名类重写的 toString()——打印这个对象走的就是它。方法体、static 块、
+    字段初始化式（数组、lambda、switch 表达式、嵌套的匿名类）都不算：打印外面这个对象打不出它们。"""
+    if brace in type_bodies:
+        return "skip" if stack[-1:] == ["type"] else "type"           # 字段初始化式里再嵌的匿名类是字段的值，不算
+    j = _prev_sig_index(masked, brace)       # 左花括号前最后一个非空白字符的下标
+    ch = masked[j] if j >= 0 else ""
+    arrow = ch == ">" and j > 0 and masked[j - 1] == "-"
+    if arrow and _SWITCH_RULE_RE.search(masked, max(0, j - 300), j - 1):
+        return "keep"                                          # case 1 -> { … } / default -> { … }：switch 规则的块
+    if stack[-1:] == ["type"]:                                 # 类型体的成员层
+        if arrow:
+            return "skip"                                      # 字段的初始化式：lambda 的体
+        if ch == ")":                                          # 方法 / 构造器的体：只认重写的 toString()
+            open_paren = _matching_open_paren(masked, j)
+            # 方法名是 toString、参数表是空的才算；带参的 toString(int) 是重载，打印对象不会调它
+            return "keep" if open_paren != -1 and _word_before(masked, open_paren) == "toString" and not masked[open_paren + 1:j].strip() else "skip"
+        if ch in "=,]":                                        # 字段的初始化式：数组初始化器
+            return "skip"
+        window = masked[max(0, j - 20000):j + 1]
+        head = window[max(window.rfind(c) for c in ";{}") + 1:]      # 这一个成员的头：到上一个成员的结尾为止，throws 列表再长都够得着
+        return "skip" if _STATIC_BLOCK_RE.search(window) or _THROWS_RE.search(head) else "keep"      # 以外的裸块是实例初始化块（双花括号的里层也在这一支）
+    if arrow:
+        # lambda 的体不算，但只在整个初始化式就是这一条 lambda 时（var r = (Runnable) () -> {…}）；
+        # lambda 当实参传进去、或者后面还接着调用（(Supplier<String>) () -> {…}).get()），结果从哪来看不出来，照旧算
+        return "skip" if not stack and _block_close(masked, brace) == end else "keep"
+    if ch in "=,]{":
+        return "keep"                                          # 数组初始化器；`{{"k", password}, {"z"}}` 里层的左花括号紧跟在外层的后面
+    if ch in "):":                                             # switch 表达式的块；冒号式 case 的块（case 1: { … }）；认不出是类型体的块按语句层的块算
+        return "keep"
+    return "keep" if _STATEMENT_BLOCK_RE.search(masked, max(0, j - 10), j + 1) else "skip"
+
+
+def _taint_source(masked: str, start: int, end: int, type_bodies: set[int]) -> str:
+    """初始化式 [start, end) 里能让变量变脏的那部分，其余抹成空格（长度不变，括号还是配平的）。
+    算的：花括号外面的表达式；数组初始化器；switch 表达式的块和 case 的块（箭头式、冒号式，它们的值就是这个变量的值）；
+    类型体里直接写在成员层的初始化块（`new HashMap<>() {{ put("k", password); }}`，这是真脏）、匿名类重写的 toString() 的方法体。
+    不算的：别的方法体、lambda 体、字段初始化式里的引用——打印这个对象打不出它们。初始化式整个就是一条 lambda
+    （`var r = (Runnable) () -> {…}`）时它的体也不算；lambda 在别的位置（当实参传进去、或者后面还接着 `.get()`）就看不出结果从哪来，照旧算。
+    认不出是类型体的块按语句层的块算。"""
+    out = [" "] * (end - start)
+    stack: list[str] = []
+    for i in range(start, end):
+        ch = masked[i]
+        if ch == "{":
+            stack.append(_block_kind(masked, i, end, stack, type_bodies))
+        elif ch == "}":
+            if stack:
+                stack.pop()
+        elif "skip" not in stack and (not stack or stack[-1] == "keep"):     # 类型体的成员层自己不算，里面嵌着的 keep 块才算
+            out[i - start] = ch
+    return "".join(out)
+
+
+def _block_close(masked: str, brace: int) -> int:
+    """brace 这个左花括号配平的右花括号之后的第一个非空白位置；到头都没配平返回 -1。"""
+    depth = 0
+    for i in range(brace, len(masked)):
+        if masked[i] == "{":
+            depth += 1
+        elif masked[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return _WS_RE.match(masked, i + 1).end()
+    return -1
+
+
+def _typed_declaration_spans(masked: str) -> tuple[list[tuple[int, int, str, int, int]], list[tuple[int, str]]]:
+    """带初始化式的声明（String / var / CharSequence / Object）→ (变量名的位置, 变量名, 初始化式的起点, 这条声明的终点)；
+    没有初始化式的声明符 → (变量名的位置, 变量名)。
     初始化式读到这条语句在外面的分隔符为止：匿名类、lambda、数组初始化器体里自己的分号不算（正则的 `[^;]+` 会停在那儿，
-    还把同一条语句里后面的声明整段吞掉）。一条语句里有几个声明符（`String s = "x", t = "pwd=" + password;`）就各算一条。"""
-    out: list[tuple[int, str, str]] = []
-    for m in _LOCAL_DECL_HEAD_RE.finditer(masked):
-        pos, name, rhs_start = m.start(1), m.group(1), m.end()
-        end = _initializer_end(masked, rhs_start)
+    还把同一条语句里后面的声明整段吞掉）。一条语句里有几个声明符（`String s = "x", t = "pwd=" + password;`）就各算一条，
+    第一个声明符也可以没有初始化式（`String a, b = …`、`String a, b;`）；中间没有初始化式的那一截（`String s = "a", multi;`、
+    C 风格的 `t[] = {…}`）单独记，它后面的声明符接着读。"""
+    spans: list[tuple[int, int, str, int, int]] = []
+    bare: list[tuple[int, str]] = []
+
+    def chain(pos: int, name: str, end: int, initialized: bool) -> None:
+        """沿着逗号把一条语句里的声明符逐个记下来。end：有初始化式时是它的起点，否则是这条声明结束处的分隔符下标。"""
         while end != -1:
-            out.append((pos, name, masked[rhs_start:end]))
+            if initialized:
+                rhs_start = end
+                end = _initializer_end(masked, end)
+                if end == -1:
+                    return
+                spans.append((pos, name, rhs_start, end))
+            else:
+                bare.append((pos, name))
+            if masked[end] != ",":
+                return
             nxt = _NEXT_DECLARATOR_RE.match(masked, end + 1)
-            if masked[end] == ";" or nxt is None:
-                break
-            pos, name, rhs_start = nxt.start(1), nxt.group(1), nxt.end()
-            end = _initializer_end(masked, rhs_start)
-    return out
+            if nxt is not None:
+                pos, name, end, initialized = nxt.start(1), nxt.group(1), nxt.end(), True
+                continue
+            nxt = _BARE_DECLARATOR_RE.match(masked, end + 1)
+            if nxt is None:
+                return
+            pos, name, end, initialized = nxt.start(1), nxt.group(1), _WS_RE.match(masked, nxt.end()).end(), False
+
+    for m in _LOCAL_DECL_HEAD_RE.finditer(masked):
+        chain(m.start(1), m.group(1), m.end(), True)
+    for m in _BARE_DECL_HEAD_RE.finditer(masked):
+        if _enclosing_paren_open(masked, m.start(1)) != -1 or _in_case_label(masked, m.start()):
+            continue                    # 括号里的「类型 名字,」是参数表（(String a, String b) -> …、record 的组件），case 后面的是模式标签：都不是声明语句
+        chain(m.start(1), m.group(1), _WS_RE.match(masked, m.end()).end(), False)      # 前瞻可以隔着空白，挪到逗号上
+    return spans, bare
+
+
+def _typed_declarations(masked: str) -> list[tuple[int, str, str]]:
+    """带初始化式的声明 → (变量名的位置, 变量名, 初始化式)。"""
+    return [(pos, name, masked[start:end]) for pos, name, start, end in _typed_declaration_spans(masked)[0]]
 
 
 def _extract_standalone_vars(cleaned_args: str) -> list[str]:
@@ -553,10 +790,17 @@ def _extract_tainted_locals(
     再赋值的右边引用了脏的局部变量（`s = s.trim()`、`t = s + x`）时沿用它的污点。"""
     n = len(masked)
     type_bodies = _type_body_opens(masked)
-    typed = _typed_declarations(masked)                              # 带初始化式的声明（多声明符的每一段各算一条）
+    spans, bare = _typed_declaration_spans(masked)                   # 带初始化式的声明（多声明符的每一段各算一条）；同一句里没有初始化式的声明符
     declared_locals: dict[str, list[tuple[int, int]]] = {}
-    for decl_pos, name, _rhs in typed:
-        declared_locals.setdefault(name, []).append((decl_pos, _enclosing_scope_end(decl_pos, scopes, n)))
+    try_headers = _try_headers(masked)
+    decl_ends = {decl_pos: _declaration_scope_end(masked, decl_pos, scopes, n, try_headers) for decl_pos, _, _, _ in spans}
+    for decl_pos, name, _, _ in spans:
+        declared_locals.setdefault(name, []).append((decl_pos, decl_ends[decl_pos]))
+    bare_scopes: dict[str, list[tuple[int, int]]] = {}
+    for decl_pos, name in bare:
+        bare_scopes.setdefault(name, []).append((decl_pos, _declaration_scope_end(masked, decl_pos, scopes, n, try_headers)))
+    for name, decls in bare_scopes.items():
+        declared_locals.setdefault(name, []).extend(decls)
     for name, decls in (clean_decls or {}).items():
         declared_locals.setdefault(name, []).extend(decls)
     tracked: dict[str, list[tuple[int, int]]] = {}
@@ -568,19 +812,23 @@ def _extract_tainted_locals(
                 tracked.setdefault(name, []).append((decl_pos, scope_end))
 
     assignments: list[tuple[int, str, str, tuple[int, int] | None]] = []     # (位置, 变量名, 右边, 声明的作用域；带类型的声明是 None)
-    assignments.extend((decl_pos, name, rhs, None) for decl_pos, name, rhs in typed)
-    typed_starts = {decl_pos for decl_pos, _, _ in typed}
+    # 初始化式里只有会让变量变脏的那部分拿去做分类（方法体、lambda 体、字段初始化式里的引用不算）
+    assignments.extend((decl_pos, name, _taint_source(masked, start, end, type_bodies), None) for decl_pos, name, start, end in spans)
+    typed_starts = {decl_pos for decl_pos, _, _, _ in spans}
     for m in _LOCAL_REASSIGN_HEAD_RE.finditer(masked):
         if m.start(1) in typed_starts:       # 声明自己的 `名字 = 初始化式` 也长得像再赋值（初始化式里面的再赋值不算）
             continue
         declared = _local_declaration(m.group(1), m.start(1), tracked)
         rhs = _reassignment_rhs(masked, m.end()) if declared is not None else None
-        if rhs is not None:
-            assignments.append((m.start(1), m.group(1), rhs, declared))
+        if rhs is not None:                 # 和带初始化式的声明同一套口径：数组初始化器、switch 表达式的块算，方法体 / lambda 体不算
+            start = m.end()
+            assignments.append((m.start(1), m.group(1), _taint_source(masked, start, start + len(rhs), type_bodies), declared))
 
     tainted: dict[str, list[tuple[int, int, str, Any]]] = {}
     for assign_pos, var_name, rhs, declared in sorted(assignments, key=lambda a: a[0]):
         block_end = _enclosing_scope_end(assign_pos, scopes, n)
+        if assign_pos in decl_ends:              # 循环头 / try 的括号里声明的变量，脏和干净都只管到那个块结束
+            block_end = min(block_end, decl_ends[assign_pos])
         rhs_clean = _strip_safe_expressions(rhs, mask_res, safe_wrapper_re)
         idents = _extract_log_value_identifiers(rhs_clean)
         inherited = [prior for ident in idents if (prior := _resolve_taint(ident, assign_pos, tainted)) is not None] if declared else []
@@ -595,6 +843,8 @@ def _extract_tainted_locals(
         scope_end = declared[1] if declared and high_hits else block_end     # 变脏管到声明的作用域结束，变干净只管到所在块结束
         # 没命中的赋值也记一条「干净」：后面的日志引用它时，不能被外层（如类级字段）同名污点带偏
         tainted.setdefault(var_name, []).append((assign_pos, scope_end, "high" if high_hits else "clean", high_hits or None))
+    for name, decls in bare_scopes.items():      # 没有初始化式的声明符：声明处遮蔽外层的同名污点，它后面的再赋值照常跟踪
+        tainted.setdefault(name, []).extend((pos, end, "clean", None) for pos, end in decls)
     return tainted
 
 
@@ -775,7 +1025,8 @@ def scan_logs(
             # List<UserDO> / Map<String, List<UserDO>> 的 toString() 同样会打印元素 POJO；类型用途注解（@Size(...)）不是类型
             printable_type = _strip_non_printing_generics(vtype or "")
             plain_type = _ANNOTATION_RE.sub(" ", printable_type)
-            for pkg, cls_name in sorted({(m.group(1) or "", m.group(2)) for m in _QUALIFIED_TYPE_RE.finditer(plain_type)}):
+            spellings = {(m.group(1) or "", m.group(2)) for m in _QUALIFIED_TYPE_RE.finditer(plain_type)}
+            for pkg, cls_name in sorted(spellings):
                 # 写明了限定名就以它为准：对得上就是它（干净的话就是不报），对不上就是仓库外的类。外层类的短写法（OtherDTO.UserDO）
                 # 在视图里——引擎按这个文件的 import 解析过，解析到干净的定义时是个空集合，不退回全局索引；包名、全限定名去全局索引精确找
                 if pkg:

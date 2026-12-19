@@ -293,6 +293,20 @@ def _find_matching_delim(masked: str, open_pos: int, open_ch: str, close_ch: str
     return len(masked) - 1
 
 
+def _skip_annotation(masked: str, at: int) -> int:
+    """masked[at] 是 `@`：这个注解（名字连同实参括号，实参里可以有花括号）之后的位置。括号不配平时是文本的末尾。"""
+    i = at + 1
+    n = len(masked)
+    while i < n and (masked[i].isalnum() or masked[i] in "._$"):
+        i += 1
+    while i < n and (masked[i].isspace()):
+        i += 1
+    if i < n and masked[i] == "(":
+        close = _find_matching_delim(masked, i, "(", ")")
+        i = close + 1 if close < n - 1 else n
+    return i
+
+
 def type_body_brace(masked: str, name_end: int) -> int:
     """类型声明里类名之后、类体的左花括号在哪。类头里的注解（父类型上、类型参数上、record 组件上）整体跳过：它的实参括号里可以有花括号
     （数组值 `@Anno({"x"})`），那些不是类体。先遇到分号、或者到头都没找到，返回 -1。入参是掩码后的源码。"""
@@ -305,13 +319,24 @@ def type_body_brace(masked: str, name_end: int) -> int:
         if ch == ";":
             return -1
         if ch == "@":
-            i += 1
-            while i < n and (masked[i].isalnum() or masked[i] in "._$"):
-                i += 1
-            while i < n and masked[i].isspace():
-                i += 1
-            if i < n and masked[i] == "(":      # 实参括号配平着跳；不配平时 _find_matching_delim 给的是末尾，循环到头返回 -1
-                i = _find_matching_delim(masked, i, "(", ")") + 1
+            i = _skip_annotation(masked, i)
+            continue
+        i += 1
+    return -1
+
+
+def _record_paren(masked: str, name_end: int, limit: int) -> int:
+    """record 类名之后组件列表的左括号在哪：类型参数上可以有带实参的注解（record R<@Anno({"x"}) T>(...)），那不是它。
+    先遇到类体的左花括号 / 分号，或者到 limit 都没找到，返回 -1。"""
+    i = name_end
+    while i < limit:
+        ch = masked[i]
+        if ch == "(":
+            return i
+        if ch in "{;":
+            return -1
+        if ch == "@":
+            i = _skip_annotation(masked, i)
             continue
         i += 1
     return -1
@@ -493,7 +518,7 @@ def has_doc_annotation_reference(annots: list[str]) -> bool:
 
 def _extract_parents(header_masked: str) -> list[tuple[str, str]]:
     """提取类 / 接口声明头里 extends / implements 的父类型：(简单类名, 写明的限定名或空串)。限定名可能是包名、外层类名，或者两者都有
-    （q.dto.UserIF、Outer.UserIF）——只留简单名的话，`implements com.ext.UserIF` 会被当成仓里任意一个同名的接口。"""
+    （q.dto.UserIF、Outer.UserIF）——只留简单名的话，`implements com.ext.UserIF` 会被当成仓里任意一个同名的接口。父类型上的注解先剥掉：带实参的注解里有花括号和等号，不剥的话父类型整段读错。"""
     # 剥离泛型 <...>
     out: list[str] = []
     depth = 0
@@ -504,7 +529,7 @@ def _extract_parents(header_masked: str) -> list[tuple[str, str]]:
             depth -= 1
         elif depth == 0:
             out.append(ch)
-    flat = "".join(out)
+    flat = _strip_annotations("".join(out))     # 父类型上可以有注解（implements @Anno({"x"}) q.dto.UserIF）：连着实参一起剥掉
     parents: list[str] = []
     for kw in ("extends", "implements"):
         m = re.search(rf"\b{kw}\s+([^;{{]+?)(?=\b(?:extends|implements|permits)\b|$)", flat)
@@ -699,7 +724,7 @@ def _extract_record_components(
     brace_pos: int,
 ) -> list[JavaFieldInfo]:
     """提取 Java record 头部括号中的组件作为字段列表。"""
-    paren_pos = masked.find("(", name_end, brace_pos if brace_pos != -1 else len(masked))
+    paren_pos = _record_paren(masked, name_end, brace_pos if brace_pos != -1 else len(masked))
     if paren_pos == -1:
         return []
     paren_end = _find_matching_delim(masked, paren_pos, "(", ")")

@@ -13,6 +13,7 @@ SKILL = Path(__file__).resolve().parents[1]
 ALL_THREE = ("recall-conventions", "xhigh", "max")
 ALL_FOUR = ("low",) + ALL_THREE
 INLINE_PAIR = ("recall-conventions", "xhigh")
+SWEEP_PAIR = ("xhigh", "max")
 
 # Blocks that recipes carry as verbatim copies: a fix applied to one copy only is a silent drift.
 # Each entry is (block name, regex, the recipes that must agree).
@@ -44,6 +45,23 @@ SENTENCES = [
     ("spec twin kept aside", _flex(
         "when the cap cuts the correctness/standards one, its Spec finding is reported on the Spec "
         "axis instead — SKILL.md §5"), ALL_THREE),
+    ("pass half-believed candidates through", _flex(
+        "Pass every candidate with a nameable failure scenario through — finders that silently drop "
+        "half-believed candidates are the dominant cause of misses."), ALL_THREE),
+    ("sweep focus", _flex(
+        "the diff and enclosing functions looking ONLY for defects not already listed. Do not "
+        "re-derive or re-confirm anything already there — the job is gaps. Focus on what the first "
+        "pass tends to miss: moved/extracted code that dropped a guard or anchor; second-tier "
+        "footguns (dataclass default evaluated once, `hash()` non-determinism, lock-scope shrink, "
+        "predicate methods with side effects); setup/teardown asymmetry in tests; config defaults "
+        "flipped."), SWEEP_PAIR),
+    ("smell baseline", _flex(
+        "scan the diff against its 12 Fowler smell heuristics (repo standards override; skip tooling "
+        "territory; smells are always `nit` judgement calls labeled `\"possible <Smell>\"`)."),
+     ALL_THREE),
+    ("sweep action", _flex(
+        "Surface **up to 8 additional candidates**, each naming a defect not already on the list."),
+     SWEEP_PAIR),
 ]
 # recipe file -> the level(s) that SKILL.md's "Recipe default caps" line lists for it
 CAP_OWNERS = {
@@ -92,6 +110,7 @@ def section(text: str, start: str, end: str) -> str:
 
 PARSE = ("## 1. Parse the arguments", "## 2.")
 PICK = ("## 2. Pick the level", "## 3.")
+CAP = ("## 3. Cap the findings", "## 4.")
 RESOLVE = ("## 4. Resolve the target", "## 5.")
 RUN = ("## 5. Run the review", "## 6.")
 REPORT = ("## 6. Report", "## 7.")
@@ -167,23 +186,94 @@ def test_target_is_classified_in_a_fixed_order():
     assert re.search(_flex("holds spaces or glob characters in quotes"), resolve), "§4 lost the quoting of tokens with spaces or globs"
 
 
+def test_a_quoted_path_with_glob_characters_is_disclosed_as_a_pattern():
+    """Quotes stop the shell, not git: to git the pathspec is still a pattern, so a literal `f?txt`
+    was reviewed together with the `f.txt` it matches, and no line said so. A glob typed on purpose
+    must keep matching, which is why the fix is a disclosure and not `:(literal)`."""
+    resolve = skill_section(RESOLVE)
+    pattern = _flex("git takes a `<path>` that holds glob characters as a pattern, and every file "
+                    "it matches is in scope, the untracked listing included")
+    assert re.search(pattern, resolve), "§4 lost that git still reads a quoted glob path as a pattern"
+    assert re.search(_flex("one line then says how many files are in scope"), resolve), \
+        "§4 lets a glob path put files in scope without a line saying how many"
+    assert not re.search(_flex("when the diff shows more than the path typed"), resolve), \
+        "§4 keys the disclosure on the diff alone: the untracked listing glob-matches the same way"
+    assert not re.search(r":\(literal\)", resolve), \
+        "§4 switches glob paths to literal pathspecs: a glob typed on purpose would then match nothing"
+
+
+def test_a_pr_head_that_is_not_local_is_judged_from_the_diff_in_both_layers():
+    """§4 ended "judge from the diff alone and report nothing from that file" while §5 said "judge the
+    candidates by reading". For the same target — a PR/MR whose head commit is not in this repository
+    — one layer read as a zero-finding review and the other as a review that reads."""
+    text = skill_text()
+    assert "report nothing from that file" not in text, "§4 reads as 'report no finding for that file' again"
+    assert re.search(_flex("judge from the diff alone: a finding may rest on the diff, never on this checkout's "
+                           "copy of the file"), text), \
+        "§4 lost how a file whose reviewed copy cannot be read is judged"
+
+
+def test_subagents_get_the_diff_alone_for_a_pr_head_that_is_not_local():
+    """A subagent never sees SKILL.md, so §5's rule for a PR/MR whose head commit is not in this
+    repository could not reach it, while the recipe promised reviewed-side copies that do not exist:
+    the subagents read this checkout's copies — the wrong side."""
+    text = recipe("max")
+    phase1 = section(text, "## Phase 1", "### Angle A")
+    rule = _flex("When the target is a PR/MR whose head commit is not in this repository (SKILL.md §5), no "
+                 "reviewed-side copy exists to hand over: every subagent — finders, verifiers and the sweep "
+                 "alike — gets the diff alone and is told that it does; it judges from the diff, trusts "
+                 "nothing in this checkout's files and runs nothing.")
+    assert re.search(rule, phase1), \
+        "recipes/max.md hands subagents copies that cannot exist for a PR head that is not local"
+    assert re.search(_flex("give it the diff and the reviewed side's file(s) as Phase 1 hands them"), text), \
+        "recipes/max.md hands verifiers reviewed-side files without Phase 1's exception"
+    assert re.search(_flex("Hand it the diff and the reviewed side's files exactly as in Phase 1, plus the "
+                           "verified list"), text), \
+        "recipes/max.md hands the sweep reviewed-side files without Phase 1's exception"
+
+
+def test_verify_skips_a_pr_head_that_is_not_local():
+    """/verify would run this checkout's working tree: a side that a PR/MR whose head commit is not in
+    this repository never had."""
+    assert re.search(_flex("or the target is a PR/MR whose head commit is not in this repository (§5: there is no "
+                           "tree of the reviewed side to run), skip it"), skill_text()), \
+        "§9 lets /verify run for a PR head that is not local"
+
+
 def test_path_by_path_advice_leaves_out_a_base():
     """A path target cannot carry a base or a branch along: re-running per path would silently
     review another range (since `origin/HEAD`, not since the base or the branch)."""
     report = skill_section(REPORT)
-    splittable = _flex("no target, a directory path, a detached `HEAD`, a branch whose tip HEAD is at, or a tip read as a base")
+    splittable = _flex("no target, a directory path, a glob path matching several files, a detached `HEAD`, "
+                       "a branch whose tip HEAD is at, or a tip read as a base")
     assert re.search(splittable, report), "§6 lost what path by path can re-read"
     assert not re.search(_flex("(no target, a path,"), report), "§6 offers path by path for a single-file path again"
     assert not re.search(_flex("no target, a base, a path"), report), "§6 offers path by path for a base again"
     assert re.search(_flex("a path target cannot carry a base or a branch along"), report), "§6 lost why"
-    assert re.search(_flex("or a path naming one file has no smaller scope to split into"), report), \
-        "§6 lost that a path naming one file cannot be split"
+    assert re.search(_flex("or a path that names or matches one file has no smaller scope to split into"), report), \
+        "§6 lost that a path naming or matching one file cannot be split"
     assert re.search(_flex("Only when more than 32 survived, add how to go further"), report), \
         "§6 offers path by path for every cap again (noise when far fewer than 32 survived)"
     text = skill_text()
     assert "notice lines §1–§4 ask for" in text, "§4's notice lines are not covered by the failure protocol"
     both_hosts = _flex("A left-out line (§6) is said to the user before posting and goes into no comment and no note")
     assert re.search(both_hosts, text), "§8 lost where the left-out line goes for one of the two hosts"
+
+
+def test_comment_on_another_target_keeps_the_report_where_section_6_puts_it():
+    """§8 told the executor to print the findings to the terminal for a target that is not a PR/MR,
+    while §6 forbids printing them as text once ReportFindings has carried them."""
+    text = skill_text()
+    assert "print the findings to the terminal" not in text, "§8 prints the findings as text again"
+    assert "or print the findings" not in text, "§8 prints the findings as text as a --comment fallback again"
+    assert re.search(_flex("when that cannot post either and the report tool §6 names is unavailable too, print "
+                           "the findings"), text), "§8 lost when the last --comment fallback may print"
+    assert re.search(_flex("When a post fails on either host and the findings were not printed in its place, one "
+                           "line says that the comments were not posted"), text), \
+        "§8 lets a failed post go unsaid when the report tool carries the findings"
+    assert re.search(_flex("If the target is not a PR/MR, `--comment` changes nothing: the findings are reported as "
+                           "§6 has it, and, when a report is made, one line says `--comment` was ignored"), text), \
+        "§8 says --comment was ignored even where the failure protocol allows one sentence only"
 
 
 def test_the_left_out_line_example_adds_up():
@@ -223,6 +313,21 @@ def test_low_recipe_lists_untracked_files_in_its_one_step():
         "recipes/low.md reads a target without listing untracked files"
 
 
+@pytest.mark.parametrize("name", ALL_THREE)
+def test_the_untracked_listing_is_not_gated(name):
+    """In the three Phase-0 recipes the untracked listing sat inside "If there are uncommitted
+    changes, or the range diff is empty, also run `git diff HEAD`". Read through `git diff HEAD`
+    alone — empty for an untracked file — that gate skipped the one command that lists a new file:
+    the miss low.md had in 2 of 15 real runs, fixed there first."""
+    phase0 = section(recipe(name), "## Phase 0", "## Phase 1").rstrip()
+    listing = _flex("the review often runs before the commit. Untracked new files are in scope whatever the two "
+                    "diffs printed: no `git diff` shows them, so `git ls-files --others --exclude-standard` lists "
+                    "them and each is reviewed as wholly added. Treat the diff and those files as the review scope.")
+    match = re.search(listing, phase0)
+    assert match, f"recipes/{name}.md lists untracked files only under the `git diff HEAD` gate"
+    assert match.end() == len(phase0), f"recipes/{name}.md re-qualifies the untracked listing after its sentence"
+
+
 def test_a_mistyped_level_is_the_target_only_when_something_of_that_name_exists():
     """§4 classifies every token, a missing one as a path. So "§4's classification gives it a
     kind" made the exception hold for every mistyped level: `/diff-review hihg` read a path
@@ -252,6 +357,13 @@ def test_the_unpacked_tree_is_read_by_the_full_name():
         "§5 leaves a PR/MR without a tree to unpack"
     assert not re.search(_flex("repository (`git archive <full name>"), text), \
         "§5 offers one unpack command for every target kind again"
+    assert re.search(_flex("`git ls-remote origin refs/pull/<n>/head` prints a PR's head commit, `git ls-remote "
+                           "origin refs/merge-requests/<n>/head` an MR's"), run), \
+        "§5 names no command that prints a PR/MR's head commit"
+    assert re.search(_flex("it is in this repository when `git cat-file -e <head commit>` exits 0. `gh pr diff` "
+                           "and `glab mr diff` do not fetch it. When it is not, nothing is unpacked or run: "
+                           "the candidates are judged from the diff alone, as §4 reads it"), run), \
+        "§5 lost how to tell whether that commit is local, or what happens when it is not"
 
 
 def test_the_working_tree_gate_compares_commits_for_a_branch_at_the_tip_only():
@@ -283,6 +395,28 @@ def test_the_state_file_is_read_first_and_written_last():
     assert re.search(_flex("Write the level run back to that file only when the review is over"), pick), \
         "§2 writes the state file in the middle of the review again"
     assert "Once the diff is in hand (so a run that stops" not in pick, "§2 times the write-back at the diff again"
+    rule = _flex("`lastMaxFindings` is the value read at the start — none, so no such key, when nothing was read "
+                 "or `default` was typed — unless `--max-findings` was typed with a value §1 does not ignore: "
+                 "then that value (§3)")
+    assert re.search(rule, pick), "§2 lets the write-back drop, guess or keep the remembered cap"
+
+
+def test_the_last_kept_max_findings_value_wins():
+    """“Last occurrence wins” and “other values are ignored” read two ways for `--max-findings 30
+    --max-findings oops`: no cap typed, or 30 — two reports and two state files from one command line."""
+    parse = skill_section(PARSE)
+    assert re.search(_flex("the last occurrence whose value is a positive whole number, `all` or `default` wins; "
+                           "every other value is ignored with a note, and when no occurrence is left it is as if "
+                           "none had been typed"), parse), "§1 leaves the precedence of several --max-findings open"
+    assert "last occurrence wins;" not in parse, "§1 states the precedence the ambiguous way again"
+
+
+def test_the_cap_notice_has_a_line_even_when_a_level_was_typed():
+    """§2 says its notice line only when no level was typed. "In the same one short line as the level
+    notice" then left a remembered cap, or an ignored bad value, unsaid whenever a level was typed."""
+    assert re.search(_flex("When a remembered cap is applied or a bad value ignored, tell the user in the same one "
+                           "short line as the level notice (§2) — or, when §2 has no line to say, in one short line "
+                           "of its own"), skill_section(CAP)), "§3 leaves the cap notice with no line to sit in"
 
 
 def test_the_left_out_line_names_no_finding():
@@ -547,6 +681,23 @@ def test_an_archive_of_the_base_packs_the_tree_from_before_the_change(repo):
     assert "b.txt" in _archived(repo, "HEAD") and "b.txt" not in _archived(repo, "ORIG_HEAD")
     assert "dup-branch.txt" in _archived(repo, "refs/heads/dup")
     assert "dup-branch.txt" not in _archived(repo, "refs/tags/dup")
+
+
+def test_a_quoted_glob_pathspec_still_matches_by_pattern(repo):
+    """§4's disclosure rests on this: git matches a pathspec holding wildcard characters as a pattern
+    in a diff and in the untracked listing alike, quotes or no quotes. A bracket in a literal name is
+    matched literally first, so such a path still reviews its own file."""
+    for name in ("fax.txt", "fbx.txt"):
+        (repo / name).write_text("g\n")
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-qm", "globs", check=True)
+    (repo / "fcx.txt").write_text("u\n")
+    assert _out(_git(repo, "diff", "--name-only", "HEAD~1", "HEAD", "--", "f?x.txt")).split() == ["fax.txt", "fbx.txt"]
+    assert _out(_git(repo, "ls-files", "--others", "--exclude-standard", "--", "f?x.txt")) == "fcx.txt"
+    (repo / "app" / "[slug]").mkdir(parents=True)
+    (repo / "app" / "[slug]" / "page.tsx").write_text("p\n")
+    _git(repo, "add", "-A", check=True)
+    assert _out(_git(repo, "ls-files", "--", "app/[slug]/page.tsx")) == "app/[slug]/page.tsx"
 
 
 def test_the_working_tree_scope_is_gated_by_commits_not_names(repo):

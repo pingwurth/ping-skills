@@ -18,10 +18,11 @@ you can't tell the base. Three forms need permission, so never write them:
 `@{upstream}` or `@{u}` next to `..` or `...`, commands grouped in
 parentheses, and shell variables such as `$?`. If there are uncommitted
 changes, or the range diff is empty, also run `git diff HEAD` and include the
-working-tree changes in scope — the review often runs before the commit, and
-by then the new files are often still untracked: no `git diff` shows them, so
-`git ls-files --others --exclude-standard` lists them and each is reviewed as
-wholly added. Treat the diff and those files as the review scope.
+working-tree changes in scope — the review often runs before the commit.
+Untracked new files are in scope whatever the two diffs printed: no `git
+diff` shows them, so `git ls-files --others --exclude-standard` lists them
+and each is reviewed as wholly added. Treat the diff and those files as the
+review scope.
 
 ## Phase 1 — Find candidates (5 correctness angles + 1 conventions angle, up to 8 each)
 
@@ -40,19 +41,24 @@ pasted into a prompt can drift from the real one, so also give the command
 that reproduces it, and tell the finder to run that command if the file is
 missing and to trust its output over the copy wherever the two differ.
 Every verifier and the Phase 3 finder below is handed the diff this same
-way. Give the finder the angle text as well. A subagent never sees SKILL.md,
-so tell it which side is under review: when this checkout is not that side
-(a PR/MR, or a branch other than the one checked out), hand it the reviewed
-side's copies of the files the diff touches — its own reads of the working
-tree would be stale. Have it say so at the top of its result if it still
-cannot get the diff. Launch subagents in waves of at most three; more at
-once tends to hit account rate limits. If the Agent tool is not available in your
-current tool set, or a subagent fails or is rate-limited, do not error and do
-not wait forever — perform that angle (and that verification) yourself,
-sequentially, in this context, and say so in the report. A subagent still
-not delivered once the rest of its wave has delivered — and, when it was
-launched alone, once everything not waiting on it is done — counts as never
-returning: then do the same, and if its result arrives after all, use it.
+way. When the target is a PR/MR whose head commit is not in this repository
+(SKILL.md §5), no reviewed-side copy exists to hand over: every subagent —
+finders, verifiers and the sweep alike — gets the diff alone and is told that
+it does; it judges from the diff, trusts nothing in this checkout's files
+and runs nothing. Give the finder the angle text as well. A subagent never
+sees SKILL.md, so tell it which side is under review: when this checkout is
+not that side (a PR/MR, or a branch other than the one checked out), hand it
+the reviewed side's copies of the files the diff touches — its own reads of
+the working tree would be stale. Have it say so at the top of its result if
+it still cannot get the diff. Launch subagents in waves of at most three;
+more at once tends to hit account rate limits. If the Agent tool is not
+available in your current tool set, or a subagent fails or is rate-limited,
+do not error and do not wait forever — perform that angle (and that
+verification) yourself, sequentially, in this context, and say so in the
+report. A subagent still not delivered once the rest of its wave has
+delivered — and, when it was launched alone, once everything not waiting on
+it is done — counts as never returning: then do the same, and if its result
+arrives after all, use it.
 
 ### Angle A — line-by-line diff scan
 
@@ -146,9 +152,10 @@ correctness side, its Spec twin kept aside — when the cap cuts the
 correctness/standards one, its Spec finding is reported on the Spec axis
 instead — SKILL.md §5). For
 each remaining candidate, run **one verifier** — via the Agent tool (give it
-the diff, the reviewed side's file(s), the base side's copy of any file the
-diff changed, and one finder angle's candidates at a time, not one agent per
-candidate; tell it to judge each candidate on its own evidence, never against
+the diff and the reviewed side's file(s) as Phase 1 hands them, the base
+side's copy of any file the diff changed, and one finder angle's candidates
+at a time, not one agent per candidate; tell it to judge each candidate on
+its own evidence, never against
 its batch-mates — and, for a Spec batch, hand it SKILL.md §5's Spec rules,
 since it never sees SKILL.md) if available, otherwise re-check each candidate
 yourself

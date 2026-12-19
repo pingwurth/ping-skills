@@ -460,7 +460,7 @@ def test_a_tracked_file_replaced_by_a_dangling_symlink_is_recorded_when_it_is_in
 
     result = dc.scan_inproc(Path(__file__).resolve().parents[1], case, dc.build(case, tmp_path))
 
-    assert result["findings"] == [] and [(row[0], row[1]) for row in result["failures"]] == [("file_missing", "src/main/java/dto/X.java")]
+    assert result["findings"] == [] and [(f["step"], f["file"]) for f in map(json.loads, result["failures"])] == [("file_missing", "src/main/java/dto/X.java")]
 
 
 def test_a_tracked_file_replaced_by_a_symlink_to_a_real_file_is_scanned_as_a_whole_file(tmp_path: Path):
@@ -483,7 +483,7 @@ def test_the_full_scan_fixture_sees_unchanged_files(tmp_path: Path):
 
     result = dc.scan_inproc(Path(__file__).resolve().parents[1], case, dc.build(case, tmp_path))
 
-    assert [row[0] for row in result["findings"]] == ["LOG_SENSITIVE_VAR"]
+    assert [f["rule_id"] for f in map(json.loads, result["findings"])] == ["LOG_SENSITIVE_VAR"]
 
 
 def test_a_merge_without_the_repo_path_finds_the_repo_from_the_report(tmp_path: Path):

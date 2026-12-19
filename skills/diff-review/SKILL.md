@@ -22,7 +22,7 @@ Split the typed arguments into:
 - **ultra** — if `ultra` appears as a token, this skill has no cloud review:
   run a local `max`-effort review instead and say so in one short line as you
   begin.
-- **flags** — `--fix`, `--comment`, `--spec <path>` (originating spec/design/issue file to check conformance against on a separate Spec axis), and `--max-findings <n|all|default>` (last occurrence wins; values other than a positive whole number, `all`, or `default` are ignored with a note).
+- **flags** — `--fix`, `--comment`, `--spec <path>` (originating spec/design/issue file to check conformance against on a separate Spec axis), and `--max-findings <n|all|default>` (the last occurrence whose value is a positive whole number, `all` or `default` wins; every other value is ignored with a note, and when no occurrence is left it is as if none had been typed).
 - **target** — everything left: a PR/MR number (`123`, `#123`, `PR#123`,
   `!123`, `MR!123`), a PR/MR URL, a branch name, a base (`HEAD~3`, a commit
   id or a tag — the changes since it are reviewed), or a file path. A token
@@ -64,9 +64,12 @@ Split the typed arguments into:
 - Write the level run back to that file only when the review is over — after
   the report, and after the fixes when `--fix` was passed — so a run that
   stops at §4, or one that never reports, writes nothing
-  (`{"lastEffort": "...", "lastUsed": "<today's date, YYYY-MM-DD>", "lastMaxFindings": ...}`).
-  It is a convenience, so if reading or writing it fails, go on without it.
-  Nothing about that file comes in between, so the diff is read in one go.
+  (`{"lastEffort": "...", "lastUsed": "<today's date, YYYY-MM-DD>", "lastMaxFindings": ...}`):
+  `lastMaxFindings` is the value read at the start — none, so no such key,
+  when nothing was read or `default` was typed — unless `--max-findings`
+  was typed with a value §1 does not ignore: then that value (§3). It is a
+  convenience, so if reading or writing it fails, go on without it. Nothing
+  about that file comes in between, so the diff is read in one go.
 - Use `max` only when the user (or CLAUDE.md / a skill) explicitly asked for
   it: it is the costliest level and spawns verifier subagents.
 
@@ -92,7 +95,8 @@ Dispatch:
   recipe's cap covers correctness/standards findings only. Both together obey
   the 32 ceiling: above 16 each, each axis gets 16.
 - When a remembered cap is applied or a bad value ignored, tell the user in
-  the same one short line as the level notice.
+  the same one short line as the level notice (§2) — or, when §2 has no line
+  to say, in one short line of its own.
 
 ## 4. Resolve the target
 
@@ -162,15 +166,20 @@ Dispatch:
   which the `low` recipe calls Turn 1. Run each target
   command alone — nothing chained, piped, or redirected — with a `<token>`
   or `<path>` that holds spaces or glob characters in quotes, since the
-  shell would split or expand it; context reads made afterwards are free to
-  pipe or redirect (saving a copy of the diff for subagents is one). This
+  shell would split or expand it. Quotes stop the shell only: git takes a
+  `<path>` that holds glob characters as a pattern, and every file it
+  matches is in scope, the untracked listing included — one line then
+  says how many files are in scope. Context reads made afterwards are
+  free to pipe or redirect (saving a copy of the diff for subagents is
+  one). This
   checkout may be on another branch, so before
   leaning on its copy of a file the diff changes, check that copy
   already contains the diff's added lines; where it does not, read the
   reviewed side's copy instead (`git show <full name>:<path>` for a branch,
   `git show HEAD:<path>` for a base or a path; for a PR/MR, the file at its
-  head commit) and only when that is impossible, judge from the diff alone
-  and report nothing from that file.
+  head commit) and only when that is impossible — a PR/MR whose head commit
+  is not in this repository — judge from the diff alone: a finding may rest
+  on the diff, never on this checkout's copy of the file.
 - **Failure protocol.** Stop only when the target's diff cannot be read:
   every command above for the target is refused or fails (a command with a
   named fallback has failed only when the fallback form fails too), or the
@@ -204,12 +213,18 @@ working tree wherever the working tree is in scope (§4), since no
 `git archive` holds its uncommitted changes and the tree at a base's own ref
 is the one from before the change; otherwise
 `git archive <full name> | tar -x -C <scratch dir>`, the PR/MR's head commit
-in place of `<full name>` for a PR/MR — and only when the code is the user's
-own: this working
-tree, or their branch or PR/MR. Verification stays headless and leaves
-nothing behind outside a scratch directory: it installs nothing, and
-anything it has to launch — a browser, an office suite — runs headless with
-its profile inside that directory. Never execute code from a PR/MR or branch
+in place of `<full name>` for a PR/MR when that commit is in this repository
+— and only when the code is the user's own: this working tree, or their
+branch or PR/MR. `git ls-remote origin refs/pull/<n>/head` prints a PR's
+head commit, `git ls-remote origin refs/merge-requests/<n>/head` an MR's —
+the URL in place of `origin` when it names another repo — and it is in this
+repository when `git cat-file -e <head commit>` exits 0. `gh pr diff` and
+`glab mr diff` do not fetch it. When it is not, nothing is unpacked or run:
+the candidates are judged from the diff alone, as §4 reads it. Verification
+stays headless and leaves nothing behind outside a scratch directory: it
+installs nothing, and anything it has to launch — a browser, an office
+suite — runs headless with its profile inside that directory. Never execute
+code from a PR/MR or branch
 that came from someone else: trace it by reading instead. `/verify` obeys
 the same rule (§9).
 
@@ -251,11 +266,12 @@ its candidates are verified together with the others and carry the same
   Then say how to see them: when a cap left them out, `--max-findings all`
   lifts it (up to 32). Only when more than 32 survived, add how to go
   further: a target reviewed as `origin/HEAD...HEAD` plus the working tree
-  (no target, a directory path, a detached `HEAD`, a branch whose tip HEAD
-  is at, or a tip read as a base) is re-run path by path; a PR/MR, any
-  other base, any other branch or a path naming one file has no smaller
-  scope to split into — a path target cannot carry a base or a branch
-  along. A report with no such line is every finding that survived.
+  (no target, a directory path, a glob path matching several files, a
+  detached `HEAD`, a branch whose tip HEAD is at, or a tip read as a base)
+  is re-run path by path; a PR/MR, any other base, any other branch or a
+  path that names or matches one file has no smaller scope to split into —
+  a path target cannot carry a base or a branch along. A report with no
+  such line is every finding that survived.
 - If the **ReportFindings** tool is available in this session, report through
   it as each recipe's Output section defines, and do not also print the
   findings as text, and do not create or publish an artifact of the review —
@@ -307,11 +323,14 @@ When `--comment` was passed and the target is a GitHub PR, post each finding
 as an inline PR comment via `mcp__github_inline_comment__create_inline_comment`
 (one call per finding; include a suggestion block only when it fully fixes the
 issue). If that tool is not available, fall back to
-`gh api repos/{owner}/{repo}/pulls/{pr}/comments`, or print the findings.
+`gh api repos/{owner}/{repo}/pulls/{pr}/comments`; when that cannot post
+either and the report tool §6 names is unavailable too, print the findings.
 
 When the target is a GitLab MR, post the findings as ONE general MR note via
 `glab mr note -m "<body>"` (every finding with its file:line, the issue, and
-the suggested fix) — glab has no line-anchored comment verb.
+the suggested fix) — glab has no line-anchored comment verb. When a post
+fails on either host and the findings were not printed in its place, one
+line says that the comments were not posted.
 
 A left-out line (§6) is said to the user before posting and goes into no
 comment and no note.
@@ -320,8 +339,9 @@ Open each finding's text with its severity in words, never with an emoji:
 "Important:", "Pre-existing (not from this change, not blocking):" or
 "Nit (optional):".
 
-If the target is not a PR/MR, print the findings to the terminal and note that
-`--comment` was ignored.
+If the target is not a PR/MR, `--comment` changes nothing: the findings are
+reported as §6 has it, and, when a report is made, one line says `--comment`
+was ignored.
 
 ## 9. After the review
 
@@ -330,6 +350,8 @@ After the findings are reported (and applied, when `--fix` was passed): if
 and the diff has a runtime surface (not test-only or docs-only), invoke
 `/verify` — this review checks that the diff reads right; `/verify` checks that
 it runs right. If it is not listed, or the diff is someone else's PR/MR or
-branch (§5: that code is never run here), skip it and say so in one short
-line, and do not improvise a runtime check in its place. The `low` level
+branch (§5: that code is never run here), or the target is a PR/MR whose head
+commit is not in this repository (§5: there is no tree of the reviewed side
+to run), skip it and say so in one short line, and do not improvise a runtime
+check in its place. The `low` level
 never runs it and prints no such line: it stays a two-turn review.

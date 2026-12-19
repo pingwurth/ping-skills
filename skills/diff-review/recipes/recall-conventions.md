@@ -18,10 +18,11 @@ you can't tell the base. Three forms need permission, so never write them:
 `@{upstream}` or `@{u}` next to `..` or `...`, commands grouped in
 parentheses, and shell variables such as `$?`. If there are uncommitted
 changes, or the range diff is empty, also run `git diff HEAD` and include the
-working-tree changes in scope — the review often runs before the commit, and
-by then the new files are often still untracked: no `git diff` shows them, so
-`git ls-files --others --exclude-standard` lists them and each is reviewed as
-wholly added. Treat the diff and those files as the review scope.
+working-tree changes in scope — the review often runs before the commit.
+Untracked new files are in scope whatever the two diffs printed: no `git
+diff` shows them, so `git ls-files --others --exclude-standard` lists them
+and each is reviewed as wholly added. Treat the diff and those files as the
+review scope.
 
 ## Phase 1 — Find candidates (3 correctness angles + 1 conventions angle, up to 6 each)
 
